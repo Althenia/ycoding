@@ -12,6 +12,7 @@ import "./styles/base.css"
 import "./styles/site.css"
 import "./styles/docs.css"
 import "./styles/remote.css"
+import "./styles/workbench.css"
 
 const record = createCrashRecorder({ storage: browserStorage(), build: buildOf(import.meta.url), run: newRun(), now: Date.now })
 

@@ -38,7 +38,7 @@ pub use evidence::{evidence_journey, sent_context_journey};
 pub use media::media_journey;
 mod history;
 pub use history::history_journey;
-pub use intelligent::intelligent_journey;
+pub use intelligent::{intelligent_journey, lens_journey, probe_journey};
 mod activity;
 pub use activity::activity_journey;
 
@@ -62,6 +62,7 @@ const REFERENCE: (u16, u16) = (1440, 900);
 type Geometry = BTreeMap<String, [f32; 4]>;
 thread_local! {
     static GEOMETRY: RefCell<Option<Geometry>> = const { RefCell::new(None) };
+    static JOURNEY_PHASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MIRROR_COMPOSER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static WIRES: RefCell<BTreeMap<String, Vec<[f32; 2]>>> = const { RefCell::new(BTreeMap::new()) };
     static PAINTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -166,6 +167,11 @@ enum Scene {
     Composition,
     IntelligentCooler,
     IntelligentBicycle,
+    IntelligentLens,
+    IntelligentLensBoard,
+    IntelligentLensTimeline,
+    IntelligentWorkers,
+    IntelligentNewSubject,
     EvidenceFocus,
     EvidenceCompare,
     EvidenceCode,
@@ -275,13 +281,17 @@ impl Scene {
             | Self::AtelierProcessingBoard
             | Self::AtelierSwitcher
             | Self::AtelierFloating
-            | Self::AtelierGates => Some(Some(crate::atelier::View::Canvas)),
+            | Self::AtelierGates
+            | Self::IntelligentLensBoard => Some(Some(crate::atelier::View::Canvas)),
             Self::ReadingFocus
             | Self::EvidenceFocus
             | Self::ParityFocus
             | Self::Composition
             | Self::IntelligentCooler
             | Self::IntelligentBicycle
+            | Self::IntelligentLens
+            | Self::IntelligentWorkers
+            | Self::IntelligentNewSubject
             | Self::EvidenceCode
             | Self::EvidenceCompare
             | Self::ReadingProject
@@ -316,7 +326,8 @@ impl Scene {
             | Self::AtelierSlashTimeline
             | Self::AtelierTimelineV2
             | Self::AtelierTimelineGates
-            | Self::AtelierRecovery => Some(Some(crate::atelier::View::Timeline)),
+            | Self::AtelierRecovery
+            | Self::IntelligentLensTimeline => Some(Some(crate::atelier::View::Timeline)),
             _ => None,
         }
     }
@@ -340,6 +351,11 @@ impl Scene {
             "atelier-composition" => Ok(Self::Composition),
             "atelier-intelligent-cooler" => Ok(Self::IntelligentCooler),
             "atelier-intelligent-bicycle" => Ok(Self::IntelligentBicycle),
+            "atelier-intelligent-lens" => Ok(Self::IntelligentLens),
+            "atelier-intelligent-lens-board" => Ok(Self::IntelligentLensBoard),
+            "atelier-intelligent-lens-timeline" => Ok(Self::IntelligentLensTimeline),
+            "atelier-intelligent-workers" => Ok(Self::IntelligentWorkers),
+            "atelier-intelligent-new-subject" => Ok(Self::IntelligentNewSubject),
             "atelier-evidence-focus" => Ok(Self::EvidenceFocus),
             "atelier-evidence-compare" => Ok(Self::EvidenceCompare),
             "atelier-evidence-code" => Ok(Self::EvidenceCode),
@@ -480,6 +496,11 @@ impl Scene {
             Self::Composition => return evidence::composition(),
             Self::IntelligentCooler => return intelligent::cooler(),
             Self::IntelligentBicycle => return intelligent::bicycle(),
+            Self::IntelligentLens | Self::IntelligentLensBoard | Self::IntelligentLensTimeline => {
+                return intelligent::lens();
+            }
+            Self::IntelligentWorkers => return intelligent::workers(),
+            Self::IntelligentNewSubject => return intelligent::new_subject(),
             Self::EvidenceBoard
             | Self::EvidenceFocus
             | Self::EvidenceCode
@@ -1503,6 +1524,57 @@ impl Fixture {
 
 impl Application for Fixture {
     fn submit(&self, intent: Intent) -> Result<(), &'static str> {
+        if let Intent::LoadScenarios { epoch, session, .. } = &intent {
+            let mut snapshot = self.state.borrow_mut();
+            let state = Arc::make_mut(&mut snapshot);
+            state.scenarios_session = session.clone();
+            state.scenarios_epoch = *epoch;
+        }
+        if let Intent::Scenario(change) = &intent {
+            use crate::scenario_sync::{Action, Entry, Operation};
+            let mut snapshot = self.state.borrow_mut();
+            let state = Arc::make_mut(&mut snapshot);
+            let block = state.scenarios.entry(change.key.clone()).or_default();
+            let id = format!("scn_fixture_{}", block.entries.len() + 1);
+            let created = block.entries.len() as u64 + 1;
+            let entry = match &change.operation {
+                Operation::Save {
+                    label,
+                    revision,
+                    content,
+                } => Some(Entry {
+                    id: id.clone(),
+                    action: Action::Save,
+                    from: None,
+                    label: label.clone(),
+                    revision: *revision,
+                    content: content.clone(),
+                    created,
+                }),
+                Operation::Branch {
+                    action,
+                    from,
+                    label,
+                } => block
+                    .entries
+                    .iter()
+                    .find(|entry| &entry.id == from)
+                    .map(|source| Entry {
+                        id: id.clone(),
+                        action: *action,
+                        from: Some(from.clone()),
+                        label: label.clone(),
+                        revision: source.revision,
+                        content: source.content.clone(),
+                        created,
+                    }),
+            };
+            if let Some(entry) = entry {
+                block.entries.push(entry);
+                block.head += 1;
+                block.current = Some(id);
+            }
+        }
         if let Intent::ReadComposer { revision, source } = &intent
             && matches!(
                 self.state.borrow().composer,
@@ -2002,10 +2074,17 @@ pub fn capture_frames(
                         "visibleSize": [f32::from(visible.size.width), f32::from(visible.size.height)],
                     })
                 });
+                let text = cx.text_system();
+                let mark_font = text
+                    .get_font_for_id(text.resolve_font(&gpui::Font {
+                        weight: gpui::FontWeight::SEMIBOLD,
+                        ..gpui::font("Geist Pixel")
+                    }))
+                    .map(|font| font.family.to_string());
                 Some(
                     window
                         .render_to_image()
-                        .map(|image| (viewport, scale, docked, desktop_view, display, listing, image)),
+                        .map(|image| (viewport, scale, docked, desktop_view, display, listing, image, mark_font)),
                 )
             });
             let capture = match (capture, companion) {
@@ -2023,15 +2102,15 @@ pub fn capture_frames(
             };
             if let Ok(Some(capture)) = capture {
                 *result.borrow_mut() = capture.map_err(|error| error.to_string()).and_then(
-                    |(viewport, scale, docked, desktop_view, display, listing, image)| {
+                    |(viewport, scale, docked, desktop_view, display, listing, image, mark_font)| {
                         let geometry = GEOMETRY.with(|geometry| geometry.borrow().clone());
                         let gutter_dot = geometry.as_ref().and_then(|items| {
                             if scene != Scene::AtelierProcessingBoard {
                                 return None;
                             }
                             let [left, top, _, height] = *items.get("composer-dock")?;
-                            let x = ((left - 60.) / 24.).floor() * 24. + 12.;
-                            let y = ((top + height / 2.) / 24.).floor() * 24. + 12.;
+                            let x = super::atelier::desk_cell(left - 60.);
+                            let y = super::atelier::desk_cell(top + height / 2.);
                             let sample = |x: f32| image.get_pixel_checked((x * scale) as u32, (y * scale) as u32);
                             let dot = sample(x)?;
                             let canvas = sample(x + 3.)?;
@@ -2113,6 +2192,7 @@ pub fn capture_frames(
                             "haloPeak": halo_peak,
                             "haloEnds": halo_ends,
                             "gutterDot": gutter_dot,
+                            "markFont": mark_font,
                             "appearance": if light { "light" } else { "dark" },
                             "nativeComposerMirrored": true,
                             "animations": animated,
@@ -2411,6 +2491,9 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
                 });
                 match step {
                     Ok(Some(checked)) => {
+                        if checked.is_ok() {
+                            println!("IDE chip click and Tab then Space toggled the exact owner, restored the native composer, and retained its UTF-16 selection.");
+                        }
                         *result.borrow_mut() = checked;
                         cx.update(|cx| cx.quit());
                         return;
@@ -2442,13 +2525,7 @@ pub fn editor_focus(viewport: Option<&str>) -> Result<(), String> {
         })
         .detach();
     });
-    let checked = outcome.replace(Ok(()));
-    if checked.is_ok() {
-        println!(
-            "IDE chip click and Tab then Space toggled the exact owner, restored the native composer, and retained its UTF-16 selection."
-        );
-    }
-    checked
+    outcome.replace(Ok(()))
 }
 
 pub fn view_keys(viewport: Option<&str>) -> Result<(), String> {
@@ -3130,7 +3207,27 @@ fn run_click_journey(
                     Err(error) => finish(Err(format!("update click journey: {error}")), success),
                 }
             }
-            finish(Err("click journey did not finish".into()), success);
+            let probes = GEOMETRY.with(|geometry| {
+                geometry
+                    .borrow()
+                    .as_ref()
+                    .map(|geometry| {
+                        geometry
+                            .keys()
+                            .filter(|name| name.contains("msg_candidate"))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default()
+            });
+            finish(
+                Err(format!(
+                    "click journey did not finish at phase {}; probes: {probes}",
+                    JOURNEY_PHASE.get()
+                )),
+                success,
+            );
         })
         .detach();
     });
@@ -3539,12 +3636,14 @@ pub fn timeline_click_journey(viewport: Option<&str>) -> Result<(), String> {
         move |desktop, window, cx| {
             use crate::atelier::View;
             if !collapsed {
+                JOURNEY_PHASE.set(1);
                 let [x, y, width, height] = probe("close-request")?;
                 click_at(window, cx, x + width / 2., y + height / 2.);
                 collapsed = true;
                 return None;
             }
             if !reviewed {
+                JOURNEY_PHASE.set(2);
                 let [left, top, width, height] = probe("atelier-event-gate:req_bundle")?;
                 let [x, y, w, h] = probe("reopen-decision-dock")?;
                 if probe("decision-dock").is_some()
@@ -3581,6 +3680,7 @@ pub fn timeline_click_journey(viewport: Option<&str>) -> Result<(), String> {
                 ));
             }
             if !clicked {
+                JOURNEY_PHASE.set(3);
                 let [x, y, width, height] =
                     probe("atelier-event-shell:msg_atelier_reply_2:part_suite")?;
                 let [_, top, _, _] = probe("atelier-timeline-stack")?;
@@ -3599,9 +3699,11 @@ pub fn timeline_click_journey(viewport: Option<&str>) -> Result<(), String> {
                 return None;
             }
             if desktop.atelier_view != View::Focus {
+                JOURNEY_PHASE.set(4);
                 return None;
             }
-            let [_, y, _, height] = probe("focus-prompt-msg_atelier_prompt_2")?;
+            JOURNEY_PHASE.set(5);
+            let [_, y, _, height] = probe("focus-tool-msg_atelier_reply_2-part_suite-chip")?;
             let [_, top, _, _] = probe("transcript-scroll")?;
             let [_, bottom, _, _] = probe("composer-dock")?;
             if y + height <= top || y >= bottom {
@@ -3960,4 +4062,27 @@ pub fn decision_feedback(viewport: Option<&str>) -> Result<(), String> {
             )
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Scene;
+    use crate::atelier::View;
+
+    #[test]
+    fn the_lens_default_scenes_open_the_same_answer_in_focus_board_and_timeline() {
+        let parse = |name: &str| Scene::parse(name).unwrap();
+        assert!(matches!(
+            parse("atelier-intelligent-lens").atelier(),
+            Some(Some(View::Focus))
+        ));
+        assert!(matches!(
+            parse("atelier-intelligent-lens-board").atelier(),
+            Some(Some(View::Canvas))
+        ));
+        assert!(matches!(
+            parse("atelier-intelligent-lens-timeline").atelier(),
+            Some(Some(View::Timeline))
+        ));
+    }
 }

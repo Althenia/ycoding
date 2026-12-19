@@ -115,7 +115,10 @@ async fn script_and_code_commands_stay_on_the_approved_top_frame_without_focus()
     let page = Page::attach(client.clone(), "https://example.test/", signal.clone())
         .await
         .unwrap();
-    assert_eq!(page.observe(signal.clone()).await.unwrap()["revision"], 1);
+    assert_eq!(
+        page.observe(None, signal.clone()).await.unwrap()["revision"],
+        1
+    );
     for mode in ["script", "code", "code"] {
         assert_eq!(
             page.run(

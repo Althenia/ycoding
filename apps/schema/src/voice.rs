@@ -25,6 +25,7 @@ pub struct VoiceOptions {
     pub profile: Option<String>,
     pub live_generation: Option<String>,
     pub live_intent: Option<u64>,
+    pub check: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,7 +134,8 @@ impl VoiceOptions {
     pub fn check(&self, provider: VoiceProvider) -> Result<(), VoiceError> {
         let live_consistent = self.live_generation.is_some() == self.live_intent.is_some()
             && self.live_intent.is_none_or(|intent| intent >= 1)
-            && !(self.live() && self.preview);
+            && !(self.live() && self.preview)
+            && !(self.check && (self.live() || self.preview));
         if !live_consistent || self.profile.as_deref().is_some_and(str::is_empty) {
             return Err(VoiceError::Invalid);
         }

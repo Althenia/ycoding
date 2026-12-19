@@ -503,12 +503,47 @@ impl Freshness {
     }
 }
 
+impl Report {
+    pub(crate) fn retain_sample(&mut self) {
+        if let Freshness::Snapshot(at) = self.freshness {
+            self.saved_at = Some(at);
+        }
+    }
+
+    pub fn freshness_label(&self, freshness: Freshness, updating: bool) -> String {
+        match (freshness, self.saved_at) {
+            (Freshness::Stale, Some(at)) => {
+                format!("{} · from {}", freshness.label(updating), utc_timestamp(at))
+            }
+            _ => freshness.label(updating),
+        }
+    }
+
+    pub(crate) fn refresh_failure(&self, cause: &str) -> String {
+        let cause = cause.trim().trim_end_matches('.');
+        let kept = self.saved_at.map_or_else(
+            || "The last saved report".to_owned(),
+            |at| format!("The saved report from {}", utc_timestamp(at)),
+        );
+        if cause.is_empty() {
+            format!(
+                "Could not refresh this report. {kept} stays visible. Use Refresh to try again."
+            )
+        } else {
+            format!(
+                "Could not refresh this report: {cause}. {kept} stays visible. Use Refresh to try again."
+            )
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
     pub freshness: Freshness,
     pub rows: Vec<Row>,
     pub next: Option<u64>,
     pub status: Option<String>,
+    pub saved_at: Option<u64>,
     pub preparing: bool,
     pub activity: Vec<ActivityDay>,
     pub incident_details: Vec<Row>,
@@ -2396,8 +2431,10 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
         Some("preparing") => {
             report.preparing = true;
             report.freshness = Freshness::Loading;
-            report.status =
-                Some("Preparing this report. It appears when the runtime publishes it.".into());
+            report.status = Some(
+                "This report is still being prepared on this machine. Refresh to read it again."
+                    .into(),
+            );
             report.rows = provider_limit_rows(query, value, now);
             return report;
         }
@@ -2427,26 +2464,25 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
         View::Usage => &value["summary"],
         _ => &value["breakdown"]["total"],
     };
-    report.freshness = if value["backfilling"] == true
-        || uses_quota && providers.iter().any(|item| item["status"] == "stale")
-    {
+    let provider_failed = providers
+        .iter()
+        .any(|item| matches!(text(item, "status"), Some("unauthorized" | "error")));
+    report.freshness = if value["backfilling"] == true {
         Freshness::Stale
-    } else if missing
-        || (query.view == View::Overview
-            && value["breakdown"]["rows"]
-                .as_array()
-                .is_some_and(|rows| rows.len() > OVERVIEW_MODELS))
-    {
+    } else if missing {
         Freshness::Partial
     } else if query.view == View::Usage && quota["status"] == "preparing" {
         Freshness::Loading
     } else if query.view == View::Usage && quota["status"] != "ready" {
         Freshness::Unavailable
-    } else if uses_quota
-        && (quota["status"] != "ready"
-            || providers
-                .iter()
-                .any(|item| matches!(text(item, "status"), Some("unauthorized" | "error"))))
+    } else if uses_quota && (quota["status"] != "ready" || provider_failed) {
+        Freshness::Partial
+    } else if uses_quota && providers.iter().any(|item| item["status"] == "stale") {
+        Freshness::Stale
+    } else if (query.view == View::Overview
+        && value["breakdown"]["rows"]
+            .as_array()
+            .is_some_and(|rows| rows.len() > OVERVIEW_MODELS))
         || query.view == View::Usage && !quota["forecast"]["localRates"].is_array()
         || matches!(coverage(total), Some(Coverage::Partial { .. }))
     {
@@ -2472,8 +2508,10 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
     };
     if missing {
         report.preparing = true;
-        report.status =
-            Some("Preparing these sections. They appear when the runtime publishes them.".into());
+        report.status = Some(
+            "These sections are still being prepared on this machine. Refresh to read them again."
+                .into(),
+        );
     }
     match query.view {
         View::Overview => {
@@ -3285,6 +3323,39 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_section_or_failing_provider_is_reported_before_an_unrelated_stale_limit() {
+        let stale = json!({"providerID":"fixture","source":"provider_api","status":"stale","updatedAt":5000,"windows":[{"unit":"percent","used":45}]});
+        let failing = json!({"providerID":"other","source":"provider_api","status":"error","updatedAt":5000,"windows":[]});
+        let sections_missing = json!({"status":"ready","revision":"r","quota":{"status":"ready","forecast":{"localRates":[]},"providers":[stale]}});
+        let overview = present(&Query::default(), &sections_missing, 10_000);
+        assert!(
+            overview.preparing,
+            "the missing sections are still being prepared"
+        );
+        assert_eq!(overview.freshness, Freshness::Partial);
+        let provider_failed = json!({"status":"ready","revision":"r","summary":{"logical":1},"quota":{"status":"ready","forecast":{"localRates":[]},"providers":[stale, failing]}});
+        let usage = present(
+            &Query {
+                view: View::Usage,
+                ..Query::default()
+            },
+            &provider_failed,
+            10_000,
+        );
+        assert_eq!(usage.freshness, Freshness::Partial);
+        let only_stale = json!({"status":"ready","revision":"r","summary":{"logical":1},"quota":{"status":"ready","forecast":{"localRates":[]},"providers":[stale]}});
+        let usage = present(
+            &Query {
+                view: View::Usage,
+                ..Query::default()
+            },
+            &only_stale,
+            10_000,
+        );
+        assert_eq!(usage.freshness, Freshness::Stale);
+    }
+
+    #[test]
     fn usage_local_spend_is_not_a_provider_quota_or_freshness_signal() {
         let value = json!({"status":"ready","revision":"fixture","summary":{"logical":1},"quota":{"status":"ready","forecast":{"localRates":[]},"providers":[
             {"providerID":"alpha","source":"local_session","status":"available","updatedAt":3,"windows":[{"unit":"usd","used":0.25}]},
@@ -3318,7 +3389,9 @@ mod tests {
             let report = present(&query, &data, now);
             assert_eq!(
                 report.status.as_deref(),
-                Some("Preparing these sections. They appear when the runtime publishes them."),
+                Some(
+                    "These sections are still being prepared on this machine. Refresh to read them again."
+                ),
                 "{view:?}"
             );
             assert!(report.activity.is_empty());
@@ -4349,6 +4422,34 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_refresh_keeps_the_scoped_sample_time_and_names_the_cause() {
+        let at = 1_800_000_000_000;
+        let mut report = Report {
+            freshness: Freshness::Snapshot(at),
+            ..Report::default()
+        };
+        report.retain_sample();
+        report.freshness = Freshness::Stale;
+        report.retain_sample();
+        assert_eq!(report.saved_at, Some(at));
+        assert_eq!(
+            report.freshness_label(Freshness::Stale, false),
+            format!("Showing the last saved report · from {}", utc_timestamp(at))
+        );
+        assert_eq!(
+            report.refresh_failure("Machine did not answer in 10 s."),
+            format!(
+                "Could not refresh this report: Machine did not answer in 10 s. The saved report from {} stays visible. Use Refresh to try again.",
+                utc_timestamp(at)
+            )
+        );
+        assert_eq!(
+            Report::default().freshness_label(Freshness::Stale, false),
+            "Showing the last saved report"
+        );
+    }
+
+    #[test]
     fn wording_freshness_names_the_update_time_and_zone() {
         let at = 1_800_000_000_000;
         assert_eq!(
@@ -4373,6 +4474,20 @@ mod tests {
                 assert!(!label.contains(banned), "{freshness:?}: {label}");
             }
         }
+    }
+
+    #[test]
+    fn wording_preparation_names_its_place_and_next_action_and_no_cost_is_never_zero() {
+        let report = present(&Query::default(), &json!({"status":"preparing"}), 10);
+        let status = report.status.expect("a preparing report explains itself");
+        assert!(
+            status.contains("on this machine") && status.contains("Refresh"),
+            "{status}"
+        );
+        assert!(!status.contains("runtime publishes"), "{status}");
+        assert_eq!(Spend::Unreported.label(), NO_RECORDED_COST);
+        assert_eq!(Spend::Unreported.amount(), None);
+        assert_ne!(Spend::Unreported.label(), Spend::Priced(0.).label());
     }
 
     #[test]

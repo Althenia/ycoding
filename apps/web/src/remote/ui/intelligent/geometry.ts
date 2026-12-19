@@ -11,7 +11,7 @@ export type Primitive =
   | { readonly kind: "extrude"; readonly outline: readonly (readonly [number, number])[]; readonly depth: number }
   | { readonly kind: "mesh"; readonly key: string; readonly positions: Float32Array; readonly min: Vec3; readonly max: Vec3 }
 
-export type Solid = { readonly shape: Primitive; readonly color: string; readonly matrices: readonly Matrix[] }
+export type Solid = { readonly shape: Primitive; readonly color: string; readonly tone?: string; readonly matrices: readonly Matrix[] }
 
 export type Part = {
   readonly id: string
@@ -100,9 +100,66 @@ export function radius(bounds: Bounds): number {
   return Math.max(0.001, Math.hypot(bounds.max[0] - bounds.min[0], bounds.max[1] - bounds.min[1], bounds.max[2] - bounds.min[2]) / 2)
 }
 
-export function framing(bounds: Bounds | undefined, yaw = -0.6, pitch = 0.42): Camera {
+export type Viewport = { readonly width: number; readonly height: number; readonly left?: number; readonly right?: number; readonly top?: number; readonly bottom?: number }
+
+const HALF_FOV = Math.tan(Math.PI / 9)
+const FIT = 0.98
+
+export function framing(shapes: Bounds | readonly Bounds[] | undefined, yaw = -0.6, pitch = 0.42, viewport: Viewport = { width: 1, height: 1 }): Camera {
+  const boxes = shapes === undefined ? [] : "min" in shapes ? [shapes] : shapes
+  const bounds = union(boxes)
   if (!bounds) return { yaw, pitch, distance: 6, target: [0, 0, 0] }
-  return { yaw, pitch, distance: radius(bounds) / Math.sin(Math.PI * 40 / 360) * 1.08, target: center(bounds) }
+  const left = viewport.left ?? 0
+  const right = viewport.right ?? 0
+  const top = viewport.top ?? 0
+  const bottom = viewport.bottom ?? 0
+  const available = Math.max(1, viewport.width - left - right)
+  const vertical = HALF_FOV * Math.max(1, viewport.height - top - bottom) / Math.max(1, viewport.height) * FIT
+  const horizontal = HALF_FOV * available / Math.max(1, viewport.height) * FIT
+  const flat = Math.cos(pitch)
+  const toward: Vec3 = [Math.sin(yaw) * flat, Math.sin(pitch), Math.cos(yaw) * flat]
+  const across: Vec3 = [Math.cos(yaw), 0, -Math.sin(yaw)]
+  const up: Vec3 = [-Math.sin(pitch) * Math.sin(yaw), Math.cos(pitch), -Math.sin(pitch) * Math.cos(yaw)]
+  const middle = center(bounds)
+  const dot = (a: Vec3, b: Vec3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+  const offsets = boxes.flatMap(box => [0, 1].flatMap(x => [0, 1].flatMap(y => [0, 1].map((z): Vec3 => [(x ? box.max[0] : box.min[0]) - middle[0], (y ? box.max[1] : box.min[1]) - middle[1], (z ? box.max[2] : box.min[2]) - middle[2]]))))
+  const pixel = HALF_FOV / (Math.max(1, viewport.height) / 2)
+  const wanted = (left - right) / 2 * pixel
+  const lifted = (bottom - top) / 2 * pixel
+  const seen = (aim: Vec3, distance: number) => offsets.map(offset => {
+    const relative: Vec3 = [offset[0] - aim[0], offset[1] - aim[1], offset[2] - aim[2]]
+    const depth = distance - dot(relative, toward)
+    return { x: dot(relative, across) / depth, y: dot(relative, up) / depth, depth }
+  })
+  const fits = (aim: Vec3, distance: number) => seen(aim, distance).every(point => point.depth > 0 && Math.abs(point.x - wanted) <= horizontal && Math.abs(point.y - lifted) <= vertical)
+  const nearest = (aim: Vec3) => {
+    const behind = Math.max(...offsets.map(offset => dot([offset[0] - aim[0], offset[1] - aim[1], offset[2] - aim[2]], toward)))
+    let low = Math.max(0.001, behind), high = Math.max(low * 2, 1)
+    while (!fits(aim, high)) high *= 2
+    for (let step = 0; step < 40; step++) {
+      const mid = (low + high) / 2
+      if (fits(aim, mid)) high = mid
+      else low = mid
+    }
+    return high
+  }
+  let aim: Vec3 = [0, 0, 0]
+  let distance = nearest(aim)
+  let best = { distance, aim }
+  for (let pass = 0; pass < 16; pass++) {
+    const points = seen(aim, distance)
+    const xs = points.map(point => point.x), ys = points.map(point => point.y)
+    const middleX = (Math.max(...xs) + Math.min(...xs)) / 2 - wanted, middleY = (Math.max(...ys) + Math.min(...ys)) / 2 - lifted
+    aim = [aim[0] + (across[0] * middleX + up[0] * middleY) * distance * 0.5, aim[1] + (across[1] * middleX + up[1] * middleY) * distance * 0.5, aim[2] + (across[2] * middleX + up[2] * middleY) * distance * 0.5]
+    distance = nearest(aim)
+    if (distance < best.distance) best = { distance, aim }
+  }
+  return { yaw, pitch, distance: best.distance, target: [middle[0] + best.aim[0], middle[1] + best.aim[1], middle[2] + best.aim[2]] }
+}
+
+export function spreadRows(wanted: readonly number[], min: number, max: number, gap: number): readonly number[] {
+  const rows = wanted.reduce<number[]>((placed, row) => [...placed, Math.max(row, min, (placed.at(-1) ?? -Infinity) + gap)], [])
+  return rows.reduceRight<number[]>((placed, row, index) => [Math.min(row, placed[0] === undefined ? max : placed[0] - gap, max - gap * (rows.length - 1 - index)), ...placed], [])
 }
 
 export const member = (part: Part, id: string | undefined) => !!id && (part.id === id || part.group === id)
@@ -114,6 +171,11 @@ export function shown(part: Part, visibility: Visibility): boolean {
 
 export type Entry = { readonly id: string; readonly label: string; readonly description: string; readonly connects: readonly string[]; readonly members: readonly Part[] }
 
+const described = (members: readonly Part[]) => {
+  const unique = members.filter((part, index) => part.description && members.findIndex(other => other.description === part.description) === index)
+  return unique.length === 1 ? unique[0]!.description : unique.map(part => `${part.label}: ${part.description}`).join(" ")
+}
+
 export function entries(scene: RenderScene): readonly Entry[] {
   const seen = new Map<string, Part[]>()
   for (const part of scene.parts) seen.set(part.group ?? part.id, [...seen.get(part.group ?? part.id) ?? [], part])
@@ -121,7 +183,7 @@ export function entries(scene: RenderScene): readonly Entry[] {
   return [...seen].map(([id, members]) => ({
     id,
     label: members.length === 1 && members[0]!.id === id ? members[0]!.label : title(id),
-    description: members.length === 1 ? members[0]!.description : members.map(part => part.description ? `${part.label}: ${part.description}` : part.label).join(" "),
+    description: described(members),
     connects: [...new Set(members.flatMap(part => part.connects.map(owner)))].filter(other => other !== id),
     members,
   }))
@@ -137,8 +199,8 @@ export function partRows(scene: RenderScene, visibility: Visibility): readonly P
   }))
 }
 
-export function sceneBounds(scene: RenderScene, visibility: Visibility, only?: string): Bounds | undefined {
-  return union(scene.parts.filter(part => only ? member(part, only) : shown(part, visibility)).map(part => partBounds(part, scaled(part.explode, visibility.explode))))
+export function sceneBoxes(scene: RenderScene, visibility: Visibility, only?: string): readonly Bounds[] {
+  return scene.parts.filter(part => only ? member(part, only) : shown(part, visibility)).flatMap(part => partBounds(part, scaled(part.explode, visibility.explode)) ?? [])
 }
 
 export const scaled = (vector: Vec3, factor: number): Vec3 => [vector[0] * factor, vector[1] * factor, vector[2] * factor]

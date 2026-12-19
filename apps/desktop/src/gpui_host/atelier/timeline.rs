@@ -12,6 +12,11 @@ const NODE_DY: f32 = 30.;
 const CARD_HEIGHT: f32 = 60.;
 const CURVE: f32 = 30.;
 const TAIL: f32 = 40.;
+const EVIDENCE_GAP: f32 = 8.;
+const STACK_PAD: f32 = 8.;
+const CONTEXT_ROWS: f32 = 4.;
+pub(in crate::gpui_host) const CONTEXT_TRACK: f32 =
+    STACK_PAD + PAD + CONTEXT_ROWS * CARD_HEIGHT + (CONTEXT_ROWS - 1.) * EVIDENCE_GAP;
 
 fn lane_x(lane: usize) -> f32 {
     LEFT + lane as f32 * LANE_GAP
@@ -402,7 +407,7 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap(px(if self.evidence.selected.is_some() {
-                8.
+                EVIDENCE_GAP
             } else {
                 ROW_GAP
             }))

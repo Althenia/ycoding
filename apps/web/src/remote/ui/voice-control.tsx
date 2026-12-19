@@ -5,7 +5,7 @@ import { openVoiceAudio } from "../voice-audio"
 import { playCue } from "../voice-audition"
 import { createVoiceDisclosureGate, setVoiceBusy, setVoicePreviewRoute, setVoiceSettingsOpen, voiceChatPlan, voiceConnection, voiceGate, voicePreferences, voiceReadiness, voiceSelection, type VoiceReadiness } from "../voice-preference"
 import { createVoiceSession, type VoiceSessionState } from "../voice-session"
-import { openRemoteVoice, remoteVoiceError } from "../voice-remote"
+import { checkRemoteVoice, openRemoteVoice, remoteVoiceError } from "../voice-remote"
 import "./voice-control.css"
 
 export function VoiceControl(props: { readonly sessionID?: string; readonly owner?: string; readonly suspended?: boolean; readonly readiness?: VoiceReadiness; readonly start: (input: VoiceOptions) => Promise<VoiceStream>; readonly onStatus?: (status: VoiceStatus | undefined) => void }) {
@@ -19,7 +19,15 @@ export function VoiceControl(props: { readonly sessionID?: string; readonly owne
     openAudio: (events, signal) => openVoiceAudio(events.frame, events.lost, events.playback, signal),
     openStream: (input, receive, signal) => openRemoteVoice(props.start, input, receive, signal),
     streamError: remoteVoiceError,
-    refuse: () => voiceGate(serverReadiness()) ?? (voiceConnection() ? undefined : "This browser is not connected to a machine. Reconnect, then press the microphone again."),
+    refuse: async (provider, selection, sessionID, signal) => {
+      const gateIssue = voiceGate(serverReadiness())
+      if (gateIssue) return gateIssue
+      const connection = voiceConnection()
+      if (!connection) return "This browser is not connected to a machine. Reconnect, then press the microphone again."
+      const verdict = await checkRemoteVoice(props.start, { sessionID, provider, clientEpoch: crypto.randomUUID(), ...selection, signal })
+      if (voiceConnection()?.key !== connection.key) return "The connection changed while the voice route was being checked. Press the microphone to try again."
+      return verdict
+    },
   })
   const busy = () => { const kind = state().kind; return kind === "live" || kind === "connecting" || kind === "permission" }
   const connected = () => props.owner !== undefined && props.sessionID !== undefined && !props.suspended
@@ -33,7 +41,10 @@ export function VoiceControl(props: { readonly sessionID?: string; readonly owne
   const live = () => { const current = state(); return current.kind === "live" ? current : undefined }
   const toggle = () => {
     if (busy()) return voice.stop()
-    if (!connected() || !props.sessionID) return
+    if (!connected() || !props.sessionID) {
+      setNotice({ text: disconnectedReason, error: true })
+      return
+    }
     const current = plan()
     if (current.kind === "disabled") {
       setNotice({ text: current.message, error: false })
@@ -72,6 +83,8 @@ export function VoiceControl(props: { readonly sessionID?: string; readonly owne
     if (muted === true && previous === false) playCue(voicePreferences().cue, "pause")
   }, { defer: true }))
   createEffect(on(identity, () => voice.stop(), { defer: true }))
+  const selected = createMemo(() => { const current = plan(); return current.kind === "cloud" ? JSON.stringify([current.provider, voiceSelection(voicePreferences(), current.provider)]) : "local" })
+  createEffect(on(selected, () => { const kind = state().kind; if (kind === "permission" || kind === "connecting") voice.stop() }, { defer: true }))
   onMount(() => {
     window.addEventListener("pagehide", voice.stop)
     onCleanup(() => {
@@ -88,6 +101,8 @@ export function VoiceControl(props: { readonly sessionID?: string; readonly owne
     <button type="button" class="composer__voice" data-voice={state().kind} aria-label={busy() ? "End voice chat" : "Start voice chat"} aria-pressed={busy()} aria-disabled={!busy() && (!connected() || disabledIssue() !== undefined)} aria-description={connected() ? routeDescription() : "Connect to this Session to start voice chat."} onClick={toggle} onContextMenu={(event) => { event.preventDefault(); setVoiceSettingsOpen(true) }} data-tooltip={busy() ? "End voice chat" : disabledIssue() ?? `Start voice chat · ${routeDescription()}`}><Icon name={disabledIssue() ? "microphone-off" : "microphone"} size={16} /></button>
   </>
 }
+
+const disconnectedReason = "Voice chat needs this Session open on a connected machine. Nothing was started: no microphone was opened, no audio was sent and nothing was charged."
 
 export type VoiceStatus = { readonly text: string; readonly error: boolean }
 

@@ -658,6 +658,20 @@ impl Local {
         } else {
             budget.pressure
         };
+        if !budget.force
+            && candidates.last().is_some_and(|(index, _)| {
+                compaction_gate::reduced_provider_input_tokens(request, history, index + 1)
+                    .is_some_and(|retained| {
+                        compaction_gate::scaled_remaining_tokens(
+                            budget.estimate,
+                            retained,
+                            effective_pressure,
+                        ) >= budget.cap
+                    })
+            })
+        {
+            return Ok(Vec::new());
+        }
         let goal = if effective_pressure > budget.estimate {
             budget.target.min(budget.cap)
         } else {

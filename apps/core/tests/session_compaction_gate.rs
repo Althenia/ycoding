@@ -509,3 +509,68 @@ fn acp_without_any_downstream_sample_budgets_the_transcript_estimate() {
         400_000
     );
 }
+
+#[test]
+fn acp_window_never_reaches_a_non_acp_route_whatever_the_build_identity() {
+    assert_eq!(Window::of("antigravity-acp"), Window::Downstream);
+    for route in ["openai-responses", "antigravity-interactions"] {
+        assert_eq!(Window::of(route), Window::Request, "{route}");
+        assert_eq!(
+            calibrated_input_pressure(Window::of(route), 400_000, None, None),
+            400_000,
+            "{route}"
+        );
+    }
+}
+
+#[test]
+fn each_antigravity_build_identity_applies_its_own_window_rule_to_the_same_transcript() {
+    use ycoding_core::tools::builtin::antigravity::{PACKAGE, Route as Build};
+    let oauth = ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
+        access_token: ycoding_ai::auth::Credential::value("fixture-plan-access"),
+        identity: ycoding_ai::google_interactions::Identity {
+            user_agent: "fixture-user-agent".into(),
+            google_api_client: "fixture-api-client".into(),
+        },
+        defaults: Default::default(),
+    });
+    assert_eq!(Build::default(), Build::Acp);
+    assert_eq!(Build::Acp.package(), Some(PACKAGE));
+    assert_eq!(Build::OAuth.package(), None);
+
+    let transcript = 716_000;
+    for (build, route_id, window, measured_350k, measured_zero) in [
+        (
+            Build::Acp,
+            Build::Acp.package().unwrap(),
+            Window::Downstream,
+            346_000,
+            16_000,
+        ),
+        (
+            Build::OAuth,
+            oauth.id.as_str(),
+            Window::Request,
+            transcript,
+            transcript,
+        ),
+    ] {
+        assert_eq!(Window::of(route_id), window, "{build:?}");
+        for (provider_input, expected) in [
+            (Some(330_000), measured_350k),
+            (Some(0), measured_zero),
+            (None, transcript),
+        ] {
+            assert_eq!(
+                calibrated_input_pressure(
+                    Window::of(route_id),
+                    transcript,
+                    provider_input,
+                    Some(700_000)
+                ),
+                expected,
+                "{build:?} {provider_input:?}"
+            );
+        }
+    }
+}

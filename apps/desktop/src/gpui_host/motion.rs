@@ -27,6 +27,7 @@ const STAGGER_ROWS: usize = 8;
 fn settle<E: IntoElement + gpui::Styled + 'static>(
     element: E,
     id: ElementId,
+    (duration, curve): (Duration, Option<[f32; 4]>),
     frame: impl Fn(E, f32) -> E + 'static,
 ) -> AnyElement {
     if !crate::gpui_view::frame_motion() {
@@ -35,7 +36,10 @@ fn settle<E: IntoElement + gpui::Styled + 'static>(
     element
         .with_animation(
             id,
-            Animation::new(BASE).with_easing(ease_out_quint()),
+            Animation::new(duration).with_easing(move |time| match curve {
+                Some(curve) => crate::presentation::ease(curve, time),
+                None => ease_out_quint()(time),
+            }),
             move |element, delta| {
                 if delta < 1. {
                     count();
@@ -46,12 +50,29 @@ fn settle<E: IntoElement + gpui::Styled + 'static>(
         .into_any_element()
 }
 
-pub(crate) fn slide_in(
+const STANDARD: (Duration, Option<[f32; 4]>) = (BASE, None);
+
+/// An incoming Board, Focus or Timeline surface: 330ms on the reference curve, or 390ms on the
+/// shared-viewer curve while a viewer crosses the views. The caller keys `id` by the view
+/// transition so a settled surface never replays.
+pub(crate) fn view_in(
     element: impl IntoElement + gpui::Styled + 'static,
     id: impl Into<ElementId>,
     from: (f32, f32),
+    viewer: bool,
 ) -> AnyElement {
-    settle(element, id.into(), move |element, delta| {
+    let timing = if viewer {
+        (
+            Duration::from_millis(tokens::VIEWER_MS),
+            Some(tokens::VIEWER_CURVE),
+        )
+    } else {
+        (
+            Duration::from_millis(tokens::CONTENT_MS),
+            Some(tokens::REFERENCE_CURVE),
+        )
+    };
+    settle(element, id.into(), timing, move |element, delta| {
         let rest = 1. - delta;
         element
             .relative()
@@ -67,7 +88,7 @@ pub(crate) fn place_in(
     at: (f32, f32),
     from: (f32, f32),
 ) -> AnyElement {
-    settle(element, id.into(), move |element, delta| {
+    settle(element, id.into(), STANDARD, move |element, delta| {
         let rest = 1. - delta;
         element
             .left(px(at.0 + from.0 * rest))
@@ -552,14 +573,18 @@ pub(crate) fn breath(delta: f32) -> f32 {
 
 pub(crate) struct Glide {
     shown: Rc<Cell<f32>>,
+    shown_second: Rc<Cell<f32>>,
     from: Cell<f32>,
+    from_second: Cell<f32>,
     target: Cell<f32>,
     generation: Cell<u64>,
 }
 
 pub(crate) struct GlideFrame {
     shown: Rc<Cell<f32>>,
+    shown_second: Rc<Cell<f32>>,
     from: f32,
+    from_second: f32,
     target: f32,
     generation: u64,
     moving: bool,
@@ -569,7 +594,9 @@ impl Glide {
     pub(crate) fn new(value: f32) -> Self {
         Self {
             shown: Rc::new(Cell::new(value)),
+            shown_second: Rc::new(Cell::new(value)),
             from: Cell::new(value),
+            from_second: Cell::new(value),
             target: Cell::new(value),
             generation: Cell::new(0),
         }
@@ -579,18 +606,22 @@ impl Glide {
         let motion = crate::gpui_view::frame_motion();
         if target != self.target.get() {
             self.from.set(self.shown.get());
+            self.from_second.set(self.shown_second.get());
             self.target.set(target);
             self.generation.set(self.generation.get() + 1);
         }
         if !motion {
             self.shown.set(target);
+            self.shown_second.set(target);
         }
         GlideFrame {
             shown: self.shown.clone(),
+            shown_second: self.shown_second.clone(),
             from: self.from.get(),
+            from_second: self.from_second.get(),
             target,
             generation: self.generation.get(),
-            moving: motion && self.shown.get() != target,
+            moving: motion && (self.shown.get() != target || self.shown_second.get() != target),
         }
     }
 }
@@ -607,14 +638,28 @@ impl GlideFrame {
         span: Duration,
         frame: impl Fn(E, f32) -> E + 'static,
     ) -> AnyElement {
+        self.apply_timed(element, id, (span, None), frame)
+    }
+
+    pub(crate) fn apply_timed<E: IntoElement + 'static>(
+        &self,
+        element: E,
+        id: &'static str,
+        (span, curve): (Duration, Option<[f32; 4]>),
+        frame: impl Fn(E, f32) -> E + 'static,
+    ) -> AnyElement {
         if !self.moving {
             return frame(element, self.target).into_any_element();
         }
         let (from, target, shown) = (self.from, self.target, self.shown.clone());
+        let shown_second = self.shown_second.clone();
         element
             .with_animation(
                 ElementId::NamedInteger(id.into(), self.generation),
-                Animation::new(span).with_easing(ease_out_quint()),
+                Animation::new(span).with_easing(move |time| match curve {
+                    Some(curve) => crate::presentation::ease(curve, time),
+                    None => ease_out_quint()(time),
+                }),
                 move |element, delta| {
                     let value = if delta >= 1. {
                         target
@@ -623,11 +668,75 @@ impl GlideFrame {
                         from + (target - from) * delta
                     };
                     shown.set(value);
+                    shown_second.set(value);
                     frame(element, value)
                 },
             )
             .into_any_element()
     }
+
+    pub(crate) fn apply_split<E: IntoElement + 'static>(
+        &self,
+        element: E,
+        id: &'static str,
+        (span, second_span): (Duration, Duration),
+        curve: [f32; 4],
+        frame: impl Fn(E, f32, f32) -> E + 'static,
+    ) -> AnyElement {
+        if !self.moving {
+            return frame(element, self.target, self.target).into_any_element();
+        }
+        let (from, from_second, target) = (self.from, self.from_second, self.target);
+        let (shown, shown_second) = (self.shown.clone(), self.shown_second.clone());
+        let spans = (
+            span.as_secs_f32() * 1000.,
+            second_span.as_secs_f32() * 1000.,
+        );
+        element
+            .with_animation(
+                ElementId::NamedInteger(id.into(), self.generation),
+                Animation::new(span.max(second_span)),
+                move |element, time| {
+                    let (first, second) = if time >= 1. {
+                        (target, target)
+                    } else {
+                        count();
+                        let (first, second) = split_progress(time, spans, curve);
+                        (
+                            from + (target - from) * first,
+                            from_second + (target - from_second) * second,
+                        )
+                    };
+                    shown.set(first);
+                    shown_second.set(second);
+                    frame(element, first, second)
+                },
+            )
+            .into_any_element()
+    }
+}
+
+/// Eased progress of two tracks that share one clock: `time` runs 0 to 1 over the longer span and each track
+/// finishes when its own span has passed.
+pub(crate) fn split_progress(
+    time: f32,
+    (span, second_span): (f32, f32),
+    curve: [f32; 4],
+) -> (f32, f32) {
+    let time = if time.is_nan() {
+        0.
+    } else {
+        time.clamp(0., 1.)
+    };
+    let total = span.max(second_span);
+    let track = |span: f32| {
+        if span <= 0. {
+            1.
+        } else {
+            crate::presentation::ease(curve, (time * total / span).min(1.))
+        }
+    };
+    (track(span), track(second_span))
 }
 
 #[derive(Default)]
@@ -796,6 +905,162 @@ mod tests {
         assert_eq!(super::running(), 0);
     }
 
+    #[test]
+    fn split_progress_finishes_the_shorter_track_first_on_one_curve() {
+        let curve = crate::presentation::tokens::REFERENCE_CURVE;
+        let spans = (380., 280.);
+        assert_eq!(super::split_progress(0., spans, curve), (0., 0.));
+        assert_eq!(super::split_progress(1., spans, curve), (1., 1.));
+        let (long, short) = super::split_progress(280. / 380., spans, curve);
+        assert!(
+            short > 0.9999,
+            "the 280 ms track is done at 280 ms: {short}"
+        );
+        assert!(
+            long < 1.,
+            "the 380 ms track is still moving at 280 ms: {long}"
+        );
+        let (long, short) = super::split_progress(0.5, spans, curve);
+        assert!(short > long, "the shorter track leads: {short} vs {long}");
+        let (same_long, same_short) = super::split_progress(0.5, (380., 380.), curve);
+        assert_eq!(same_long, same_short, "equal spans move together");
+        assert_eq!(super::split_progress(0.3, (380., 0.), curve).1, 1.);
+        assert_eq!(super::split_progress(f32::NAN, spans, curve), (0., 0.));
+    }
+
+    struct Tabs {
+        glide: super::Glide,
+        target: f32,
+        motion: bool,
+    }
+
+    impl Render for Tabs {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            crate::gpui_view::begin_frame(
+                crate::presentation::shell_palette("dark", true),
+                self.motion,
+            );
+            super::begin_frame();
+            div().relative().size(px(400.)).child(
+                self.glide.toward(self.target).apply_split(
+                    div()
+                        .debug_selector(|| "pill".into())
+                        .absolute()
+                        .top_0()
+                        .h(px(4.)),
+                    "pill",
+                    (Duration::from_millis(380), Duration::from_millis(280)),
+                    crate::presentation::tokens::REFERENCE_CURVE,
+                    |pill, position, width| pill.left(px(position)).w(px(10. + width)),
+                ),
+            )
+        }
+    }
+
+    fn tabs(cx: &mut gpui::TestAppContext, motion: bool) -> gpui::WindowHandle<Tabs> {
+        let window = cx.open_window(size(px(420.), px(420.)), |_, _| Tabs {
+            glide: super::Glide::new(0.),
+            target: 0.,
+            motion,
+        });
+        cx.run_until_parked();
+        window
+    }
+
+    fn pill(window: &gpui::WindowHandle<Tabs>, cx: &mut gpui::TestAppContext) -> (f32, f32) {
+        let mut visual = gpui::VisualTestContext::from_window((*window).into(), cx);
+        let bounds = visual.debug_bounds("pill").expect("pill");
+        (f32::from(bounds.left()), f32::from(bounds.size.width) - 10.)
+    }
+
+    fn steer(window: &gpui::WindowHandle<Tabs>, cx: &mut gpui::TestAppContext, target: f32) {
+        window
+            .update(cx, |view, _, cx| {
+                view.target = target;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn pass(window: &gpui::WindowHandle<Tabs>, cx: &mut gpui::TestAppContext, ms: u64) {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        window
+            .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+            .ok();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn split_glide_settles_the_width_at_280_ms_and_the_position_at_380_ms(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let window = tabs(cx, true);
+        steer(&window, cx, 200.);
+        pass(&window, cx, 150);
+        pass(&window, cx, 150);
+        let (position, width) = pill(&window, cx);
+        assert!(
+            (width - 200.).abs() < 1.,
+            "the width has settled at 300 ms: {width}"
+        );
+        assert!(
+            position > 20. && position < 199.9,
+            "the position is still moving at 300 ms: {position}"
+        );
+        pass(&window, cx, 100);
+        assert_eq!(pill(&window, cx), (200., 200.));
+        pass(&window, cx, 300);
+        assert_eq!(
+            super::running(),
+            0,
+            "a settled split glide asks for no frames"
+        );
+    }
+
+    #[gpui::test]
+    fn split_glide_reversal_resumes_both_tracks_from_what_was_shown(cx: &mut gpui::TestAppContext) {
+        let window = tabs(cx, true);
+        steer(&window, cx, 200.);
+        pass(&window, cx, 100);
+        let (position, width) = pill(&window, cx);
+        assert!(
+            position > 0. && width > position,
+            "the width leads: {position} {width}"
+        );
+        steer(&window, cx, 0.);
+        let (resumed_position, resumed_width) = pill(&window, cx);
+        assert!((resumed_position - position).abs() < 1.);
+        assert!((resumed_width - width).abs() < 1.);
+        let (mut last_position, mut last_width) = (resumed_position, resumed_width);
+        for _ in 0..20 {
+            pass(&window, cx, 20);
+            let (now_position, now_width) = pill(&window, cx);
+            assert!(now_position <= last_position && now_width <= last_width);
+            (last_position, last_width) = (now_position, now_width);
+        }
+        assert_eq!((last_position, last_width), (0., 0.));
+    }
+
+    #[gpui::test]
+    fn split_glide_with_animations_off_or_an_unchanged_target_does_not_animate(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let still = tabs(cx, false);
+        steer(&still, cx, 120.);
+        assert_eq!(pill(&still, cx), (120., 120.));
+        assert_eq!(super::running(), 0);
+        let steady = tabs(cx, true);
+        steer(&steady, cx, 0.);
+        pass(&steady, cx, 50);
+        assert_eq!(pill(&steady, cx), (0., 0.));
+        assert_eq!(
+            super::running(),
+            0,
+            "an unchanged target asks for no frames"
+        );
+    }
+
     struct Revealing {
         reveals: super::Reveals,
         scope: &'static str,
@@ -910,15 +1175,17 @@ mod tests {
                     (0., super::TRAVEL),
                 ))
                 .child(probe("sibling-above"))
-                .child(super::slide_in(
+                .child(super::view_in(
                     probe("view"),
                     "view",
                     (super::VIEW_TRAVEL, 0.),
+                    false,
                 ))
-                .child(super::slide_in(
+                .child(super::view_in(
                     probe("panel"),
                     "panel",
                     (0., super::PANEL_TRAVEL),
+                    true,
                 ))
                 .children((0..self.rows).map(|index| {
                     super::row_in(
@@ -980,7 +1247,7 @@ mod tests {
         );
         let mut previous = start;
         let mut samples = Vec::new();
-        for _ in 0..12 {
+        for _ in 0..20 {
             step(cx, 20);
             let now = (at(cx, "view").left(), at(cx, "panel").top());
             assert!(
@@ -1008,8 +1275,8 @@ mod tests {
             samples[4].0 > px(0.) && samples[4].0 < start.0,
             "mid-flight at 100ms: {samples:?}"
         );
-        assert_eq!(samples[11].0, px(0.), "the view settles by 240ms");
-        assert_eq!(samples[11].1, at(cx, "sibling-above").bottom() + px(20.));
+        assert_eq!(samples[16].0, px(0.), "the view settles by 340ms");
+        assert_eq!(samples[19].1, at(cx, "sibling-above").bottom() + px(20.));
         assert_eq!(at(cx, "floating").origin, gpui::point(px(200.), px(10.)));
         step(cx, 500);
         let settled = frames.get();

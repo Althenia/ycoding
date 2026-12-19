@@ -1,5 +1,7 @@
 import { availableCommands, catalogKey, modelDisplayLabel, modelDisplayName, type AgentAttachmentInput, type CatalogTarget, type CatalogView, type FileAttachmentInput, type FileOption, type ModelOption } from "../catalog"
 import type { ModelRefView } from "../projection"
+import type { RemoteDeviceInfo } from "@ycoding-ai/remote"
+import { displayDeviceName } from "../device-alias"
 
 export type Trigger = "/" | "@" | "$" | "#"
 export type MentionPart =
@@ -339,3 +341,33 @@ export function submission(text: string, parts: readonly MentionPart[], catalog:
   const skills = [...new Set([...parts.filter((part): part is Extract<MentionPart, { kind: "skill" }> => part.kind === "skill").map((part) => part.id), ...(catalog?.skills ?? []).filter((skill) => new RegExp(`(^|\\s)\\$${skill.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=[\\s.,!?;:)\\]'"\x60]|$)`).test(trimmed)).map((skill) => skill.id)])]
   return { kind: "prompt" as const, input: { text: trimmed, ...base, ...(skills.length ? { skills } : {}) } }
 }
+
+export function createDraftRevisions() {
+  const revisions = new Map<string, number>()
+  const current = (key: string) => revisions.get(key) ?? 0
+  return {
+    edit: (key: string) => { revisions.set(key, current(key) + 1) },
+    capture: (key: string) => {
+      const sent = current(key)
+      return () => current(key) === sent
+    },
+  }
+}
+
+export function selectedMachineName(devices: readonly Pick<RemoteDeviceInfo, "id" | "name" | "alias">[], deviceID: string | undefined) {
+  const device = devices.find((entry) => entry.id === deviceID)
+  return device ? displayDeviceName(device) : undefined
+}
+
+export function createSelectionSlots() {
+  const slots = new Map<string, { readonly start: number; readonly end: number; readonly direction: "forward" | "backward" | "none" }>()
+  return {
+    park: (key: string, start: number, end: number, direction: "forward" | "backward" | "none" | null = "none") => { slots.set(key, { start, end, direction: direction ?? "none" }) },
+    recall: (key: string, text: string) => {
+      const slot = slots.get(key)
+      return slot && { start: settledCursor(text, slot.start), end: settledCursor(text, slot.end), direction: slot.direction }
+    },
+  }
+}
+
+export const settledCursor = (text: string, cursor: number) => Math.min(Math.max(cursor, 0), text.length)

@@ -38,7 +38,7 @@ use ycoding_core::{
         parse_json, session, session_event, session_message,
     },
     ycoding_store::{
-        KeyPart,
+        Client as Store, KeyPart,
         session::{self as tables, NewEvent, SessionTable},
         tuple_key,
     },
@@ -123,7 +123,7 @@ fn ts_encoder_cases_cover_every_public_durable_variant_and_preserve_envelopes() 
             .collect::<BTreeSet<_>>(),
         expected
     );
-    assert_eq!(expected.len(), 84);
+    assert_eq!(expected.len(), 85);
     assert!(!expected.contains(&"session.tool.progress".into()));
     assert!(log::excluded("session.tool.progress.1"));
     for (name, entry, expected, _) in cases {
@@ -414,30 +414,95 @@ async fn subscribe(
     client.subscribe_events(&request, scope).await
 }
 
-async fn seed(id: &str) {
-    let mut row = world()
-        .store
+async fn seed_in(store: &Store, id: &str) {
+    let mut row = store
         .snapshot()
         .unwrap()
         .get::<SessionTable>(&tuple_key(&[KeyPart::String(&"ses_rich".into())]))
         .unwrap()
         .unwrap();
     row.id = id.into();
-    world()
-        .store
+    store
         .submit(move |tx| SessionTable::insert(tx, &row))
         .unwrap()
         .await
         .unwrap();
 }
 
-async fn append(event: NewEvent) {
-    world()
-        .store
+async fn seed(id: &str) {
+    seed_in(&world().store, id).await;
+}
+
+async fn append_in(store: &Store, event: NewEvent) {
+    store
         .submit(move |tx| tables::append(tx, &event, None))
         .unwrap()
         .await
         .unwrap();
+}
+
+async fn append(event: NewEvent) {
+    append_in(&world().store, event).await;
+}
+
+async fn seed_historical_in(store: &Store, event: NewEvent) {
+    store
+        .submit(move |tx| {
+            let previous = tx.get::<tables::SequenceTable>(&tuple_key(&[KeyPart::String(
+                &event.aggregate_id,
+            )]))?;
+            let seq = previous.as_ref().map_or(0, |row| row.seq + 1);
+            tables::SequenceTable::put(
+                tx,
+                &tables::Sequence {
+                    aggregate_id: event.aggregate_id.clone(),
+                    seq,
+                    owner_id: previous.and_then(|row| row.owner_id),
+                },
+            )?;
+            tables::EventTable::insert(
+                tx,
+                &tables::Event {
+                    id: event.id,
+                    aggregate_id: event.aggregate_id,
+                    seq,
+                    created: event.created,
+                    type_: event.type_,
+                    data: event.data,
+                },
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+}
+
+async fn seed_historical(event: NewEvent) {
+    seed_historical_in(&world().store, event).await;
+}
+
+fn stream_event(index: usize, entry: &Entry) -> NewEvent {
+    NewEvent {
+        id: format!("evt_wire_stream_{index}").as_str().into(),
+        aggregate_id: SESSION.into(),
+        created: 42,
+        type_: format!(
+            "{}.{}",
+            entry.event.0.event_type.as_str().unwrap(),
+            entry.version
+        )
+        .as_str()
+        .into(),
+        data: entry.event.0.data.encode(),
+    }
+}
+
+fn ends_the_lifecycle(entry: &Entry) -> bool {
+    format!(
+        "{}.{}",
+        entry.event.0.event_type.as_str().unwrap(),
+        entry.version
+    ) == "session.deleted.2"
 }
 
 #[compio::test]
@@ -451,11 +516,17 @@ async fn both_wire_operations_deliver_every_ts_case_in_order_and_filter_only_int
         let fixtures = cases();
         let publish = async {
             for (index, (_, entry, _, _)) in fixtures.iter().enumerate() {
-                append(NewEvent { id: format!("evt_wire_stream_{index}").as_str().into(), aggregate_id: SESSION.into(), created: 42, type_: format!("{}.{}", entry.event.0.event_type.as_str().unwrap(), entry.version).as_str().into(), data: entry.event.0.data.encode() }).await;
+                let event = stream_event(index, entry);
+                if ends_the_lifecycle(entry) {
+                    seed_historical(event).await;
+                } else {
+                    append(event).await;
+                }
             }
         };
+        let live_indexes = fixtures.iter().enumerate().filter(|(_, (_, entry, _, _))| !ends_the_lifecycle(entry)).map(|(index, _)| index).collect::<Vec<_>>();
         futures_util::future::join(publish, until(&mut client, |client| {
-            durable_records(client, &live).len() >= fixtures.len()
+            durable_records(client, &live).len() >= live_indexes.len()
         })).await;
         for (index, (kind, data)) in [
             ("session.usage.recorded.1", r#"{"sessionID":"ses_wire_events","source":"title","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}"#),
@@ -466,11 +537,13 @@ async fn both_wire_operations_deliver_every_ts_case_in_order_and_filter_only_int
         }
         world().core.events.publish(ycoding_core::event_feed::Ephemeral { id: "evt_wire_ephemeral".into(), created: 42, session: Some(session::Id::new(SESSION).unwrap()), metadata: None, location: None, data: ycoding_core::event_feed::Data::decode("session.prediction.updated", &parse_json(r#"{"sessionID":"ses_wire_events","sourceMessageID":"msg_fixture","text":"A prediction"}"#).unwrap()).unwrap() });
         let replay = subscribe(&mut client, SESSION, true, None, false).await;
-        until(&mut client, |client| client.ended.contains(&replay) && durable_records(client, &live).len() >= fixtures.len()).await;
+        until(&mut client, |client| client.ended.contains(&replay) && durable_records(client, &live).len() >= live_indexes.len()).await;
         for sub in [&live, &replay] {
             let records = durable_records(&client, sub);
-            assert_eq!(records.len(), fixtures.len(), "{sub}");
-            for (index, (record, (name, _, _, expected))) in records.iter().zip(fixtures.iter()).enumerate() {
+            let indexes = if sub == &live { live_indexes.clone() } else { (0..fixtures.len()).collect() };
+            assert_eq!(records.len(), indexes.len(), "{sub}");
+            for (record, index) in records.iter().zip(indexes) {
+                let (name, _, _, expected) = &fixtures[index];
                 assert_eq!(record.event.type_name, v5::SessionLogItem::full_name());
                 assert_eq!(record.event.payload, *expected, "{sub}/{name}");
                 assert_eq!(record.event_id, format!("evt_wire_stream_{index}"));
@@ -485,6 +558,53 @@ async fn both_wire_operations_deliver_every_ts_case_in_order_and_filter_only_int
         assert!(client.resyncs.is_empty());
         server.shutdown().await.unwrap();
     }).await.unwrap();
+}
+
+#[compio::test]
+async fn each_terminal_deleted_event_reaches_a_live_subscriber_in_its_own_fresh_world() {
+    let _serial = SERIAL.lock().await;
+    ycoding_core::exec::timeout(Duration::from_secs(60), async {
+        let fixtures = cases();
+        let terminal = fixtures
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, entry, _, _))| ends_the_lifecycle(entry))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        assert!(!terminal.is_empty());
+        for index in terminal {
+            let fresh = support::fresh_world();
+            seed_in(&fresh.store, SESSION).await;
+            for (prefix, (_, entry, _, _)) in fixtures.iter().enumerate().take(index) {
+                seed_historical_in(&fresh.store, stream_event(prefix, entry)).await;
+            }
+            let services = ycoding_runtime::Services {
+                core: Some(fresh.core.clone()),
+                ..support::services(LocalAuth::disabled(), false)
+            };
+            let server = start(services, standard().unwrap()).await;
+            let mut client = Client::open(server.address(), &[]).await.unwrap();
+            let live = subscribe(&mut client, SESSION, false, None, true).await;
+            let (name, entry, _, expected) = &fixtures[index];
+            append_in(&fresh.store, stream_event(index, entry)).await;
+            until(&mut client, |client| {
+                !durable_records(client, &live).is_empty()
+            })
+            .await;
+            let records = durable_records(&client, &live);
+            assert_eq!(records.len(), 1, "{name}");
+            let record = &records[0];
+            assert_eq!(record.event.type_name, v5::SessionLogItem::full_name());
+            assert_eq!(record.event.payload, *expected, "{name}");
+            assert_eq!(record.event_id, format!("evt_wire_stream_{index}"));
+            assert_eq!(record.created_ms, 42);
+            assert_eq!(record.durable.as_ref().unwrap().sequence, index as u64);
+            assert!(client.resyncs.is_empty());
+            server.shutdown().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
 }
 
 fn log_read_seq(item: &v5::SessionLogItem) -> u64 {

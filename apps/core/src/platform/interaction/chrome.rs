@@ -981,6 +981,9 @@ impl Driver for ChromeDriver {
                 return c.invoke("detach", wire, cancel, timeout).await;
             }
             if op == Operation::Observe {
+                if let Some(check) = input.get("check") {
+                    wire["check"] = check.clone();
+                }
                 let mut observed = c.invoke("observe", wire.clone(), cancel, timeout).await?;
                 let evidence = observed
                     .as_object_mut()

@@ -11,13 +11,66 @@ pub(crate) enum Emphasis {
     Dimmed,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Material {
+    #[default]
+    Matte,
+    Metal,
+    Rubber,
+    Glass,
+    Gold,
+}
+
+impl Material {
+    fn gloss(self) -> Option<(f32, f32)> {
+        match self {
+            Self::Matte => None,
+            Self::Metal => Some((0.5, 24.)),
+            Self::Rubber => Some((0.08, 8.)),
+            Self::Glass => Some((0.9, 28.)),
+            Self::Gold => Some((0.55, 20.)),
+        }
+    }
+
+    fn glint(self) -> [u8; 3] {
+        match self {
+            Self::Gold => [255, 232, 160],
+            Self::Glass => [196, 150, 255],
+            _ => [255, 255, 255],
+        }
+    }
+
+    fn diffuse(self) -> (f32, f32) {
+        match self {
+            Self::Glass => (0.3, 0.5),
+            _ => (0.42, 0.58),
+        }
+    }
+
+    fn opacity(self) -> Option<f32> {
+        (self == Self::Glass).then_some(0.58)
+    }
+}
+
+const GLASS_COOL: [u8; 3] = [110, 225, 255];
+const GLASS_RIM: [u8; 3] = [96, 200, 255];
+
+struct Paint {
+    color: [u8; 3],
+    opacity: Option<f32>,
+    sheen: Option<[([u8; 3], f32); 3]>,
+}
+
 pub(crate) struct Placed<'a> {
     pub part: u16,
     pub mesh: &'a Mesh,
     pub matrix: Matrix,
     pub color: [u8; 3],
+    pub material: Material,
     pub emphasis: Emphasis,
 }
+
+pub(crate) const FIELD_OF_VIEW: f32 = 0.2;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Camera {
@@ -98,7 +151,7 @@ impl Camera {
     pub fn framing(bounds: (Point, Point), yaw: f32, pitch: f32, aspect: f32) -> Self {
         let (low, high) = bounds;
         let target = [0, 1, 2].map(|axis| (low[axis] + high[axis]) * 0.5);
-        let field_of_view = 0.6f32;
+        let field_of_view = FIELD_OF_VIEW;
         let vertical = (field_of_view * 0.5).tan() * 0.9;
         let horizontal = vertical * aspect.max(0.1);
         let mut camera = Self {
@@ -185,8 +238,17 @@ pub(crate) fn render(
         [0, 1, 2]
             .map(|axis| -0.45 * view.right[axis] + 0.75 * view.up[axis] + 0.6 * view.back[axis]),
     );
+    let fill_light = normalize(
+        [0, 1, 2].map(|axis| 0.45 * view.right[axis] + 0.3 * view.up[axis] + 0.6 * view.back[axis]),
+    );
     let mut budget = MAX_TRIANGLES;
-    for item in placed {
+    let opaque = placed
+        .iter()
+        .filter(|item| item.material.opacity().is_none());
+    let translucent = placed
+        .iter()
+        .filter(|item| item.material.opacity().is_some());
+    for item in opaque.chain(translucent) {
         let world: Vec<Point> = item
             .mesh
             .positions
@@ -215,10 +277,40 @@ pub(crate) fn render(
             if dot(normal, sub(view.eye, world[a])) < 0. {
                 normal = normal.map(|value| -value);
             }
-            let intensity = 0.42 + 0.58 * dot(normal, light).max(0.);
-            let color = base.map(|channel| (channel as f32 * intensity).min(255.) as u8);
+            let (floor, gain) = item.material.diffuse();
+            let intensity = floor + gain * dot(normal, light).max(0.);
+            let mut color = base.map(|channel| (channel as f32 * intensity).min(255.) as u8);
+            let mut sheen = None;
+            if let Some((strength, shine)) = item.material.gloss() {
+                let toward = normalize(sub(view.eye, world[a]));
+                let half = normalize([0, 1, 2].map(|axis| light[axis] + toward[axis]));
+                let glint = (dot(normal, half).max(0.).powf(shine) * strength).min(1.);
+                if item.material == Material::Glass {
+                    let cool_half =
+                        normalize([0, 1, 2].map(|axis| fill_light[axis] + toward[axis]));
+                    let cool = (dot(normal, cool_half).max(0.).powi(40) * 0.8).min(1.);
+                    let rim = (1. - dot(normal, toward).abs()).powi(3).min(1.);
+                    sheen = Some([
+                        (item.material.glint(), glint),
+                        (GLASS_COOL, cool),
+                        (GLASS_RIM, rim),
+                    ]);
+                } else {
+                    color = mix(color, item.material.glint(), glint);
+                }
+            }
             frame.triangles += 1;
-            fill(&mut frame, &mut shade, [*sa, *sb, *sc], item.part, color);
+            fill(
+                &mut frame,
+                &mut shade,
+                [*sa, *sb, *sc],
+                item.part,
+                Paint {
+                    color,
+                    opacity: item.material.opacity(),
+                    sheen,
+                },
+            );
         }
     }
     outline(&mut frame, &mut shade, placed, palette);
@@ -233,7 +325,7 @@ fn fill(
     shade: &mut [[u8; 3]],
     vertices: [[f32; 3]; 3],
     part: u16,
-    color: [u8; 3],
+    paint: Paint,
 ) {
     let [a, b, c] = vertices;
     let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
@@ -284,7 +376,13 @@ fn fill(
             if depth > frame.depth[index] {
                 frame.depth[index] = depth;
                 frame.parts[index] = id;
-                shade[index] = color;
+                let mut pixel = paint
+                    .opacity
+                    .map_or(paint.color, |alpha| mix(shade[index], paint.color, alpha));
+                for (reflection, amount) in paint.sheen.iter().flatten() {
+                    pixel = mix(pixel, *reflection, *amount);
+                }
+                shade[index] = pixel;
             }
         }
     }
@@ -374,6 +472,7 @@ mod tests {
             mesh,
             matrix: Matrix::translation(offset),
             color: [200, 120, 80],
+            material: Material::Matte,
             emphasis: Emphasis::Normal,
         }
     }
@@ -582,5 +681,183 @@ mod tests {
         }
         let average = started.elapsed() / runs;
         eprintln!("cooler frame 1440x840: {average:?} per frame");
+    }
+
+    #[test]
+    fn a_polished_material_adds_a_highlight_that_matte_never_does() {
+        let sphere = Mesh::sphere(1.2, 32);
+        let shade = |material| {
+            let item = Placed {
+                material,
+                ..place(0, &sphere, [0.; 3])
+            };
+            let frame = render(&[item], &front_camera(), 200, 120, PALETTE);
+            frame
+                .rgb
+                .chunks(3)
+                .map(|pixel| pixel.iter().map(|&c| u32::from(c)).sum::<u32>())
+                .max()
+                .unwrap()
+        };
+        assert!(shade(Material::Metal) > shade(Material::Matte));
+        assert!(shade(Material::Gold) > shade(Material::Matte));
+    }
+
+    #[test]
+    fn glass_shows_what_is_behind_it_and_stays_pickable() {
+        let slab = Mesh::cuboid([3., 3., 0.1]);
+        let behind = Placed {
+            color: [250, 40, 40],
+            ..place(1, &slab, [0., 0., -1.])
+        };
+        let glass = Placed {
+            color: [60, 70, 230],
+            material: Material::Glass,
+            ..place(2, &slab, [0., 0., 1.])
+        };
+        let frame = render(&[glass, behind], &front_camera(), 200, 120, PALETTE);
+        assert_eq!(
+            frame.part_at(100., 60.),
+            Some(2),
+            "glass is the nearest hit"
+        );
+        let pixel = &frame.rgb[(60 * 200 + 100) * 3..][..3];
+        assert!(
+            pixel[0] > 60 && pixel[2] > 60,
+            "red behind and blue glass blend: {pixel:?}"
+        );
+    }
+
+    fn luminance(pixel: &[u8]) -> f32 {
+        0.2126 * f32::from(pixel[0]) + 0.7152 * f32::from(pixel[1]) + 0.0722 * f32::from(pixel[2])
+    }
+
+    fn glass_sphere() -> Frame {
+        let sphere = Mesh::sphere(1.2, 32);
+        let glass = Placed {
+            color: [70, 62, 190],
+            material: Material::Glass,
+            ..place(0, &sphere, [0.; 3])
+        };
+        render(&[glass], &front_camera(), 200, 120, PALETTE)
+    }
+
+    fn body(frame: &Frame) -> Vec<&[u8]> {
+        frame
+            .rgb
+            .chunks(3)
+            .zip(&frame.parts)
+            .filter(|(_, part)| **part != 0)
+            .map(|(pixel, _)| pixel)
+            .collect()
+    }
+
+    #[test]
+    fn glass_reads_as_deep_indigo_with_contrast_instead_of_a_flat_pale_wash() {
+        let frame = glass_sphere();
+        let body = body(&frame);
+        assert!(body.len() > 600, "{}", body.len());
+        let mut lum: Vec<f32> = body.iter().map(|pixel| luminance(pixel)).collect();
+        lum.sort_by(f32::total_cmp);
+        let at = |share: f32| lum[((lum.len() as f32 * share) as usize).min(lum.len() - 1)];
+        assert!(at(0.5) <= 60., "median {} is a pale wash", at(0.5));
+        assert!(
+            at(0.95) >= 1.9 * at(0.5),
+            "p95 {} against median {} is flat",
+            at(0.95),
+            at(0.5)
+        );
+        let saturation = body
+            .iter()
+            .map(|pixel| {
+                let high = f32::from(*pixel.iter().max().unwrap());
+                let low = f32::from(*pixel.iter().min().unwrap());
+                (high - low) / high.max(1.)
+            })
+            .sum::<f32>()
+            / body.len() as f32;
+        assert!(saturation >= 0.5, "saturation {saturation} is washed out");
+        let mean_blue =
+            body.iter().map(|pixel| f32::from(pixel[2])).sum::<f32>() / body.len() as f32;
+        let mean_red =
+            body.iter().map(|pixel| f32::from(pixel[0])).sum::<f32>() / body.len() as f32;
+        assert!(
+            mean_blue >= 1.8 * mean_red,
+            "blue {mean_blue} red {mean_red}"
+        );
+    }
+
+    #[test]
+    fn glass_catches_violet_and_cyan_glints_a_matte_surface_never_shows() {
+        let violet = |p: &&[u8]| {
+            p[0] >= p[1].saturating_add(35)
+                && p[2] >= 170
+                && u32::from(p[0]) * 100 >= 55 * u32::from(p[2])
+        };
+        let cyan = |p: &&[u8]| p[1] >= p[0].saturating_add(50) && p[2] >= 170;
+        let frame = glass_sphere();
+        let body = body(&frame);
+        assert!(
+            body.iter().copied().filter(violet).count() >= 3,
+            "no violet glint"
+        );
+        assert!(
+            body.iter().copied().filter(cyan).count() >= 12,
+            "no cyan glint"
+        );
+        let sphere = Mesh::sphere(1.2, 32);
+        let matte = render(
+            &[Placed {
+                color: [70, 62, 190],
+                ..place(0, &sphere, [0.; 3])
+            }],
+            &front_camera(),
+            200,
+            120,
+            PALETTE,
+        );
+        let matte = self::body(&matte);
+        assert_eq!(matte.iter().copied().filter(violet).count(), 0);
+        assert_eq!(matte.iter().copied().filter(cyan).count(), 0);
+    }
+
+    #[test]
+    fn glass_keeps_a_readable_silhouette_and_stays_translucent_and_pickable() {
+        let frame = glass_sphere();
+        let background = luminance(&PALETTE.background);
+        let row = 60 * frame.width;
+        let first = (0..frame.width)
+            .find(|x| frame.parts[row + x] != 0)
+            .unwrap();
+        let last = (0..frame.width)
+            .rev()
+            .find(|x| frame.parts[row + x] != 0)
+            .unwrap();
+        for x in [first + 3, last - 3] {
+            let pixel = &frame.rgb[(row + x) * 3..][..3];
+            assert!(
+                luminance(pixel) >= 1.15 * background,
+                "the rim {pixel:?} fades into the background"
+            );
+        }
+        assert_eq!(frame.part_at(100., 60.), Some(0));
+        let slab = Mesh::cuboid([3., 3., 0.1]);
+        let behind = |material| {
+            let back = Placed {
+                color: [250, 40, 40],
+                ..place(1, &slab, [0., 0., -1.])
+            };
+            let front = Placed {
+                color: [70, 62, 190],
+                material,
+                ..place(2, &slab, [0., 0., 1.])
+            };
+            let frame = render(&[front, back], &front_camera(), 200, 120, PALETTE);
+            frame.rgb[(60 * 200 + 100) * 3..][..3].to_vec()
+        };
+        let glass = behind(Material::Glass);
+        let matte = behind(Material::Matte);
+        assert!(glass[0] > 60, "red behind the glass shows: {glass:?}");
+        assert_ne!(glass, matte, "glass is not an opaque panel");
     }
 }

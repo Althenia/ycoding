@@ -222,6 +222,9 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
                 });
                 match step {
                     Ok(Some(checked)) => {
+                        if checked.is_ok() {
+                            println!("Plugins failure, empty recovery and loaded rows used the same Session and stayed in the Plugins tab.");
+                        }
                         *result.borrow_mut() = checked;
                         cx.update(|cx| cx.quit());
                         return;
@@ -239,11 +242,5 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
         })
         .detach();
     });
-    let checked = outcome.replace(Ok(()));
-    if checked.is_ok() {
-        println!(
-            "Plugins failure, empty recovery and loaded rows used the same Session and stayed in the Plugins tab."
-        );
-    }
-    checked
+    outcome.replace(Ok(()))
 }

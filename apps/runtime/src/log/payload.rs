@@ -388,6 +388,19 @@ pub(super) fn metrics(json: J) -> R<v5::SessionCompactionMetrics> {
 
 pub(super) const PHASE: &[(&str, i32)] = &[("commentary", 1), ("final_answer", 2)];
 pub(super) const RATING: &[(&str, i32)] = &[("up", 1), ("down", 2)];
+pub(super) const SCENARIO_ACTION: &[(&str, i32)] = &[("save", 1), ("fork", 2), ("restore", 3)];
+
+pub(super) fn scenario_entry(json: J) -> R<v5::SessionScenarioEntry> {
+    Ok(v5::SessionScenarioEntry {
+        id: text(json, "id")?,
+        action: literal(json, "action", SCENARIO_ACTION)?,
+        from: opt_text(json, "from")?,
+        label: text(json, "label")?,
+        revision: count(json, "revision")?,
+        content: text(json, "content")?,
+        created: number(json, "created")?,
+    })
+}
 pub(super) const FINISH: &[(&str, i32)] = &[
     ("stop", 1),
     ("length", 2),
@@ -1127,6 +1140,7 @@ mod tests {
 
     #[test]
     fn literal_tables_cover_every_wire_enumeration_value() {
+        agrees("ycoding.v5.Session_Scenario_Action", SCENARIO_ACTION);
         agrees("ycoding.v5.SessionLogItemValue62_data_via", VIA);
         agrees("ycoding.v5.SessionLogItemValue62_data_actor", ACTOR);
         agrees("ycoding.v5.SessionLogItemValue55_data_actor", ACTOR);

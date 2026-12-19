@@ -1797,3 +1797,99 @@ fn a_snapshot_reply_carries_its_stored_rating_into_the_transcript() {
         [Some(ui::Rating::Up), Some(ui::Rating::Down), None]
     );
 }
+
+fn ids(session: &str, message: &str) -> impl FnOnce() -> DraftIds {
+    let (session, message) = (session.to_owned(), message.to_owned());
+    move || DraftIds {
+        session_id: session,
+        message_id: message,
+    }
+}
+
+#[test]
+fn accepting_a_sent_prompt_keeps_the_draft_typed_after_it_through_rejection_and_reconnect() {
+    let mut state = connected(1);
+    let mut editor = DraftEditor::default();
+    editor.edit("A".into());
+    let Intent::Send(sent) = editor.send(&state, None, ids("ses_a", "msg_a")).unwrap() else {
+        panic!("expected send")
+    };
+    editor.edit("B with Unicode ✨".into());
+    for outcome in [
+        SendOutcome::Confirmed,
+        SendOutcome::Unconfirmed("Transient error".into()),
+    ] {
+        state.send = Some(SendResult {
+            revision: 1,
+            attempt: 1,
+            ids: sent.ids.clone(),
+            outcome,
+        });
+        editor.sync(&state);
+        assert_eq!(editor.text(), "B with Unicode ✨");
+    }
+    state = connected(2);
+    editor.sync(&state);
+    assert_eq!(editor.text(), "B with Unicode ✨");
+    let Intent::Send(second) = editor.send(&state, None, ids("ses_a", "msg_b")).unwrap() else {
+        panic!("expected send")
+    };
+    assert_eq!(second.text, "B with Unicode ✨");
+    assert_eq!(second.ids.message_id, "msg_b");
+}
+
+#[test]
+fn an_acknowledged_command_never_clears_a_draft_edited_away_and_back_to_the_same_text() {
+    let mut state = ui::State::default();
+    state.chat.selected_session = Some("ses_a".into());
+    let mut editor = DraftEditor::default();
+    editor.edit("/goal Check inputs".into());
+    editor.await_command(&state);
+    state.session_action.started += 1;
+    editor.edit("B".into());
+    editor.edit("/goal Check inputs".into());
+    state.session_action.completed = state.session_action.started;
+    state.session_action.accepted_goal = Some(("ses_a".into(), "Check inputs".into()));
+    editor.sync(&state);
+    assert_eq!(editor.text(), "/goal Check inputs");
+}
+
+#[test]
+fn a_draft_acknowledged_in_another_session_leaves_the_selected_session_draft_alone() {
+    let mut state = ui::State::default();
+    state.chat.selected_session = Some("ses_a".into());
+    let mut parked = DraftEditor::default();
+    parked.edit("/goal Check inputs".into());
+    parked.await_command(&state);
+    state.session_action.started += 1;
+    let mut selected = DraftEditor::default();
+    selected.edit("typed in B".into());
+    state.session_action.completed = state.session_action.started;
+    state.session_action.accepted_goal = Some(("ses_a".into(), "Check inputs".into()));
+    selected.sync(&state);
+    parked.sync(&state);
+    assert_eq!(selected.text(), "typed in B");
+    assert_eq!(parked.text(), "");
+}
+
+#[test]
+fn an_acknowledgement_leaves_the_caret_and_selection_of_the_draft_typed_after_the_send() {
+    let mut state = connected(1);
+    let mut editor = DraftEditor::default();
+    editor.edit("A".into());
+    let Intent::Send(sent) = editor.send(&state, None, ids("ses_a", "msg_a")).unwrap() else {
+        panic!("expected send")
+    };
+    editor.edit("hello world".into());
+    state.send = Some(SendResult {
+        revision: 1,
+        attempt: 1,
+        ids: sent.ids,
+        outcome: SendOutcome::Confirmed,
+    });
+    editor.sync(&state);
+    let caret = editor.paste_text("X", 5, 0, false).unwrap();
+    assert_eq!((editor.text(), caret), ("helloX world", 6));
+    let caret = editor.paste_text("Y", 6, 6, false).unwrap();
+    assert_eq!((editor.text(), caret), ("helloXY", 7));
+}

@@ -174,8 +174,16 @@ pub struct State {
     pub session_action: SessionAction,
     pub pin_note: Option<Note>,
     pub reaction_note: Option<ReactionNote>,
+    pub scenarios:
+        std::collections::BTreeMap<crate::scenario_sync::Key, crate::scenario_sync::Block>,
+    pub scenarios_session: String,
+    pub scenarios_epoch: u64,
+    pub meshes: std::collections::BTreeMap<String, crate::mesh_artifact::State>,
+    pub meshes_session: String,
+    pub meshes_connection: u64,
     pub preferences_error: Option<String>,
     pub team: Read<AtRevision<Team>>,
+    pub team_controls: crate::team_control::TeamControls,
     pub project_panel: bool,
     pub projects: Read<AtRevision<Vec<ProjectGroup>>>,
     pub project_board: Option<ProjectBoardRead>,
@@ -2064,6 +2072,17 @@ pub enum SendOutcome {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
+    LoadScenarios {
+        connection: u64,
+        epoch: u64,
+        session: String,
+    },
+    Scenario(Box<crate::scenario_sync::Change>),
+    LoadMeshes {
+        connection: u64,
+        session: String,
+        artifacts: std::collections::BTreeSet<String>,
+    },
     MeetingWindow(bool),
     Meeting(Box<crate::meeting::Request>),
     WatchEditor(Option<crate::editor_context::Owner>),
@@ -2116,6 +2135,11 @@ pub enum Intent {
         revision: u64,
         master_id: String,
         child_id: String,
+    },
+    TeamControl {
+        revision: u64,
+        master_id: String,
+        target: crate::team_control::Target,
     },
     SelectSession {
         revision: u64,

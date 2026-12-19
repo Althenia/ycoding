@@ -39,6 +39,7 @@ import "../src/styles/base.css"
 import "../src/styles/site.css"
 import "../src/styles/docs.css"
 import "../src/styles/remote.css"
+import "../src/styles/workbench.css"
 import "./remote-fixture.css"
 
 function fixtureTaskCost(sessionID: string, variant: string) {
@@ -91,6 +92,8 @@ const fixtureGrades = [
   { choice: "escalate", confidence: 0.61, evidence: "Confirm the remaining scope. " + "x".repeat(471) },
 ]
 let dashboardCalls = 0
+const scenarioFault: { mode?: "failed" | "unknown" } = {}
+;(window as typeof window & { remoteScenarioFault?: (mode: "failed" | "unknown") => void }).remoteScenarioFault = (mode) => { scenarioFault.mode = mode }
 const requestLog: { readonly at: number; readonly operation: string; readonly input?: unknown }[] = []
 Object.assign(window, { requestLog })
 const childSnapshotReads: { readonly sessionID: string; readonly input?: unknown }[] = []
@@ -141,6 +144,7 @@ const goalGate = accountParams.get("goalGate") === "1"
 let releaseGoal: ((result: "ok" | "failed" | "unknown") => void) | undefined
 ;(window as typeof window & { remoteReleaseGoal?: (result: "ok" | "failed" | "unknown") => void }).remoteReleaseGoal = (result) => releaseGoal?.(result)
 const heldPrompts: ((result: "ok" | "failed" | "unknown") => void)[] = []
+const scriptedReplies: string[] = []
 const heldSessionLists: (() => void)[] = []
 let sessionListsHeld = true
 Object.assign(window, { remotePendingSessionLists: () => heldSessionLists.length, remoteHoldSessionLists: () => { sessionListsHeld = true }, remoteReleaseSessionList: () => { sessionListsHeld = false; heldSessionLists.splice(0).forEach((release) => release()) } })
@@ -193,6 +197,7 @@ window.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit
 Object.assign(window, { remoteCleanupReport: () => cleanupRequests })
 
 let accountReads = 0
+const staleAccountReads = Number(accountParams.get("staleDevices") ?? 0)
 const aliasRequests: { readonly deviceID: string; readonly alias: string | null }[] = []
 Object.assign(window, { remoteAliasReport: () => ({ requests: aliasRequests, devices }) })
 const syntheticHttp: RemoteHttp = {
@@ -204,7 +209,7 @@ const syntheticHttp: RemoteHttp = {
     if (accountMode === "signedout") return { ok: false, status: 401, message: "unauthorized", kind: "http" }
     if (accountMode === "unavailable")
       return { ok: false, status: 200, message: "The response was not an API document", kind: "unexpected-body" }
-    return ok({ user: { id: remoteScenarioData?.accountID ?? "user_fixture" }, session: { expiresAt: Date.now() + 86_400_000 }, devices })
+    return ok({ user: { id: remoteScenarioData?.accountID ?? "user_fixture" }, session: { expiresAt: Date.now() + 86_400_000 }, devices: accountReads <= staleAccountReads ? devices.map((device) => ({ ...device, online: false })) : devices })
   },
   devices: async () => ok(devices),
   setDeviceAlias: async (deviceID, alias) => {
@@ -761,6 +766,7 @@ type Fixture = {
   readonly stream: () => void
   readonly team: () => void
   readonly teamCancelled: () => void
+  readonly teamShellKilled: () => void
   readonly teamPrompt: (id: string) => Promise<string>
   readonly createdSideChatID: () => string | undefined
   readonly status: (running: readonly string[], attention: readonly string[], failed?: readonly string[], lost?: readonly string[]) => void
@@ -789,6 +795,17 @@ function createFixtureStore(): Fixture {
   const subscribedSessions = new Set<string>()
   let boardPulse = 0
   let snapshotWatermark = 42
+  const deliverReply = async (promptID: string, prompt: string, reply: string) => {
+    const created = Date.now()
+    messages = [...messages,
+      { id: promptID, type: "user", text: prompt, time: { created } },
+      { id: `msg_reply_${promptID}`, type: "assistant", agent: "YCoding", model: { id: "illustration", providerID: "synthetic" }, content: [{ type: "text", text: reply }], time: { created: created + 1, completed: created + 2 } }]
+    snapshotWatermark = nextSeq++
+    emitEvent(sessionID, { type: "session.execution.succeeded", data: { sessionID } })
+    status([], [])
+    handlers?.onSessions?.()
+    await store.reloadMessages()
+  }
   let sourceEpoch = "epoch_fixture"
   let probeStarted = false
   let probeClock = 0
@@ -1190,7 +1207,7 @@ function createFixtureStore(): Fixture {
         if (readiness === "hold") return new Promise<RemoteRequestOutcome>(() => undefined)
         if (readiness === "fail") return { status: "failed", error: { code: "internal_error", message: "Synthetic capabilities read failed" } }
         const voiceIssue = readiness === "off" ? "Voice is off. Set voice.enable to true and voice.<provider>.profile to an API-key profile in ycoding.json." : readiness === "unconfigured" ? `voice.${provider}.profile is not set. Add a ${provider === "google" ? "Google" : "OpenAI"} API-key profile in Integrations, then set voice.${provider}.profile in ycoding.json.` : undefined
-        return { status: "ok", value: { enabled: true, configured: true, providers: ["openai", "google"], default_provider: "openai", default_model: "live-example", default_voice: "example", voice_enabled: readiness !== "off", voice_configured: readiness === "ready", voice_provider: provider, ...(readiness === "ready" ? { voice_profile: "studio" } : { voice_setup_issue: voiceIssue }) } }
+        return { status: "ok", value: { enabled: true, configured: true, providers: ["openai", "google"], default_provider: "openai", default_model: "live-example", default_voice: "example", voice_enabled: readiness !== "off", voice_configured: readiness === "ready", voice_provider: provider, ...(readiness === "ready" ? { voice_profile: provider === "openai" ? "work" : "studio" } : { voice_setup_issue: voiceIssue }) } }
       }
       if (operation === "meeting.intelligence") return { status: "ok", value: {
         meeting_id: "meeting_fixture", summary: "Discussed retry policy.",
@@ -1257,6 +1274,7 @@ function createFixtureStore(): Fixture {
       if (mode === "failed") return { status: "failed", error: { code: "internal_error", message: "Synthetic acceptance read failed" } }
       if (mode === "unknown") return { status: "unknown", error: { code: "outcome_unknown", message: "Synthetic acceptance read unconfirmed" } }
     }
+    if (voice && operation === "provider.auth.list") return { status: "ok", value: { data: voice.integrations() } }
     if (operation.startsWith("provider.auth.")) return providerAuth.request(operation, input)
     if (inventoryHeld && (operation === "session.list" || operation === "workspace.list" && input?.sessionsOnly === true))
       return new Promise<void>((resolve) => inventoryWaiters.push(resolve)).then(() => outcome(operation, input, targetSessionID))
@@ -1590,6 +1608,11 @@ function createFixtureStore(): Fixture {
     if (connectionMode === "offline" || (sessionInventoryOffline && operation === "session.list")) return { status: "failed", error: { code: "agent_unavailable", message: "No local agent is connected" } }
     if (operation.startsWith("coordination.")) return coordinationOutcome(operation, input)
     if (operation === "dots.get" || operation === "dots.set" || operation === "dots.attach") return dotsOutcome(operation, input, "dev_studio")
+    if (operation === "session.interrupt") {
+      mutationRequests.push({ operation, input })
+      queueMicrotask(() => emitEvent(targetSessionID, { type: "session.execution.interrupted", durable: { aggregateID: targetSessionID, seq: nextSeq++, version: 1 }, data: { sessionID: targetSessionID } }))
+      return { status: "ok", value: undefined }
+    }
     if (operation === "session.pin" || operation === "session.unpin") {
       if (accountParams.get("pinFailure") === "1") return { status: "failed", error: { code: "forbidden", message: "Pinning denied" } }
       const item = sessions.find((session) => session.id === targetSessionID)
@@ -1662,6 +1685,34 @@ function createFixtureStore(): Fixture {
         ...(slots?.breakdown ? { breakdown: fixtureUsageReport(slots.breakdown).data } : {}) } } }
     }
     if (operation === "session.command") return { status: "ok", value: { data: { id: input?.id, sessionID: targetSessionID, type: "user", delivery: input?.delivery ?? "steer", admittedSeq: 44, timeCreated: Date.now() } } }
+    if (operation === "session.scenario.list" || operation === "session.scenario.save") {
+      type Entry = { id: string; action: string; from?: string; label: string; revision: number; content: string; created: number }
+      type Block = { messageID: string; part: number; blockID: string; head: number; current?: string; entries: Entry[] }
+      const blocks: Record<string, Block> = JSON.parse(localStorage.getItem("fixture.runtime.scenarios") ?? "{}")
+      if (operation === "session.scenario.list") {
+        const messageID = typeof input?.messageID === "string" ? input.messageID : undefined
+        return { status: "ok", value: { data: { blocks: Object.values(blocks).filter((block) => messageID === undefined || block.messageID === messageID) } } }
+      }
+      const key = `${String(input?.messageID)}/${String(input?.part)}/${String(input?.blockID)}`
+      const block = blocks[key] ?? { messageID: String(input?.messageID), part: Number(input?.part), blockID: String(input?.blockID), head: 0, entries: [] }
+      const known = block.entries.find((entry) => entry.id === input?.scenarioID)
+      if (known) return { status: "ok", value: { data: { entry: known, head: block.head, current: block.current } } }
+      const fault = scenarioFault.mode
+      scenarioFault.mode = undefined
+      if (fault === "unknown") return { status: "unknown", error: { code: "outcome_unknown", message: "Connection closed before the scenario settled" } }
+      if (fault === "failed") return { status: "failed", error: { code: "internal_error", message: "Scenario store unavailable" } }
+      const source = block.entries.find((entry) => entry.id === input?.from)
+      if (input?.action !== "save" && (source === undefined || input?.expectedHead !== block.head)) return { status: "failed", error: { code: "internal_error", message: `Scenario head is ${block.head}` } }
+      if (block.entries.length >= 24) return { status: "failed", error: { code: "invalid_message", message: "Scenario limit: count" } }
+      const entry: Entry = { id: String(input?.scenarioID), action: String(input?.action), ...(source ? { from: source.id } : {}), label: String(input?.label), revision: source?.revision ?? Number(input?.revision), content: source?.content ?? String(input?.content), created: Date.now() }
+      if (JSON.stringify([...block.entries, entry]).length > 16_384) return { status: "failed", error: { code: "invalid_message", message: "Scenario limit: bytes" } }
+      block.entries.push(entry)
+      block.head += 1
+      block.current = entry.id
+      blocks[key] = block
+      localStorage.setItem("fixture.runtime.scenarios", JSON.stringify(blocks))
+      return { status: "ok", value: { data: { entry, head: block.head, current: block.current } } }
+    }
     if (operation === "session.skill" || operation === "session.switchModel" || operation === "session.switchAgent") return { status: "ok", value: null }
     if (operation === "fs.browse") {
       const requested = typeof input?.directory === "string" && input.directory.trim() ? input.directory.trim() : "/Users/me"
@@ -1881,7 +1932,6 @@ function createFixtureStore(): Fixture {
     if (operation === "session.team.shell.list") return { status: "ok", value: { data: teamShellKilled || remoteScenarioData?.name === "reading-room" || remoteScenarioData?.name === "connected-evidence" ? [] : [{ id: "sh_team", ownerID: "ses_child", command: "bun test", status: "running", startedAt: ago(10) }] } }
     if (operation === "session.team.shell.kill") {
       if (targetSessionID !== sessionID || input?.shellID !== "sh_team") return { status: "failed", error: { code: "forbidden", message: "Shell is outside this family" } }
-      teamShellKilled = true
       return { status: "ok", value: null }
     }
     if (operation === "session.side-chat.list") return { status: "ok", value: { data: [{ id: "ses_btw", title: "Side question", updatedAt: ago(2) },
@@ -2008,13 +2058,16 @@ function createFixtureStore(): Fixture {
       return { status: "ok", value: null }
     }
     if (operation === "session.prompt" && targetSessionID === "ses_child") return { status: "failed", error: { code: "subagent_read_only", message: "Managed subagents accept input only from their parent Session" } }
+    const scripted = operation === "session.prompt" && promptOutcome !== "unknown" ? scriptedReplies.shift() : undefined
+    const deliverScripted = () => { if (scripted !== undefined) setTimeout(() => { void deliverReply(String(input?.id), String(input?.text), scripted) }, 0) }
     if (operation === "session.prompt" && promptOutcome === "hold") {
       return new Promise((resolve) => {
-        heldPrompts.push((result) => resolve(result === "ok" ? { status: "ok", value: { data: { id: input?.id, sessionID: targetSessionID, type: "user", delivery: input?.delivery ?? "steer", admittedSeq: 43, timeCreated: Date.now() } } } : result === "failed"
+        heldPrompts.push((result) => { if (result === "ok") deliverScripted(); resolve(result === "ok" ? { status: "ok", value: { data: { id: input?.id, sessionID: targetSessionID, type: "user", delivery: input?.delivery ?? "steer", admittedSeq: 43, timeCreated: Date.now() } } } : result === "failed"
           ? { status: "failed", error: { code: "invalid_message", message: "Synthetic failed prompt" } }
-          : { status: "unknown", error: { code: "outcome_unknown", message: "Synthetic unknown prompt outcome" } }))
+          : { status: "unknown", error: { code: "outcome_unknown", message: "Synthetic unknown prompt outcome" } })})
       })
     }
+    if (operation === "session.prompt") deliverScripted()
     if (operation === "session.prompt") return promptOutcome === "unknown"
       ? { status: "unknown", error: { code: "outcome_unknown", message: "Synthetic unknown prompt outcome" } }
       : { status: "ok", value: { data: { id: input?.id, sessionID: targetSessionID, type: "user", delivery: input?.delivery ?? "steer", admittedSeq: 43, timeCreated: Date.now() } } }
@@ -2341,6 +2394,10 @@ function createFixtureStore(): Fixture {
       teamCancelState = "cancelled"
       emitEvent(sessionID, { id: "evt_team_cancelled", type: "session.synthetic", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 },
         data: { sessionID, messageID: "msg_team_cancelled", text: "Subagent cancelled", metadata: { source: "subagent_notification", childID: "ses_child", type: "cancelled", revision: 3 } } })
+    }, teamShellKilled: () => {
+      teamShellKilled = true
+      emitEvent(sessionID, { id: "evt_team_shell_killed", type: "session.synthetic", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 },
+        data: { sessionID, messageID: "msg_team_shell_killed", text: "Shell killed", metadata: { source: "shell", shellID: "sh_team", type: "killed" } } })
     }, teamPrompt: async (id) => {
       const result = await outcome("session.prompt", { id: "msg_team_probe", text: "Follow up", delivery: "steer" }, id)
       return result.status === "failed" || result.status === "unknown" ? result.error.code : result.status
@@ -2461,7 +2518,7 @@ Object.assign(window, { remoteComposerState: (mode: "prediction" | "upload" | "c
   ...(mode === "prediction" && state.view ? { view: { ...state.view, status: "idle", messages: [{ kind: "assistant", id: "msg_keyboard_prediction", created: 1, completed: 2, parts: [{ kind: "text", ordinal: 0, text: "The build is fixed." }] }], prediction: { sessionID, sourceMessageID: "msg_keyboard_prediction", text: "Run the focused tests" } } } : {}),
 })) })
 Object.assign(window, { transcriptDelta: fixture.transcriptDelta, transcriptRefresh: fixture.transcriptRefresh, responseSnapshot: fixture.responseSnapshot, responseStatus: () => fixture.store.state().view?.status, remoteDisconnect: fixture.drop })
-Object.assign(window, { remoteReadingTail: fixture.readingTail })
+Object.assign(window, { remoteReadingTail: fixture.readingTail, scriptReply: (text: string) => { scriptedReplies.push(text) } })
 Object.assign(window, { remoteQuestionAssessment: fixture.assessQuestion })
 Object.assign(window, { providerAuthState: () => fixture.store.state(), remoteConnect: (id: string) => fixture.store.connect(id) })
 Object.assign(window, { remoteQuotaNotice: (frame: RemoteNoticeFrame) => fixture.noticeFrame(frame) })
@@ -2608,8 +2665,8 @@ function remoteMutationReport() {
 ;(window as typeof window & { remoteFormReport?: typeof remoteFormReport }).remoteFormReport = remoteFormReport
 ;(window as typeof window & { remoteMutationReport?: typeof remoteMutationReport }).remoteMutationReport = remoteMutationReport
 ;(window as typeof window & { remoteOperationReport?: typeof fixture.operationReport }).remoteOperationReport = fixture.operationReport
-;(window as typeof window & { remoteTeamControl?: { cancelled: typeof fixture.teamCancelled; prompt: typeof fixture.teamPrompt; createdID: typeof fixture.createdSideChatID } }).remoteTeamControl = {
-  cancelled: fixture.teamCancelled, prompt: fixture.teamPrompt, createdID: fixture.createdSideChatID,
+;(window as typeof window & { remoteTeamControl?: { cancelled: typeof fixture.teamCancelled; shellKilled: typeof fixture.teamShellKilled; prompt: typeof fixture.teamPrompt; createdID: typeof fixture.createdSideChatID } }).remoteTeamControl = {
+  cancelled: fixture.teamCancelled, shellKilled: fixture.teamShellKilled, prompt: fixture.teamPrompt, createdID: fixture.createdSideChatID,
 }
 ;(window as typeof window & { remoteStatus?: typeof fixture.status }).remoteStatus = fixture.status
 ;(window as typeof window & { remoteMissTerminal?: typeof fixture.missTerminal }).remoteMissTerminal = fixture.missTerminal

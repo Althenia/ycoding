@@ -13,6 +13,7 @@ import type { RelayRequestView } from "../src/remote/wire-views"
 import { startRelayCore } from "./core-peer"
 import { waitFor } from "./relay-double"
 import { noResend } from "./transport-fence"
+import { answerScenarioList } from "./scenario-list"
 
 type PushServiceAnswer = "accepted" | "rejected" | "expired" | "unreachable"
 type BrowserSession = { readonly token: string; readonly sessionID: string }
@@ -69,6 +70,7 @@ async function relayHarness() {
     if (request.operation === "workspace.list") return { data: [{ id: "wsp_a", projectID: "prj_a", directory: "/work/a" }] }
     if (request.operation === "session.list") return { data: [{ id: "ses_a", title: "Alpha session", time: { created: 1, updated: 2 } }], cursor: {} }
     if (request.operation === "session.get") return { data: { id: request.sessionID, title: `Detail of ${request.sessionID}`, time: { created: 1, updated: 2 } } }
+    if (request.operation === "session.scenario.list") return answerScenarioList(request)
     if (request.operation === "telemetry.consent.get")
       return { data: { noticeVersion: 1, consent: { enabled: false, noticeVersion: 1, decidedAt: 1 } } }
     throw new Error(`Unexpected agent operation ${request.operation}`)

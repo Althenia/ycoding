@@ -89,7 +89,7 @@ import { FileChangeCard } from "./file-change-card"
 import { ReviewBox, ReviewItemCard } from "./review-box"
 import { PresenceList } from "./presence-list"
 import { TranscriptNavigation, type TranscriptPosition } from "./transcript-nav"
-import { ATELIER_PANEL_ID, ATELIER_VIEWS, atelierTabID, createAtelierView, runAtelierShortcut, type AtelierView, type AtelierViewStore } from "./atelier-view"
+import { ATELIER_PANEL_ID, ATELIER_VIEWS, atelierTabID, createAtelierView, plainShortcutBlocked, runAtelierShortcut, runComposerShortcut, type AtelierView, type AtelierViewStore } from "./atelier-view"
 import { AtelierViewTabs } from "./board"
 import { SessionBoard } from "./session-board"
 import { EvidenceContext } from "./evidence-context"
@@ -129,6 +129,7 @@ import {
   transcriptContextMessages,
   sessionCompanionSummary,
   summarizeSession,
+  routePanelExitMs,
   views,
   type RemoteView,
 } from "./shell-model"
@@ -380,7 +381,13 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   onCleanup(() => document.removeEventListener("keydown", newChatShortcut))
   const viewShortcut = (event: KeyboardEvent) => {
     if (!sessionStatusShown() || officeShown() || document.querySelector("dialog[open]")) return
-    runAtelierShortcut(event, atelier.view(), atelier.set)
+    if (runAtelierShortcut(event, atelier.view(), atelier.set, () => plainShortcutBlocked(event.target))) return
+    runComposerShortcut(event, () => plainShortcutBlocked(event.target), () => {
+      const field = document.querySelector<HTMLTextAreaElement>(".composer-resident:not([inert]) .composer__input")
+      if (!field || field.disabled) return false
+      focusComposerField()
+      return true
+    })
   }
   document.addEventListener("keydown", viewShortcut)
   onCleanup(() => document.removeEventListener("keydown", viewShortcut))
@@ -492,6 +499,36 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   }
   const projectDevice = () => projectID() === undefined ? undefined : search().device_id
   const projectsActive = () => view() === "/remote/projects" && routeError() === undefined && (projectID() === undefined || isAlertDeviceID(projectDevice()) && projectDevice() === state().activeDeviceID)
+  type OfflineTarget = { readonly landing: string; run: number }
+  let landingRun = 0
+  let offlineRead: ReturnType<typeof setTimeout> | undefined
+  let offlineReads = 0
+  let offlineTarget: OfflineTarget | undefined
+  const offlineTargetLive = (target: OfflineTarget) => offlineTarget === target && target.run === landingRun
+  const armOfflineRead = (target: OfflineTarget) => {
+    if (offlineRead !== undefined) return
+    offlineRead = setTimeout(() => {
+      offlineRead = undefined
+      if (!offlineTargetLive(target)) return
+      offlineReads += 1
+      untrack(() => { void remote.store.load().finally(() => { if (offlineTargetLive(target)) armOfflineRead(target) }) })
+    }, Math.min(2_000 * 2 ** offlineReads, 60_000))
+  }
+  const holdOfflineTarget = (landing: string) => {
+    if (offlineTarget?.landing === landing) offlineTarget.run = landingRun
+    else {
+      clearTimeout(offlineRead)
+      offlineRead = undefined
+      offlineReads = 0
+      offlineTarget = { landing, run: landingRun }
+    }
+    armOfflineRead(offlineTarget)
+  }
+  onCleanup(() => {
+    clearTimeout(offlineRead)
+    offlineRead = undefined
+    offlineTarget = undefined
+  })
   const landOnMachine = (deviceID: string, landing: string, copy: { readonly unavailable: string; readonly offline: string }) => {
     const device = state().devices.find((item) => item.id === deviceID)
     if ((device?.status !== "active" || !device.online) && deviceID !== state().activeDeviceID && reread !== landing) {
@@ -499,8 +536,9 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       untrack(() => { void remote.store.load() })
       return false
     }
-    if (device === undefined || device.status !== "active") { setRouteError(copy.unavailable); return false }
-    if (!device.online) { setRouteError(copy.offline); return false }
+    if (device === undefined || device.status !== "active") { offlineTarget = undefined; setRouteError(copy.unavailable); return false }
+    if (!device.online) { setRouteError(copy.offline); holdOfflineTarget(landing); return false }
+    offlineTarget = undefined
     if (deviceID !== state().activeDeviceID) { untrack(() => remote.store.connect(deviceID)); return false }
     return true
   }
@@ -510,6 +548,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     const groupID = projectID()
     const projectMachine = projectDevice()
     const attempt = activation()
+    landingRun += 1
     setRouteError(undefined)
     if (usage !== undefined) {
       if (state().owner === undefined || usage === usageLanded()) return
@@ -1041,7 +1080,7 @@ function RoutePanel(props: { readonly active: boolean; readonly preserve?: boole
     exitTimer = setTimeout(() => {
       if (!props.preserve) setMounted(false)
       setPhase("idle")
-    }, document.documentElement.dataset.motion === "on" ? 140 : 0)
+    }, routePanelExitMs(document.documentElement.dataset))
   })
   onCleanup(() => {
     if (exitTimer !== undefined) clearTimeout(exitTimer)
@@ -1705,7 +1744,16 @@ function ConversationView(props: {
   createEffect(() => {
     setCollapsedKey((value) => nextCollapsedKey(value, decisions()))
   })
+  const collapseDock = () => {
+    const current = decisions()[0]
+    if (sessionView() !== "focus" || current === undefined || collapsedKey() === current.key) return false
+    setCollapsedKey(current.key)
+    return true
+  }
   onMount(() => {
+    const onCollapse = (event: Event) => {
+      if (props.active && collapseDock()) event.preventDefault()
+    }
     const onKeyDown = (event: KeyboardEvent) => {
       if (!props.active || event.defaultPrevented || event.key !== "Escape") return
       if (document.querySelector("dialog[open], .mini-composer__suggestions, .mini-picker__surface, .session-status__popover, .message-action-overlay")) return
@@ -1722,10 +1770,8 @@ function ConversationView(props: {
         }
         return
       }
-      const current = decisions()[0]
-      if (sessionView() === "focus" && current !== undefined && collapsedKey() !== current.key) {
+      if (collapseDock()) {
         event.preventDefault()
-        setCollapsedKey(current.key)
         return
       }
       if (view()?.status === "running" && state().transport.kind === "open" && state().connection.kind !== "offline" &&
@@ -1745,9 +1791,11 @@ function ConversationView(props: {
       if (props.active && collapsedKey() !== undefined) setCollapsedKey(undefined)
     }
     window.addEventListener("keydown", onKeyDown)
+    window.addEventListener("ycoding:collapse-decision-dock", onCollapse)
     window.addEventListener("ycoding:reopen-decision-dock", onReopen)
     onCleanup(() => {
       window.removeEventListener("keydown", onKeyDown)
+      window.removeEventListener("ycoding:collapse-decision-dock", onCollapse)
       window.removeEventListener("ycoding:reopen-decision-dock", onReopen)
     })
   })

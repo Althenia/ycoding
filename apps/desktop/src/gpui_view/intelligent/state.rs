@@ -2,21 +2,51 @@ use std::collections::BTreeSet;
 
 use ycoding_client::atelier::{
     eval::{self, State},
-    spec::{Control, Spec, Value},
+    spec::{Control, Spec, Value, ViewBody},
 };
 
-use super::assembly::Inspection;
+use super::{assembly::Inspection, present::Presenter};
 
 pub(crate) const UNDO_DEPTH: usize = 32;
 pub(crate) const SAVED_LIMIT: usize = 24;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum Origin {
+    #[default]
+    Save,
+    Fork,
+    Restore,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Saved {
+    pub id: String,
     pub number: usize,
     pub revision: u32,
     pub values: State,
     pub summary: String,
     pub selected: Option<String>,
+    pub origin: Origin,
+    pub from: Option<usize>,
+}
+
+pub(crate) fn fresh_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!(
+        "scn_{nanos:x}_{:x}",
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Changed {
+    pub label: String,
+    pub saved: String,
+    pub live: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -28,11 +58,13 @@ pub(crate) struct Live {
     pub undo: Vec<State>,
     pub saved: Vec<Saved>,
     pub inspection: Inspection,
+    pub initial: Option<String>,
+    pub presenter: Presenter,
     pub fault: Option<(String, String)>,
     pub inspecting: Option<usize>,
 }
 
-fn compatible(old: &Spec, new: &Spec, id: &str) -> bool {
+pub(super) fn compatible(old: &Spec, new: &Spec, id: &str) -> bool {
     let control = |spec: &Spec| {
         spec.inputs
             .iter()
@@ -47,8 +79,16 @@ fn compatible(old: &Spec, new: &Spec, id: &str) -> bool {
     control(old).is_some_and(|kind| control(new) == Some(kind))
 }
 
+fn initial_selection(spec: &Spec) -> Option<String> {
+    spec.views.iter().find_map(|view| match &view.body {
+        ViewBody::Scene { selected, .. } => selected.clone(),
+        _ => None,
+    })
+}
+
 impl Live {
     pub fn new(spec: &Spec, revision: u32) -> Self {
+        let initial = initial_selection(spec);
         Self {
             revision,
             values: eval::defaults(spec),
@@ -56,7 +96,13 @@ impl Live {
             baseline: None,
             undo: Vec::new(),
             saved: Vec::new(),
-            inspection: Inspection::default(),
+            inspection: Inspection {
+                explode: 1.,
+                selected: initial.clone(),
+                ..Inspection::default()
+            },
+            initial,
+            presenter: Presenter::default(),
             fault: None,
             inspecting: None,
         }
@@ -87,9 +133,17 @@ impl Live {
         self.baseline = None;
         self.undo.clear();
         self.inspecting = None;
+        let initial = initial_selection(new);
+        if self.inspection.selected == self.initial {
+            self.inspection.select(initial.clone());
+        }
+        self.initial = initial;
+        self.inspection.land();
+        self.presenter.land();
     }
 
     pub fn set(&mut self, spec: &Spec, id: &str, value: Value) -> bool {
+        self.inspecting = None;
         match eval::set(spec, &self.values, id, value) {
             Ok(next) if next == self.values => {
                 self.fault = None;
@@ -145,34 +199,124 @@ impl Live {
     }
 
     pub fn save(&mut self, spec: &Spec) -> usize {
+        self.append(
+            spec,
+            self.values.clone(),
+            self.inspection.selected.clone(),
+            Origin::Save,
+            None,
+        )
+    }
+
+    fn append(
+        &mut self,
+        spec: &Spec,
+        values: State,
+        selected: Option<String>,
+        origin: Origin,
+        from: Option<usize>,
+    ) -> usize {
         let number = self.saved.last().map_or(1, |last| last.number + 1);
         if self.saved.len() == SAVED_LIMIT {
             self.saved.remove(0);
         }
         self.saved.push(Saved {
+            id: fresh_id(),
             number,
             revision: self.revision,
-            values: self.values.clone(),
-            summary: crate::atelier::result_summary(spec, &self.values),
-            selected: self.inspection.selected.clone(),
+            summary: crate::atelier::result_summary(spec, &values),
+            values,
+            selected,
+            origin,
+            from,
         });
         number
     }
 
-    pub fn restore_copy(&mut self, number: usize) -> bool {
-        let Some(saved) = self.saved.iter().find(|saved| saved.number == number) else {
-            return false;
-        };
-        if saved.revision != self.revision {
-            return false;
-        }
-        let values = saved.values.clone();
-        let selected = saved.selected.clone();
-        self.undo.push(std::mem::replace(&mut self.values, values));
-        self.touched.extend(self.values.keys().cloned());
+    fn take(&mut self, number: usize) -> Option<()> {
+        let source = self
+            .saved
+            .iter()
+            .find(|saved| saved.number == number && saved.revision == self.revision)?;
+        let (values, selected) = (source.values.clone(), source.selected.clone());
+        self.undo
+            .push(std::mem::replace(&mut self.values, values.clone()));
+        self.touched.extend(values.keys().cloned());
         self.inspection.select(selected);
         self.inspecting = None;
+        Some(())
+    }
+
+    pub fn apply(&mut self, number: usize) -> bool {
+        self.take(number).is_some()
+    }
+
+    fn adopt(&mut self, spec: &Spec, number: usize, origin: Origin) -> Option<usize> {
+        self.take(number)?;
+        let source = self.saved.iter().find(|saved| saved.number == number)?;
+        let (values, selected) = (source.values.clone(), source.selected.clone());
+        Some(self.append(spec, values, selected, origin, Some(number)))
+    }
+
+    pub fn absorb(&mut self, spec: &Spec, incoming: Saved) -> bool {
+        if self.saved.iter().any(|saved| saved.id == incoming.id) {
+            return false;
+        }
+        let number = self.saved.last().map_or(1, |last| last.number + 1);
+        if self.saved.len() == SAVED_LIMIT {
+            self.saved.remove(0);
+        }
+        let summary = if incoming.revision == self.revision {
+            crate::atelier::result_summary(spec, &incoming.values)
+        } else {
+            format!("result from revision {} not recorded", incoming.revision)
+        };
+        self.saved.push(Saved {
+            number,
+            summary,
+            ..incoming
+        });
         true
+    }
+
+    pub fn restore(&mut self, spec: &Spec, number: usize) -> Option<usize> {
+        self.adopt(spec, number, Origin::Restore)
+    }
+
+    pub fn fork(&mut self, spec: &Spec, number: usize) -> Option<usize> {
+        self.adopt(spec, number, Origin::Fork)
+    }
+
+    pub fn back_to_live(&mut self) {
+        self.inspecting = None;
+    }
+
+    pub fn compare(&self, spec: &Spec, number: usize) -> Option<Vec<Changed>> {
+        let saved = self.saved.iter().find(|saved| saved.number == number)?;
+        let (then, now) = (
+            eval::evaluate(spec, &saved.values),
+            eval::evaluate(spec, &self.values),
+        );
+        let labelled = spec
+            .inputs
+            .iter()
+            .map(|input| (&input.id, &input.label))
+            .chain(spec.nodes.iter().map(|node| (&node.id, &node.label)));
+        Some(
+            labelled
+                .filter_map(|(id, label)| {
+                    let (saved, live) = (
+                        eval::display(spec, &saved.values, &then, id)?,
+                        eval::display(spec, &self.values, &now, id)?,
+                    );
+                    (saved != live).then(|| Changed {
+                        label: label.clone(),
+                        saved,
+                        live,
+                    })
+                })
+                .collect(),
+        )
     }
 
     pub fn shown(&self) -> &State {
@@ -189,6 +333,12 @@ mod tests {
     use super::*;
 
     const COOLER: &str = include_str!("../../../../schema/tests/fixtures/ui-v2/cooler.md");
+
+    const LENS: &str = include_str!("../../../../schema/tests/fixtures/ui-v2/lens.md");
+
+    fn lens() -> Spec {
+        compile(LENS).block("lens").unwrap().spec.clone()
+    }
 
     fn cooler() -> Spec {
         compile(COOLER).block("cooler").unwrap().spec.clone()
@@ -229,13 +379,90 @@ mod tests {
         live.inspecting = None;
         assert_eq!(shown(&live, &spec, "temp"), "68.2 °C");
         let before = live.saved.clone();
-        assert!(live.restore_copy(number));
+        let restored = live.restore(&spec, number).unwrap();
         assert_eq!(shown(&live, &spec, "temp"), "65.8 °C");
-        assert_eq!(
-            live.saved, before,
-            "history is unchanged by restoring a copy"
-        );
+        assert_eq!(live.saved[..before.len()], before[..]);
+        assert_eq!(live.saved.len(), before.len() + 1);
+        let revision = live.saved.last().unwrap();
+        assert_eq!(revision.number, restored);
+        assert_eq!(revision.origin, Origin::Restore);
+        assert_eq!(revision.from, Some(number));
         assert_eq!(live.inspection.selected.as_deref(), Some("plate"));
+    }
+
+    #[test]
+    fn forking_branches_from_a_snapshot_and_names_its_source() {
+        let spec = cooler();
+        let mut live = Live::new(&spec, 1);
+        live.set(&spec, "power", Value::Number(80.));
+        let first = live.save(&spec);
+        live.set(&spec, "power", Value::Number(120.));
+        let forked = live.fork(&spec, first).unwrap();
+        assert_eq!(live.values.get("power"), Some(&Value::Number(80.)));
+        let entry = live.saved.iter().find(|s| s.number == forked).unwrap();
+        assert_eq!((entry.origin, entry.from), (Origin::Fork, Some(first)));
+        assert_eq!(live.saved[0].origin, Origin::Save);
+        assert!(live.fork(&spec, 99).is_none());
+    }
+
+    #[test]
+    fn leaving_a_preview_changes_no_live_value() {
+        let spec = cooler();
+        let mut live = Live::new(&spec, 1);
+        let number = live.save(&spec);
+        live.set(&spec, "power", Value::Number(120.));
+        let before = live.values.clone();
+        live.inspecting = Some(number);
+        live.back_to_live();
+        assert_eq!(live.inspecting, None);
+        assert_eq!(live.values, before);
+    }
+
+    #[test]
+    fn moving_a_control_while_previewing_returns_to_live_and_applies_it() {
+        let spec = cooler();
+        let mut live = Live::new(&spec, 1);
+        let number = live.save(&spec);
+        live.inspecting = Some(number);
+        assert!(live.set(&spec, "power", Value::Number(120.)));
+        assert_eq!(live.inspecting, None);
+        assert_eq!(shown(&live, &spec, "power"), "120 W");
+    }
+
+    #[test]
+    fn comparing_lists_only_what_differs_between_the_snapshot_and_live() {
+        let spec = cooler();
+        let mut live = Live::new(&spec, 1);
+        live.set(&spec, "power", Value::Number(80.));
+        live.set(&spec, "fan", Value::Number(75.));
+        let number = live.save(&spec);
+        assert!(live.compare(&spec, number).unwrap().is_empty());
+        live.set(&spec, "power", Value::Number(120.));
+        let changed = live.compare(&spec, number).unwrap();
+        assert!(
+            changed
+                .iter()
+                .any(|c| c.label == "CPU power" && c.saved == "80 W" && c.live == "120 W")
+        );
+        assert!(changed.iter().all(|c| c.saved != c.live));
+        assert!(!changed.iter().any(|c| c.label == "Fan speed"));
+        assert!(live.compare(&spec, 99).is_none());
+    }
+
+    #[test]
+    fn the_lens_reads_the_reference_numbers_at_each_stop() {
+        let spec = lens();
+        let mut live = Live::new(&spec, 1);
+        let read = |live: &Live, id: &str| shown(live, &spec, id);
+        assert_eq!(read(&live, "aperture"), "2.8");
+        assert_eq!(read(&live, "opening"), "17.9 mm");
+        assert_eq!(read(&live, "light"), "41.3 %");
+        assert_eq!(read(&live, "depth"), "26 cm");
+        assert!(live.set(&spec, "stop", Value::Number(13.)));
+        assert_eq!(read(&live, "aperture"), "8.0");
+        assert_eq!(read(&live, "light"), "5.1 %");
+        assert_eq!(read(&live, "depth"), "77 cm");
+        assert_eq!(read(&live, "light-ratio"), "19.8 ×");
     }
 
     #[test]
@@ -266,11 +493,59 @@ mod tests {
     }
 
     #[test]
+    fn a_new_block_opens_exploded_and_the_reader_s_separation_survives_a_rebase() {
+        let spec = cooler();
+        let mut live = Live::new(&spec, 1);
+        assert_eq!(live.inspection.explode, 1.);
+        live.inspection.explode = 0.;
+        live.rebase(&spec, &spec, 2);
+        assert_eq!(live.inspection.explode, 0.);
+        assert_eq!(Live::new(&spec, 1).inspection.explode, 1.);
+    }
+
+    #[test]
     fn exploding_the_view_changes_no_result() {
         let spec = cooler();
         let mut live = Live::new(&spec, 1);
         let before = eval::evaluate(&spec, live.shown());
         live.inspection.explode = 1.;
         assert_eq!(eval::evaluate(&spec, live.shown()), before);
+    }
+
+    #[test]
+    fn an_entry_delivered_twice_or_after_its_own_acknowledgement_appears_once() {
+        let spec = cooler();
+        let mut live = Live::new(&spec, 1);
+        live.set(&spec, "power", Value::Number(80.));
+        let number = live.save(&spec);
+        let own = live.saved[0].clone();
+        assert!(
+            !live.absorb(&spec, own.clone()),
+            "acknowledgement of a pending entry"
+        );
+        let remote = Saved {
+            id: "scn_remote".into(),
+            number: 0,
+            summary: String::new(),
+            from: Some(number),
+            origin: Origin::Fork,
+            ..own
+        };
+        assert!(live.absorb(&spec, remote.clone()));
+        assert!(!live.absorb(&spec, remote));
+        assert_eq!(live.saved.len(), 2);
+        let adopted = &live.saved[1];
+        assert_eq!((adopted.number, adopted.origin), (2, Origin::Fork));
+        assert!(!adopted.summary.is_empty());
+    }
+
+    #[test]
+    fn every_new_entry_gets_its_own_stable_identity() {
+        let spec = cooler();
+        let mut live = Live::new(&spec, 1);
+        live.save(&spec);
+        live.save(&spec);
+        assert_ne!(live.saved[0].id, live.saved[1].id);
+        assert!(live.saved[0].id.starts_with("scn_"));
     }
 }

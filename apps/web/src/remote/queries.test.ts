@@ -415,6 +415,48 @@ describe("Projects reads and changes", () => {
     expect(calls.filter((call) => call.operation === "coordination.list")).toHaveLength(2)
   })
 
+  test("a Session delete lost to an offline connection is not sent again and the reread settles it", async () => {
+    const { calls, client, queries } = incidents(answers({ "session.remove": { status: "unknown", error: { code: "outcome_unknown", message: "Request timed out" } } }))
+    await client.fetchQuery(queries.coordination(scope, true))
+    expect(await queries.deleteProjectSession(scope, "ses_w1")).toEqual({ reached: false, unconfirmed: true, message: "Projects: Request timed out. The result is unconfirmed and was not sent again; the list below shows what the machine reports now." })
+    expect(calls.filter((call) => call.operation === "session.remove")).toHaveLength(1)
+    expect(calls.filter((call) => call.operation === "coordination.list")).toHaveLength(2)
+  })
+
+  const removing = (reply: RemoteRequestOutcome) => {
+    let removed = false
+    return (operation: string): RemoteRequestOutcome => {
+      if (operation === "session.remove") {
+        removed = true
+        return reply
+      }
+      if (operation === "coordination.get") return { status: "ok", value: { data: { ...detail, members: removed ? [] : detail.members } } }
+      return answers()(operation)
+    }
+  }
+  const members = (overview: { readonly groups: readonly { readonly detail: { readonly members: readonly { readonly sessionID: string }[] } }[] }) =>
+    overview.groups.flatMap((group) => group.detail.members.map((member) => member.sessionID))
+
+  test("an accepted Session delete does not reappear after the connection is replaced", async () => {
+    const { calls, client, queries } = incidents(removing({ status: "ok", value: { data: {} } }))
+    expect(members(await client.fetchQuery(queries.coordination(scope, true)))).toEqual(["ses_w1"])
+    expect(await queries.deleteProjectSession(scope, "ses_w1")).toEqual({ reached: true })
+    expect(members(await client.fetchQuery(queries.coordination(scope, true)))).toEqual([])
+    const next: QueryScope = { deviceID: "dev_1", generation: 2 }
+    expect(members(await client.fetchQuery(queries.coordination(next, true)))).toEqual([])
+    expect(calls.filter((call) => call.operation === "session.remove")).toHaveLength(1)
+  })
+
+  test("a delete whose reply was lost reconciles to the removed Session without sending it again", async () => {
+    const { calls, client, queries } = incidents(removing({ status: "unknown", error: { code: "outcome_unknown", message: "Request timed out" } }))
+    await client.fetchQuery(queries.coordination(scope, true))
+    expect(await queries.deleteProjectSession(scope, "ses_w1")).toMatchObject({ reached: false, unconfirmed: true })
+    expect(members(await client.fetchQuery(queries.coordination(scope, true)))).toEqual([])
+    const next: QueryScope = { deviceID: "dev_1", generation: 2 }
+    expect(members(await client.fetchQuery(queries.coordination(next, true)))).toEqual([])
+    expect(calls.filter((call) => call.operation === "session.remove")).toHaveLength(1)
+  })
+
   test("a new Project Session is created once in the chosen workspace and confirmed by its echoed id", async () => {
     const created = answers({
       "workspace.open": { status: "ok", value: { data: { workspace: { id: "wsp_new", projectID: "prj_new", directory: "/Users/me/new/app", name: "app" } } } },

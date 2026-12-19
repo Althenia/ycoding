@@ -720,6 +720,7 @@ async fn resume_after_a_restarted_stream_never_plans_from_old_frames_and_uses_fr
             .send(Signal::Frame(Frame {
                 id: "frame-1".into(),
                 captured_ms: 9_000,
+                epoch: 1,
                 ..frame()
             }))
             .await;
@@ -751,4 +752,128 @@ async fn resume_after_a_restarted_stream_never_plans_from_old_frames_and_uses_fr
     assert!(!bodies[1].contains(PNG));
     assert!(bodies[2].contains("frame-1"));
     assert!(!bodies[2].contains("frame-12"));
+}
+
+fn picture(id: &str, epoch: u64, captured_ms: u64) -> Signal {
+    Signal::Frame(Frame {
+        id: id.into(),
+        captured_ms,
+        epoch,
+        ..frame()
+    })
+}
+
+fn planner_sees_pictures() -> Settings {
+    Settings {
+        visual: Visual::Planner,
+        ..Settings::default()
+    }
+}
+
+async fn pause_and_resume_at_the_end_of_a_stream(session: &Session) {
+    session.send(instruction(TASK, 1)).await;
+    session.send(picture("frame-120", 0, 5_000)).await;
+    session
+        .send(Signal::Pause {
+            reason: "user_takeover".into(),
+        })
+        .await;
+    session.send(Signal::Resume { intent: 2 }).await;
+}
+
+#[compio::test]
+async fn a_delayed_fresh_frame_never_lets_the_planner_see_the_picture_from_before_the_pause() {
+    let provider = Provider::with(vec![Reply::Frames(reply("drag", Some(2), 9))]);
+    run(
+        &provider,
+        planner_sees_pictures(),
+        false,
+        |session| async move {
+            pause_and_resume_at_the_end_of_a_stream(&session).await;
+            session.send(picture("frame-120", 0, 5_000)).await;
+            let mut fresh = observation();
+            fresh.revision = 9;
+            session.send(Signal::Observation(fresh)).await;
+            assert_eq!(
+                session.next().await,
+                Event::Begin {
+                    proposal: 1,
+                    intent: 2,
+                    revision: 9,
+                    captured_ms: None,
+                }
+            );
+            session.send(Signal::Stop).await;
+            session.rest().await;
+        },
+    )
+    .await;
+    assert!(!stringify_json(&provider.bodies()[0]).contains("frame-120"));
+}
+
+#[compio::test]
+async fn the_restarted_stream_is_accepted_and_a_late_callback_from_the_old_one_is_ignored() {
+    let provider = Provider::with(vec![Reply::Frames(reply("drag", Some(2), 9))]);
+    run(
+        &provider,
+        planner_sees_pictures(),
+        false,
+        |session| async move {
+            pause_and_resume_at_the_end_of_a_stream(&session).await;
+            session.send(picture("frame-1", 1, 6_000)).await;
+            session.send(picture("frame-120", 0, 5_000)).await;
+            let mut fresh = observation();
+            fresh.revision = 9;
+            session.send(Signal::Observation(fresh)).await;
+            assert_eq!(
+                session.next().await,
+                Event::Begin {
+                    proposal: 1,
+                    intent: 2,
+                    revision: 9,
+                    captured_ms: Some(6_000),
+                }
+            );
+            session.send(Signal::Stop).await;
+            session.rest().await;
+        },
+    )
+    .await;
+    let body = stringify_json(&provider.bodies()[0]);
+    assert!(body.contains("frame-1"));
+    assert!(!body.contains("frame-120"));
+}
+
+#[compio::test]
+async fn an_old_generation_frame_with_a_newer_timestamp_never_replaces_the_fresh_frame() {
+    let provider = Provider::with(vec![Reply::Frames(reply("drag", Some(2), 9))]);
+    run(
+        &provider,
+        planner_sees_pictures(),
+        false,
+        |session| async move {
+            pause_and_resume_at_the_end_of_a_stream(&session).await;
+            session.send(picture("frame-late", 0, 9_999)).await;
+            session.send(picture("frame-1", 1, 6_000)).await;
+            session.send(picture("frame-later", 0, 99_999)).await;
+            let mut fresh = observation();
+            fresh.revision = 9;
+            session.send(Signal::Observation(fresh)).await;
+            assert_eq!(
+                session.next().await,
+                Event::Begin {
+                    proposal: 1,
+                    intent: 2,
+                    revision: 9,
+                    captured_ms: Some(6_000),
+                }
+            );
+            session.send(Signal::Stop).await;
+            session.rest().await;
+        },
+    )
+    .await;
+    let body = stringify_json(&provider.bodies()[0]);
+    assert!(body.contains("frame-1"));
+    assert!(!body.contains("frame-late"));
 }

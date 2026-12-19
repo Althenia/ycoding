@@ -1,12 +1,16 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js"
 import { Icon } from "../../../ui/icon"
-import { blockState, commitBlock, saveScenario, SAVED_COUNT, updateBlock, type InputText, type Reading, type Saved, type SaveOutcome } from "./block-state"
-import { AtelierEval } from "@ycoding-ai/remote/atelier"
+import { blockState, seedSelection, updateBlock, type InputText, type Reading, type Saved, type SaveOutcome } from "./block-state"
+import { useScenarios } from "./scenario-bridge"
+import { AtelierEval, type AtelierSpec } from "@ycoding-ai/remote/atelier"
 import { assign, boolOf, change, memoryFor, numberOf, reading, shown, stateFor, type Evaluation, type Spec, type State } from "./engine"
 import { holdMeshes, releaseMeshes } from "./mesh-artifact"
+import { dial, dialPart, type DialView } from "./dial"
 import { renderScene, type Bound } from "./scene-adapter"
 import { SceneView } from "./scene-view"
 import { attachChip, partChip, scenarioChip } from "./answer-context"
+import { replySource, seedFromSource } from "./reply-source"
+import { useRemote } from "../../context"
 import { Controls, Readout, type Live } from "./scenario"
 import "./intelligent.css"
 
@@ -52,9 +56,13 @@ export function recomputed(spec: Spec, entry: Saved): { readonly reading: Readin
 }
 
 const SAVE_FAILURE: Readonly<Record<Exclude<SaveOutcome, "saved">, string>> = {
-  count: `this answer already keeps ${SAVED_COUNT} saved scenarios. Remove one first.`,
-  bytes: "it does not fit the storage budget for this answer's saved scenarios. Remove one first.",
-  storage: "this browser refused to store it.",
+  count: "this answer already keeps the most saved scenarios the Session allows.",
+  bytes: "it does not fit the storage budget for this answer's saved scenarios.",
+  offline: "the Session is not reachable right now. Try again when it reconnects.",
+  conflict: "another client changed this answer's saved scenarios first. Review them and try again.",
+  stale: "the Session changed while it was saving, so nothing was kept.",
+  unknown: "the Session did not confirm it. Check the saved list before trying again.",
+  failed: "the Session refused it.",
 }
 
 export function IntelligentBlock(props: { readonly block: Answer; readonly scope: string; readonly origin?: { readonly messageID: string; readonly ordinal: number } }) {
@@ -65,7 +73,19 @@ export function IntelligentBlock(props: { readonly block: Answer; readonly scope
     const schema = memory().schema
     if (schema && (stored.schema ? JSON.stringify(stored.schema) !== JSON.stringify(schema) : Object.keys(stored.values).length > 0)) untrack(() => updateBlock(props.scope, memory(), true))
   })
-  const viewing = createMemo(() => memory().saved.find(entry => entry.id === memory().viewing))
+  const remote = useRemote()
+  const continued = createMemo(() => props.origin ? replySource(remote.state().view, props.origin.messageID, props.block.id) : undefined)
+  createEffect(() => {
+    const source = continued()
+    untrack(() => {
+      if (source) seedFromSource(props.scope, source, spec())
+      const initial = spec().views.flatMap(view => view.body.type === "scene" && view.body.selected ? [view.body.selected] : []).at(0)
+      if (initial) seedSelection(props.scope, initial)
+    })
+  })
+  const scenarios = useScenarios(() => props.origin ? { messageID: props.origin.messageID, part: props.origin.ordinal, blockID: props.block.id } : undefined)
+  const saved = scenarios.saved
+  const viewing = createMemo(() => saved().find(entry => entry.id === memory().viewing))
   const current = (entry: Saved | undefined) => entry?.revision === props.block.revision
   const working = createMemo(() => stateFor(spec(), memory().values))
   const state = createMemo(() => current(viewing()) ? stateFor(spec(), viewing()!.values) : working())
@@ -88,14 +108,13 @@ export function IntelligentBlock(props: { readonly block: Answer; readonly scope
     state,
     evaluation,
     baseline: () => memory().baseline ? stateFor(spec(), memory().baseline) : undefined,
-    frozen: () => current(viewing()),
     begin: () => { pending ??= working() },
     commit: () => {
       if (pending && !sameState(pending, working())) updateBlock(props.scope, { history: [...memory().history, pending].slice(-32) }, true)
       pending = undefined
     },
     set: (id, value, discrete) => {
-      if (current(viewing())) return
+      if (memory().viewing) updateBlock(props.scope, { viewing: undefined })
       if (discrete) live.begin()
       updateBlock(props.scope, { values: assign(spec(), working(), id, value) }, true)
       if (discrete) live.commit()
@@ -107,21 +126,20 @@ export function IntelligentBlock(props: { readonly block: Answer; readonly scope
   createEffect(() => holdMeshes(meshHolder, spec().scene?.parts.flatMap(part => part.shape.type === "mesh" ? [part.shape.artifact] : []) ?? []))
   onCleanup(() => releaseMeshes(meshHolder))
   const sceneView = () => spec().views.flatMap(view => view.body.type === "scene" ? [view.body] : []).at(0)
-  const readouts = () => spec().views.filter(view => view.body.type === "values" || view.body.type === "chart" || view.body.type === "text")
+  const readouts = () => spec().views.filter(view => view.body.type === "values" || view.body.type === "chart" || view.body.type === "text" || view.body.type === "blur")
+  const dialOf = (view: AtelierSpec.View): DialView | undefined => {
+    const part = view.body.type === "values" ? dialPart(spec(), view.body.items) : undefined
+    const shown = part && scene() ? dial(scene()!, part) : undefined
+    return part && shown ? { ...shown, part, label: `${scene()!.parts.find(entry => entry.id === part)!.label} dial` } : undefined
+  }
+  const lead = () => readouts().find(view => view.body.type === "values" && view.body.items.length > 0)
   const extras = () => spec().views.filter(view => view.body.type === "table" || view.body.type === "diagram" || view.body.type === "steps")
   const select = (part: string | undefined) => updateBlock(props.scope, { selected: part }, true)
-  const save = () => {
-    const count = Math.max(0, ...memory().saved.map(entry => Number(entry.id.split("#").at(-1)) || 0)) + 1
-    const label = `Scenario ${count}`
-    const outcome = saveScenario(props.scope, { id: `${props.block.id}#${count}`, label, values: working(), revision: props.block.revision, selected: memory().selected,
-      inputs: inputTexts(spec(), working()), result: reading(spec(), working()) })
+  const save = async () => {
+    const label = `Scenario ${saved().length + 1}`
+    const outcome = await scenarios.save({ label, values: working(), revision: props.block.revision, selected: memory().selected, inputs: inputTexts(spec(), working()), result: reading(spec(), working()) })
     setStatus(outcome === "saved" ? `Saved ${label} from revision ${props.block.revision}` : "")
     setFailure(outcome === "saved" ? "" : `${label} was not saved: ${SAVE_FAILURE[outcome]}`)
-  }
-  const remove = (entry: Saved) => {
-    const removed = commitBlock(props.scope, { saved: memory().saved.filter(item => item.id !== entry.id), viewing: memory().viewing === entry.id ? undefined : memory().viewing })
-    setStatus(removed ? `Removed ${entry.label}` : "")
-    setFailure(removed ? "" : `${entry.label} was not removed: ${SAVE_FAILURE.storage}`)
   }
   const comparison = (entry: Saved) => {
     const next = recomputed(spec(), entry)
@@ -139,7 +157,7 @@ export function IntelligentBlock(props: { readonly block: Answer; readonly scope
 
   return <section class="intelligent-block" data-block={props.block.id} data-answer-ordinal={props.origin?.ordinal} data-revision={props.block.revision} data-state={props.block.state} data-kind={spec().kind}
     data-layout={spec().layout ?? "inline"} data-expanded={expanded() || undefined} aria-label={spec().title}
-    onKeyDown={event => { if (event.key === "Escape" && expanded() && !event.defaultPrevented) { setExpanded(false); expander?.focus() } }}>
+    onKeyDown={event => { if (event.key === "Escape" && expanded() && !event.defaultPrevented) { event.preventDefault(); setExpanded(false); expander?.focus() } }}>
     <header class="intelligent-block__head">
       <div>
         <span class="intelligent-block__provenance">Generated by the assistant · {KIND[spec().kind]}</span>
@@ -151,6 +169,7 @@ export function IntelligentBlock(props: { readonly block: Answer; readonly scope
           onClick={() => setExpanded(!expanded())}><Icon name="maximize" size={16} />{expanded() ? "Collapse" : "Expand"}</button>
       </div>
     </header>
+    <Show when={continued()}>{source => <p class="scene-view__notice" role="status" data-reply-source={source().messageID}>Continues {source().title}, revision {source().revision}, from the earlier answer. Inputs you changed there carry over; the earlier answer is unchanged.</p>}</Show>
     <Show when={props.block.issue}>{issue => <p class="scene-view__notice" role="status">{issue()}. Showing the last valid revision.</p>}</Show>
     <Show when={props.block.state === "invalid"}>
       <p class="scene-view__notice" role="status">This block was withdrawn: {props.block.reason ?? "the answer replaced it"}. The text version stays below.</p>
@@ -169,7 +188,8 @@ export function IntelligentBlock(props: { readonly block: Answer; readonly scope
               </Show>
             </div>
           </Show>}</Show>
-          <For each={readouts()}>{view => <Readout view={view} live={live} scope={props.scope} select={select} selected={memory().selected} />}</For>
+          <Show when={lead()}>{view => <Readout part="first" dial={dialOf(view())} view={view()} live={live} scope={props.scope} select={select} selected={memory().selected} />}</Show>
+          <For each={readouts()}>{view => <Readout part={view === lead() ? "rest" : undefined} view={view} live={live} scope={props.scope} select={select} selected={memory().selected} />}</For>
           <Controls live={live} scope={props.scope} />
           <div class="scenario__actions">
             <Show when={!current(viewing())} fallback={<>
@@ -178,7 +198,7 @@ export function IntelligentBlock(props: { readonly block: Answer; readonly scope
             </>}>
               <button type="button" class="button button--ghost button--small" disabled={!!memory().baseline && sameState(stateFor(spec(), memory().baseline), working())} onClick={() => updateBlock(props.scope, { baseline: working() }, true)}>Set baseline</button>
               <Show when={memory().baseline}><button type="button" class="button button--ghost button--small" onClick={() => updateBlock(props.scope, { baseline: undefined }, true)}>Clear baseline</button></Show>
-              <button type="button" class="button button--ghost button--small" onClick={save}>Save scenario</button>
+              <button type="button" class="button button--secondary button--small" data-action="save" onClick={save}>Save scenario</button>
               <Show when={source()}>{origin => <button type="button" class="button button--ghost button--small" data-ask="scenario" onClick={() => attachChip(scenarioChip(origin(), working()))}>Ask about this scenario</button>}</Show>
               <button type="button" class="button button--ghost button--small" disabled={!memory().history.length} onClick={undo}><Icon name="undo" size={16} />Undo</button>
               <button type="button" class="button button--ghost button--small" disabled={sameState(working(), AtelierEval.defaults(spec()))} onClick={() => { live.begin(); updateBlock(props.scope, { values: AtelierEval.defaults(spec()) }, true); live.commit() }}>Reset</button>
@@ -186,11 +206,10 @@ export function IntelligentBlock(props: { readonly block: Answer; readonly scope
             <span role="status" class="scenario__note">{status()}</span>
           </div>
           <Show when={failure()}><p class="scenario__error" role="alert" data-save-error>{failure()}</p></Show>
-          <Show when={memory().saved.length}>
+          <Show when={saved().length}>
             <ol class="scenario__history" aria-label="Saved scenarios">
-              <For each={memory().saved}>{entry => <li><button type="button" class="button button--ghost button--small" aria-pressed={memory().viewing === entry.id} data-saved={entry.id}
-                onClick={() => { setComparing(undefined); updateBlock(props.scope, { viewing: memory().viewing === entry.id ? undefined : entry.id }) }}>{entry.label} · {savedResult(entry)} · revision {entry.revision}</button>
-                <button type="button" class="button button--ghost button--small" data-action="remove" aria-label={`Remove ${entry.label}`} onClick={() => remove(entry)}>Remove</button></li>}</For>
+              <For each={saved()}>{entry => <li><button type="button" class="button button--ghost button--small" aria-pressed={memory().viewing === entry.id} data-saved={entry.id}
+                onClick={() => { setComparing(undefined); updateBlock(props.scope, { viewing: memory().viewing === entry.id ? undefined : entry.id }) }}>{entry.label} · {savedResult(entry)} · revision {entry.revision}</button></li>}</For>
             </ol>
           </Show>
         </div>

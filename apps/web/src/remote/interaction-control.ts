@@ -383,7 +383,8 @@ export function createInteractionControl(publish: (view: InteractionView | undef
   const mutate = async (kind: NonNullable<InteractionView["busy"]>, send: () => Promise<unknown>) => {
     const scope = owner
     const steering = view.busy === "steer"
-    if (!scope || view.busy === "stop" || (kind !== "stop" && view.busy && !(steering && kind !== "steer"))) return false
+    const priority = kind === "pause" || kind === "stop_action"
+    if (!scope || view.busy === "stop" || view.busy === kind || (kind !== "stop" && !priority && view.busy && !(steering && kind !== "steer"))) return false
     const supersedes = steering && steerFlight !== undefined
     if (supersedes) steerFlight?.abort.abort()
     const revision = ++mutationRevision

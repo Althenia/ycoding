@@ -217,7 +217,7 @@ describe("web design contract inventory", () => {
     await page.close()
   }, 30_000)
 
-  test("fills the desk between gutters for data screens and the Focus host, and centers the Settings and Focus tracks at 64rem", async () => {
+  test("fills the desk between gutters for data screens and the Focus host, and centers Settings at 64rem and the Focus track at the workbench reading width", async () => {
     const page = await requireBrowser().openPage()
     for (const width of [1599, 1600, 1920, 2000, 2560]) {
       await page.setViewport(width, 1000)
@@ -262,7 +262,7 @@ describe("web design contract inventory", () => {
               return pane.width > 0 && aligned(heading) && sections.length > 0 && sections.every(section => aligned(section.getBoundingClientRect()))
             })()`, decodeBoolean), `Settings heading and sections ${width}`).toBe(true)
           } else {
-            expect(geometry.width, `Focus ${width}`).toBe(Math.min(1024, geometry.available))
+            expect(geometry.width, `Focus ${width}`).toBe(Math.min(width >= 1600 ? 1080 : 1000, geometry.available))
             expect(await page.evaluate(`document.querySelector('.remote-conversation-view.route-panel--active').getBoundingClientRect().width`, decodeNumber), `Focus host ${width}`).toBeGreaterThanOrEqual(geometry.available - 1)
           }
           continue

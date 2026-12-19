@@ -1975,7 +1975,7 @@ impl Factory {
                         project_directory: &project,
                         git: &self.git,
                         directory: &directory,
-                        mcp: mcp.clone(),
+                        mcp: Arc::new(mcp.as_ref().clone()),
                         models: prepared.models.clone(),
                         configuration: prepared.disk.clone(),
                         meeting: prepared.disk.meeting(),

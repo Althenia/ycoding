@@ -77,6 +77,7 @@ pub struct Execution {
     coordinator: Coordinator,
     status: Arc<OnceLock<event_feed::Feed>>,
     successors: Arc<Mutex<SuccessorDrain>>,
+    orchestration: orchestration::Service,
 }
 
 impl Execution {
@@ -88,18 +89,20 @@ impl Execution {
     ) -> Result<&'static Self, Error> {
         let status = Arc::new(OnceLock::new());
         let successors = Arc::new(Mutex::new(SuccessorDrain::default()));
+        let notices = orchestration::Service::new(store.clone(), Arc::new(ProcessExecution));
         let coordinator = Coordinator::new(Arc::new(RuntimeDrain {
             store: store.clone(),
             locations: locations.clone(),
             jobs: jobs.clone(),
             steer,
-            orchestration: orchestration::Service::new(store.clone(), Arc::new(ProcessExecution)),
+            orchestration: notices.clone(),
             active: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             status: status.clone(),
             successors: successors.clone(),
         }));
         EXECUTION
             .set(Self {
+                orchestration: notices,
                 store,
                 locations,
                 jobs,
@@ -154,20 +157,28 @@ impl Execution {
         Arc::new(move |session_id, input| {
             Box::pin(async move {
                 let event_id = super::projector::random_event_id().map_err(io_error)?;
-                self.prompt_with_origin(
-                    Request {
-                        id: session_message::Id::from_event(&event_id),
-                        session_id,
-                        input,
-                        event_id,
-                        created: chrono::Utc::now().timestamp_millis(),
-                    },
-                    resume,
-                    autonomy::Origin::Runtime,
-                )
-                .await
-                .map(|_| ())
-                .map_err(notice_error)
+                let message_id = shell_completion_id(&session_id, &input)
+                    .unwrap_or_else(|| session_message::Id::from_event(&event_id));
+                let request = Request {
+                    id: message_id.clone(),
+                    session_id: session_id.clone(),
+                    input,
+                    event_id,
+                    created: chrono::Utc::now().timestamp_millis(),
+                };
+                self.orchestration
+                    .deliver_notice_with(
+                        &session_id,
+                        &message_id,
+                        async move {
+                            self.prompt_with_origin(request, Some(false), autonomy::Origin::Runtime)
+                                .await
+                                .map(|_| ())
+                                .map_err(notice_error)
+                        },
+                        resume != Some(false),
+                    )
+                    .await
             })
         })
     }
@@ -960,13 +971,22 @@ impl Drain for RuntimeDrain {
                                 .await
                             } else {
                                 let text = latest_assistant_text(&store, &id)?;
+                                let waiter = super::completion::shell_waiter(
+                                    store.client.clone(),
+                                    jobs.clone(),
+                                );
+                                let owner = id.clone();
+                                let waiting =
+                                    crate::exec::spawn_read_blocking(move || waiter(&owner))
+                                        .await
+                                        .unwrap_or(false);
                                 autonomy::prepare_continuation(
                                     &autonomy::Service::new(store.client.clone()),
                                     &store,
                                     steer.as_ref(),
                                     &id,
                                     text,
-                                    jobs.outstanding_sessions().contains(&id),
+                                    waiting,
                                 )
                                 .await
                             }
@@ -1273,6 +1293,31 @@ fn orchestration_error(error: orchestration::Error) -> Error {
             message: error.to_string().into(),
         }),
     }
+}
+
+fn shell_completion_id(
+    session_id: &session::Id,
+    input: &session_pending::Message,
+) -> Option<session_message::Id> {
+    let session_pending::Message::Synthetic(notice) = input else {
+        return None;
+    };
+    let metadata = notice.data.metadata.as_ref()?;
+    let field = |name: &str| match metadata.get(&name.into()) {
+        Some(ycoding_schema::JsonValue::String(value)) => value.as_str(),
+        _ => None,
+    };
+    if field("source") != Some("shell")
+        || !matches!(field("state"), Some("completed" | "cancelled"))
+    {
+        return None;
+    }
+    let digest = super::prompt_cache::sha256(&format!(
+        "{}\0{}",
+        session_id.as_lossless().as_str()?,
+        field("shellID")?
+    ));
+    session_message::Id::new(format!("msg_shell_{}", &digest[..24])).ok()
 }
 
 fn notice_error(error: Error) -> std::io::Error {

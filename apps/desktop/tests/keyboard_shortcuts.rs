@@ -7,7 +7,7 @@ mod slash;
 use keyboard::{
     Binding, Change, Focus, KeyInput, Modifier, Overrides, SHORTCUTS, apply_binding,
     binding_from_event, bindings, desktop_shortcut, is_standard_edit_shortcut, keyboard_actions,
-    parse_overrides, shortcut_label,
+    parse_overrides, plain_shortcut, shortcut_label,
 };
 use slash::BUILT_IN_SLASH_COMMANDS;
 
@@ -222,6 +222,89 @@ fn default_bindings_match_the_desktop_reference() {
     ] {
         assert_eq!(desktop_shortcut(&blocked, PAGE, &none), None);
     }
+}
+
+#[test]
+fn a_plain_1_2_3_or_slash_outside_text_runs_the_view_or_composer_command_the_html_preview_binds() {
+    for (pressed, action) in [
+        ("1", "canvas"),
+        ("2", "focus-sheet"),
+        ("3", "timeline"),
+        ("/", "focus-composer"),
+    ] {
+        assert_eq!(plain_shortcut(&key(pressed), PAGE, true), Some(action));
+    }
+    for other in ["0", "4", "k", "?", "Enter", "ArrowLeft"] {
+        assert_eq!(plain_shortcut(&key(other), PAGE, true), None);
+    }
+}
+
+#[test]
+fn a_plain_key_never_fires_while_typing_in_a_modal_over_the_palette_or_outside_a_session_page() {
+    for pressed in ["1", "2", "3", "/"] {
+        assert_eq!(plain_shortcut(&key(pressed), EDITABLE, true), None);
+        assert_eq!(plain_shortcut(&key(pressed), MODAL, true), None);
+        assert_eq!(plain_shortcut(&key(pressed), PALETTE, true), None);
+        assert_eq!(plain_shortcut(&key(pressed), PAGE, false), None);
+    }
+    let palette_over_modal = Focus {
+        modal: true,
+        palette: true,
+        ..PAGE
+    };
+    assert_eq!(plain_shortcut(&key("1"), palette_over_modal, true), None);
+}
+
+#[test]
+fn a_modified_repeated_composing_or_handled_plain_key_is_left_to_its_owner() {
+    for event in [
+        KeyInput {
+            shift: true,
+            ..key("1")
+        },
+        KeyInput {
+            alt: true,
+            ..key("2")
+        },
+        KeyInput {
+            ctrl: true,
+            ..key("3")
+        },
+        KeyInput {
+            meta: true,
+            ..key("/")
+        },
+        KeyInput {
+            repeat: true,
+            ..key("1")
+        },
+        KeyInput {
+            composing: true,
+            ..key("/")
+        },
+        KeyInput {
+            default_prevented: true,
+            ..key("2")
+        },
+    ] {
+        assert_eq!(plain_shortcut(&event, PAGE, true), None, "{event:?}");
+    }
+}
+
+#[test]
+fn a_plain_key_leaves_every_existing_chord_and_binding_unchanged() {
+    let none = Overrides::new();
+    for pressed in ["1", "2", "3", "/"] {
+        assert_eq!(desktop_shortcut(&key(pressed), PAGE, &none), None);
+    }
+    assert_eq!(desktop_shortcut(&meta("1"), PAGE, &none), Some("canvas"));
+    assert_eq!(plain_shortcut(&meta("1"), PAGE, true), None);
+    assert!(
+        bindings(&none)
+            .iter()
+            .all(|entry| entry.action != "focus-composer")
+    );
+    assert_eq!(keyboard_actions().len(), 71);
 }
 
 #[test]

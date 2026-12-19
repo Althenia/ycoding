@@ -10,6 +10,7 @@ import { waitFor } from "./relay-double"
 import { createRemoteStoreClock } from "./remote-store-clock"
 import { peakClientRate, startRelayCore } from "./core-peer"
 import { fixtureSnapshot } from "./wire-peer"
+import { answerScenarioList } from "./scenario-list"
 
 async function harness(count: number, statusGate?: Promise<void>) {
   let statusReads = 0
@@ -57,6 +58,7 @@ async function harness(count: number, statusGate?: Promise<void>) {
     if (["session.todo.list", "session.permission.list", "session.guardrail.request.list", "session.pending.list", "session.capturedChanges.list", "session.review.list"].includes(operation))
       return { data: [] }
     if (operation === "session.form.list") return []
+    if (operation === "session.scenario.list") return answerScenarioList(request)
     if (operation === "session.autonomy.get")
       return {
         data: {

@@ -2387,6 +2387,7 @@ message PublicEvent {
     SessionLogItemValue50 session_revert_cleared = 62 [(ycoding.v5.public_event) = { diagnostic_name: "session.revert.cleared" durable: true }];
     SessionLogItemValue51 session_revert_committed = 63 [(ycoding.v5.public_event) = { diagnostic_name: "session.revert.committed" durable: true }];
     SessionLogItemValue87 session_message_rated = 156 [(ycoding.v5.public_event) = { diagnostic_name: "session.message.rated" durable: true }];
+    SessionLogItemValue88 session_scenario_saved = 157 [(ycoding.v5.public_event) = { diagnostic_name: "session.scenario.saved" durable: true }];
     PublicEvent_coordination_group_created coordination_group_created = 120 [(ycoding.v5.public_event) = { diagnostic_name: "coordination.group.created" durable: true }];
     PublicEvent_coordination_group_changed coordination_group_changed = 121 [(ycoding.v5.public_event) = { diagnostic_name: "coordination.group.changed" durable: true }];
     PublicEvent_coordination_group_deleted coordination_group_deleted = 122 [(ycoding.v5.public_event) = { diagnostic_name: "coordination.group.deleted" durable: true }];

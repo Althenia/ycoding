@@ -56,7 +56,7 @@ type Options = {
   readonly epoch?: () => string
   readonly onState: (state: VoiceSessionState) => void
   readonly streamError?: (cause: unknown) => string | undefined
-  readonly refuse?: (provider: VoiceChoice, selection: VoiceSelection, sessionID: string) => string | undefined | Promise<string | undefined>
+  readonly refuse?: (provider: VoiceChoice, selection: VoiceSelection, sessionID: string, signal: AbortSignal) => string | undefined | Promise<string | undefined>
 }
 
 function audibleInput(pcm: Uint8Array): boolean {
@@ -106,12 +106,12 @@ export function createVoiceSession(options: Options) {
       if (active) return
       const attempt: VoiceAttempt = { abort: new AbortController(), interrupted: new Set(), speechFrames: 0 }
       active = attempt
-      const check = options.refuse?.(provider, selection, sessionID)
+      const signal = attempt.abort.signal
+      const check = options.refuse?.(provider, selection, sessionID, signal)
       if (check instanceof Promise) update({ kind: "connecting" })
       const refusal = check instanceof Promise ? await check.catch(() => "Voice could not be checked. Try again.") : check
       if (active !== attempt) return
       if (refusal !== undefined) { finish({ kind: "error", message: refusal }); return }
-      const signal = attempt.abort.signal
       const clientEpoch = options.epoch?.() ?? crypto.randomUUID()
       update({ kind: "permission" })
       const audio = await options.openAudio({

@@ -47,7 +47,7 @@ function observationPage(rows) {
   const context = {
     location, document, window: { frames: [] }, HTMLElement: HTMLButtonElement, HTMLButtonElement, TextEncoder,
     HTMLInputElement: class { type = "text" },
-    crypto: { getRandomValues(bytes) { bytes[15] = ++nextID; return bytes } },
+    crypto: { getRandomValues(bytes) { bytes[14] = ++nextID >> 8; bytes[15] = nextID & 255; return bytes } },
   }
   let operate
   return { clicked, operate(input, declaration = pageOperation.toString()) {

@@ -87,7 +87,8 @@ for (const viewport of [{ width: 390, height: 844, inset: 424 }, { width: 390, h
           await page.wheel(reader.x, reader.y, 0, -600)
           await wait(page, `document.querySelector('.conversation-jump-slot .transcript-navigation__controls--visible [aria-label="Jump to latest"]') !== null`)
         }
-        await page.evaluate(`(async () => { await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); await Promise.all([...document.querySelectorAll('.conversation-jump-slot .transcript-navigation__controls--visible')].flatMap(nav => nav.getAnimations()).map(animation => animation.finished.catch(() => {}))); })()`)
+        await page.evaluate(settleJumpControls)
+        expect(await page.evaluate(runningJumpAnimations, decodeNumber)).toBe(0)
         const geometry = await page.evaluate(keyboardGeometry(), decodeKeyboardGeometry)
         if (state === "attachment") {
           expect(geometry.attachmentCount).toBe(2)
@@ -266,3 +267,298 @@ async function wait(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBro
   }
   throw new Error(`Timed out waiting for ${expression}`)
 }
+
+type Box = Record<"left" | "top" | "right" | "bottom" | "width" | "height", number>
+const toggleState = `(() => {
+  const q = selector => document.querySelector(selector)
+  const toggle = q('.composer-resident .composer__dock-toggle'), card = q('.composer-resident .composer__body'), icon = toggle.querySelector('svg')
+  const box = node => { const rect = node.getBoundingClientRect(); return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height } }
+  const t = box(toggle), c = box(card), i = box(icon)
+  const hit = document.elementFromPoint((t.left + t.right) / 2, (t.top + t.bottom) / 2)
+  return { toggle: t, card: c, icon: i, opacity: Number(getComputedStyle(toggle).opacity), reachable: !!hit && toggle.contains(hit), expanded: toggle.getAttribute('aria-expanded'), overflow: document.documentElement.scrollWidth > innerWidth }
+})()`
+const read = async (page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, expression: string) => JSON.parse(String(await page.evaluate(`JSON.stringify(${expression})`))) as Record<string, any>
+const mouse = async (page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, x: number, y: number) => page.mouse("mouseMoved", x, y)
+
+for (const [width, height] of [[1440, 900], [1024, 800]] as const) {
+  test(`W75 at ${width}px on a fine pointer: the Hide composer control stays a 44px target, appears on hover and focus, never blocks at rest, and the real click and Enter collapse it`, async () => {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(width, height)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-1440&theme=dark`)
+      await wait(page, `document.querySelector('.composer-resident .composer__input') !== null`)
+      await page.evaluate(`localStorage.removeItem('ycoding.remote.composer-collapsed')`)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-1440&theme=dark`)
+      await wait(page, `document.querySelector('.composer-resident .composer__input') !== null`)
+      await Bun.sleep(600)
+      await page.evaluate(`document.activeElement?.blur?.()`)
+      await mouse(page, 40, 220)
+      await wait(page, `getComputedStyle(document.querySelector('.composer-resident .composer__dock-toggle')).pointerEvents === 'none'`)
+      const rest = await read(page, toggleState)
+      const toggle = rest["toggle"] as Box, card = rest["card"] as Box
+      expect(toggle["width"]).toBeGreaterThanOrEqual(44)
+      expect(toggle["height"]).toBeGreaterThanOrEqual(44)
+      expect(toggle["left"] >= card["right"] - 0.5 || toggle["bottom"] <= card["top"] + 0.5).toBe(true)
+      expect(rest["reachable"]).toBe(false)
+      await mouse(page, (card["left"] + card["right"]) / 2, (card["top"] + card["bottom"]) / 2)
+      await wait(page, `Number(getComputedStyle(document.querySelector('.composer-resident .composer__dock-toggle')).opacity) === 1`)
+      const hovered = await read(page, toggleState)
+      const hoveredToggle = hovered["toggle"] as Box, icon = hovered["icon"] as Box
+      expect(hoveredToggle["width"]).toBeGreaterThanOrEqual(44)
+      expect(hoveredToggle["height"]).toBeGreaterThanOrEqual(44)
+      expect(hovered["reachable"]).toBe(true)
+      expect(icon["left"]).toBeGreaterThanOrEqual(hoveredToggle["left"] - 0.5)
+      expect(icon["right"]).toBeLessThanOrEqual(hoveredToggle["right"] + 0.5)
+      expect(icon["width"]).toBeGreaterThan(0)
+      const x = (hoveredToggle["left"] + hoveredToggle["right"]) / 2, y = (hoveredToggle["top"] + hoveredToggle["bottom"]) / 2
+      await mouse(page, x, y)
+      await page.mouse("mousePressed", x, y)
+      await page.mouse("mouseReleased", x, y)
+      await wait(page, `document.querySelector('.composer-resident .composer--collapsed') !== null`)
+      await page.evaluate(`document.querySelector('.composer-resident .composer__dock-toggle').click()`)
+      await wait(page, `document.querySelector('.composer-resident .composer--collapsed') === null`)
+      await page.evaluate(`document.activeElement?.blur?.()`)
+      await mouse(page, 40, 220)
+      await wait(page, `getComputedStyle(document.querySelector('.composer-resident .composer__dock-toggle')).pointerEvents === 'none'`)
+      const cardTop = (await read(page, toggleState))["card"] as Box
+      await page.evaluate(`document.querySelector('.composer-resident .composer__input').focus()`)
+      let focused = false
+      for (let step = 0; step < 40 && !focused; step++) {
+        await page.pressKey("Tab", "Tab", 9, undefined, step < 20 ? 0 : 8)
+        focused = await page.evaluate(`document.activeElement === document.querySelector('.composer-resident .composer__dock-toggle')`, decodeBoolean)
+        if (step === 19 && !focused) await page.evaluate(`document.querySelector('.composer-resident .composer__input').focus()`)
+      }
+      expect(focused).toBe(true)
+      await wait(page, `Number(getComputedStyle(document.activeElement).opacity) === 1`)
+      const keyboard = await read(page, toggleState)
+      expect((keyboard["card"] as Box)["top"]).toBe(cardTop["top"])
+      expect((keyboard["toggle"] as Box)["height"]).toBeGreaterThanOrEqual(44)
+      expect(keyboard["reachable"]).toBe(true)
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await wait(page, `document.querySelector('.composer-resident .composer--collapsed') !== null`)
+    } finally { await page.close() }
+  }, 60_000)
+}
+
+test("W75 at 320px: the Hide composer control remains a 44px reachable target above the card with no horizontal overflow", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.setViewport(320, 700)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-390&theme=dark`)
+    await wait(page, `document.querySelector('.composer-resident .composer__input') !== null`)
+    await page.evaluate(`localStorage.removeItem('ycoding.remote.composer-collapsed')`)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-390&theme=dark`)
+    await wait(page, `document.querySelector('.composer-resident .composer__input') !== null`)
+    await Bun.sleep(600)
+    const state = await read(page, toggleState)
+    const toggle = state["toggle"] as Box, card = state["card"] as Box
+    expect(toggle["width"]).toBeGreaterThanOrEqual(44)
+    expect(toggle["height"]).toBeGreaterThanOrEqual(44)
+    expect(toggle["bottom"]).toBeLessThanOrEqual(card["top"] + 0.5)
+    expect(state["reachable"]).toBe(true)
+    expect(state["opacity"]).toBe(1)
+    expect(state["overflow"]).toBe(false)
+  } finally { await page.close() }
+}, 30_000)
+
+for (const [width, height, scenario] of [[320, 640, "session-list-390"], [1440, 900, "session-list-1440"]] as const) {
+  test(`footer agent and model items expose their full text at ${width}px, ellipsized or not`, async () => {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(width, height)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=${scenario}&theme=dark`)
+      await wait(page, `document.querySelector('.status-footer [data-key="agent"]') !== null && document.querySelector('.status-footer [data-key="model"]') !== null`)
+      await Bun.sleep(600)
+      const items = (await read(page, `[...document.querySelectorAll('.status-footer [data-key="agent"], .status-footer [data-key="model"]')].map(item => ({ key: item.dataset.key, clipped: item.scrollWidth > item.clientWidth + 1, full: item.textContent.replace(/^\\s*ϟ\\s*/, '').trim(), title: item.getAttribute('title') }))`)) as Record<string, unknown>[]
+      expect(items.length).toBe(2)
+      if (width === 320) expect(items.some((item) => item["clipped"] === true)).toBe(true)
+      for (const item of items) expect(item["title"]).toBe(item["full"])
+    } finally { await page.close() }
+  }, 30_000)
+}
+
+const runningJumpAnimations = `[...document.querySelectorAll('.conversation-jump-slot')].flatMap(node => node.getAnimations({ subtree: true })).filter(animation => animation.playState === 'running').length`
+
+const settleJumpControls = `(async () => {
+  const scroll = document.querySelector('.workspace__scroll')
+  const slot = document.querySelector('.conversation-jump-slot')
+  if (scroll) {
+    await new Promise(resolve => {
+      const observer = new ResizeObserver(() => { observer.disconnect(); resolve(undefined) })
+      observer.observe(scroll)
+    })
+    if (scroll.scrollTop > 8) {
+      await new Promise(resolve => {
+        const ready = () => document.querySelector('.conversation-jump-slot .transcript-navigation__controls--visible [aria-label="Jump to top"]') !== null
+        if (ready()) { resolve(undefined); return }
+        const observer = new MutationObserver(() => { if (ready()) { observer.disconnect(); resolve(undefined) } })
+        observer.observe(slot ?? document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] })
+      })
+    }
+  }
+  for (;;) {
+    const running = [...document.querySelectorAll('.conversation-jump-slot')].flatMap(node => node.getAnimations({ subtree: true })).filter(animation => animation.playState === 'running')
+    if (running.length === 0) break
+    await Promise.all(running.map(animation => animation.finished.catch(() => {})))
+  }
+})()`
+
+type FrameSample = {
+  readonly hasAnimation: boolean
+  readonly buttonBottom: number
+  readonly composerTop: number
+  readonly toggleTop: number
+  readonly visible: boolean
+  readonly geometry: ReturnType<typeof decodeKeyboardGeometry>
+}
+
+const sampleJumpFrame = (label: "Jump to latest" | "Jump to top", timeMs: number) => `(() => {
+  const button = document.querySelector('.conversation-jump-slot .transcript-navigation__controls--visible [aria-label=${JSON.stringify(label)}]')
+  const composer = document.querySelector('.composer-resident .composer')
+  const toggle = document.querySelector('.composer-resident .composer__dock-toggle')
+  const animation = button ? button.getAnimations().find(entry => entry instanceof CSSAnimation && entry.animationName === 'yc-arrive') : undefined
+  if (animation) { animation.pause(); animation.currentTime = ${timeMs} }
+  const buttonRect = button.getBoundingClientRect()
+  const composerRect = composer.getBoundingClientRect()
+  const toggleRect = toggle.getBoundingClientRect()
+  const visible = buttonRect.width > 0 && buttonRect.height > 0 && button.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+  return {
+    hasAnimation: Boolean(animation),
+    buttonBottom: buttonRect.bottom,
+    composerTop: composerRect.top,
+    toggleTop: toggleRect.top,
+    visible,
+    geometry: (${keyboardGeometry()}),
+  }
+})()`
+
+const resumeJumpAnimation = (label: "Jump to latest" | "Jump to top") => `(() => {
+  const button = document.querySelector('.conversation-jump-slot .transcript-navigation__controls--visible [aria-label=${JSON.stringify(label)}]')
+  const animation = button ? button.getAnimations().find(entry => entry instanceof CSSAnimation && entry.animationName === 'yc-arrive') : undefined
+  if (animation) { animation.currentTime = 0; animation.play() }
+})()`
+
+const openKeyboardStub = (width: number, height: number, inset: number) => `(() => {
+  const stub = Object.assign(new EventTarget(), { height: ${height - inset}, width: ${width}, offsetTop: 0, offsetLeft: 0, scale: 1, pageTop: 0, pageLeft: 0 })
+  Object.defineProperty(window, 'visualViewport', { configurable: true, value: stub })
+  window.dispatchEvent(new Event('resize'))
+})()`
+
+const preparePhoneConversation = `(() => {
+  document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove()
+  const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'
+  localStorage.removeItem('ycoding.remote.composer-collapsed')
+  const toggle = document.querySelector('.composer-resident .composer__dock-toggle'); if (toggle.getAttribute('aria-expanded') === 'false') toggle.click()
+})()`
+
+test("keyboard-open jump and prediction arrivals clear the composer on every animation frame", async () => {
+  const arrivalFrames = [0, 1, 16, 32, 165, 330] as const
+
+  const jumpPage = await browser!.openPage()
+  try {
+    await jumpPage.setViewport(390, 844)
+    await jumpPage.setCoarsePointer(true)
+    await jumpPage.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-1440`)
+    await wait(jumpPage, `document.querySelector('.composer-resident .composer__input') !== null`)
+    await jumpPage.evaluate(preparePhoneConversation)
+    await jumpPage.evaluate(openKeyboardStub(390, 844, 280))
+    await jumpPage.evaluate(settleJumpControls)
+    const reader = await jumpPage.evaluate(`(() => { const rect = document.querySelector('.workspace__scroll').getBoundingClientRect(), composer = document.querySelector('.composer-resident .composer').getBoundingClientRect(); return { x: rect.left + 3, y: (rect.top + Math.min(rect.bottom, composer.top)) / 2 } })()`, (value: unknown) => { const record = decodeRecord(value); return { x: decodeNumber(record["x"]), y: decodeNumber(record["y"]) } })
+    await jumpPage.wheel(reader.x, reader.y, 0, -600)
+    await wait(jumpPage, `document.querySelector('.conversation-jump-slot .transcript-navigation__controls--visible [aria-label="Jump to latest"]') !== null`)
+    for (const timeMs of arrivalFrames) {
+      const sample = (await read(jumpPage, sampleJumpFrame("Jump to latest", timeMs))) as unknown as FrameSample
+      expect(sample.hasAnimation, `jump t=${timeMs}ms`).toBe(true)
+      expect(sample.buttonBottom, `jump t=${timeMs}ms ${JSON.stringify(sample)}`).toBeLessThanOrEqual(sample.composerTop + 0.5)
+      expect(sample.buttonBottom, `jump t=${timeMs}ms ${JSON.stringify(sample)}`).toBeLessThanOrEqual(sample.toggleTop + 0.5)
+      if (timeMs > 0) {
+        expect(sample.visible, `jump t=${timeMs}ms`).toBe(true)
+        expect(sample.geometry.bottom, `jump t=${timeMs}ms`).toBeLessThanOrEqual(844 - 280 + 1)
+        expect(sample.geometry.smallTargets, `jump t=${timeMs}ms`).toEqual([])
+        expect(sample.geometry.overlaps, `jump t=${timeMs}ms ${JSON.stringify(sample.geometry)}`).toEqual([])
+        expect(sample.geometry.coveredTargets, `jump t=${timeMs}ms`).toEqual([])
+      }
+    }
+    await jumpPage.evaluate(resumeJumpAnimation("Jump to latest"))
+    await jumpPage.evaluate(settleJumpControls)
+    expect(await jumpPage.evaluate(runningJumpAnimations, decodeNumber)).toBe(0)
+  } finally { await jumpPage.close() }
+
+  const predictionPage = await browser!.openPage()
+  try {
+    await predictionPage.setViewport(390, 844)
+    await predictionPage.setCoarsePointer(true)
+    await predictionPage.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-1440`)
+    await wait(predictionPage, `document.querySelector('.composer-resident .composer__input') !== null`)
+    await predictionPage.evaluate(preparePhoneConversation)
+    await wait(predictionPage, `document.querySelector('.conversation-jump-slot .transcript-navigation__controls--visible [aria-label="Jump to top"]') !== null`)
+    await predictionPage.evaluate(`window.remoteComposerState("prediction")`)
+    await wait(predictionPage, `document.querySelector('.composer-resident .composer__use-prediction') !== null && document.querySelector('.conversation-jump-slot [aria-label="Jump to top"]') === null`)
+    await predictionPage.evaluate(openKeyboardStub(390, 844, 424))
+    await wait(predictionPage, `document.querySelector('.conversation-jump-slot .transcript-navigation__controls--visible [aria-label="Jump to top"]') !== null`)
+    await predictionPage.evaluate(`(async () => { await Promise.all([...document.querySelectorAll('.conversation-jump-slot .transcript-navigation__controls--visible')].flatMap(nav => nav.getAnimations()).map(animation => animation.finished.catch(() => {}))) })()`)
+    for (const timeMs of arrivalFrames) {
+      const sample = (await read(predictionPage, sampleJumpFrame("Jump to top", timeMs))) as unknown as FrameSample
+      expect(sample.hasAnimation, `prediction t=${timeMs}ms`).toBe(true)
+      expect(sample.buttonBottom, `prediction t=${timeMs}ms ${JSON.stringify(sample)}`).toBeLessThanOrEqual(sample.composerTop + 0.5)
+      expect(sample.buttonBottom, `prediction t=${timeMs}ms ${JSON.stringify(sample)}`).toBeLessThanOrEqual(sample.toggleTop + 0.5)
+      if (timeMs > 0) {
+        expect(sample.visible, `prediction t=${timeMs}ms`).toBe(true)
+        expect(sample.geometry.bottom, `prediction t=${timeMs}ms`).toBeLessThanOrEqual(844 - 424 + 1)
+        expect(sample.geometry.smallTargets, `prediction t=${timeMs}ms`).toEqual([])
+        expect(sample.geometry.overlaps, `prediction t=${timeMs}ms ${JSON.stringify(sample.geometry)}`).toEqual([])
+        expect(sample.geometry.coveredTargets, `prediction t=${timeMs}ms`).toEqual([])
+      }
+    }
+    await predictionPage.evaluate(resumeJumpAnimation("Jump to top"))
+    await predictionPage.evaluate(settleJumpControls)
+    expect(await predictionPage.evaluate(runningJumpAnimations, decodeNumber)).toBe(0)
+  } finally { await predictionPage.close() }
+}, 15_000)
+
+test("keyboard-closed jump clearance and reduced-motion keyboard-open jump arrival stay clear with zero motion travel", async () => {
+  const closedPage = await browser!.openPage()
+  try {
+    await closedPage.setViewport(390, 844)
+    await closedPage.setCoarsePointer(true)
+    await closedPage.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-1440`)
+    await wait(closedPage, `document.querySelector('.composer-resident .composer__input') !== null`)
+    await closedPage.evaluate(preparePhoneConversation)
+    await closedPage.evaluate(settleJumpControls)
+    expect(await closedPage.evaluate(`document.querySelector('.app').hasAttribute('data-keyboard-open')`, decodeBoolean)).toBe(false)
+    expect(await closedPage.evaluate(`getComputedStyle(document.querySelector('.conversation-jump-slot .transcript-navigation__controls')).bottom`, decodeString)).toBe("8px")
+    const reader = await closedPage.evaluate(`(() => { const rect = document.querySelector('.workspace__scroll').getBoundingClientRect(), composer = document.querySelector('.composer-resident .composer').getBoundingClientRect(); return { x: rect.left + 3, y: (rect.top + Math.min(rect.bottom, composer.top)) / 2 } })()`, (value: unknown) => { const record = decodeRecord(value); return { x: decodeNumber(record["x"]), y: decodeNumber(record["y"]) } })
+    await closedPage.wheel(reader.x, reader.y, 0, -600)
+    await wait(closedPage, `document.querySelector('.conversation-jump-slot .transcript-navigation__controls--visible [aria-label="Jump to latest"]') !== null`)
+    const atStart = (await read(closedPage, sampleJumpFrame("Jump to latest", 0))) as unknown as FrameSample
+    expect(atStart.hasAnimation).toBe(true)
+    expect(atStart.buttonBottom).toBeLessThanOrEqual(atStart.composerTop - 3.5)
+    const atOne = (await read(closedPage, sampleJumpFrame("Jump to latest", 1))) as unknown as FrameSample
+    expect(atOne.visible).toBe(true)
+    expect(atOne.geometry.overlaps).toEqual([])
+  } finally { await closedPage.close() }
+
+  const reducedPage = await browser!.openPage()
+  try {
+    await reducedPage.setViewport(390, 844)
+    await reducedPage.setCoarsePointer(true)
+    await reducedPage.setReducedMotion(true)
+    await reducedPage.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-1440`)
+    await wait(reducedPage, `document.querySelector('.composer-resident .composer__input') !== null`)
+    await reducedPage.evaluate(preparePhoneConversation)
+    await reducedPage.evaluate(openKeyboardStub(390, 844, 280))
+    await reducedPage.evaluate(settleJumpControls)
+    const reader = await reducedPage.evaluate(`(() => { const rect = document.querySelector('.workspace__scroll').getBoundingClientRect(), composer = document.querySelector('.composer-resident .composer').getBoundingClientRect(); return { x: rect.left + 3, y: (rect.top + Math.min(rect.bottom, composer.top)) / 2 } })()`, (value: unknown) => { const record = decodeRecord(value); return { x: decodeNumber(record["x"]), y: decodeNumber(record["y"]) } })
+    await reducedPage.wheel(reader.x, reader.y, 0, -600)
+    await wait(reducedPage, `document.querySelector('.conversation-jump-slot .transcript-navigation__controls--visible [aria-label="Jump to latest"]') !== null`)
+    expect(await reducedPage.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-motion-travel').trim()`, decodeString)).toBe("0")
+    expect(await reducedPage.evaluate(runningJumpAnimations, decodeNumber)).toBe(0)
+    const immediate = await reducedPage.evaluate(`(() => { const button = document.querySelector('.conversation-jump-slot .transcript-navigation__controls--visible [aria-label="Jump to latest"]').getBoundingClientRect(), composer = document.querySelector('.composer-resident .composer').getBoundingClientRect(); return { buttonBottom: button.bottom, composerTop: composer.top } })()`, (value: unknown) => { const record = decodeRecord(value); return { buttonBottom: decodeNumber(record["buttonBottom"]), composerTop: decodeNumber(record["composerTop"]) } })
+    expect(immediate.buttonBottom).toBeLessThanOrEqual(immediate.composerTop - 8.5)
+    const geometry = await reducedPage.evaluate(keyboardGeometry(), decodeKeyboardGeometry)
+    expect(geometry.bottom).toBeLessThanOrEqual(844 - 280 + 1)
+    expect(geometry.smallTargets).toEqual([])
+    expect(geometry.overlaps).toEqual([])
+    expect(geometry.coveredTargets).toEqual([])
+  } finally { await reducedPage.close() }
+}, 15_000)

@@ -1738,6 +1738,14 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
   "ycoding.v5.NativeTurnStartStatus": {
     "1": "inProgress",
   },
+  "ycoding.v5.SessionLogItemValue88_type": {
+    "1": "session.scenario.saved",
+  },
+  "ycoding.v5.Session_Scenario_Action": {
+    "1": "save",
+    "2": "fork",
+    "3": "restore",
+  },
   "ycoding.v5.SessionLogItemValue87_type": {
     "1": "session.message.rated",
   },

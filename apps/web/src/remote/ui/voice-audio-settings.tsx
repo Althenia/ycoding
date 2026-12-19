@@ -1,7 +1,7 @@
 import { createEffect, createSignal, For, on, onCleanup, onMount, Show, type JSX } from "solid-js"
 import { browserAuditionEngine, createAudition, cueLevels, localVoices, renderCue, type AuditionRequest, type AuditionState, type CueMoment } from "../voice-audition"
 import { cloudPreviewEngine, openPcmOutput } from "../voice-preview"
-import { clampVoicePreferences, voiceBusy, chooseVoicePreferences, voicePreviewRoute, cues, defaultVoicePreferences, locales, personas, sampleLine, setVoiceSettingsOpen, voiceGate, voicePreferences, voiceReadiness, voiceRoute, voiceSummaries, voiceSettingsOpen, voiceSources, type VoicePreferences, type VoiceReadiness } from "../voice-preference"
+import { clampVoicePreferences, voiceBusy, chooseVoicePreferences, voicePreviewRoute, cues, defaultVoicePreferences, locales, personas, sampleLine, setVoiceSettingsOpen, voiceConnection, voiceGate, voicePreferences, voiceReadiness, voiceRoute, voiceSummaries, voiceSettingsOpen, voiceSources, type VoicePreferences, type VoiceReadiness } from "../voice-preference"
 import "./voice-audio-settings.css"
 
 type Tab = "voice" | "persona" | "sounds"
@@ -159,6 +159,7 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
     onCleanup(() => globalThis.speechSynthesis?.removeEventListener("voiceschanged", refreshDevices))
   })
   onCleanup(() => player.stop())
+  const stateKey = () => { const state = audition(); return state.kind === "idle" ? status() : state.kind }
   const progress = () => { const state = audition(); return state.kind === "playing" ? state.progress : 0 }
   const status = () => {
     const state = audition()
@@ -179,7 +180,8 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
   const note = () => {
     if (draft().source === "device") return `${deviceVoices().length === 0 ? "No local voices for this language are available in this browser. Choose another language or a provider voice. " : ""}Device samples play in this browser only and open no microphone, provider, Session or tool. Session voice chat is local only and will not start.`
     const provider = route().label
-    return `Voices play from the connected machine through your ${provider} account, which may charge for audio.`
+    const machine = voiceConnection()?.machine ?? "the connected machine"
+    return `Voices play from ${machine} through your ${provider} account${profile() ? ` (API key profile “${profile()}”)` : ""}, which may charge for audio.`
   }
   const choiceRow = (row: Row, selected: boolean, key: string, change: Partial<VoicePreferences>, muted = false) => (
     <button type="button" class="voice-lab__choice" aria-pressed={selected} onClick={() => choose(key, change)}>
@@ -202,9 +204,9 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
         <section class="voice-lab__hero" aria-label="Voice preview">
           <button type="button" class="voice-lab__listen" autofocus aria-label={playingKey() ? "Stop preview" : "Play sample"} title={playingKey() ? "Stop preview" : cloudBlocked() ? setupIssue() : "Play sample"} data-tooltip={cloudBlocked() ? setupIssue() : undefined} aria-disabled={tab() !== "sounds" && cloudBlocked() ? "true" : undefined} disabled={tab() === "sounds" ? draft().cue === "off" : !speaks()} onClick={() => playingKey() ? player.stop() : listen(heroKey())}><Glyph name={playingKey() ? "stop" : "play"} /></button>
           <div class="voice-lab__copy">
-            <div class="voice-lab__rowhead"><strong class="voice-lab__name">{heading()}</strong><span class="voice-lab__state" role="status">{status()}</span></div>
-            <div class="voice-lab__bars" aria-hidden="true" data-measured={levels() ? "true" : "false"}>
-              <For each={Array.from({ length: bars }, (_, index) => index)}>{(index) => <b classList={{ past: index / bars < progress() }} style={{ height: `${8 + (levels()?.[index] ?? 0) * 88}%`, background: `hsl(${329 - index * 1.44} 89% 80%)` }} />}</For>
+            <div class="voice-lab__rowhead"><strong class="voice-lab__name">{heading()}</strong><For each={[stateKey()]}>{() => <span class="voice-lab__state" role="status">{status()}</span>}</For></div>
+            <div class="voice-lab__bars" aria-hidden="true" data-measured={levels() ? "true" : "false"} data-loading={audition().kind === "loading" ? "true" : "false"}>
+              <For each={Array.from({ length: bars }, (_, index) => index)}>{(index) => <b classList={{ past: index / bars < progress() }} style={{ "--i": index % 7, height: `${8 + (levels()?.[index] ?? 0) * 88}%`, background: `hsl(${329 - index * 1.44} 89% 80%)` }} />}</For>
             </div>
             <p class="voice-lab__caption" lang={draft().locale === "th" && tab() !== "sounds" ? "th" : undefined}>{caption()}</p>
           </div>

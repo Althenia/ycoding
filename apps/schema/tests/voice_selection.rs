@@ -152,3 +152,30 @@ fn live_summary_needs_both_fields_and_excludes_preview() {
     }
     assert!(!VoiceOptions::default().live());
 }
+
+#[test]
+fn a_route_check_is_plain_chat_only() {
+    let generation = "10000000-0000-4000-8000-000000000001";
+    let check = VoiceOptions {
+        check: true,
+        profile: Some("Voice key".into()),
+        ..Default::default()
+    };
+    assert_eq!(check.check(VoiceProvider::GeminiLive), Ok(()));
+    for broken in [
+        VoiceOptions {
+            preview: true,
+            ..check.clone()
+        },
+        VoiceOptions {
+            live_generation: Some(generation.into()),
+            live_intent: Some(3),
+            ..check.clone()
+        },
+    ] {
+        assert_eq!(
+            broken.check(VoiceProvider::GeminiLive),
+            Err(VoiceError::Invalid)
+        );
+    }
+}

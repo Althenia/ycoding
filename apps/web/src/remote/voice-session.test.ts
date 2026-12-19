@@ -111,6 +111,30 @@ test("switch while permission or transport is pending rejects late ownership and
   expect(f.calls).toEqual(["close audio", "close audio", "stop stream"])
 })
 
+test("the route and profile are checked on the machine before the microphone and the provider stream open, in that order", async () => {
+  const order: string[] = []
+  const f = await fixture(async () => { order.push("check"); return undefined })
+  f.audioOpen(async () => { order.push("microphone"); return f.audio })
+  f.wireOpen(async () => { order.push("stream"); return f.stream })
+  await f.voice.start("ses_1", "geminiLive", { profile: "studio" })
+  expect(order).toEqual(["check", "microphone", "stream"])
+})
+
+test("a refusal that needs a fresh machine check settles before the stream or the microphone and a double start opens one route", async () => {
+  const check = Promise.withResolvers<string | undefined>()
+  const f = await fixture(() => check.promise)
+  const first = f.voice.start("ses_1", "openaiRealtime", { profile: "work" })
+  void f.voice.start("ses_1", "openaiRealtime", { profile: "work" })
+  await Bun.sleep(0)
+  expect(f.wireOpens).toHaveLength(0)
+  expect(f.audioOpens).toHaveLength(0)
+  check.resolve("The API key profile “work” is not available")
+  await first
+  expect(f.wireOpens).toHaveLength(0)
+  expect(f.audioOpens).toHaveLength(0)
+  expect(f.voice.state()).toEqual({ kind: "error", message: "The API key profile “work” is not available" })
+})
+
 test("starting voice chat carries the saved voice selection to the machine and never asks for a preview", async () => {
   const f = await fixture()
   await f.voice.start("ses_1", "openaiRealtime", { voice: "cedar", persona: "coach", locale: "th-TH", speedPercent: 120 })
@@ -172,4 +196,33 @@ test("stopping while the profile check is pending leaves recording off when the 
   expect(f.audioOpens).toHaveLength(0)
   expect(f.wireOpens).toHaveLength(0)
   expect(f.voice.state().kind).toBe("idle")
+})
+
+test("a stop during the machine check ends the attempt so a late verdict opens neither the microphone nor the stream", async () => {
+  const check = Promise.withResolvers<string | undefined>()
+  const f = await fixture(() => check.promise)
+  const first = f.voice.start("ses_1", "geminiLive", { profile: "studio" })
+  f.voice.stop()
+  check.resolve(undefined)
+  await first
+  expect(f.audioOpens).toHaveLength(0)
+  expect(f.wireOpens).toHaveLength(0)
+  expect(f.voice.state()).toEqual({ kind: "idle" })
+})
+
+test("a replaced attempt cannot be approved by the late verdict of the one it replaced", async () => {
+  const verdicts: ReturnType<typeof Promise.withResolvers<string | undefined>>[] = []
+  const f = await fixture(() => { const verdict = Promise.withResolvers<string | undefined>(); verdicts.push(verdict); return verdict.promise })
+  const first = f.voice.start("ses_1", "geminiLive", { profile: "studio" })
+  f.voice.stop()
+  const second = f.voice.start("ses_1", "openaiRealtime", { profile: "work" })
+  verdicts[0]!.resolve(undefined)
+  await first
+  expect(f.audioOpens).toHaveLength(0)
+  expect(f.wireOpens).toHaveLength(0)
+  verdicts[1]!.resolve("The API key profile “work” is not available")
+  await second
+  expect(f.audioOpens).toHaveLength(0)
+  expect(f.wireOpens).toHaveLength(0)
+  expect(f.voice.state()).toMatchObject({ kind: "error" })
 })

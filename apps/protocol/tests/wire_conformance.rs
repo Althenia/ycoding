@@ -1206,4 +1206,14 @@ fn voice_start_selection_fields_are_bounded_and_optional() {
         s.live_intent = Some(3);
         s.preview = Some(true);
     }));
+    assert!(accepted(&|s| s.check = Some(true)));
+    assert!(!accepted(&|s| {
+        s.check = Some(true);
+        s.preview = Some(true);
+    }));
+    assert!(!accepted(&|s| {
+        s.check = Some(true);
+        s.live_generation = Some(generation.into());
+        s.live_intent = Some(3);
+    }));
 }

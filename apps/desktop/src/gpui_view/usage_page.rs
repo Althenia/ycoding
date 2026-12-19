@@ -23,6 +23,16 @@ use super::{
     desk::{self, MONO, Tone},
 };
 
+fn read_failure_label(error: &str) -> String {
+    let cause = safe_text(error);
+    let cause = cause.trim_end_matches('.');
+    if cause.is_empty() {
+        "Could not read Usage. Use Refresh to retry.".into()
+    } else {
+        format!("Could not read Usage: {cause}. Use Refresh to retry.")
+    }
+}
+
 fn view_button(
     id: &str,
     label: &str,
@@ -760,7 +770,9 @@ fn ledger_card(
         let is_peak = amount.is_some_and(|amount| amount >= peak);
         let label = day.map(|day| match &day.spend {
             None => div().text_color(rgb(colors.tertiary_ink)).child("—"),
-            Some(Spend::Unreported) => div().text_color(rgb(colors.tertiary_ink)).child("No cost"),
+            Some(Spend::Unreported) => div()
+                .text_color(rgb(colors.tertiary_ink))
+                .child(Spend::Unreported.label()),
             Some(Spend::Incomplete(0.)) => div()
                 .text_color(rgb(colors.warning_ink))
                 .child(Spend::Incomplete(0.).label()),
@@ -1665,7 +1677,7 @@ fn render(
     } else {
         let label = match &state.usage {
             Read::Loading => "Reading the prepared usage report".into(),
-            Read::Failed(error) => format!("Could not read Usage: {}", safe_text(error)),
+            Read::Failed(error) => read_failure_label(error),
             _ => "Usage is not loaded. Use Refresh to read it.".into(),
         };
         body = body.child(div().id("usage-status").role(Role::Status).child(label));
@@ -1674,16 +1686,24 @@ fn render(
         }
     }
 
-    let (freshness, updating) = match &state.usage {
-        Read::Loading => (Freshness::Loading, false),
-        Read::Failed(_) | Read::Unavailable => (Freshness::Unavailable, false),
+    let (freshness, updating, saved) = match &state.usage {
+        Read::Loading => (Freshness::Loading, false, None),
+        Read::Failed(_) | Read::Unavailable => (Freshness::Unavailable, false, None),
         Read::Ready(data) if state.connection.revision() != Some(data.revision) => {
-            (Freshness::Stale, false)
+            (Freshness::Stale, false, Some(&data.value))
         }
-        Read::Ready(data) => (data.value.freshness, data.value.preparing),
+        Read::Ready(data) => (
+            data.value.freshness,
+            data.value.preparing,
+            Some(&data.value),
+        ),
     };
+    let freshness_label = saved.map_or_else(
+        || freshness.label(updating),
+        |report| report.freshness_label(freshness, updating),
+    );
     let freshness = (
-        freshness.label(updating),
+        freshness_label,
         match freshness {
             Freshness::Loading | Freshness::Partial | Freshness::Stale => colors.warning_graphic,
             Freshness::Unavailable => colors.danger_graphic,
@@ -1785,6 +1805,18 @@ mod tests {
     fn usage_stat_captions_distinguish_counts_from_cost() {
         assert_eq!(stat_split("1"), Some(("Count", "1")));
         assert_eq!(stat_split("$0.25"), Some(("Cost", "$0.25")));
+    }
+
+    #[test]
+    fn a_failed_usage_read_names_its_cause_and_the_next_action() {
+        assert_eq!(
+            read_failure_label("Machine did not answer in 10 s."),
+            "Could not read Usage: Machine did not answer in 10 s. Use Refresh to retry."
+        );
+        assert_eq!(
+            read_failure_label(""),
+            "Could not read Usage. Use Refresh to retry."
+        );
     }
 
     #[gpui::test]

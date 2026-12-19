@@ -108,7 +108,7 @@ async fn session_remove_deletes_the_family_and_reports_unknown_sessions() {
         assert!(sessions.get(&id("ses_doomed_kid")).unwrap().is_none());
         assert!(sessions.get(&id("ses_doomed_two")).unwrap().is_some());
 
-        let again = rejected(
+        let again: v5::SessionRemoveResult = success(
             client
                 .call(
                     "session.remove",
@@ -117,11 +117,22 @@ async fn session_remove_deletes_the_family_and_reports_unknown_sessions() {
                 )
                 .await,
         );
-        assert_eq!(again.type_name, v5::SessionNotFoundError::full_name());
+        assert_eq!(again.data, v5::Empty {});
+
+        let unknown = rejected(
+            client
+                .call(
+                    "session.remove",
+                    session_scope("ses_never_existed"),
+                    remove_request("ses_never_existed"),
+                )
+                .await,
+        );
+        assert_eq!(unknown.type_name, v5::SessionNotFoundError::full_name());
         assert!(
             operation("session.remove")
                 .error_types
-                .contains(&again.type_name)
+                .contains(&unknown.type_name)
         );
         server.shutdown().await.unwrap();
     })
@@ -223,7 +234,7 @@ async fn deletion_receipt_is_durable_and_scoped_to_its_command_and_session() {
     }
     let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
     let mut client = Client::open(server.address(), &[]).await.unwrap();
-    rejected(
+    let replay: v5::SessionRemoveResult = success(
         client
             .call(
                 "session.remove",
@@ -232,6 +243,17 @@ async fn deletion_receipt_is_durable_and_scoped_to_its_command_and_session() {
             )
             .await,
     );
+    assert_eq!(replay.data, v5::Empty {});
+    let unknown = rejected(
+        client
+            .call(
+                "session.remove",
+                session_scope("ses_retry_unknown"),
+                payload("ses_retry_unknown", "unknown-session-command"),
+            )
+            .await,
+    );
+    assert_eq!(unknown.type_name, v5::SessionNotFoundError::full_name());
     insert_session("ses_retry_neighbor", "/project", None).await;
     rejected(
         client

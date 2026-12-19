@@ -111,3 +111,14 @@
   .status-footer { border-block-start-color: CanvasText; }
   .status-footer__action { color: LinkText; }
 }
+
+.status-footer__item[data-key="readiness"]::before {
+  content: "";
+  inline-size: 6px;
+  block-size: 6px;
+  flex: none;
+  border-radius: var(--yc-radius-pill);
+  background: currentColor;
+}
+
+:is(.status-footer, .composer-toolbar__items)[data-fit~="compact"] .status-footer__item[data-key="readiness"] { font-size: 0; gap: 0; }

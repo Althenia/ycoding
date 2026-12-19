@@ -13,6 +13,7 @@ export type AnswerChip = {
   readonly blockID: string
   readonly revision: number
   readonly part?: string
+  readonly values?: Values
   readonly label: string
   readonly text: string
 }
@@ -31,7 +32,9 @@ export function partChip(origin: Origin, part: string): AnswerChip | undefined {
     label: `Part · ${label}`, text: `${provenance(origin.spec, origin)}\n- Selected part: ${label}${about ? ` — ${about}` : ""}` }
 }
 
-export function scenarioChip(origin: Origin, values: Values): AnswerChip {
+export type Snapshot = { readonly id: string; readonly label: string; readonly revision: number }
+
+export function scenarioChip(origin: Origin, values: Values, snapshot?: Snapshot): AnswerChip {
   const state = stateFor(origin.spec, values)
   const inputs = origin.spec.inputs.filter(input => input.control.type !== "scenario").map(input => {
     const control = input.control
@@ -41,9 +44,9 @@ export function scenarioChip(origin: Origin, values: Values): AnswerChip {
     return `${input.label} ${option ?? (typeof value === "boolean" ? (value ? "on" : "off") : `${value}${unit}`)}`
   })
   const result = reading(origin.spec, values)
-  return { key: `${origin.messageID}/${origin.ordinal}/${origin.blockID}/scenario`, kind: "scenario", messageID: origin.messageID, ordinal: origin.ordinal, blockID: origin.blockID, revision: origin.revision,
+  return { key: `${origin.messageID}/${origin.ordinal}/${origin.blockID}/scenario`, kind: "scenario", messageID: origin.messageID, ordinal: origin.ordinal, blockID: origin.blockID, revision: origin.revision, values: { ...values },
     label: `Scenario · ${result ? `${result.label} ${result.value}` : origin.spec.title}`,
-    text: `${provenance(origin.spec, origin)}\n- Scenario: ${inputs.join(", ")}${result ? ` → ${result.label} ${result.value}` : ""}` }
+    text: `${provenance(origin.spec, origin)}${snapshot ? `\n- Referenced snapshot: ${snapshot.label} (${snapshot.id}, saved at revision ${snapshot.revision}${snapshot.revision === origin.revision ? "" : `; the answer is now revision ${origin.revision}`})` : ""}\n- Scenario: ${inputs.join(", ")}${result ? ` → ${result.label} ${result.value}` : ""}` }
 }
 
 export function attachChip(chip: AnswerChip | undefined) {
@@ -67,9 +70,8 @@ export function answerPrompt(view: SessionView | undefined, draft: string): stri
   return context ? `${draft}\n\n${context}` : draft
 }
 
-export function clearAnswerChips(view: SessionView | undefined) {
-  const sent = new Set(inView(view).map(chip => chip.key))
-  setChips(current => current.filter(chip => !sent.has(chip.key)))
+export function clearAnswerChips(sent: readonly AnswerChip[]) {
+  setChips(current => current.filter(chip => !sent.some(entry => entry.key === chip.key && entry.text === chip.text)))
 }
 
 export function AnswerContextTray(props: { readonly view: SessionView | undefined }) {

@@ -25,6 +25,11 @@ pub enum Reply {
         async_channel::Receiver<()>,
         Vec<JsonValue>,
     ),
+    HeldRevised(
+        async_channel::Sender<()>,
+        async_channel::Receiver<()>,
+        serde_json::Value,
+    ),
     Revised(serde_json::Value),
 }
 
@@ -64,6 +69,12 @@ impl ProcessAttempt for Provider {
                     started.send(()).await.unwrap();
                     let _ = release.recv().await;
                     Ok(frames)
+                }
+                Reply::HeldRevised(started, release, mut proposal) => {
+                    started.send(()).await.unwrap();
+                    let _ = release.recv().await;
+                    proposal["revision"] = json!(revision);
+                    Ok(text(&proposal.to_string()))
                 }
                 Reply::Revised(mut proposal) => {
                     proposal["revision"] = json!(revision);
@@ -155,6 +166,7 @@ pub fn frame() -> Frame {
         width: 400,
         height: 300,
         captured_ms: 1_234,
+        epoch: 0,
     }
 }
 

@@ -1,5 +1,13 @@
 import AppKit
 
+final class Memory {
+    var values: [String: Any] = [:]
+
+    var placements: PillPlacements {
+        PillPlacements(load: { [self] in values[$0] }, store: { [self] in values[$0] = $1 }, remove: { [self] in values[$0] = nil })
+    }
+}
+
 @main
 struct LiveControlTests {
     static func main() async throws {
@@ -239,8 +247,14 @@ struct LiveControlTests {
         model.grant = .attended
         model.settle()
         check(model.open && model.edge(reduceMotion: false) == .running && model.line == "Getting ready", "A grant did not open: \(model)")
+        model.status = PillStatus(phase: .reading, text: "Reading Build settings…", level: nil)
+        check(model.line == "Reading Build settings…" && model.glyph == "text.viewfinder", "Reading phase look")
         model.phase = .paused(.userTakeover)
         check(model.edge(reduceMotion: false) == .frozen && model.glyph == "pause.fill" && model.placeholder == "Type a new instruction", "Pause look")
+        check(model.line == "Paused. You have control" && model.status?.text == "Reading Build settings…", "Pause lost the step it interrupted: \(model.line)")
+        model.phase = .working
+        check(model.line == "Reading Build settings…" && model.glyph == "text.viewfinder" && model.edge(reduceMotion: false) == .running, "Resume did not return to the step it interrupted: \(model.line)")
+        model.phase = .paused(.userTakeover)
         model.grant = nil
         model.status = nil
         model.settle()
@@ -256,9 +270,9 @@ struct LiveControlTests {
         let frontBefore = NSWorkspace.shared.frontmostApplication?.processIdentifier
         var stopped = 0
         var steered: [String] = []
-        let suite = "app.ycoding.live-control-tests.\(UUID().uuidString)"
+        let memory = Memory()
         let pill = await MainActor.run {
-            LivePill(placements: PillPlacements(defaults: UserDefaults(suiteName: suite)!), actions: LivePill.Actions(
+            LivePill(placements: memory.placements, actions: LivePill.Actions(
                 stop: { stopped += 1 }, pause: {}, resume: {}, stopAction: {}, takeOver: {}, voice: { _ in }, submit: { steered.append($0) },
                 draw: { _ in }, undo: {}, clearDrawing: {}, settings: {}))
         }
@@ -281,7 +295,6 @@ struct LiveControlTests {
         check(!texts.contains { $0.contains("Window") }, "Pill shows a window ID or title: \(texts)")
         check(texts.contains("Working"), "Pill lacks the status: \(texts)")
         await MainActor.run { pill.close() }
-        UserDefaults.standard.removePersistentDomain(forName: suite)
         check(!NSApplication.shared.isActive, "The helper activated itself")
         check(NSWorkspace.shared.frontmostApplication?.processIdentifier != getpid() && frontBefore != getpid(),
               "The helper became the frontmost app")

@@ -39,6 +39,8 @@ pub(super) struct Workbench {
     pub picks: Vec<String>,
     pub compare: Option<String>,
     pub expanded: bool,
+    parked: [bool; 3],
+    shown: View,
     pub reveal: bool,
     pub following: Option<String>,
     pub last: Option<Saved>,
@@ -57,8 +59,22 @@ impl Workbench {
             last: self.last.take(),
             followed: self.followed.take(),
             following: self.following.take(),
+            shown: self.shown,
             ..Default::default()
         };
+    }
+
+    fn slot(view: View) -> usize {
+        View::ALL
+            .iter()
+            .position(|candidate| *candidate == view)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn show(&mut self, view: View) {
+        self.parked[Self::slot(self.shown)] = self.expanded;
+        self.expanded = self.parked[Self::slot(view)];
+        self.shown = view;
     }
 
     pub(super) fn snapshot(&self, return_to: Option<(View, String)>) -> Option<Saved> {
@@ -108,12 +124,15 @@ fn status(value: &str, palette: ShellPalette) -> Div {
     shell::state_mark(view::safe_text(word), ink, mark)
 }
 
+const PANEL_BASE_HEADER: f32 = 48.;
+const SINGLE_PANEL_HEIGHT: f32 = 340.;
+
 impl Desktop {
     pub(super) fn sync_evidence_tab(&mut self) {
         if self.evidence.selected.is_none() {
             self.atelier_return = None;
         }
-        self.evidence.expanded = false;
+        self.evidence.show(self.atelier_view);
         self.evidence.reveal = self.atelier_view == View::Timeline;
         if self.atelier_view == View::Focus {
             self.focus_jump.clone_from(&self.evidence.selected);
@@ -389,6 +408,7 @@ impl Desktop {
         state: &State,
         width: f32,
         height: f32,
+        header: f32,
         palette: ShellPalette,
     ) -> Option<AnyElement> {
         let key = self.evidence.selected.as_ref()?;
@@ -402,6 +422,7 @@ impl Desktop {
             .and_then(|key| Attempt::find(messages, key));
         let expanded = self.evidence.expanded;
         let width = (width - 48.).min(if expanded { 1440. } else { 1024. });
+        let header_growth = header - PANEL_BASE_HEADER;
         let mut header = div()
             .flex()
             .flex_wrap()
@@ -669,16 +690,36 @@ impl Desktop {
         } else if comparison.is_some() {
             264.
         } else {
-            340.
+            SINGLE_PANEL_HEIGHT - header_growth
         };
         let min_height = if comparison.is_some() && split {
             208.
         } else {
             120.
         };
+        let [track, panel] = self.atelier_fit.get();
+        let panel_height = if self.atelier_view == View::Timeline && track > 0. && panel > 0. {
+            panel_height
+                .min((track + panel - super::atelier::timeline::CONTEXT_TRACK).max(min_height))
+        } else {
+            panel_height
+        };
         Some(
             column()
                 .scene_probe("evidence-panel")
+                .relative()
+                .child({
+                    let fit = self.atelier_fit.clone();
+                    gpui::canvas(
+                        move |bounds, _, _| {
+                            let [track, _] = fit.get();
+                            fit.set([track, f32::from(bounds.size.height)]);
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                })
                 .mx_auto()
                 .w(px(width))
                 .max_w_full()

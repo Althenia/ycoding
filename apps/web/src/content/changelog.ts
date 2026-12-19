@@ -22,6 +22,106 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.4.0",
+    date: "2026-12-19",
+    title: "Interactive Desktop and Web workspace, Live Control, green Geist Pixel and safety fixes",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Saved scenarios are now stored by the runtime for the Session, so Web and Desktop see the same scenarios for a message, and a repeated save is recorded once.",
+      },
+      {
+        tag: "Added",
+        text: "A saved scenario can be forked or restored from an earlier one. The runtime refuses a fork or restore made from an out-of-date version and a block that is over its size limit, and tells you why.",
+      },
+      {
+        tag: "Added",
+        text: "Two saved scenarios can be compared side by side with the ratio between their values.",
+      },
+      {
+        tag: "Added",
+        text: "Interactive answers can show a background blur preview driven by any value between 0 and 1. It is labeled as an illustration, not a measurement.",
+      },
+      {
+        tag: "Added",
+        text: "Settings on Web has an Animations switch. It is on by default and the choice is kept in this browser.",
+      },
+      {
+        tag: "Added",
+        text: "The Web Live Control pill can be dragged or moved with Alt+Shift and the arrow keys, remembers its position for the screen size and returns to the top with Alt+Shift+Home. On the authorized Chrome preview it also offers a pen with undo and clear.",
+      },
+      {
+        tag: "Added",
+        text: "Desktop now has interactive answers like Web's, with sliders and toggles that follow the reply. Board, Focus and Timeline share one Session, one draft and one answer.",
+      },
+      {
+        tag: "Added",
+        text: "Native Live Control is a draggable pill with Pause, Resume and Stop, a typed correction, a remembered position on each display and text that follows the system text size.",
+      },
+      {
+        tag: "Added",
+        text: "Voice chat checks its route before the microphone opens. A disabled provider, or a speech profile that is missing, renamed, duplicated or signed in with OAuth, refuses the start and the microphone stays closed. The check repeats on every start and reconnect.",
+      },
+      {
+        tag: "Changed",
+        text: "The default Web workbench scheme now uses a green accent, mint on dark and deep green on light, in place of blue, with cooler surfaces and inks. The other colour schemes and the public site keep their colours.",
+      },
+      {
+        tag: "Changed",
+        text: "The Web workbench header is 66px tall, or 58px on short windows and 54px on narrow ones. The conversation reading column is up to 1000px wide, or 1080px on very wide windows, and the composer has 20px corners.",
+      },
+      {
+        tag: "Changed",
+        text: "Tab, panel and answer-viewer transitions on the Web workbench share one timing curve, and Animations off or reduced motion removes the movement.",
+      },
+      {
+        tag: "Changed",
+        text: "Desktop and the Web workbench use the bundled Geist Pixel Square font for interface text, with the green accent as the default scheme on both.",
+      },
+      {
+        tag: "Changed",
+        text: "Live ACP routes compact or refuse a turn before sending it when its measured or estimated size would pass the model's usable window; a missing usage sample is treated as unknown.",
+      },
+      {
+        tag: "Fixed",
+        text: "In the terminal, a link that cannot be opened now shows a notice that disappears after a few seconds instead of staying pinned in the header, and it no longer replaces the current status message.",
+      },
+      {
+        tag: "Fixed",
+        text: "A removed Session stays removed: a late event or a replay from another client no longer brings it back, and removing a Session that is already deleted succeeds instead of reporting it missing.",
+      },
+      {
+        tag: "Fixed",
+        text: "Chrome control confirms a changed field even when the page replaces its element handle, fails an unchanged field, and counts a removal as done only when the item is seen to be gone.",
+      },
+      {
+        tag: "Fixed",
+        text: "Chrome control ignores frames, cursors and proposals from before a target or generation change.",
+      },
+      {
+        tag: "Fixed",
+        text: "Pause, Stop action and Stop control are handled ahead of a held steering request, and a late success or error from before them is ignored.",
+      },
+      {
+        tag: "Fixed",
+        text: "A draft you keep typing after sending is no longer cleared when the earlier prompt is accepted; only a draft unchanged since it was sent is cleared, and the caret and selection are restored.",
+      },
+      {
+        tag: "Fixed",
+        text: "3D model files are checked against per-file, per-Session and process memory limits before they are read, and a stale model result is dropped when you switch away and back.",
+      },
+      {
+        tag: "Fixed",
+        text: "A parent Session stays quiet after a subagent completes only while other work is still running; the last completion now gets an answer. In the terminal, a failed or interrupted reply without text shows the YCoding signature once above its error or interrupted state, and a reply with partial text keeps its single signature.",
+      },
+      {
+        tag: "Fixed",
+        text: "Automatic compaction is no longer started when it could not bring the request under the input limit.",
+      },
+    ],
+  },
+  {
     version: "0.3.9",
     date: "2026-12-19",
     title: "Prevent early compaction in Antigravity and OpenAI conversations",

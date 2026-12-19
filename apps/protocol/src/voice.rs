@@ -56,7 +56,9 @@ fn valid_selection(start: &v5::VoiceStart) -> bool {
         }
         _ => false,
     };
-    voice && locale && speed && persona && profile && live
+    let check = start.check != Some(true)
+        || (start.preview != Some(true) && start.live_generation.is_none());
+    voice && locale && speed && persona && profile && live && check
 }
 
 fn valid_generation(generation: &str) -> bool {

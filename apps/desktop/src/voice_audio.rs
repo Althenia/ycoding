@@ -557,16 +557,38 @@ impl Prefs {
                 }
             }
         }
-        let destination = Destination {
-            cloud,
-            voice: self.chat_voice().to_owned(),
-            profile: profile.map(str::to_owned),
-            machine,
-        };
+        let destination = self.destination(machine);
         if confirmed == Some(&destination) {
             Gate::Start(destination)
         } else {
             Gate::Confirm(destination)
+        }
+    }
+
+    pub fn destination(&self, machine: &'static str) -> Destination {
+        Destination {
+            cloud: self.chat,
+            voice: self.chat_voice().to_owned(),
+            profile: self.profile_for(self.chat).map(str::to_owned),
+            machine,
+        }
+    }
+
+    pub fn chat_selection(&self) -> Result<Selection, &'static str> {
+        match self.source {
+            Source::Device => Err(LOCAL_ONLY_CHAT),
+            Source::GeminiLive | Source::OpenaiRealtime => Ok(self.selection()),
+        }
+    }
+
+    pub fn chat_summary(&self) -> String {
+        match self.chat_selection() {
+            Ok(selection) => format!(
+                "Session voice chat uses {} with {}. Previews play on this Mac; cloud previews ask first and send only a fixed sample line.",
+                self.chat.label(),
+                selection.voice
+            ),
+            Err(_) => "Session voice chat is off while the source is On this Mac. Previews play on this Mac and open no cloud route; choose Gemini Live or OpenAI Realtime to chat.".into(),
         }
     }
 
@@ -605,6 +627,7 @@ impl Selection {
             profile: self.profile.clone(),
             live_generation: None,
             live_intent: None,
+            check: false,
         }
     }
 }

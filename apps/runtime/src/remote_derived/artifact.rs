@@ -3391,6 +3391,74 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn a_reconnected_reader_resumes_a_task_file_at_its_offset_under_the_same_revision() {
+        let root = temp_root("reconnect-position");
+        let tasks = root.join("tasks");
+        let owner_dir = tasks.join("ses_owner");
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        let file_path = owner_dir.join("notes.txt");
+        std::fs::write(&file_path, b"0123456789abcdef").unwrap();
+        std::fs::write(
+            owner_dir.join("artifacts.json"),
+            r#"{"version":1,"ownerSessionID":"ses_owner","artifacts":[{"id":"notes","path":"notes.txt","status":"ready"}]}"#,
+        )
+        .unwrap();
+        let session = || make_context("ses_owner", root.join("session"), tasks.clone(), &[], &[]);
+
+        let first = resolve_blocking(&session(), None, Some("task:ses_owner:notes"), None).unwrap();
+        let head = read_blocking(
+            &session(),
+            "notes.txt",
+            None,
+            Some("task:ses_owner:notes"),
+            None,
+            0,
+            8,
+        )
+        .unwrap();
+        assert_eq!(head.data, b"01234567");
+        let revision = lossless_utf8(&head.revision.unwrap()).unwrap();
+        assert_eq!(lossless_utf8(&first.revision).unwrap(), revision);
+
+        let again = resolve_blocking(&session(), None, Some("task:ses_owner:notes"), None).unwrap();
+        assert_eq!(
+            lossless_utf8(&again.artifact_id).unwrap(),
+            lossless_utf8(&first.artifact_id).unwrap()
+        );
+        assert_eq!(lossless_utf8(&again.revision).unwrap(), revision);
+        let tail = read_blocking(
+            &session(),
+            "notes.txt",
+            None,
+            Some("task:ses_owner:notes"),
+            Some(&revision),
+            8,
+            8,
+        )
+        .unwrap();
+        assert_eq!(tail.data, b"89abcdef");
+
+        std::fs::write(&file_path, b"ZZZZZZZZZZZZZZZZ").unwrap();
+        assert!(
+            read_blocking(
+                &session(),
+                "notes.txt",
+                None,
+                Some("task:ses_owner:notes"),
+                Some(&revision),
+                8,
+                8
+            )
+            .is_err()
+        );
+
+        let stranger = make_context("ses_stranger", root.join("other"), tasks.clone(), &[], &[]);
+        assert!(resolve_blocking(&stranger, None, Some("task:ses_owner:notes"), None).is_err());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn connector_code(result: Result<impl Sized, Failure>) -> Option<(i32, &'static str)> {
         match result {
             Err(Failure::Connector { code, message }) => Some((code, message)),

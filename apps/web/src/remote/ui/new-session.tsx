@@ -30,6 +30,10 @@ function moveBetween(event: KeyboardEvent & { readonly currentTarget: HTMLElemen
   buttons[(index + step + buttons.length) % buttons.length]?.focus()
 }
 
+function revealFocused(event: FocusEvent) {
+  if (event.target instanceof HTMLElement) event.target.scrollIntoView({ block: "nearest", inline: "nearest" })
+}
+
 export function NewSessionComposer(props: { readonly workspaceID?: string; readonly onOpenSession?: (sessionID: string) => void; readonly repositoryRequired?: boolean; readonly onCreated: (sessionID: string) => void; readonly onWorkspaceChange?: (workspaceID: string | undefined) => void; readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void }): JSX.Element {
   const remote = useRemote()
   const helperId = `new-session-helper-${crypto.randomUUID()}`
@@ -178,7 +182,7 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
     <Show when={workspaces().length > 0 && props.workspaceID === undefined}>
       <section class="landing-workspaces" aria-labelledby={`${helperId}-workspaces`}>
         <h3 id={`${helperId}-workspaces`}>Choose workspace</h3>
-        <ul onKeyDown={moveBetween}><For each={workspaces()}>{(item) => <li>
+        <ul onKeyDown={moveBetween} onFocusIn={revealFocused}><For each={workspaces()}>{(item) => <li>
           <button type="button" aria-pressed={workspaceID() === item.id} disabled={!connected() || !!creation()} onClick={() => setWorkspaceID(item.id)}>
             <Icon name={workspaceID() === item.id ? "check" : "folder"} size={16} />
             <span>{labels().get(item.id) ?? item.name ?? "Repository"}</span>
@@ -188,7 +192,7 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
     </Show>
     <section class="landing-prompts" aria-labelledby={`${helperId}-starters`}>
       <header><h3 id={`${helperId}-starters`}>Starter prompts</h3><span>Fill draft</span></header>
-      <ul class="landing-starters" data-stagger aria-label="Suggestions" onKeyDown={moveBetween}>
+      <ul class="landing-starters" data-stagger aria-label="Suggestions" onKeyDown={moveBetween} onFocusIn={revealFocused}>
       <For each={LANDING_SUGGESTIONS}>{(suggestion) => <li><button type="button" class="landing-starter" data-tone={suggestion.tone} disabled={!!creation()} onClick={() => suggest(suggestion.title)}>
         <span class="landing-starter__kind" aria-hidden="true"><Icon name={starterIcons[suggestion.kind]} size={16} /><span>{suggestion.kind}</span></span>
         <span class="landing-starter__title">{suggestion.title}</span>

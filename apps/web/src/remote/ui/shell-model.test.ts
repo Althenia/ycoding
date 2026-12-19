@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { SessionView } from "../projection"
 import type { SessionInfoView } from "../store"
-import { groupRailSessions, reconcilePresence, remoteActivityDestinations, sessionChips, sessionFilterCounts, sessionRowSignal, settlePresence, transcriptContextMessages } from "./shell-model"
+import { groupRailSessions, routePanelExitMs, reconcilePresence, remoteActivityDestinations, sessionChips, sessionFilterCounts, sessionRowSignal, settlePresence, transcriptContextMessages } from "./shell-model"
 
 const session = (patch: Partial<SessionInfoView> = {}): SessionInfoView => ({
   id: "ses_a",
@@ -176,5 +176,15 @@ describe("Dots origin badge in session chips and pickers", () => {
     expect(row).not.toContain('"Failed"')
     expect(summary).toContain('data-origin={')
     expect(carousel).toContain('data-origin={')
+  })
+})
+
+describe("route panel exit delay", () => {
+  test("waits 140ms only when the system allows motion and the app animations are not off", () => {
+    expect(routePanelExitMs({ motion: "on" })).toBe(140)
+    expect(routePanelExitMs({ motion: "on", animations: "on" })).toBe(140)
+    expect(routePanelExitMs({ motion: "on", animations: "off" })).toBe(0)
+    expect(routePanelExitMs({ animations: "on" })).toBe(0)
+    expect(routePanelExitMs({})).toBe(0)
   })
 })

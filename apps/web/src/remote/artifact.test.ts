@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { appendArtifactPage, artifactThumbnail, artifactBlob, artifactRange, artifactResponse, chunkSize, previewable, tableRows, type ArtifactReader } from "./artifact"
+import { appendArtifactPage, positionBook, previewBlocked, artifactThumbnail, artifactBlob, artifactRange, artifactResponse, chunkSize, previewable, tableRows, type ArtifactReader } from "./artifact"
 import { streamRequest } from "../pwa/artifact-stream"
 import { detectTranscriptLinks, parseFileReference } from "./ui/transcript-links"
 
@@ -132,4 +132,29 @@ test("an on-demand thumbnail reads only a small revision-bound raster", async ()
   expect(calls).toEqual([])
   expect((await artifactThumbnail(item, read, signal))?.size).toBe(3)
   expect(calls).toEqual([[0, 3, "r1"]])
+})
+
+test("reading and playback position returns only for the same artifact revision and stays bounded", () => {
+  const book = positionBook(3)
+  book.remember("task:a", "v1:10:1", 120)
+  book.remember("task:b", "v1:20:1", 7.5)
+  expect(book.recall("task:a", "v1:10:1")).toBe(120)
+  expect(book.recall("task:b", "v1:20:1")).toBe(7.5)
+  expect(book.recall("task:a", "v1:10:2")).toBeUndefined()
+  expect(book.recall("task:a", "v1:10:1")).toBeUndefined()
+  book.remember("task:c", "r", 1)
+  book.remember("task:d", "r", 2)
+  book.remember("task:e", "r", 3)
+  expect(book.recall("task:b", "v1:20:1")).toBeUndefined()
+  expect(book.recall("task:e", "r")).toBe(3)
+  book.remember("task:e", "r", -4)
+  expect(book.recall("task:e", "r")).toBe(0)
+})
+
+test("a preview cannot open while the machine is offline or its transport is not open, and can once both recover", () => {
+  expect(previewBlocked({ transport: { kind: "idle" }, connection: { kind: "offline" } })).toBe(true)
+  expect(previewBlocked({ transport: { kind: "open" }, connection: { kind: "offline" } })).toBe(true)
+  expect(previewBlocked({ transport: { kind: "idle" }, connection: { kind: "connected" } })).toBe(true)
+  expect(previewBlocked({ transport: { kind: "open" }, connection: { kind: "connecting" } })).toBe(false)
+  expect(previewBlocked({ transport: { kind: "open" }, connection: { kind: "connected" } })).toBe(false)
 })

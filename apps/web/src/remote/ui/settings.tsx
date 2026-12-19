@@ -796,6 +796,14 @@ export function AppearanceSettings(): JSX.Element {
             />
           </span>
         </div>
+        <div class="list__row">
+          <span class="list__label">Animations</span>
+          <span class="list__control">
+            <button type="button" class="button" role="switch" aria-checked={theme.animations() === "on"} aria-label="Animations" onClick={() => theme.setAnimations(theme.animations() === "on" ? "off" : "on")}>
+              {theme.animations() === "on" ? "On" : "Off"}
+            </button>
+          </span>
+        </div>
       </div>
     </Section>
   )

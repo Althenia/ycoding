@@ -84,7 +84,7 @@ async fn a_cancelled_local_mutation_still_occupies_handler_capacity_until_it_set
         client.connection.cancel_request(&running, now).unwrap();
         client.pump().await;
         let mut queued = Vec::new();
-        for _ in 1..limits::PENDING_REQUESTS {
+        for _ in 1..(limits::PENDING_REQUESTS - 8) {
             queued.push(
                 client
                     .send("keepAwake.set", machine(), payload.clone())

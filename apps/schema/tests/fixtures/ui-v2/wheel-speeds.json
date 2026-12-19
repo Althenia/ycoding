@@ -1,0 +1,296 @@
+{
+  "segments": [
+    [
+      "text",
+      "Two gears at the same cadence turn the rear wheel at different speeds.\n\n"
+    ],
+    [
+      "block",
+      "wheel-speeds"
+    ],
+    [
+      "text",
+      "\nIdeal drivetrain with no slip; real speed also depends on tyre and load.\n"
+    ]
+  ],
+  "blocks": [
+    {
+      "id": "wheel-speeds",
+      "revision": 1,
+      "state": "final",
+      "kind": "comparison",
+      "parts": 0,
+      "title": "Wheel speed by gear"
+    }
+  ],
+  "issues": [],
+  "evaluations": [
+    {
+      "block": "wheel-speeds",
+      "set": [],
+      "expect": {
+        "rear-a": "32 teeth",
+        "ratio-a": "1.313",
+        "wheel-rpm-a": "105.0 rpm",
+        "speed-a": "13.23 km/h",
+        "rear-b": "14 teeth",
+        "ratio-b": "3.000",
+        "wheel-rpm-b": "240.0 rpm",
+        "speed-b": "30.24 km/h",
+        "speed-gain": "17.01 km/h",
+        "speed-multiple": "2.286 ×",
+        "b-faster": "yes"
+      }
+    },
+    {
+      "block": "wheel-speeds",
+      "set": [
+        [
+          "gear-a",
+          4
+        ],
+        [
+          "gear-b",
+          5
+        ]
+      ],
+      "expect": {
+        "rear-a": "21 teeth",
+        "ratio-a": "2.000",
+        "wheel-rpm-a": "160.0 rpm",
+        "speed-a": "20.16 km/h",
+        "rear-b": "18 teeth",
+        "ratio-b": "2.333",
+        "wheel-rpm-b": "186.7 rpm",
+        "speed-b": "23.52 km/h",
+        "speed-gain": "3.36 km/h",
+        "speed-multiple": "1.167 ×",
+        "b-faster": "yes"
+      }
+    },
+    {
+      "block": "wheel-speeds",
+      "set": [
+        [
+          "gear-a",
+          7
+        ],
+        [
+          "gear-b",
+          1
+        ]
+      ],
+      "expect": {
+        "rear-a": "14 teeth",
+        "ratio-a": "3.000",
+        "wheel-rpm-a": "240.0 rpm",
+        "speed-a": "30.24 km/h",
+        "rear-b": "32 teeth",
+        "ratio-b": "1.313",
+        "wheel-rpm-b": "105.0 rpm",
+        "speed-b": "13.23 km/h",
+        "speed-gain": "-17.01 km/h",
+        "speed-multiple": "0.438 ×",
+        "b-faster": "no"
+      }
+    },
+    {
+      "block": "wheel-speeds",
+      "set": [
+        [
+          "cadence",
+          100
+        ],
+        [
+          "front-teeth",
+          50
+        ]
+      ],
+      "expect": {
+        "rear-a": "32 teeth",
+        "ratio-a": "1.563",
+        "wheel-rpm-a": "156.3 rpm",
+        "speed-a": "19.69 km/h",
+        "rear-b": "14 teeth",
+        "ratio-b": "3.571",
+        "wheel-rpm-b": "357.1 rpm",
+        "speed-b": "45.00 km/h",
+        "speed-gain": "25.31 km/h",
+        "speed-multiple": "2.286 ×",
+        "b-faster": "yes"
+      }
+    },
+    {
+      "block": "wheel-speeds",
+      "set": [
+        [
+          "wheel",
+          2.16
+        ],
+        [
+          "cadence",
+          70
+        ]
+      ],
+      "expect": {
+        "rear-a": "32 teeth",
+        "ratio-a": "1.313",
+        "wheel-rpm-a": "91.9 rpm",
+        "speed-a": "11.91 km/h",
+        "rear-b": "14 teeth",
+        "ratio-b": "3.000",
+        "wheel-rpm-b": "210.0 rpm",
+        "speed-b": "27.22 km/h",
+        "speed-gain": "15.31 km/h",
+        "speed-multiple": "2.286 ×",
+        "b-faster": "yes"
+      }
+    },
+    {
+      "block": "wheel-speeds",
+      "set": [
+        [
+          "gear-a",
+          7
+        ]
+      ],
+      "expect": {
+        "rear-a": "14 teeth",
+        "ratio-a": "3.000",
+        "wheel-rpm-a": "240.0 rpm",
+        "speed-a": "30.24 km/h",
+        "rear-b": "14 teeth",
+        "ratio-b": "3.000",
+        "wheel-rpm-b": "240.0 rpm",
+        "speed-b": "30.24 km/h",
+        "speed-gain": "0.00 km/h",
+        "speed-multiple": "1.000 ×",
+        "b-faster": "no"
+      }
+    }
+  ],
+  "rejected": [
+    {
+      "block": "wheel-speeds",
+      "input": "gear-a",
+      "value": 8
+    },
+    {
+      "block": "wheel-speeds",
+      "input": "gear-b",
+      "value": 0
+    },
+    {
+      "block": "wheel-speeds",
+      "input": "cadence",
+      "value": true
+    }
+  ],
+  "affected": [
+    {
+      "block": "wheel-speeds",
+      "changed": [
+        "gear-a"
+      ],
+      "expect": [
+        "b-faster",
+        "ratio-a",
+        "rear-a",
+        "speed-a",
+        "speed-gain",
+        "speed-multiple",
+        "wheel-rpm-a"
+      ]
+    },
+    {
+      "block": "wheel-speeds",
+      "changed": [
+        "wheel"
+      ],
+      "expect": [
+        "b-faster",
+        "speed-a",
+        "speed-b",
+        "speed-gain",
+        "speed-multiple"
+      ]
+    },
+    {
+      "block": "wheel-speeds",
+      "changed": [
+        "cadence"
+      ],
+      "expect": [
+        "b-faster",
+        "speed-a",
+        "speed-b",
+        "speed-gain",
+        "speed-multiple",
+        "wheel-rpm-a",
+        "wheel-rpm-b"
+      ]
+    }
+  ],
+  "texts": [
+    {
+      "block": "wheel-speeds",
+      "view": "story",
+      "set": [],
+      "expect": "At 80 rpm with a chainring of 42 teeth, gear 1 gives 13.23 km/h and gear 7 gives 30.24 km/h: 17.01 km/h more, 2.286 × as fast."
+    }
+  ],
+  "checks": [
+    {
+      "block": "wheel-speeds",
+      "set": [],
+      "expect": {
+        "distinct": true
+      }
+    },
+    {
+      "block": "wheel-speeds",
+      "set": [
+        [
+          "gear-b",
+          1
+        ]
+      ],
+      "expect": {
+        "distinct": false
+      }
+    }
+  ],
+  "charts": [
+    {
+      "block": "wheel-speeds",
+      "view": "curve",
+      "set": [],
+      "points": 81,
+      "samples": [
+        [
+          0,
+          "40",
+          "6.62"
+        ],
+        [
+          40,
+          "80",
+          "13.23"
+        ],
+        [
+          80,
+          "120",
+          "19.85"
+        ]
+      ]
+    }
+  ],
+  "differences": [
+    {
+      "current": 30.24,
+      "baseline": 13.23,
+      "absolute": "17.01",
+      "relative": "1.286"
+    }
+  ]
+}

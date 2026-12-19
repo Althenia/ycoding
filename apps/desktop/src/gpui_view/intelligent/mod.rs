@@ -1,8 +1,14 @@
 mod assembly;
 mod block;
+mod blur;
+mod bridge;
+mod compare;
 mod controls;
+mod layout;
 mod mesh;
+mod motion;
 mod persist;
+mod present;
 mod raster;
 mod scene;
 mod state;
@@ -10,7 +16,7 @@ mod viewport;
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
 };
@@ -18,17 +24,18 @@ use std::{
 use ycoding_client::atelier::{
     Block,
     eval::{self, State},
-    spec::{Control, Spec, Value, ViewBody},
+    spec::{Control, Shape, Spec, Value, ViewBody},
 };
 
 use crate::atelier::result_summary;
 
 pub(crate) use block::BlockView;
+pub use bridge::{sync_meshes, sync_scenarios};
 
 use self::{
     assembly::Inspection,
     scene::Built,
-    state::Live,
+    state::{Changed, Live, Origin, Saved},
     viewport::{Drag, Surface},
 };
 
@@ -55,6 +62,51 @@ pub(crate) struct Blocks {
     dirty: HashSet<String>,
     expanded: HashSet<String>,
     asks: Vec<Ask>,
+    sync: Option<Rc<dyn Fn(Outgoing)>>,
+    remote: bool,
+    awaiting: Vec<(String, Origin, Option<String>)>,
+    bindings: HashMap<String, crate::scenario_sync::Key>,
+    requested: Option<(u64, String, u64)>,
+    claims: HashMap<(String, String), u64>,
+    pins: HashMap<String, Vec<usize>>,
+    notices: HashMap<String, String>,
+    carries: HashMap<String, Carry>,
+    submitted: HashMap<(String, String), Vec<Carry>>,
+    submissions: VecDeque<(String, String)>,
+    lineage: HashMap<String, String>,
+    lineage_session: Option<String>,
+    lineage_signature: Option<(usize, String, String)>,
+    meshes: HashMap<String, scene::Rendered>,
+    mesh_epoch: u64,
+    mesh_asked: Option<(u64, String, BTreeSet<String>)>,
+    scan: Option<Scan>,
+}
+
+struct Scan {
+    session: String,
+    first: String,
+    scanned: usize,
+    found: bool,
+}
+
+pub(crate) const RESIDENT_SUBMISSIONS: usize = 32;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Carry {
+    pub message: String,
+    pub block: String,
+    pub spec: Spec,
+    pub values: State,
+    pub selected: Option<String>,
+}
+
+impl Carry {
+    fn applies(&self, spec: &Spec, id: &str, value: &Value) -> bool {
+        let (before, after) = (eval::defaults(&self.spec), eval::defaults(spec));
+        state::compatible(&self.spec, spec, id)
+            && before.get(id) == after.get(id)
+            && before.get(id) != Some(value)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +115,27 @@ pub(crate) struct Ask {
     pub block: String,
     pub label: String,
     pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Outgoing {
+    pub block: String,
+    pub origin: Origin,
+    pub from: Option<String>,
+    pub label: String,
+    pub revision: u32,
+    pub values: State,
+    pub selected: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Incoming {
+    pub id: String,
+    pub origin: Origin,
+    pub from: Option<String>,
+    pub revision: u32,
+    pub values: State,
+    pub selected: Option<String>,
 }
 
 #[derive(Default)]
@@ -80,6 +153,44 @@ pub(crate) struct Entry {
 }
 
 impl Blocks {
+    fn carry_submitted(&self, key: &str, live: &mut Live, spec: &Spec) -> bool {
+        let Some(binding) = self.bindings.get(key) else {
+            return false;
+        };
+        let session = self.session.as_str();
+        let Some(prompt) = self
+            .lineage
+            .get(&binding.message)
+            .filter(|_| self.lineage_session.as_deref() == Some(session))
+        else {
+            return false;
+        };
+        let Some(carried) = self.submitted.get(&(session.to_owned(), prompt.clone())) else {
+            return false;
+        };
+        let mut changed = false;
+        for carry in carried
+            .iter()
+            .filter(|carry| carry.block == binding.block && carry.message != binding.message)
+        {
+            for (id, value) in &carry.values {
+                if carry.applies(spec, id, value) {
+                    changed |= live.set(spec, id, *value);
+                }
+            }
+            if let Some(part) = &carry.selected
+                && spec
+                    .scene
+                    .as_ref()
+                    .is_some_and(|scene| scene.parts.iter().any(|item| &item.id == part))
+            {
+                live.inspection.select(Some(part.clone()));
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn record_key(&self, session: &str, key: &str) -> Option<String> {
         let runtime = self.runtime.as_ref()?;
         Some(format!("{runtime}\u{1f}{session}\u{1f}{key}"))
@@ -107,6 +218,7 @@ impl Blocks {
         self.specs.remove(key);
         self.built.remove(key);
         self.surfaces.remove(key);
+        self.surfaces.remove(&format!("{key}\u{1f}dial"));
         self.drags.remove(key);
         self.tables.remove(key);
     }
@@ -147,6 +259,8 @@ impl Blocks {
             order: std::mem::take(&mut self.order),
         };
         self.built.clear();
+        self.bindings.clear();
+        self.claims.clear();
         self.surfaces.clear();
         self.drags.clear();
         self.entries.clear();
@@ -183,7 +297,12 @@ impl Store {
     }
 
     pub(crate) fn attach(&self, path: std::path::PathBuf) {
-        self.0.borrow_mut().disk = Some(persist::Disk::open(path));
+        let mut blocks = self.0.borrow_mut();
+        let mut disk = persist::Disk::open(path);
+        if blocks.remote {
+            disk.serve_remote();
+        }
+        blocks.disk = Some(disk);
     }
 
     pub(crate) fn runtime(&self, runtime: &str) {
@@ -200,6 +319,8 @@ impl Store {
 
     pub(crate) fn purge_session(&self, session: &str) {
         let mut blocks = self.0.borrow_mut();
+        blocks.submitted.retain(|(owner, _), _| owner != session);
+        blocks.submissions.retain(|(owner, _)| owner != session);
         if blocks.session == session {
             blocks.dirty.clear();
         }
@@ -237,7 +358,16 @@ impl Store {
         }
     }
 
-    fn attach_ask(&self, key: &str, block: &Block, kind: &str, label: String, detail: String) {
+    fn attach_ask(
+        &self,
+        key: &str,
+        block: &Block,
+        kind: &str,
+        label: String,
+        detail: String,
+        selected: Option<&str>,
+    ) {
+        let (shown, _) = self.values(key);
         let text = format!(
             "From the interactive answer \"{}\" (block {}, revision {}; illustrative model calculation, not a measurement)\n{detail}",
             block.spec.title, block.id, block.revision
@@ -249,6 +379,31 @@ impl Store {
             text,
         };
         let mut blocks = self.0.borrow_mut();
+        let touched = blocks
+            .live
+            .get(key)
+            .map(|live| live.touched.clone())
+            .unwrap_or_default();
+        let values = block
+            .spec
+            .inputs
+            .iter()
+            .filter(|input| !matches!(input.control, Control::Scenario { .. }))
+            .filter(|input| kind == "scenario" && touched.contains(&input.id))
+            .filter_map(|input| Some((input.id.clone(), *shown.get(&input.id)?)))
+            .collect();
+        let carry = Carry {
+            message: blocks
+                .bindings
+                .get(key)
+                .map(|binding| binding.message.clone())
+                .unwrap_or_default(),
+            block: block.id.clone(),
+            spec: block.spec.clone(),
+            values,
+            selected: selected.map(str::to_owned),
+        };
+        blocks.carries.insert(ask.key.clone(), carry);
         blocks.asks.retain(|item| item.key != ask.key);
         blocks.asks.push(ask);
     }
@@ -287,7 +442,7 @@ impl Store {
             inputs.join(", "),
             reading.map(|text| format!(" → {text}")).unwrap_or_default()
         );
-        self.attach_ask(key, block, "scenario", label, detail);
+        self.attach_ask(key, block, "scenario", label, detail, None);
     }
 
     pub(crate) fn ask_part(&self, key: &str, block: &Block, part: &str) {
@@ -310,6 +465,7 @@ impl Store {
             "part",
             format!("Part · {}", found.label),
             format!("- Selected part: {}{about}", found.label),
+            Some(found.id.as_str()),
         );
     }
 
@@ -318,11 +474,70 @@ impl Store {
     }
 
     pub(crate) fn remove_ask(&self, ask: &str) {
-        self.0.borrow_mut().asks.retain(|item| item.key != ask);
+        let mut blocks = self.0.borrow_mut();
+        blocks.asks.retain(|item| item.key != ask);
+        blocks.carries.remove(ask);
     }
 
     pub(crate) fn clear_asks(&self) {
-        self.0.borrow_mut().asks.clear();
+        let mut blocks = self.0.borrow_mut();
+        blocks.asks.clear();
+        blocks.carries.clear();
+    }
+
+    pub(crate) fn submit_asks(&self, message: &str) {
+        let mut blocks = self.0.borrow_mut();
+        let carried: Vec<Carry> = blocks
+            .asks
+            .iter()
+            .filter_map(|ask| blocks.carries.get(&ask.key).cloned())
+            .collect();
+        blocks.asks.clear();
+        blocks.carries.clear();
+        if carried.is_empty() {
+            return;
+        }
+        let key = (blocks.session.clone(), message.to_owned());
+        if blocks.submitted.insert(key.clone(), carried).is_none() {
+            blocks.submissions.push_back(key);
+        }
+        while blocks.submissions.len() > RESIDENT_SUBMISSIONS {
+            if let Some(oldest) = blocks.submissions.pop_front() {
+                blocks.submitted.remove(&oldest);
+            }
+        }
+    }
+
+    pub(crate) fn observe_transcript(
+        &self,
+        session: Option<&str>,
+        messages: &[crate::ui::Message],
+    ) {
+        let signature = (
+            messages.len(),
+            messages.first().map(|m| m.id.clone()).unwrap_or_default(),
+            messages.last().map(|m| m.id.clone()).unwrap_or_default(),
+        );
+        let mut blocks = self.0.borrow_mut();
+        if blocks.lineage_session.as_deref() == session
+            && blocks.lineage_signature.as_ref() == Some(&signature)
+        {
+            return;
+        }
+        let mut prompt: Option<&str> = None;
+        blocks.lineage = messages
+            .iter()
+            .filter(|message| message.compaction().is_none())
+            .filter_map(|message| {
+                if message.from_user {
+                    prompt = Some(message.id.as_str());
+                    return None;
+                }
+                Some((message.id.clone(), prompt?.to_owned()))
+            })
+            .collect();
+        blocks.lineage_session = session.map(str::to_owned);
+        blocks.lineage_signature = Some(signature);
     }
 
     pub(crate) fn answer_context(&self) -> String {
@@ -403,7 +618,6 @@ impl Store {
         };
         let snapped = eval::snap(min, max, step, typed);
         if let Some(live) = blocks.live.get_mut(key)
-            && live.inspecting.is_none()
             && live.set(spec, input, Value::Number(snapped))
         {
             blocks.dirty.insert(key.to_owned());
@@ -438,6 +652,13 @@ impl Store {
                 {
                     disk.restore(&record, &mut live, spec);
                 }
+                if live.touched.is_empty()
+                    && live.inspection.selected == live.initial
+                    && live.saved.is_empty()
+                    && blocks.carry_submitted(key, &mut live, spec)
+                {
+                    blocks.dirty.insert(key.to_owned());
+                }
                 blocks.live.insert(key.to_owned(), live);
                 blocks.specs.insert(key.to_owned(), spec.clone());
             }
@@ -445,12 +666,34 @@ impl Store {
     }
 
     pub(crate) fn set(&self, key: &str, spec: &Spec, input: &str, value: Value) {
+        self.change(key, spec, input, value, motion::CHANGE_MS);
+    }
+
+    pub(crate) fn set_direct(&self, key: &str, spec: &Spec, input: &str, value: Value) {
+        self.change(key, spec, input, value, 0.);
+    }
+
+    fn change(&self, key: &str, spec: &Spec, input: &str, value: Value, span: f32) {
         let mut blocks = self.0.borrow_mut();
         if let Some(live) = blocks.live.get_mut(key)
-            && live.inspecting.is_none()
             && live.set(spec, input, value)
         {
+            live.presenter.hint(span);
             blocks.dirty.insert(key.to_owned());
+        }
+    }
+
+    pub(crate) fn present(
+        &self,
+        key: &str,
+        values: &State,
+        now: f32,
+        animate: bool,
+    ) -> (State, bool) {
+        let mut blocks = self.0.borrow_mut();
+        match blocks.live.get_mut(key) {
+            Some(live) => live.presenter.show(values, now, animate),
+            None => (values.clone(), false),
         }
     }
 
@@ -500,7 +743,7 @@ impl Store {
         build: impl FnOnce() -> Option<Built>,
     ) -> Option<Rc<Built>> {
         let mut hasher = DefaultHasher::new();
-        (revision, format!("{values:?}")).hash(&mut hasher);
+        (revision, format!("{values:?}"), self.0.borrow().mesh_epoch).hash(&mut hasher);
         let signature = hasher.finish();
         if let Some((known, built)) = self.0.borrow().built.get(key)
             && *known == signature
@@ -526,15 +769,12 @@ impl Store {
         }
     }
 
-    pub(crate) fn saved(&self, key: &str) -> Vec<(usize, u32, String)> {
+    pub(crate) fn saved(&self, key: &str) -> Vec<Row> {
         let blocks = self.0.borrow();
-        let Some(live) = blocks.live.get(key) else {
-            return vec![];
-        };
-        live.saved
-            .iter()
-            .map(|saved| (saved.number, saved.revision, saved.summary.clone()))
-            .collect()
+        blocks
+            .live
+            .get(key)
+            .map_or_else(Vec::new, |live| live.saved.iter().map(Row::of).collect())
     }
 
     pub(crate) fn has_baseline(&self, key: &str) -> bool {
@@ -550,8 +790,302 @@ impl Store {
     }
 
     pub(crate) fn save(&self, key: &str) {
+        if self.remote() {
+            self.request(key, Origin::Save, None);
+            return;
+        }
         self.with(key, |live, spec| live.save(spec));
         self.touch(key);
+    }
+
+    fn remote(&self) -> bool {
+        self.0.borrow().remote
+    }
+
+    pub(crate) fn serve_remote(&self) {
+        let mut blocks = self.0.borrow_mut();
+        blocks.remote = true;
+        if let Some(disk) = blocks.disk.as_mut() {
+            disk.serve_remote();
+        }
+    }
+
+    pub(crate) fn link(&self, hook: Option<Rc<dyn Fn(Outgoing)>>) {
+        self.0.borrow_mut().sync = hook;
+    }
+
+    pub(crate) fn key_for(&self, message: &str, part: u64, block: &str) -> String {
+        let mut blocks = self.0.borrow_mut();
+        let claimed = *blocks
+            .claims
+            .entry((message.to_owned(), block.to_owned()))
+            .or_insert(part);
+        let key = Self::name(message, claimed == part, part, block);
+        blocks.bindings.insert(
+            key.clone(),
+            crate::scenario_sync::Key {
+                message: message.to_owned(),
+                part,
+                block: block.to_owned(),
+            },
+        );
+        key
+    }
+
+    fn name(message: &str, first: bool, part: u64, block: &str) -> String {
+        if first {
+            format!("{message}-{block}")
+        } else {
+            format!("{message}~{part}-{block}")
+        }
+    }
+
+    pub(crate) fn peek_key(&self, message: &str, part: u64, block: &str) -> String {
+        let claimed = self
+            .0
+            .borrow()
+            .claims
+            .get(&(message.to_owned(), block.to_owned()))
+            .copied();
+        Self::name(
+            message,
+            claimed.is_none_or(|first| first == part),
+            part,
+            block,
+        )
+    }
+
+    pub(crate) fn fail(&self, key: &str, text: &str) {
+        self.0
+            .borrow_mut()
+            .notices
+            .insert(key.to_owned(), text.to_owned());
+    }
+
+    pub(crate) fn notice(&self, key: &str) -> Option<String> {
+        self.0.borrow().notices.get(key).cloned()
+    }
+
+    pub(crate) fn binding(&self, key: &str) -> Option<crate::scenario_sync::Key> {
+        self.0.borrow().bindings.get(key).cloned()
+    }
+
+    pub(crate) fn bound(&self) -> Vec<(String, crate::scenario_sync::Key)> {
+        self.0
+            .borrow()
+            .bindings
+            .iter()
+            .map(|(key, binding)| (key.clone(), binding.clone()))
+            .collect()
+    }
+
+    pub(crate) fn wanted_meshes(&self) -> BTreeSet<String> {
+        self.0
+            .borrow()
+            .specs
+            .values()
+            .filter_map(|spec| spec.scene.as_ref())
+            .flat_map(|scene| scene.parts.iter())
+            .filter_map(|part| match &part.shape {
+                Shape::Mesh { artifact } => Some(artifact.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn begin_mesh_request(&self, owner: (u64, String, BTreeSet<String>)) -> bool {
+        let mut blocks = self.0.borrow_mut();
+        let before = blocks.mesh_asked.replace(owner.clone());
+        before.as_ref() != Some(&owner)
+            && (!owner.2.is_empty()
+                || before.is_some_and(|(_, _, artifacts)| !artifacts.is_empty()))
+    }
+
+    pub(crate) fn forget_mesh_request(&self) {
+        self.0.borrow_mut().mesh_asked = None;
+    }
+
+    pub(crate) fn set_meshes(&self, meshes: &BTreeMap<String, crate::mesh_artifact::State>) {
+        let mut blocks = self.0.borrow_mut();
+        let next: HashMap<_, _> = meshes
+            .iter()
+            .map(|(artifact, state)| {
+                (
+                    artifact.clone(),
+                    scene::rendered(blocks.meshes.get(artifact), state),
+                )
+            })
+            .collect();
+        if blocks.meshes != next {
+            blocks.meshes = next;
+            blocks.mesh_epoch += 1;
+        }
+    }
+
+    pub(crate) fn meshes(&self) -> HashMap<String, scene::Rendered> {
+        self.0.borrow().meshes.clone()
+    }
+
+    pub(crate) fn has_interactive(&self, session: &str, messages: &[crate::ui::Message]) -> bool {
+        const FENCE: &str = "```ycoding-ui";
+        let first = messages
+            .first()
+            .map(|message| message.id.as_str())
+            .unwrap_or_default();
+        let mut blocks = self.0.borrow_mut();
+        let mut scan = match blocks.scan.take() {
+            Some(scan)
+                if scan.session == session
+                    && scan.first == first
+                    && scan.scanned <= messages.len() =>
+            {
+                scan
+            }
+            _ => Scan {
+                session: session.to_owned(),
+                first: first.to_owned(),
+                scanned: 0,
+                found: false,
+            },
+        };
+        if !scan.found {
+            scan.found = messages[scan.scanned.saturating_sub(1)..]
+                .iter()
+                .any(|message| {
+                    message.text.contains(FENCE)
+                    || message.parts.iter().any(|part| {
+                        matches!(part, crate::ui::MessagePart::Text(text) if text.contains(FENCE))
+                    })
+                });
+            scan.scanned = messages.len();
+        }
+        let found = scan.found;
+        blocks.scan = Some(scan);
+        found
+    }
+
+    pub(crate) fn begin_load(&self, owner: (u64, String, u64)) -> bool {
+        let mut blocks = self.0.borrow_mut();
+        if blocks.requested.as_ref() == Some(&owner) {
+            return false;
+        }
+        blocks.requested = Some(owner);
+        true
+    }
+
+    fn request(&self, key: &str, origin: Origin, source: Option<usize>) {
+        let (hook, outgoing) = {
+            let blocks = self.0.borrow();
+            let Some(hook) = blocks.sync.clone() else {
+                drop(blocks);
+                self.fail(
+                    key,
+                    "Not saved: reconnect to save this scenario. Your edits are kept.",
+                );
+                return;
+            };
+            let (Some(live), Some(spec)) = (blocks.live.get(key), blocks.specs.get(key)) else {
+                return;
+            };
+            let named = |prefix: &str, summary: &str| {
+                format!("{prefix} {summary}")
+                    .chars()
+                    .take(64)
+                    .collect::<String>()
+            };
+            let outgoing =
+                match source {
+                    None => Outgoing {
+                        block: key.to_owned(),
+                        origin,
+                        from: None,
+                        label: named("Saved", &result_summary(spec, &live.values)),
+                        revision: live.revision,
+                        values: live.values.clone(),
+                        selected: live.inspection.selected.clone(),
+                    },
+                    Some(number) => {
+                        let Some(saved) = live.saved.iter().find(|saved| {
+                            saved.number == number && saved.revision == live.revision
+                        }) else {
+                            return;
+                        };
+                        let prefix = if origin == Origin::Fork {
+                            "Fork of"
+                        } else {
+                            "Restore of"
+                        };
+                        Outgoing {
+                            block: key.to_owned(),
+                            origin,
+                            from: Some(saved.id.clone()),
+                            label: named(prefix, &saved.summary),
+                            revision: live.revision,
+                            values: saved.values.clone(),
+                            selected: saved.selected.clone(),
+                        }
+                    }
+                };
+            (hook, outgoing)
+        };
+        self.0.borrow_mut().notices.remove(key);
+        if outgoing.origin != Origin::Save {
+            let mut blocks = self.0.borrow_mut();
+            if blocks.awaiting.len() == 32 {
+                blocks.awaiting.remove(0);
+            }
+            blocks
+                .awaiting
+                .push((key.to_owned(), outgoing.origin, outgoing.from.clone()));
+        }
+        hook(outgoing);
+    }
+
+    pub(crate) fn apply_remote(&self, key: &str, entries: Vec<Incoming>) -> usize {
+        let mut guard = self.0.borrow_mut();
+        let blocks = &mut *guard;
+        let (Some(live), Some(spec)) = (blocks.live.get_mut(key), blocks.specs.get(key)) else {
+            return 0;
+        };
+        let mut added = 0;
+        for entry in entries {
+            let from = entry.from.as_ref().and_then(|id| {
+                live.saved
+                    .iter()
+                    .find(|saved| &saved.id == id)
+                    .map(|saved| saved.number)
+            });
+            let wanted = blocks.awaiting.iter().position(|(owner, origin, source)| {
+                owner == key && *origin == entry.origin && *source == entry.from
+            });
+            let fresh = live.absorb(
+                spec,
+                Saved {
+                    id: entry.id,
+                    number: 0,
+                    revision: entry.revision,
+                    values: entry.values,
+                    summary: String::new(),
+                    selected: entry.selected,
+                    origin: entry.origin,
+                    from,
+                },
+            );
+            if !fresh {
+                continue;
+            }
+            added += 1;
+            if let Some(position) = wanted {
+                blocks.awaiting.remove(position);
+                if let Some(number) = live.saved.last().map(|saved| saved.number) {
+                    live.apply(number);
+                }
+            }
+        }
+        if added > 0 {
+            blocks.dirty.insert(key.to_owned());
+        }
+        added
     }
 
     pub(crate) fn undo(&self, key: &str) {
@@ -565,27 +1099,135 @@ impl Store {
     }
 
     pub(crate) fn view_saved(&self, key: &str, number: Option<usize>) {
-        self.with(key, |live, _| live.inspecting = number);
+        self.with(key, |live, _| match number {
+            Some(number) => {
+                live.presenter.hint(motion::PREVIEW_MS);
+                live.inspecting = Some(number)
+            }
+            None => {
+                live.presenter.hint(motion::LIVE_MS);
+                live.back_to_live()
+            }
+        });
     }
 
     pub(crate) fn restore(&self, key: &str, number: usize) {
-        self.with(key, |live, _| live.restore_copy(number));
+        if self.remote() {
+            self.request(key, Origin::Restore, Some(number));
+            return;
+        }
+        self.with(key, |live, spec| live.restore(spec, number));
         self.touch(key);
+    }
+
+    pub(crate) fn fork(&self, key: &str, number: usize) {
+        if self.remote() {
+            self.request(key, Origin::Fork, Some(number));
+            return;
+        }
+        self.with(key, |live, spec| live.fork(spec, number));
+        self.touch(key);
+    }
+
+    pub(crate) fn pin_variant(&self, key: &str, number: usize) {
+        let mut blocks = self.0.borrow_mut();
+        let pins = blocks.pins.entry(key.to_owned()).or_default();
+        if let Some(at) = pins.iter().position(|pinned| *pinned == number) {
+            pins.remove(at);
+            return;
+        }
+        if pins.len() == 2 {
+            pins.remove(0);
+        }
+        pins.push(number);
+    }
+
+    pub(crate) fn pinned(&self, key: &str) -> Vec<usize> {
+        let blocks = self.0.borrow();
+        let Some(live) = blocks.live.get(key) else {
+            return Vec::new();
+        };
+        blocks.pins.get(key).map_or_else(Vec::new, |pins| {
+            pins.iter()
+                .copied()
+                .filter(|number| live.saved.iter().any(|saved| saved.number == *number))
+                .collect()
+        })
+    }
+
+    pub(crate) fn pinned_comparison(
+        &self,
+        key: &str,
+    ) -> Option<(usize, usize, Vec<compare::Line>)> {
+        let pins = self.pinned(key);
+        let [left, right] = pins.as_slice() else {
+            return None;
+        };
+        let blocks = self.0.borrow();
+        let (live, spec) = (blocks.live.get(key)?, blocks.specs.get(key)?);
+        let find = |number: usize| live.saved.iter().find(|saved| saved.number == number);
+        let (a, b) = (find(*left)?, find(*right)?);
+        Some((*left, *right, compare::lines(spec, &a.values, &b.values)))
+    }
+
+    pub(crate) fn variant_bars(&self, key: &str) -> HashMap<usize, Vec<f32>> {
+        let blocks = self.0.borrow();
+        let (Some(live), Some(spec)) = (blocks.live.get(key), blocks.specs.get(key)) else {
+            return HashMap::new();
+        };
+        let saved: Vec<(usize, &State)> = live
+            .saved
+            .iter()
+            .map(|saved| (saved.number, &saved.values))
+            .collect();
+        compare::bars(spec, &saved)
+    }
+
+    pub(crate) fn compare(&self, key: &str, number: usize) -> Vec<Changed> {
+        self.with(key, |live, spec| live.compare(spec, number))
+            .flatten()
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Row {
+    pub number: usize,
+    pub revision: u32,
+    pub label: String,
+    pub summary: String,
+}
+
+impl Row {
+    fn of(saved: &Saved) -> Self {
+        let number = saved.number;
+        let label = match (saved.origin, saved.from) {
+            (Origin::Fork, Some(from)) => format!("Fork {number} of {from}"),
+            (Origin::Restore, Some(from)) => format!("Restore {number} of {from}"),
+            _ => format!("Saved {number}"),
+        };
+        Self {
+            number,
+            revision: saved.revision,
+            label,
+            summary: saved.summary.clone(),
+        }
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Revisions {
     pub key: String,
+    pub block: Option<ycoding_client::atelier::Block>,
     pub title: String,
-    pub saved: Vec<(usize, u32, String)>,
+    pub saved: Vec<Row>,
     pub live: String,
 }
 
 impl Store {
     pub(crate) fn board_line(&self, answer: &crate::atelier::AnswerBlock) -> String {
+        let key = self.peek_key(&answer.message, answer.part, &answer.block);
         let blocks = self.0.borrow();
-        let key = format!("{}-{}", answer.message, answer.block);
         let (Some(live), Some(spec)) = (blocks.live.get(&key), blocks.specs.get(&key)) else {
             return format!("{} · {}", answer.title, answer.scenario);
         };
@@ -621,14 +1263,20 @@ impl Store {
             .iter()
             .filter_map(|key| {
                 let (live, spec) = (blocks.live.get(key)?, blocks.specs.get(key)?);
-                (!live.saved.is_empty()).then(|| Revisions {
+                Some(Revisions {
                     key: key.clone(),
+                    block: blocks
+                        .bindings
+                        .get(key)
+                        .map(|binding| ycoding_client::atelier::Block {
+                            id: binding.block.clone(),
+                            revision: live.revision,
+                            state: ycoding_client::atelier::BlockState::Final,
+                            spec: spec.clone(),
+                            issue: None,
+                        }),
                     title: spec.title.clone(),
-                    saved: live
-                        .saved
-                        .iter()
-                        .map(|saved| (saved.number, saved.revision, saved.summary.clone()))
-                        .collect(),
+                    saved: live.saved.iter().map(Row::of).collect(),
                     live: result_summary(spec, &live.values),
                 })
             })
@@ -644,7 +1292,14 @@ pub fn persist_scenarios(ui: &super::TranscriptUi, path: std::path::PathBuf) {
     store(ui).attach(path);
 }
 
+pub fn record_submission(ui: &super::TranscriptUi, message: &str) {
+    store(ui).submit_asks(message);
+}
+
 pub fn observe_runtime(ui: &super::TranscriptUi, state: &crate::ui::State) {
+    if let crate::ui::Read::Ready(messages) = &state.chat.transcript {
+        store(ui).observe_transcript(state.chat.selected_session.as_deref(), &messages.value);
+    }
     let runtime = match state.connection.mode {
         Some(crate::ui::Mode::Own) => "own".to_owned(),
         Some(crate::ui::Mode::Shared) => format!(
@@ -662,6 +1317,28 @@ pub fn observe_runtime(ui: &super::TranscriptUi, state: &crate::ui::State) {
 
 pub(crate) fn forget_session(ui: &super::TranscriptUi, session: &str) {
     store(ui).purge_session(session);
+}
+
+pub(crate) fn prepare_answers<'a>(
+    ui: &super::TranscriptUi,
+    units: impl Iterator<Item = &'a crate::atelier::Unit>,
+) {
+    let store = store(ui);
+    for unit in units.filter(|unit| !unit.blocks.is_empty()) {
+        store.prepare_answers(&unit.blocks, &unit.source);
+    }
+}
+
+impl Store {
+    fn prepare_answers(&self, answers: &[crate::atelier::AnswerBlock], source: &str) {
+        let compiled = ycoding_client::atelier::compile(source);
+        for answer in answers {
+            if let Some(block) = compiled.block(&answer.block) {
+                let key = self.key_for(&answer.message, answer.part, &answer.block);
+                self.prepare(&key, &block.spec, block.revision);
+            }
+        }
+    }
 }
 
 pub(crate) fn board_lines(
@@ -689,6 +1366,586 @@ pub(crate) fn board_lines(
         .collect()
 }
 
+pub(crate) const LANE_WEIGHTS: [f32; 3] = [0.76, 1.8, 0.74];
+
+pub(crate) fn prompt_lanes(
+    ui: &super::TranscriptUi,
+    unit: &crate::atelier::Unit,
+    palette: crate::presentation::ShellPalette,
+    chips: Option<gpui::AnyElement>,
+) -> gpui::AnyElement {
+    use super::SceneProbe;
+    use gpui::{
+        FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
+        Styled, div, px, relative, rgb,
+    };
+    use ycoding_client::atelier::{Segment, compile};
+    let store = store(ui);
+    let compiled = compile(&unit.source);
+    let prose = compiled
+        .segments
+        .iter()
+        .filter_map(|segment| match segment {
+            Segment::Text(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let lane = |id: &str, weight: f32| {
+        let mut lane = div()
+            .scene_probe(&format!("board-lane-{id}"))
+            .id(format!("board-lane-{id}"))
+            .debug_selector({
+                let id = format!("board-lane-{id}");
+                move || id
+            })
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_2();
+        let style = lane.style();
+        style.flex_grow = Some(weight);
+        style.flex_shrink = Some(1.);
+        style.flex_basis = Some(relative(0.).into());
+        lane
+    };
+    let heading = |text: &str| {
+        div()
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.secondary_ink))
+            .child(crate::view::safe_text(text))
+    };
+    let conversation = lane("conversation", LANE_WEIGHTS[0])
+        .child(heading("Conversation"))
+        .children(unit.prompt.as_ref().map(|prompt| {
+            div()
+                .rounded(px(10.))
+                .px_3()
+                .py_2()
+                .bg(rgb(palette.current))
+                .child(crate::view::safe_text(prompt))
+        }))
+        .children((!prose.is_empty()).then(|| {
+            div()
+                .text_size(px(14.))
+                .text_color(rgb(palette.ink))
+                .child(crate::view::safe_text(&prose))
+        }));
+    let mut result = lane("result", LANE_WEIGHTS[1]).child(heading("Working result"));
+    let mut variants = lane("variants", LANE_WEIGHTS[2]).child(heading("Saved variants"));
+    let mut ordered = unit.blocks.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|answer| answer.part);
+    for answer in ordered {
+        let Some(block) = compiled.block(&answer.block).cloned() else {
+            continue;
+        };
+        let key = store.key_for(&answer.message, answer.part, &answer.block);
+        result = result.child(BlockView {
+            store: store.clone(),
+            key: key.clone(),
+            block,
+            palette,
+            stale: false,
+        });
+        let viewing = store.viewing(&key);
+        let pinned = store.pinned(&key);
+        let bars = store.variant_bars(&key);
+        for row in store.saved(&key) {
+            let number = row.number;
+            let is_pinned = pinned.contains(&number);
+            let thumbnail = div()
+                .scene_probe(&format!("variant-thumbnail-{key}-{number}"))
+                .id(format!("variant-thumbnail-{key}-{number}"))
+                .debug_selector({
+                    let id = format!("variant-thumbnail-{key}-{number}");
+                    move || id
+                })
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .children(bars.get(&number).into_iter().flatten().map(|fraction| {
+                    div()
+                        .h(px(4.))
+                        .w_full()
+                        .rounded(px(2.))
+                        .bg(rgb(palette.recess))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(fraction.max(0.02)))
+                                .rounded(px(2.))
+                                .bg(rgb(palette.accent_graphic)),
+                        )
+                }));
+            let act =
+                |name: &str, text: &'static str, help: String, run: fn(&Store, &str, usize)| {
+                    let (store, key) = (store.clone(), key.clone());
+                    crate::gpui_host::shell::text_action(
+                        super::action_button_with_context(
+                            format!("variant-{name}-{key}-{number}"),
+                            text,
+                            help,
+                            (name == "open").then_some(viewing == Some(number)),
+                            std::rc::Rc::new(move |cx| {
+                                run(&store, &key, number);
+                                cx.refresh_windows();
+                            }),
+                        ),
+                        palette,
+                    )
+                };
+            let id = format!("variant-{key}-{number}={}", row.summary);
+            variants = variants.child(
+                div()
+                    .scene_probe(&id)
+                    .id(id.clone())
+                    .debug_selector(move || id)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded(px(10.))
+                    .bg(rgb(if viewing == Some(number) {
+                        palette.current
+                    } else {
+                        palette.sheet
+                    }))
+                    .border_1()
+                    .border_color(rgb(palette.divider))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.ink))
+                            .child(crate::view::safe_text(&format!(
+                                "{} · r{}",
+                                row.label, row.revision
+                            ))),
+                    )
+                    .child(thumbnail)
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(palette.secondary_ink))
+                            .child(crate::view::safe_text(&row.summary)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .child({
+                                let (store, key) = (store.clone(), key.clone());
+                                crate::gpui_host::shell::text_action(
+                                    super::action_button_with_context(
+                                        format!("variant-pin-{key}-{number}"),
+                                        if is_pinned { "Unpin" } else { "Pin" },
+                                        if is_pinned {
+                                            format!("Unpin saved scenario {number} from the comparison")
+                                        } else {
+                                            format!("Pin saved scenario {number} to compare side by side")
+                                        },
+                                        Some(is_pinned),
+                                        std::rc::Rc::new(move |cx| {
+                                            store.pin_variant(&key, number);
+                                            cx.refresh_windows();
+                                        }),
+                                    ),
+                                    palette,
+                                )
+                            })
+                            .child(act(
+                                "open",
+                                "Open",
+                                format!("Open saved scenario {number} in the working result"),
+                                |s, k, n| s.view_saved(k, Some(n)),
+                            ))
+                            .child(act(
+                                "restore",
+                                "Restore",
+                                format!("Restore saved scenario {number} as a new revision"),
+                                Store::restore,
+                            ))
+                            .child(act(
+                                "fork",
+                                "Fork",
+                                format!("Fork a new branch from saved scenario {number}"),
+                                Store::fork,
+                            )),
+                    ),
+            );
+        }
+        if let Some((left, right, lines)) = store.pinned_comparison(&key) {
+            let cell = |text: String, strong: bool| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.))
+                    .text_color(rgb(if strong {
+                        palette.ink
+                    } else {
+                        palette.secondary_ink
+                    }))
+                    .child(crate::view::safe_text(&text))
+            };
+            let summary = lines
+                .iter()
+                .map(|line| {
+                    format!(
+                        "{} {} → {} · {}",
+                        line.label,
+                        line.left,
+                        line.right,
+                        line.ratio.map_or_else(|| "—".into(), compare::ratio_text)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let id = format!("variant-comparison-{key}");
+            result = result.child(
+                div()
+                    .scene_probe(&format!("{id}={summary}"))
+                    .id(id.clone())
+                    .debug_selector(move || id)
+                    .role(gpui::Role::Table)
+                    .aria_label(format!("Comparison of saved scenarios {left} and {right}"))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded(px(10.))
+                    .bg(rgb(palette.sheet))
+                    .border_1()
+                    .border_color(rgb(palette.divider))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(cell("Reading".into(), true))
+                            .child(cell(format!("Saved {left}"), true))
+                            .child(cell(format!("Saved {right}"), true))
+                            .child(cell("Change".into(), true)),
+                    )
+                    .children(lines.into_iter().map(|line| {
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(cell(line.label, false))
+                            .child(cell(line.left, true))
+                            .child(cell(line.right, true))
+                            .child(cell(
+                                line.ratio.map_or_else(|| "—".into(), compare::ratio_text),
+                                false,
+                            ))
+                    })),
+            );
+        }
+    }
+    div()
+        .scene_probe("board-prompt-lanes")
+        .id("board-prompt-lanes")
+        .debug_selector(|| "board-prompt-lanes".to_owned())
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .children(chips)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap_4()
+                .child(conversation)
+                .child(result)
+                .child(variants),
+        )
+        .into_any_element()
+}
+
+#[derive(gpui::IntoElement)]
+struct TimelineInspector {
+    store: Store,
+    key: String,
+    block: Block,
+    palette: crate::presentation::ShellPalette,
+    title: String,
+}
+
+impl gpui::RenderOnce for TimelineInspector {
+    fn render(self, window: &mut gpui::Window, cx: &mut gpui::App) -> impl gpui::IntoElement {
+        use super::SceneProbe;
+        use gpui::{FontWeight, InteractiveElement, ParentElement, Styled, div, px, rgb};
+        use ycoding_client::atelier::spec::Property;
+        let p = self.palette;
+        let spec = &self.block.spec;
+        let revision = self.block.revision;
+        self.store.prepare(&self.key, spec, revision);
+        let viewing = self.store.viewing(&self.key).is_some();
+        let (values, _) = self.store.values(&self.key);
+        let evaluation = eval::evaluate(spec, &values);
+        let (shown, moving) = self.store.present(
+            &self.key,
+            &values,
+            motion::now_ms(),
+            crate::gpui_view::frame_motion(),
+        );
+        if moving {
+            window.request_animation_frame();
+        }
+        let built = spec.scene.as_ref().and_then(|_| {
+            self.store.built(&self.key, revision, &shown, || {
+                scene::build(
+                    spec,
+                    &shown,
+                    &eval::evaluate(spec, &shown),
+                    [
+                        (p.accent_graphic >> 16) as u8,
+                        (p.accent_graphic >> 8) as u8,
+                        p.accent_graphic as u8,
+                    ],
+                    &self.store.meshes(),
+                )
+            })
+        });
+        let dial = built.as_ref().and_then(|built| {
+            let part = spec.views.iter().find_map(|view| {
+                let ViewBody::Values { items } = &view.body else {
+                    return None;
+                };
+                items.iter().find_map(|id| {
+                    spec.bindings.iter().find_map(|binding| {
+                        (binding.property == Property::Label && &binding.node == id)
+                            .then_some(&binding.part)
+                    })
+                })
+            })?;
+            built.assembly.dial(part)?;
+            Some((built.clone(), part.clone()))
+        });
+        let block_view = BlockView {
+            store: self.store.clone(),
+            key: self.key.clone(),
+            block: self.block.clone(),
+            palette: p,
+            stale: false,
+        };
+        let stage = built.map(|built| {
+            div().w(px(260.)).flex_none().child(viewport::viewport(
+                &block_view,
+                built,
+                132.,
+                window,
+                cx,
+            ))
+        });
+        let slider = spec.inputs.iter().find_map(|input| match &input.control {
+            Control::Slider { min, max, step, .. } => Some((input, *min, *max, *step)),
+            _ => None,
+        });
+        let control = slider.map(|(input, min, max, step)| {
+            let shown_value =
+                eval::display(spec, &values, &evaluation, &input.id).unwrap_or_default();
+            let shown_value =
+                block::mapped_display(spec, &values, &evaluation, &input.id).unwrap_or(shown_value);
+            let current = match values.get(&input.id) {
+                Some(Value::Number(value)) => *value,
+                _ => min,
+            };
+            let value_id = format!("value-{}-{}={shown_value}", self.key, input.id);
+            let set = {
+                let (store, key, id, spec) = (
+                    self.store.clone(),
+                    self.key.clone(),
+                    input.id.clone(),
+                    spec.clone(),
+                );
+                move |value: f64| {
+                    if !viewing {
+                        store.set_direct(&key, &spec, &id, Value::Number(value));
+                    }
+                }
+            };
+            let nudge = {
+                let set = set.clone();
+                move |delta: controls::Step| {
+                    let next = match delta {
+                        controls::Step::Down => current - step,
+                        controls::Step::Up => current + step,
+                        controls::Step::PageDown => current - step * 10.,
+                        controls::Step::PageUp => current + step * 10.,
+                        controls::Step::Start => min,
+                        controls::Step::End => max,
+                    };
+                    set(next);
+                }
+            };
+            let drag = set;
+            let (minus, plus) = (nudge.clone(), nudge.clone());
+            let btn = |prefix: &str, text: &str, help: String, run: Rc<dyn Fn(&mut gpui::App)>| {
+                crate::gpui_host::shell::text_action(
+                    super::action_button_with_context(
+                        format!("{prefix}-{}-{}", self.key, input.id),
+                        text.to_owned(),
+                        help,
+                        None,
+                        run,
+                    ),
+                    p,
+                )
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(rgb(p.secondary_ink))
+                                .child(crate::view::safe_text(&input.label)),
+                        )
+                        .child(
+                            div()
+                                .scene_probe(&value_id)
+                                .id(value_id.clone())
+                                .debug_selector(move || value_id)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.ink))
+                                .child(crate::view::safe_text(&shown_value)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(btn(
+                            "less",
+                            "−",
+                            format!("Decrease {}", crate::view::safe_text(&input.label)),
+                            Rc::new(move |cx| {
+                                minus(controls::Step::Down);
+                                cx.refresh_windows();
+                            }),
+                        ))
+                        .child(div().flex_1().min_w_0().child(controls::track(
+                            controls::Track {
+                                id: format!("slider-{}-{}", self.key, input.id),
+                                label: crate::view::safe_text(&input.label),
+                                value_text: shown_value.clone(),
+                                value: current,
+                                range: (min, max, step),
+                                fraction: if max > min {
+                                    ((current - min) / (max - min)) as f32
+                                } else {
+                                    0.
+                                },
+                                stops: vec![],
+                                disabled: viewing,
+                                set: Rc::new(move |fraction, _, _| {
+                                    drag(min + (max - min) * f64::from(fraction));
+                                }),
+                                nudge: Rc::new(move |delta, _, _| nudge(delta)),
+                            },
+                            p,
+                            window,
+                            cx,
+                        )))
+                        .child(btn(
+                            "more",
+                            "+",
+                            format!("Increase {}", crate::view::safe_text(&input.label)),
+                            Rc::new(move |cx| {
+                                plus(controls::Step::Up);
+                                cx.refresh_windows();
+                            }),
+                        )),
+                )
+        });
+        let save = (!viewing).then(|| {
+            let (store, key) = (self.store.clone(), self.key.clone());
+            crate::gpui_host::shell::text_action(
+                super::action_button_with_context(
+                    format!("save-{}", self.key),
+                    "Save to Board".to_owned(),
+                    format!("Save to Board: {}", crate::view::safe_text(&spec.title)),
+                    None,
+                    Rc::new(move |cx| {
+                        store.save(&key);
+                        cx.refresh_windows();
+                    }),
+                ),
+                p,
+            )
+        });
+        let dial_id = format!("value-dial-{}", self.key);
+        let inspector_id = format!("timeline-inspector-{}", self.key);
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(px(8.))
+            .bg(rgb(p.sheet))
+            .border_1()
+            .border_color(rgb(p.divider))
+            .child(
+                div()
+                    .scene_probe(&inspector_id)
+                    .id(inspector_id.clone())
+                    .debug_selector(move || inspector_id)
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.secondary_ink))
+                    .child(crate::view::safe_text(&if viewing {
+                        format!("Snapshot preview · {}", self.title)
+                    } else {
+                        format!("Live view · {}", self.title)
+                    })),
+            )
+            .child(
+                div().flex().items_start().gap_3().children(stage).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .children(dial.map(|(built, part)| {
+                                    div()
+                                        .scene_probe(&dial_id)
+                                        .id(dial_id.clone())
+                                        .debug_selector(move || dial_id)
+                                        .child(viewport::dial(
+                                            self.store.clone(),
+                                            self.key.clone(),
+                                            built,
+                                            part,
+                                            p,
+                                            54.,
+                                        ))
+                                }))
+                                .children(save),
+                        )
+                        .children(control),
+                ),
+            )
+    }
+}
+
 pub(crate) fn timeline_cards(
     ui: &super::TranscriptUi,
     left: f32,
@@ -702,40 +1959,122 @@ pub(crate) fn timeline_cards(
         .revisions()
         .into_iter()
         .map(|revisions| {
-            let rows = revisions.saved.iter().map(|(number, revision, summary)| {
-                let (store, key, number) = (store.clone(), revisions.key.clone(), *number);
-                let open_focus = open_focus.clone();
-                let id = format!("timeline-saved-{}-{number}={summary}", revisions.key);
-                div()
-                    .scene_probe(&id)
-                    .id(id.clone())
-                    .debug_selector(move || id)
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(crate::view::safe_text(&format!("Saved {number} · r{revision} · {summary}"))),
-                    )
-                    .child(crate::gpui_host::shell::text_action(
+            let viewing = store.viewing(&revisions.key);
+            let rows = revisions.saved.iter().map(|row| {
+                let number = row.number;
+                let act = |name: &str, text: &'static str, help: String, run: fn(&Store, &str, usize), open: bool| {
+                    let (store, key, open_focus) = (store.clone(), revisions.key.clone(), open_focus.clone());
+                    crate::gpui_host::shell::text_action(
                         super::action_button_with_context(
-                            format!("timeline-inspect-{}-{number}", revisions.key),
-                            "Inspect in Focus",
-                            format!("Inspect saved scenario {number} in Focus without changing the live scenario"),
+                            format!("timeline-{name}-{}-{number}", revisions.key),
+                            text,
+                            help,
                             None,
                             std::rc::Rc::new(move |cx| {
-                                store.view_saved(&key, Some(number));
-                                open_focus();
+                                run(&store, &key, number);
+                                if open {
+                                    open_focus();
+                                }
                                 cx.refresh_windows();
                             }),
                         ),
                         palette,
-                    ))
+                    )
+                };
+                let id = format!("timeline-saved-{}-{number}={}", revisions.key, row.summary);
+                let differences = (viewing == Some(number)).then(|| {
+                    store
+                        .compare(&revisions.key, number)
+                        .into_iter()
+                        .map(|change| {
+                            let line = format!("{} · {} → {}", change.label, change.saved, change.live);
+                            let id = format!("timeline-compare-{}-{number}={line}", revisions.key);
+                            div()
+                                .scene_probe(&id)
+                                .id(id.clone())
+                                .debug_selector(move || id)
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(crate::view::safe_text(&line))
+                        })
+                        .collect::<Vec<_>>()
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .scene_probe(&id)
+                            .id(id.clone())
+                            .debug_selector(move || id)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(crate::view::safe_text(&format!(
+                                        "{} · r{} · {}",
+                                        row.label, row.revision, row.summary
+                                    ))),
+                            )
+                            .child(act(
+                                "inspect",
+                                "Inspect in Focus",
+                                format!("Inspect saved scenario {number} in Focus without changing the live scenario"),
+                                |s, k, n| s.view_saved(k, Some(n)),
+                                true,
+                            ))
+                            .child(act(
+                                "compare",
+                                "Compare",
+                                format!("Compare saved scenario {number} with the live scenario"),
+                                |s, k, n| s.view_saved(k, Some(n)),
+                                false,
+                            ))
+                            .child(act(
+                                "restore",
+                                "Restore",
+                                format!("Restore saved scenario {number} as a new revision and keep the original"),
+                                Store::restore,
+                                false,
+                            ))
+                            .child(act(
+                                "fork",
+                                "Fork",
+                                format!("Fork a new branch from saved scenario {number}"),
+                                Store::fork,
+                                false,
+                            )),
+                    )
+                    .children(differences.into_iter().flatten())
+            });
+            let back = viewing.map(|_| {
+                let (store, key) = (store.clone(), revisions.key.clone());
+                crate::gpui_host::shell::text_action(
+                    super::action_button_with_context(
+                        format!("timeline-back-{}", revisions.key),
+                        "Back to live",
+                        "Leave the preview and return to the live scenario".into(),
+                        None,
+                        std::rc::Rc::new(move |cx| {
+                            store.view_saved(&key, None);
+                            cx.refresh_windows();
+                        }),
+                    ),
+                    palette,
+                )
             });
             let live = format!("timeline-live-{}={}", revisions.key, revisions.live);
+            let inspector = revisions.block.clone().map(|block| TimelineInspector {
+                store: store.clone(),
+                key: revisions.key.clone(),
+                block,
+                palette,
+                title: revisions.title.clone(),
+            });
             div()
                 .w_full()
                 .flex()
@@ -746,8 +2085,16 @@ pub(crate) fn timeline_cards(
                         .min_w_0()
                         .flex()
                         .flex_col()
+                        .gap_2()
+                        .children(inspector)
+                        .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
                         .gap_1()
-                        .p_3()
+                        .p_2()
                         .rounded(px(8.))
                         .bg(rgb(palette.sheet))
                         .border_1()
@@ -757,7 +2104,11 @@ pub(crate) fn timeline_cards(
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(crate::view::safe_text(&format!("Saved scenarios · {} · stored on this device", revisions.title))),
+                                .child(crate::view::safe_text(&if revisions.saved.is_empty() {
+                                    format!("Live scenario · {}", revisions.title)
+                                } else {
+                                    format!("Saved scenarios · {} · stored on this device", revisions.title)
+                                })),
                         )
                         .children(rows)
                         .child(
@@ -767,6 +2118,8 @@ pub(crate) fn timeline_cards(
                                 .debug_selector(move || live)
                                 .text_color(rgb(palette.current_ink))
                                 .child(crate::view::safe_text(&format!("Live · {}", revisions.live))),
+                        )
+                        .children(back),
                         ),
                 )
                 .into_any_element()
@@ -782,6 +2135,12 @@ mod tests {
 
     const COOLER: &str = include_str!("../../../../schema/tests/fixtures/ui-v2/cooler.md");
     const BICYCLE: &str = include_str!("../../../../schema/tests/fixtures/ui-v2/bicycle.md");
+
+    fn flat(rows: Vec<Row>) -> Vec<(usize, u32, String)> {
+        rows.into_iter()
+            .map(|row| (row.number, row.revision, row.summary))
+            .collect()
+    }
 
     fn answer(message: &str, text: &str) -> crate::atelier::AnswerBlock {
         let units = crate::atelier::units(
@@ -847,7 +2206,7 @@ mod tests {
         let relaunched = open("own", "ses_one", 1);
         assert_eq!(temp(&relaunched), "68.2 °C · 95 W · 85 % · 60 s");
         assert_eq!(
-            relaunched.saved("msg_a-cooler"),
+            flat(relaunched.saved("msg_a-cooler")),
             [(1, 1, "65.8 °C · 80 W · 75 % · 60 s".to_owned())]
         );
         assert_eq!(
@@ -945,7 +2304,8 @@ mod tests {
                         &spec,
                         &values,
                         &evaluation,
-                        [0; 3]
+                        [0; 3],
+                        &HashMap::new()
                     ))
                     .is_some()
             );
@@ -1033,7 +2393,7 @@ mod tests {
             let reopened = reopen(&path, &spec, 1);
             assert_eq!(temp(&reopened), wanted, "reopened {order:?}");
             assert_eq!(
-                reopened.saved("msg_a-cooler"),
+                flat(reopened.saved("msg_a-cooler")),
                 [(1, 1, wanted.to_owned())],
                 "saved {order:?}"
             );
@@ -1064,15 +2424,15 @@ mod tests {
         store.save("msg_a-cooler");
         store.prepare("msg_a-cooler", &patched, 2);
         let frozen = vec![(1, 1, "65.8 °C · 80 W · 75 % · 60 s".to_owned())];
-        assert_eq!(store.saved("msg_a-cooler"), frozen);
+        assert_eq!(flat(store.saved("msg_a-cooler")), frozen);
         let revisions = store.revisions();
-        assert_eq!(revisions[0].saved, frozen);
+        assert_eq!(flat(revisions[0].saved.clone()), frozen);
         assert_eq!(revisions[0].live, "71.8 degC · 80 W · 75 % · 60 s");
         store.flush();
         drop(store);
         let reopened = reopen(&path, &patched, 2);
-        assert_eq!(reopened.saved("msg_a-cooler"), frozen);
-        assert_eq!(reopened.revisions()[0].saved, frozen);
+        assert_eq!(flat(reopened.saved("msg_a-cooler")), frozen);
+        assert_eq!(flat(reopened.revisions()[0].saved.clone()), frozen);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -1081,7 +2441,10 @@ mod tests {
         let spec = compile(COOLER).block("cooler").unwrap().spec.clone();
         let store = Store::default();
         store.prepare("msg_a-cooler", &spec, 1);
-        assert_eq!(store.revisions(), []);
+        let unsaved = store.revisions();
+        assert_eq!(unsaved.len(), 1);
+        assert!(unsaved[0].saved.is_empty());
+        assert_eq!(unsaved[0].live, "60.5 °C · 60 W · 60 % · 60 s");
         store.select("msg_a-cooler", Some("plate".into()));
         store.set("msg_a-cooler", &spec, "power", Value::Number(80.));
         store.set("msg_a-cooler", &spec, "fan", Value::Number(75.));
@@ -1094,7 +2457,7 @@ mod tests {
         let revisions = store.revisions();
         assert_eq!(revisions.len(), 1);
         assert_eq!(
-            revisions[0].saved,
+            flat(revisions[0].saved.clone()),
             [(1, 1, "65.8 °C · 80 W · 75 % · 60 s".to_owned())]
         );
         assert_eq!(revisions[0].live, "68.2 °C · 95 W · 85 % · 60 s");
@@ -1164,5 +2527,504 @@ mod tests {
         store.toggle_expanded("k");
         store.toggle_expanded("k");
         assert!(!store.expanded("k"));
+    }
+
+    fn serving(path: Option<&std::path::Path>, spec: &Spec) -> (Store, Rc<RefCell<Vec<Outgoing>>>) {
+        let store = Store::default();
+        if let Some(path) = path {
+            store.attach(path.to_owned());
+        }
+        store.runtime("own");
+        store.enter("ses_one");
+        store.serve_remote();
+        store.prepare("msg_a-cooler", spec, 1);
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let log = sent.clone();
+        store.link(Some(Rc::new(move |outgoing| {
+            log.borrow_mut().push(outgoing)
+        })));
+        (store, sent)
+    }
+
+    fn echo(sent: &Outgoing, id: &str) -> Incoming {
+        Incoming {
+            id: id.into(),
+            origin: sent.origin,
+            from: sent.from.clone(),
+            revision: sent.revision,
+            values: sent.values.clone(),
+            selected: sent.selected.clone(),
+        }
+    }
+
+    #[test]
+    fn a_connected_session_saves_only_what_the_server_returns() {
+        let spec = compile(COOLER).block("cooler").unwrap().spec.clone();
+        let (store, sent) = serving(None, &spec);
+        store.set("msg_a-cooler", &spec, "power", Value::Number(80.));
+        store.save("msg_a-cooler");
+        assert!(
+            store.saved("msg_a-cooler").is_empty(),
+            "nothing is saved locally"
+        );
+        assert_eq!(sent.borrow().len(), 1);
+        let first = sent.borrow()[0].clone();
+        assert_eq!(first.origin, Origin::Save);
+        assert!(first.label.starts_with("Saved ") && first.label.chars().count() <= 64);
+        assert_eq!(
+            store.apply_remote("msg_a-cooler", vec![echo(&first, "scn_1")]),
+            1
+        );
+        assert_eq!(
+            store.apply_remote("msg_a-cooler", vec![echo(&first, "scn_1")]),
+            0,
+            "acknowledgement and event converge"
+        );
+        assert_eq!(flat(store.saved("msg_a-cooler")).len(), 1);
+    }
+
+    #[test]
+    fn fork_and_restore_ask_the_server_then_adopt_only_their_own_entry() {
+        let spec = compile(COOLER).block("cooler").unwrap().spec.clone();
+        let (store, sent) = serving(None, &spec);
+        store.set("msg_a-cooler", &spec, "power", Value::Number(80.));
+        store.save("msg_a-cooler");
+        let first = sent.borrow()[0].clone();
+        store.apply_remote("msg_a-cooler", vec![echo(&first, "scn_1")]);
+        store.set("msg_a-cooler", &spec, "power", Value::Number(120.));
+        store.restore("msg_a-cooler", 1);
+        store.restore("msg_a-cooler", 99);
+        assert_eq!(sent.borrow().len(), 2, "an unknown snapshot sends nothing");
+        let asked = sent.borrow()[1].clone();
+        assert_eq!(
+            (asked.origin, asked.from.as_deref()),
+            (Origin::Restore, Some("scn_1"))
+        );
+        assert_eq!(
+            flat(store.saved("msg_a-cooler")).len(),
+            1,
+            "no local append"
+        );
+        let other_client = Incoming {
+            id: "scn_other".into(),
+            origin: Origin::Restore,
+            from: Some("scn_9".into()),
+            ..echo(&asked, "scn_other")
+        };
+        store.apply_remote("msg_a-cooler", vec![other_client]);
+        let live = store.values("msg_a-cooler").0;
+        assert_eq!(
+            live.get("power"),
+            Some(&Value::Number(120.)),
+            "another client's restore leaves this live state alone"
+        );
+        store.apply_remote("msg_a-cooler", vec![echo(&asked, "scn_2")]);
+        let live = store.values("msg_a-cooler").0;
+        assert_eq!(
+            live.get("power"),
+            Some(&Value::Number(80.)),
+            "its own restore is adopted"
+        );
+        assert_eq!(flat(store.saved("msg_a-cooler")).len(), 3);
+    }
+
+    #[test]
+    fn a_disconnected_client_sends_nothing_and_saves_nothing() {
+        let spec = compile(COOLER).block("cooler").unwrap().spec.clone();
+        let (store, sent) = serving(None, &spec);
+        store.link(None);
+        store.save("msg_a-cooler");
+        assert!(sent.borrow().is_empty());
+        assert!(store.saved("msg_a-cooler").is_empty());
+    }
+
+    #[test]
+    fn local_saved_arrays_stay_recoverable_but_never_canonical_for_a_connected_session() {
+        let spec = compile(COOLER).block("cooler").unwrap().spec.clone();
+        let path = scenario_file("recoverable");
+        let local = reopen(&path, &spec, 1);
+        local.set("msg_a-cooler", &spec, "power", Value::Number(80.));
+        local.save("msg_a-cooler");
+        local.flush();
+        drop(local);
+        let (connected, _) = serving(Some(&path), &spec);
+        assert!(connected.saved("msg_a-cooler").is_empty());
+        connected.set("msg_a-cooler", &spec, "fan", Value::Number(75.));
+        connected.flush();
+        drop(connected);
+        let again = reopen(&path, &spec, 1);
+        assert_eq!(
+            flat(again.saved("msg_a-cooler")).len(),
+            1,
+            "the earlier local save survived"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn identical_block_ids_in_two_parts_keep_separate_scenario_keys_and_the_first_keeps_the_legacy_key()
+     {
+        let store = Store::default();
+        let first = store.key_for("msg_a", 1, "cooler");
+        let second = store.key_for("msg_a", 3, "cooler");
+        assert_eq!(first, "msg_a-cooler", "the persisted legacy key is kept");
+        assert_ne!(first, second);
+        assert_eq!(
+            store.key_for("msg_a", 3, "cooler"),
+            second,
+            "stable on every render"
+        );
+        assert_eq!(store.key_for("msg_a", 1, "cooler"), first);
+        assert_eq!(store.binding(&first).map(|key| key.part), Some(1));
+        assert_eq!(store.binding(&second).map(|key| key.part), Some(3));
+        assert_eq!(store.peek_key("msg_a", 3, "cooler"), second);
+        assert_eq!(store.key_for("msg_b", 3, "cooler"), "msg_b-cooler");
+    }
+
+    #[test]
+    fn an_offline_save_explains_itself_and_keeps_the_local_edit() {
+        let spec = compile(COOLER).block("cooler").unwrap().spec.clone();
+        let (store, sent) = serving(None, &spec);
+        store.set("msg_a-cooler", &spec, "power", Value::Number(80.));
+        store.link(None);
+        store.save("msg_a-cooler");
+        assert!(sent.borrow().is_empty());
+        assert!(store.saved("msg_a-cooler").is_empty());
+        let note = store
+            .notice("msg_a-cooler")
+            .expect("a truthful failure is shown");
+        assert!(note.contains("reconnect") && note.contains("edits are kept"));
+        assert_eq!(
+            store.values("msg_a-cooler").0.get("power"),
+            Some(&Value::Number(80.))
+        );
+        let log = sent.clone();
+        store.link(Some(Rc::new(move |outgoing| {
+            log.borrow_mut().push(outgoing)
+        })));
+        store.save("msg_a-cooler");
+        assert_eq!(sent.borrow().len(), 1);
+        assert_eq!(
+            store.notice("msg_a-cooler"),
+            None,
+            "a sent request clears the note"
+        );
+    }
+
+    #[test]
+    fn pinning_two_saved_variants_builds_a_side_by_side_comparison_and_a_third_pin_replaces_the_oldest()
+     {
+        let spec = compile(COOLER).block("cooler").unwrap().spec.clone();
+        let store = Store::default();
+        store.enter("ses_one");
+        store.prepare("msg_a-cooler", &spec, 1);
+        for power in [40., 80., 120.] {
+            store.set("msg_a-cooler", &spec, "power", Value::Number(power));
+            store.save("msg_a-cooler");
+        }
+        assert!(store.pinned_comparison("msg_a-cooler").is_none());
+        store.pin_variant("msg_a-cooler", 1);
+        assert!(
+            store.pinned_comparison("msg_a-cooler").is_none(),
+            "one pin is not a comparison"
+        );
+        store.pin_variant("msg_a-cooler", 3);
+        let (left, right, lines) = store.pinned_comparison("msg_a-cooler").unwrap();
+        assert_eq!((left, right), (1, 3));
+        let power = lines.iter().find(|line| line.label == "CPU power").unwrap();
+        assert_eq!(
+            (power.left.as_str(), power.right.as_str(), power.ratio),
+            ("40 W", "120 W", Some(3.))
+        );
+        store.pin_variant("msg_a-cooler", 2);
+        assert_eq!(store.pinned("msg_a-cooler"), [3, 2]);
+        store.pin_variant("msg_a-cooler", 2);
+        assert_eq!(store.pinned("msg_a-cooler"), [3]);
+        store.pin_variant("msg_a-cooler", 99);
+        assert_eq!(
+            store.pinned("msg_a-cooler"),
+            [3],
+            "a number that is not saved never counts"
+        );
+        let bars = store.variant_bars("msg_a-cooler");
+        assert_eq!(bars.len(), 3);
+        assert!(bars[&1][0] < bars[&3][0]);
+    }
+    const LENS: &str = include_str!("../../../../schema/tests/fixtures/ui-v2/lens.md");
+
+    fn lens_f4() -> String {
+        let slider = "\"label\":\"Aperture stop\",\"min\":0,\"max\":19,\"step\":1,\"default\":4";
+        let everyday = "{\"id\":\"everyday\",\"label\":\"Everyday\",\"values\":{\"stop\":4,";
+        assert!(LENS.contains(slider) && LENS.contains(everyday));
+        LENS.replacen(slider, &slider.replace("\"default\":4", "\"default\":7"), 1)
+            .replacen(everyday, &everyday.replace("\"stop\":4", "\"stop\":7"), 1)
+    }
+
+    fn turn(id: &str, from_user: bool) -> crate::ui::Message {
+        crate::ui::Message {
+            id: id.into(),
+            created: 1,
+            streaming: false,
+            author: if from_user { "You" } else { "Agent" }.into(),
+            text: "Set aperture to f/4".into(),
+            from_user,
+            delivery: crate::ui::DeliveryStatus::Sent,
+            parts: vec![],
+            rating: None,
+        }
+    }
+
+    struct Lens {
+        store: Store,
+        source: Block,
+        reply: Block,
+        key: String,
+    }
+
+    fn lens(session: &str) -> Lens {
+        let (source, reply) = (
+            compile(LENS).block("lens").unwrap().clone(),
+            compile(&lens_f4()).block("lens").unwrap().clone(),
+        );
+        let store = Store::default();
+        store.enter(session);
+        let key = store.key_for("msg_a", 0, "lens");
+        store.prepare(&key, &source.spec, source.revision);
+        store.set(&key, &source.spec, "rays", Value::Bool(true));
+        store.select(&key, Some("front-element".into()));
+        Lens {
+            store,
+            source,
+            reply,
+            key,
+        }
+    }
+
+    #[test]
+    fn a_scene_selected_part_opens_chosen_and_escape_or_a_new_choice_survives_revisions() {
+        let block = compile(LENS).block("lens").unwrap().clone();
+        let store = Store::default();
+        store.enter("ses_one");
+        store.prepare("k", &block.spec, 1);
+        assert_eq!(store.inspection("k").selected.as_deref(), Some("iris"));
+
+        store.prepare("k", &block.spec, 2);
+        assert_eq!(
+            store.inspection("k").selected.as_deref(),
+            Some("iris"),
+            "an untouched revision keeps the opening choice"
+        );
+
+        store.select("k", None);
+        store.set("k", &block.spec, "rays", Value::Bool(true));
+        store.prepare("k", &block.spec, 3);
+        assert_eq!(store.inspection("k").selected, None, "Escape stays cleared");
+
+        store.select("k", Some("front-element".into()));
+        store.prepare("k", &block.spec, 4);
+        assert_eq!(
+            store.inspection("k").selected.as_deref(),
+            Some("front-element"),
+            "a new choice survives the next revision"
+        );
+    }
+
+    #[test]
+    fn the_timeline_opened_cold_shows_the_live_scenario_of_an_answer_never_rendered() {
+        let store = Store::default();
+        store.enter("ses_one");
+        assert!(store.revisions().is_empty());
+        let answer = crate::atelier::AnswerBlock {
+            message: "msg_a".into(),
+            part: 0,
+            block: "lens".into(),
+            title: "lens".into(),
+            scenario: String::new(),
+        };
+        store.prepare_answers(&[answer], LENS);
+        let revisions = store.revisions();
+        assert_eq!(revisions.len(), 1);
+        assert_eq!(revisions[0].key, "msg_a-lens");
+        assert!(revisions[0].saved.is_empty());
+        assert!(revisions[0].live.contains("2.8"), "{}", revisions[0].live);
+    }
+
+    #[test]
+    fn the_timeline_revisions_carry_the_whole_block_so_the_inspector_is_the_one_live_scene() {
+        let block = compile(LENS).block("lens").unwrap().clone();
+        let store = Store::default();
+        store.enter("ses_one");
+        let answer = crate::atelier::AnswerBlock {
+            message: "msg_a".into(),
+            part: 0,
+            block: "lens".into(),
+            title: "lens".into(),
+            scenario: String::new(),
+        };
+        store.prepare_answers(&[answer.clone(), answer], LENS);
+        let revisions = store.revisions();
+        assert_eq!(
+            revisions.len(),
+            1,
+            "a repeated answer is one inspector, not two scenes"
+        );
+        let carried = revisions[0].block.as_ref().expect("block");
+        assert_eq!(
+            (carried.id.as_str(), carried.revision),
+            ("lens", block.revision)
+        );
+        assert_eq!(carried.spec, block.spec);
+    }
+
+    #[test]
+    fn a_stop_index_that_selects_an_f_number_reads_as_that_f_number() {
+        let spec = compile(LENS).block("lens").unwrap().spec.clone();
+        let shown = |stop: f64| {
+            let values =
+                eval::set(&spec, &eval::defaults(&spec), "stop", Value::Number(stop)).unwrap();
+            let evaluation = eval::evaluate(&spec, &values);
+            block::mapped_display(&spec, &values, &evaluation, "stop")
+        };
+        assert_eq!(shown(4.).as_deref(), Some("f-number 2.8"));
+        assert_eq!(shown(13.).as_deref(), Some("f-number 8.0"));
+        let values = eval::defaults(&spec);
+        let evaluation = eval::evaluate(&spec, &values);
+        assert_eq!(
+            block::mapped_display(&spec, &values, &evaluation, "distance"),
+            None,
+            "an input no lookup reads keeps its own value"
+        );
+    }
+
+    #[test]
+    fn the_timeline_shows_the_live_scenario_before_anything_is_saved() {
+        let block = compile(LENS).block("lens").unwrap().clone();
+        let store = Store::default();
+        store.prepare("k", &block.spec, 1);
+        let revisions = store.revisions();
+        assert_eq!(revisions.len(), 1);
+        assert!(revisions[0].saved.is_empty());
+        assert!(revisions[0].live.contains("2.8"), "{}", revisions[0].live);
+    }
+
+    fn lens_default() -> Option<String> {
+        Live::new(&compile(LENS).block("lens").unwrap().spec, 1).initial
+    }
+
+    fn follow(lens: &Lens, session: &str, prompt: &str, reply: &str) -> String {
+        lens.store.observe_transcript(
+            Some(session),
+            &[
+                turn("msg_q", true),
+                turn("msg_a", false),
+                turn(prompt, true),
+                turn(reply, false),
+            ],
+        );
+        let key = lens.store.key_for(reply, 0, "lens");
+        lens.store
+            .prepare(&key, &lens.reply.spec, lens.reply.revision);
+        key
+    }
+
+    fn shown(lens: &Lens, key: &str) -> (Value, Value, Option<String>) {
+        let (values, _) = lens.store.values(key);
+        (
+            values["stop"],
+            values["rays"],
+            lens.store.inspection(key).selected,
+        )
+    }
+
+    #[test]
+    fn the_submitted_chips_carry_the_selected_front_element_and_touched_rays_into_the_reply_with_its_own_f4_default()
+     {
+        let lens = lens("ses_one");
+        lens.store.ask_scenario(&lens.key, &lens.source);
+        lens.store
+            .ask_part(&lens.key, &lens.source, "front-element");
+        lens.store.submit_asks("msg_t");
+        assert!(lens.store.asks().is_empty());
+        let key = follow(&lens, "ses_one", "msg_t", "msg_r");
+        assert_eq!(
+            shown(&lens, &key),
+            (
+                Value::Number(7.),
+                Value::Bool(true),
+                Some("front-element".into())
+            )
+        );
+        assert_eq!(
+            shown(&lens, &lens.key),
+            (
+                Value::Number(4.),
+                Value::Bool(true),
+                Some("front-element".into())
+            ),
+            "the source keeps its own state"
+        );
+    }
+
+    #[test]
+    fn a_reply_to_another_message_a_removed_chip_or_another_session_inherits_nothing() {
+        let plain = (Value::Number(7.), Value::Bool(false), lens_default());
+
+        let lens_a = lens("ses_one");
+        lens_a.store.ask_scenario(&lens_a.key, &lens_a.source);
+        lens_a
+            .store
+            .ask_part(&lens_a.key, &lens_a.source, "front-element");
+        lens_a.store.submit_asks("msg_t");
+        let key = follow(&lens_a, "ses_one", "msg_later", "msg_r");
+        assert_eq!(
+            shown(&lens_a, &key),
+            plain,
+            "a later prompt is not the submitted one"
+        );
+
+        let lens_b = lens("ses_one");
+        lens_b.store.ask_scenario(&lens_b.key, &lens_b.source);
+        lens_b
+            .store
+            .ask_part(&lens_b.key, &lens_b.source, "front-element");
+        lens_b.store.submit_asks("msg_t");
+        lens_b.store.enter("ses_two");
+        let key = follow(&lens_b, "ses_two", "msg_t", "msg_r");
+        assert_eq!(
+            shown(&lens_b, &key),
+            plain,
+            "another session never inherits"
+        );
+
+        let lens_c = lens("ses_one");
+        lens_c.store.ask_scenario(&lens_c.key, &lens_c.source);
+        lens_c
+            .store
+            .ask_part(&lens_c.key, &lens_c.source, "front-element");
+        let part = lens_c
+            .store
+            .asks()
+            .into_iter()
+            .find(|ask| ask.key.ends_with("/part"))
+            .unwrap();
+        lens_c.store.remove_ask(&part.key);
+        lens_c.store.submit_asks("msg_t");
+        let key = follow(&lens_c, "ses_one", "msg_t", "msg_r");
+        assert_eq!(
+            shown(&lens_c, &key),
+            (Value::Number(7.), Value::Bool(true), lens_default()),
+            "only the submitted scenario chip carries; the removed part chip does not"
+        );
+
+        let lens_d = lens("ses_one");
+        lens_d.store.ask_scenario(&lens_d.key, &lens_d.source);
+        lens_d.store.clear_asks();
+        lens_d.store.submit_asks("msg_t");
+        let key = follow(&lens_d, "ses_one", "msg_t", "msg_r");
+        assert_eq!(
+            shown(&lens_d, &key),
+            plain,
+            "cleared chips are never submitted"
+        );
     }
 }

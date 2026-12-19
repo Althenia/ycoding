@@ -1066,8 +1066,8 @@ body:has(.app) {
 }
 .request [data-decision-key] { display: inline-flex; align-items: center; gap: var(--yc-space-1); min-block-size: var(--yc-control-h-dense); padding-inline: var(--yc-space-2); border: 0; border-radius: var(--yc-radius-detail); background: transparent; color: var(--yc-ink-secondary); font: var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); }
 .request [data-decision-key="y"] { background: var(--yc-accent-solid); color: var(--yc-on-accent); font-weight: var(--yc-weight-semibold); }
-.request [data-decision-key="y"]::before { color: inherit; }
 .request [data-decision-key]::before { content: "[" attr(data-decision-key) "]"; color: var(--yc-ink-secondary); font-family: var(--yc-font-mono); }
+.request [data-decision-key="y"]::before { color: inherit; }
 .request [data-decision-key="n"] { color: var(--yc-danger-ink); box-shadow: inset 0 0 0 var(--yc-border-width) var(--yc-line-field); }
 .request [data-decision-key]:focus-visible { outline: none; box-shadow: var(--yc-focus-glow); }
 @media (hover: hover) {

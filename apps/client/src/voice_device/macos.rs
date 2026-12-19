@@ -141,7 +141,23 @@ pub(super) async fn conversation(
     stopped: Receiver<()>,
     publisher: &Publish,
 ) -> Result<(), String> {
-    if !permission(&stopped).await? {
+    let check = VoiceStart {
+        session_id: session_id.clone(),
+        provider,
+        client_epoch: epoch(),
+        options: options.clone(),
+    };
+    let checking = compio::time::timeout(Duration::from_secs(15), client.check_voice(check)).fuse();
+    futures_util::pin_mut!(checking);
+    select_biased! {
+        _ = stopped.recv().fuse() => return Ok(()),
+        result = checking => match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error.to_string()),
+            Err(_) => return Err("The voice service did not confirm the route. Start voice again to retry.".into()),
+        },
+    }
+    if !permission(&stopped).await? || stopped.is_closed() {
         return Ok(());
     }
     let start = VoiceStart {

@@ -20,7 +20,7 @@ use see::sync as watch;
 pub use serde_json::Value;
 use serde_json::json;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     pin::pin,
     sync::{Arc, Mutex, Weak},
     time::Duration,
@@ -193,7 +193,7 @@ pub type PointerSpeed = Arc<dyn Fn(&str) -> String + Send + Sync>;
 pub type Shortcut = Arc<dyn Fn() + Send + Sync>;
 pub type PlannerSource =
     Arc<dyn Fn(&str) -> Future<'static, Option<Arc<planner::Planner>>> + Send + Sync>;
-type Talker = async_channel::Sender<planner::talker::Signal>;
+type Talker = live::Line;
 pub type CaptureAdmission =
     Arc<dyn Fn(String, String, Value) -> Future<'static, Result<(), Error>> + Send + Sync>;
 pub struct Options {
@@ -270,9 +270,22 @@ struct Task {
 #[derive(Default)]
 struct Stream {
     commands: HashMap<String, Command>,
+    settled: VecDeque<String>,
     last_input: u64,
     guard_until: u64,
     picture_after: u64,
+}
+impl Stream {
+    fn end(&mut self, id: &str) -> Option<Command> {
+        if self.settled.len() == MAX_SETTLED {
+            self.settled.pop_front();
+        }
+        self.settled.push_back(id.to_owned());
+        self.commands.remove(id)
+    }
+    fn is_settled(&self, id: &str) -> bool {
+        self.settled.iter().any(|settled| settled == id)
+    }
 }
 struct Command {
     intent: u64,
@@ -311,6 +324,7 @@ impl Command {
     }
 }
 const MAX_COMMANDS: usize = 16;
+const MAX_SETTLED: usize = 64;
 const INHIBIT_QUIET: u64 = 2_000;
 type Presenter = (Arc<dyn Driver>, String, watch::Receiver<bool>);
 fn skipped(id: &str, reason: &str) -> Value {
@@ -346,6 +360,7 @@ struct Entry {
     capabilities: Capabilities,
     intent: watch::Sender<u64>,
     elements: HashSet<String>,
+    anchors: HashMap<String, String>,
     task: Task,
     stream: Stream,
     talker: Option<Talker>,
@@ -468,9 +483,65 @@ fn observable(mut expect: Value, elements: &HashSet<String>) -> Value {
     }
     expect
 }
+fn chrome_expectation(
+    kind: &str,
+    expect: Value,
+    action: &Value,
+    anchors: &HashMap<String, String>,
+    elements: &HashSet<String>,
+) -> Value {
+    let unverifiable = json!({"unverifiable": true});
+    if expect["elementID"].is_null() {
+        return if expect.get("absent").is_some() {
+            unverifiable
+        } else {
+            observable(expect, elements)
+        };
+    }
+    let plain = expect.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .all(|key| matches!(key.as_str(), "elementID" | "value" | "absent"))
+    });
+    let anchor = match kind {
+        "chrome-owned" | "chrome-isolated" => {
+            expect["elementID"].as_str().and_then(|id| anchors.get(id))
+        }
+        _ => None,
+    };
+    let tied = match expect.get("value") {
+        Some(value) => {
+            action["type"] == "fill"
+                && action["elementID"] == expect["elementID"]
+                && action["text"] == *value
+        }
+        None => expect["absent"] == true && action["elementID"] == expect["elementID"],
+    };
+    match anchor {
+        Some(anchor) if plain && tied => {
+            let mut bound = json!({"anchor": anchor});
+            for key in ["value", "absent"] {
+                if let Some(wanted) = expect.get(key) {
+                    bound[key] = wanted.clone();
+                }
+            }
+            bound
+        }
+        _ => unverifiable,
+    }
+}
 fn satisfied(expect: &Value, observation: &Value, evidence: Option<&str>) -> bool {
+    if expect["unverifiable"] == true {
+        return false;
+    }
     if let Some(evidence) = evidence {
-        return evidence == "verified";
+        return expect["bound"] == true && evidence == "verified";
+    }
+    if expect["bound"] == true {
+        return false;
+    }
+    if expect.get("anchor").is_some() {
+        return observation["check"]["verified"] == true;
     }
     if expect["unverifiable"] == true || expect["absent"] == true {
         return false;
@@ -1126,6 +1197,7 @@ impl Authority {
                 capabilities,
                 intent: watch::channel(1).0,
                 elements: HashSet::new(),
+                anchors: HashMap::new(),
                 task: Task::default(),
                 stream: Stream::default(),
                 talker: None,
@@ -1416,18 +1488,24 @@ impl Authority {
         generation: &str,
     ) -> Result<Value, Error> {
         let mut call = self.begin(session, generation, false)?;
+        let check;
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let entry = state.entries.get_mut(session).ok_or(Error("stale"))?;
             entry.revision = None;
             entry.candidate = None;
+            check = entry
+                .task
+                .expect
+                .clone()
+                .filter(|expect| expect.get("anchor").is_some());
+        }
+        let mut input = json!({"id":call.lease});
+        if let Some(check) = check {
+            input["check"] = check;
         }
         let mut result = call
-            .invoke(
-                Operation::Observe,
-                json!({"id":call.lease}),
-                self.options.timeout,
-            )
+            .invoke(Operation::Observe, input, self.options.timeout)
             .await;
         let evidence = result
             .as_mut()
@@ -1466,7 +1544,23 @@ impl Authority {
             .flatten()
             .map(|e| text(e, "id").to_owned())
             .collect();
+        entry.anchors = result["elements"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                Some((
+                    e["id"].as_str()?.to_owned(),
+                    e["anchor"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
         let mut result = result;
+        for element in result["elements"].as_array_mut().into_iter().flatten() {
+            if let Some(fields) = element.as_object_mut() {
+                fields.remove("anchor");
+            }
+        }
         result["intent"] = json!(entry.intent());
         let fact = entry.task.expect.take().and_then(|expect| {
             let outcome = if satisfied(&expect, &result, evidence.as_ref().and_then(Value::as_str))
@@ -1488,6 +1582,9 @@ impl Authority {
         if let Some(fact) = fact {
             (self.options.changed)(session, generation);
             (self.options.record)(session, fact);
+        }
+        if let Some(fields) = result.as_object_mut() {
+            fields.remove("check");
         }
         Ok(result)
     }
@@ -1684,9 +1781,45 @@ impl Authority {
             entry.task.outcome = None;
             entry.task.expect = None;
             entry.task.note = None;
+            let kind = entry
+                .target
+                .as_ref()
+                .and_then(|target| target["kind"].as_str())
+                .unwrap_or_default()
+                .to_owned();
             let expect = expect
                 .filter(valid_expectation)
-                .map(|expect| observable(expect, &entry.elements));
+                .map(|expect| match kind.as_str() {
+                    "chrome-tab" => {
+                        let mut expect = observable(expect, &entry.elements);
+                        let wanted =
+                            expect.get("value").is_some() || expect.get("absent").is_some();
+                        if expect["unverifiable"] == true
+                            || expect.get("elementID").is_none()
+                            || !wanted
+                        {
+                            return expect;
+                        }
+                        let tied = match expect.get("value") {
+                            Some(value) => {
+                                action["type"] == "fill"
+                                    && action["elementID"] == expect["elementID"]
+                                    && action["text"] == *value
+                            }
+                            None => action["elementID"] == expect["elementID"],
+                        };
+                        if tied {
+                            expect["bound"] = json!(true);
+                            expect
+                        } else {
+                            json!({"unverifiable": true})
+                        }
+                    }
+                    kind if kind.starts_with("chrome-") => {
+                        chrome_expectation(kind, expect, &action, &entry.anchors, &entry.elements)
+                    }
+                    _ => observable(expect, &entry.elements),
+                });
             let live = entry
                 .live()
                 .then(|| (entry.intent(), entry.control.as_str()));
@@ -1703,11 +1836,11 @@ impl Authority {
             None => {}
         }
         if let Some(expect) = &expect
-            && call.target["kind"] == "chrome-tab"
-            && action.get("elementID").is_some()
-            && expect["unverifiable"] != true
+            && expect["bound"] == true
         {
-            input["expect"] = expect.clone();
+            let mut armed = expect.clone();
+            armed.as_object_mut().map(|fields| fields.remove("bound"));
+            input["expect"] = armed;
         }
         if let Some((intent, control)) = live {
             input["intent"] = json!(intent);
@@ -1803,9 +1936,19 @@ impl Authority {
             }
             let presenter = entry.presenter();
             let current = entry.intent();
-            let next = match text(&update, "op") {
+            let op = text(&update, "op");
+            if entry.stream.is_settled(&id)
+                && matches!(op, "begin" | "delta" | "ready" | "cancelled")
+            {
+                return match op {
+                    "ready" => skipped(&id, "unknown"),
+                    "cancelled" => json!({"commandID":id,"outcome":"cancelled"}),
+                    _ => refused("stale"),
+                };
+            }
+            let next = match op {
                 "begin" | "delta" if intent != current => {
-                    entry.stream.commands.remove(&id);
+                    entry.stream.end(&id);
                     Next::Settle(skipped(&id, "stale_intent"))
                 }
                 "begin"
@@ -1832,7 +1975,7 @@ impl Authority {
                     command.merge(&update);
                     Next::Preview(command.preview(&id), command.revision)
                 }
-                "ready" => match entry.stream.commands.remove(&id) {
+                "ready" => match entry.stream.end(&id) {
                     None => Next::Settle(skipped(&id, "unknown")),
                     Some(mut command) => {
                         command.merge(&update);
@@ -1852,7 +1995,7 @@ impl Authority {
                     }
                 },
                 "cancelled" => {
-                    entry.stream.commands.remove(&id);
+                    entry.stream.end(&id);
                     Next::Settle(json!({"commandID":id,"outcome":"cancelled"}))
                 }
                 _ => return refused("policy"),
@@ -2079,13 +2222,11 @@ impl Authority {
             entry.stream.last_input = entry.stream.last_input.max(at);
             entry.stream.guard_until = entry.stream.guard_until.max(quiet_until);
             entry.revision = None;
-            let mut ids = entry
-                .stream
-                .commands
-                .drain()
-                .map(|(id, _)| id)
-                .collect::<Vec<_>>();
+            let mut ids = entry.stream.commands.keys().cloned().collect::<Vec<_>>();
             ids.sort();
+            for id in &ids {
+                entry.stream.end(id);
+            }
             (ids, entry.presenter())
         };
         for id in skipped_ids {
@@ -3256,5 +3397,150 @@ done
         authority.shutdown().await.unwrap();
         assert!(started.elapsed() < Duration::from_millis(500));
         let _ = std::fs::remove_dir_all(&directory);
+    }
+}
+
+#[cfg(test)]
+mod chrome_expectations {
+    use super::*;
+
+    const FIELD: &str = "10000000-0000-4000-8000-000000000001";
+    const OTHER: &str = "10000000-0000-4000-8000-000000000002";
+    const ANCHOR: &str = "10000000-0000-4000-8000-0000000000a1";
+
+    fn anchors() -> HashMap<String, String> {
+        HashMap::from([
+            (FIELD.to_owned(), ANCHOR.to_owned()),
+            (
+                OTHER.to_owned(),
+                "10000000-0000-4000-8000-0000000000a2".to_owned(),
+            ),
+        ])
+    }
+
+    fn bind(kind: &str, expect: Value, action: Value) -> Value {
+        let elements = HashSet::from([FIELD.to_owned(), OTHER.to_owned()]);
+        chrome_expectation(kind, expect, &action, &anchors(), &elements)
+    }
+
+    fn fill(text: &str) -> Value {
+        json!({"platform":"chrome","type":"fill","elementID":FIELD,"text":text})
+    }
+
+    #[test]
+    fn a_fill_check_binds_the_dispatched_field_and_its_written_value() {
+        let expect = json!({"elementID":FIELD,"value":"8"});
+        for kind in ["chrome-owned", "chrome-isolated"] {
+            assert_eq!(
+                bind(kind, expect.clone(), fill("8")),
+                json!({"anchor":ANCHOR,"value":"8"})
+            );
+        }
+        for (expect, action) in [
+            (json!({"elementID":FIELD,"value":"9"}), fill("8")),
+            (json!({"elementID":OTHER,"value":"8"}), fill("8")),
+            (
+                expect.clone(),
+                json!({"platform":"chrome","type":"click","elementID":FIELD}),
+            ),
+            (
+                json!({"elementID":FIELD,"value":"8","label":"Parallel jobs"}),
+                fill("8"),
+            ),
+        ] {
+            assert_eq!(
+                bind("chrome-owned", expect, action),
+                json!({"unverifiable":true})
+            );
+        }
+    }
+
+    #[test]
+    fn removal_binds_the_dispatched_anchored_element_and_nothing_else() {
+        let click = json!({"platform":"chrome","type":"click","elementID":OTHER});
+        let same = json!({"platform":"chrome","type":"click","elementID":FIELD});
+        for kind in ["chrome-owned", "chrome-isolated"] {
+            assert_eq!(
+                bind(kind, json!({"elementID":FIELD,"absent":true}), same.clone()),
+                json!({"anchor":ANCHOR,"absent":true})
+            );
+            assert_eq!(
+                bind(
+                    kind,
+                    json!({"elementID":FIELD,"absent":true}),
+                    click.clone()
+                ),
+                json!({"unverifiable":true}),
+                "{kind}: removing another element is not the dispatched operation"
+            );
+            assert_eq!(
+                bind(kind, json!({"elementID":OTHER,"absent":true}), same.clone()),
+                json!({"unverifiable":true})
+            );
+        }
+        for expect in [
+            json!({"role":"button","label":"Row A","absent":true}),
+            json!({"elementID":"10000000-0000-4000-8000-0000000000ff","absent":true}),
+            json!({"elementID":FIELD,"label":"Row A","absent":true}),
+        ] {
+            assert_eq!(
+                bind("chrome-owned", expect, click.clone()),
+                json!({"unverifiable":true})
+            );
+        }
+    }
+
+    #[test]
+    fn the_isolated_browser_proves_a_same_field_fill_and_an_anchored_removal_only_by_anchor() {
+        assert_eq!(
+            bind(
+                "chrome-isolated",
+                json!({"elementID":FIELD,"value":"8"}),
+                fill("8")
+            ),
+            json!({"anchor":ANCHOR,"value":"8"})
+        );
+        let click = json!({"platform":"chrome","type":"click","elementID":OTHER});
+        let same = json!({"platform":"chrome","type":"click","elementID":FIELD});
+        assert_eq!(
+            bind(
+                "chrome-isolated",
+                json!({"elementID":FIELD,"absent":true}),
+                same
+            ),
+            json!({"anchor":ANCHOR,"absent":true})
+        );
+        assert_eq!(
+            bind(
+                "chrome-isolated",
+                json!({"elementID":FIELD,"absent":true}),
+                click.clone()
+            ),
+            json!({"unverifiable":true}),
+            "removing FIELD is not the click on OTHER"
+        );
+        for (expect, action) in [
+            (json!({"elementID":FIELD,"value":"9"}), fill("8")),
+            (json!({"elementID":OTHER,"value":"8"}), fill("8")),
+            (json!({"label":"Row A","absent":true}), click.clone()),
+            (json!({"role":"button","absent":true}), click.clone()),
+            (
+                json!({"elementID":"10000000-0000-4000-8000-0000000000ff","absent":true}),
+                click,
+            ),
+        ] {
+            assert_eq!(
+                bind("chrome-isolated", expect, action),
+                json!({"unverifiable":true})
+            );
+        }
+    }
+
+    #[test]
+    fn a_role_or_label_presence_check_stays_on_the_fresh_observation() {
+        let expect = json!({"role":"textbox","label":"Parallel jobs"});
+        for kind in ["chrome-tab", "chrome-owned", "chrome-isolated"] {
+            assert_eq!(bind(kind, expect.clone(), fill("8")), expect);
+        }
     }
 }

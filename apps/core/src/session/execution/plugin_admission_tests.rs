@@ -114,12 +114,13 @@ async fn fixture(
         available,
     });
     let execution = Execution {
-        store: service,
+        store: service.clone(),
         locations: published.clone(),
         jobs: job::Jobs::new(),
         coordinator: Coordinator::new(Arc::new(AdmitOnly)),
         status: Default::default(),
         successors: Default::default(),
+        orchestration: orchestration::Service::new(service, Arc::new(ProcessExecution)),
     };
     (store, execution, published, location)
 }

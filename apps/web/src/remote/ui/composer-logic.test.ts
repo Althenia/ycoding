@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { autocompleteBound, autocompleteGap, defaultVariantForModel, modelSelection, modelSelectionKey, optionsForTrigger, applyMention, pickModelOption, profileForModel, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, orderedVariants, visibleModels, orderedModelOptions, modelSpeeds, switchModelSpeed, effortLabel, effortLevel, needsCatalogRead } from "./composer-logic"
+import { autocompleteBound, autocompleteGap, createSelectionSlots, defaultVariantForModel, modelSelection, modelSelectionKey, optionsForTrigger, applyMention, pickModelOption, profileForModel, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, orderedVariants, visibleModels, orderedModelOptions, modelSpeeds, switchModelSpeed, effortLabel, effortLevel, needsCatalogRead, createDraftRevisions, selectedMachineName, settledCursor } from "./composer-logic"
 import { readCatalog, type CatalogView, type ModelOption } from "../catalog"
 
 const models: ModelOption[] = [
@@ -438,4 +438,67 @@ test("instant slash filtering and cached selector ranking fit their local budget
   console.info(`Local p95: slash ${filter.toFixed(2)} ms; cached selector ${selector.toFixed(2)} ms`)
   expect(filter).toBeLessThan(16)
   expect(selector).toBeLessThan(50)
+})
+
+describe("draft revisions", () => {
+  test("accepting A keeps B typed after sending A and clears an untouched A", () => {
+    const drafts = createDraftRevisions()
+    const sentA = drafts.capture("ses_a")
+    drafts.edit("ses_a")
+    expect(sentA()).toBe(false)
+    expect(drafts.capture("ses_a")()).toBe(true)
+  })
+
+  test("editing back to identical text still counts as a newer revision", () => {
+    const drafts = createDraftRevisions()
+    const sentA = drafts.capture("ses_a")
+    drafts.edit("ses_a")
+    drafts.edit("ses_a")
+    expect(sentA()).toBe(false)
+  })
+
+  test("a rejected send releases nothing and a later send of the same text is its own revision", () => {
+    const drafts = createDraftRevisions()
+    const rejected = drafts.capture("ses_a")
+    const resent = drafts.capture("ses_a")
+    expect(rejected()).toBe(true)
+    drafts.edit("ses_a")
+    expect(resent()).toBe(false)
+  })
+
+  test("edits in another Session never invalidate the acknowledged Session", () => {
+    const drafts = createDraftRevisions()
+    const sentA = drafts.capture("ses_a")
+    drafts.edit("ses_b")
+    expect(sentA()).toBe(true)
+  })
+})
+
+test("the voice route names the selected machine by its alias, else its name, and none when unselected", () => {
+  const devices = [{ id: "dev_1", name: "studio-mac", alias: "Studio Mac" }, { id: "dev_2", name: "office-linux" }]
+  expect(selectedMachineName(devices, "dev_1")).toBe("Studio Mac")
+  expect(selectedMachineName(devices, "dev_2")).toBe("office-linux")
+  expect(selectedMachineName(devices, undefined)).toBeUndefined()
+  expect(selectedMachineName(devices, "dev_3")).toBeUndefined()
+})
+
+describe("caret after an acknowledged send", () => {
+  test("B typed after sending A keeps its caret, and a cleared draft moves the caret to the start", () => {
+    expect(settledCursor("B in progress", 4)).toBe(4)
+    expect(settledCursor("", 9)).toBe(0)
+    expect(settledCursor("short", 40)).toBe(5)
+  })
+})
+
+describe("selection slots", () => {
+  test("a Session's caret and selection come back after another Session was edited, clamped to the draft that is there now", () => {
+    const slots = createSelectionSlots()
+    slots.park("ses_a", 2, 7, "backward")
+    slots.park("ses_b", 1, 1)
+    expect(slots.recall("ses_a", "Draft B notes")).toEqual({ start: 2, end: 7, direction: "backward" })
+    expect(slots.recall("ses_a", "Dr")).toEqual({ start: 2, end: 2, direction: "backward" })
+    expect(slots.recall("ses_a", "")).toEqual({ start: 0, end: 0, direction: "backward" })
+    expect(slots.recall("ses_b", "x")).toEqual({ start: 1, end: 1, direction: "none" })
+    expect(slots.recall("ses_c", "text")).toBeUndefined()
+  })
 })

@@ -170,6 +170,8 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     dispatcher.handle("session.revert.clear", session_revert::clear)?;
     dispatcher.handle("session.prompt", session_prompt)?;
     dispatcher.handle("session.message.rate", crate::session_reply::rate)?;
+    dispatcher.handle("session.scenario.save", crate::session_scenario::save)?;
+    dispatcher.handle("session.scenario.list", crate::session_scenario::list)?;
     dispatcher.handle("session.regenerate", crate::session_reply::regenerate)?;
     dispatcher.handle("session.turn.start", native_turn::start)?;
     dispatcher.handle("session.turn.steer", native_turn::steer)?;
@@ -1203,7 +1205,8 @@ fn name(id: &session::Id) -> String {
 pub(crate) fn store_failure(error: Error, id: &session::Id) -> Failure {
     match error {
         Error::Domain {
-            kind: "not_found", ..
+            kind: "not_found" | "aggregate_deleted",
+            ..
         } => Failure::SessionNotFound(name(id)),
         Error::Domain {
             kind: "invalid_cursor",
@@ -1245,4 +1248,26 @@ pub(crate) fn prompt_failure(error: run_coordinator::Error) -> Failure {
 
 fn units(id: &session::Id) -> Vec<u16> {
     id.as_lossless().code_units().collect()
+}
+
+#[cfg(test)]
+mod store_failure_tests {
+    use super::*;
+
+    #[test]
+    fn a_deleted_or_missing_session_answers_session_not_found() {
+        let id = session::Id::new("ses_gone").unwrap();
+        for kind in ["not_found", "aggregate_deleted"] {
+            let failure = store_failure(Error::Domain { kind, message: "x" }, &id);
+            assert!(matches!(failure, Failure::SessionNotFound(ref found) if found == "ses_gone"));
+        }
+        let other = store_failure(
+            Error::Domain {
+                kind: "other",
+                message: "x",
+            },
+            &id,
+        );
+        assert!(matches!(other, Failure::Unavailable(_)));
+    }
 }

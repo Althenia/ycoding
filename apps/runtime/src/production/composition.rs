@@ -577,8 +577,17 @@ impl Composition {
         };
         let on_executor = task.is_current();
         let retire = self.retire_reports(on_executor);
-        self.handle.jobs.close();
-        let _ = stop.send(());
+        if std::thread::panicking() {
+            let jobs = self.handle.jobs.clone();
+            let _ = std::thread::spawn(move || {
+                jobs.close();
+                let _ = stop.send(());
+            })
+            .join();
+        } else {
+            self.handle.jobs.close();
+            let _ = stop.send(());
+        }
         let reports = retire();
         let executor = if on_executor {
             Ok(())
@@ -1197,6 +1206,21 @@ impl Scheduler {
     }
 }
 
+struct Unsettled<'a> {
+    scheduler: &'a Scheduler,
+    key: &'a str,
+    armed: bool,
+}
+
+impl Drop for Unsettled<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.scheduler
+                .settle(self.key, Some(Settled::Failed), Instant::now());
+        }
+    }
+}
+
 async fn run_job(
     scheduler: &Scheduler,
     key: String,
@@ -1206,6 +1230,11 @@ async fn run_job(
     work: impl Future<Output = Settled>,
 ) {
     use futures_util::future::{Either, select};
+    let mut unsettled = Unsettled {
+        scheduler,
+        key: &key,
+        armed: true,
+    };
     let work = std::pin::pin!(ycoding_core::exec::timeout(budget, work));
     let stop = std::pin::pin!(stop);
     let ended = std::pin::pin!(select(cancelled, stop));
@@ -1213,6 +1242,7 @@ async fn run_job(
         Either::Left((result, _)) => Some(result.unwrap_or(Settled::Failed)),
         Either::Right(_) => None,
     };
+    unsettled.armed = false;
     scheduler.settle(&key, settled, Instant::now());
 }
 
@@ -1737,6 +1767,142 @@ mod tests {
         assert!(!first.iter().any(|(running, _)| *running == next[0].0));
     }
 
+    async fn hold_all(
+        scheduler: &Scheduler,
+        jobs: Vec<(String, oneshot::Receiver<()>)>,
+    ) -> (
+        Vec<(String, oneshot::Sender<()>)>,
+        Vec<compio::runtime::JoinHandle<()>>,
+    ) {
+        let mut releases = Vec::new();
+        let mut running = Vec::new();
+        for (key, cancel) in jobs {
+            let (release, work) = held().await;
+            releases.push((key.clone(), release));
+            running.push(compio::runtime::spawn({
+                let scheduler = scheduler.clone();
+                async move {
+                    run_job(
+                        &scheduler,
+                        key,
+                        cancel,
+                        std::future::pending(),
+                        LOCATION_BUDGET,
+                        work,
+                    )
+                    .await
+                }
+            }));
+        }
+        (releases, running)
+    }
+
+    #[compio::test]
+    async fn a_full_set_of_held_locations_admits_the_next_due_one_on_the_first_release() {
+        let scheduler = Scheduler::default();
+        let now = Instant::now();
+        let keys = (0..=LOCATION_SLOTS)
+            .map(|index| format!("location-{index}"))
+            .collect::<Vec<_>>();
+        let all = keys.iter().map(String::as_str).collect::<Vec<_>>();
+        let first = admitted(&scheduler, &all, LOCATION_SLOTS, now);
+        assert_eq!(first.len(), LOCATION_SLOTS);
+        let waiting = keys
+            .iter()
+            .find(|key| !names(&first).contains(&key.as_str()))
+            .unwrap()
+            .clone();
+        let (mut releases, mut running) = hold_all(&scheduler, first).await;
+        for _ in 0..3 {
+            assert!(admitted(&scheduler, &all, LOCATION_SLOTS, now).is_empty());
+        }
+        assert_eq!(scheduler.running(), LOCATION_SLOTS);
+
+        let (released, release) = releases.remove(0);
+        let _ = release.send(());
+        running.remove(0).await.unwrap();
+        assert_eq!(scheduler.running(), LOCATION_SLOTS - 1);
+        let due = all
+            .iter()
+            .copied()
+            .filter(|key| *key != released)
+            .collect::<Vec<_>>();
+        let mut next = admitted(&scheduler, &due, LOCATION_SLOTS, now);
+        assert_eq!(names(&next), [waiting.as_str()]);
+        assert_eq!(scheduler.running(), LOCATION_SLOTS);
+        assert!(admitted(&scheduler, &due, LOCATION_SLOTS, now).is_empty());
+
+        let (key, cancel) = next.remove(0);
+        ycoding_core::exec::timeout(
+            Duration::from_secs(2),
+            run_job(
+                &scheduler,
+                key,
+                cancel,
+                std::future::pending(),
+                LOCATION_BUDGET,
+                async { Settled::Published },
+            ),
+        )
+        .await
+        .expect("the next due location publishes while the others are still held");
+        assert_eq!(scheduler.running(), LOCATION_SLOTS - 1);
+        for (_, release) in releases {
+            let _ = release.send(());
+        }
+        for job in running {
+            job.await.unwrap();
+        }
+        assert_eq!(scheduler.running(), 0);
+    }
+
+    #[compio::test]
+    async fn a_failed_release_frees_its_slot_for_the_next_due_location_and_backs_off_itself() {
+        let scheduler = Scheduler::default();
+        let now = Instant::now();
+        let keys = (0..=LOCATION_SLOTS)
+            .map(|index| format!("location-{index}"))
+            .collect::<Vec<_>>();
+        let all = keys.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut first = admitted(&scheduler, &all, LOCATION_SLOTS, now);
+        let waiting = keys
+            .iter()
+            .find(|key| !names(&first).contains(&key.as_str()))
+            .unwrap()
+            .clone();
+        let (failing, cancel) = first.remove(0);
+        let (releases, running) = hold_all(&scheduler, first).await;
+        ycoding_core::exec::timeout(
+            Duration::from_secs(2),
+            run_job(
+                &scheduler,
+                failing.clone(),
+                cancel,
+                std::future::pending(),
+                Duration::from_millis(20),
+                std::future::pending::<Settled>(),
+            ),
+        )
+        .await
+        .expect("the stalled location fails at its budget");
+        assert_eq!(scheduler.backed_off(), [failing.as_str()]);
+        let (next, backed_off) = scheduler.admit(demand(&all), &live(&all), LOCATION_SLOTS, now);
+        assert_eq!(names(&next), [waiting.as_str()]);
+        assert!(
+            backed_off,
+            "the failed location is still due but waits out its backoff"
+        );
+        assert_eq!(scheduler.running(), LOCATION_SLOTS);
+        scheduler.settle(&waiting, Some(Settled::Published), now);
+        for (_, release) in releases {
+            let _ = release.send(());
+        }
+        for job in running {
+            job.await.unwrap();
+        }
+        assert_eq!(scheduler.running(), 0);
+    }
+
     #[test]
     fn duplicate_demand_for_a_running_key_is_never_admitted_twice() {
         let scheduler = Scheduler::default();
@@ -1804,6 +1970,28 @@ mod tests {
         );
         assert_eq!(names(&ready), ["a"]);
         assert!(!waiting);
+    }
+
+    #[compio::test]
+    async fn a_job_dropped_before_it_settles_frees_its_slot_as_failed() {
+        let scheduler = Scheduler::default();
+        let now = Instant::now();
+        let (key, cancel) = admitted(&scheduler, &["a"], 1, now).remove(0);
+        let outcome = ycoding_core::exec::timeout(
+            Duration::from_millis(50),
+            run_job(
+                &scheduler,
+                key,
+                cancel,
+                std::future::pending(),
+                LOCATION_BUDGET,
+                std::future::pending::<Settled>(),
+            ),
+        )
+        .await;
+        assert!(outcome.is_err());
+        assert_eq!(scheduler.running(), 0);
+        assert_eq!(scheduler.backed_off(), ["a"]);
     }
 
     #[compio::test]

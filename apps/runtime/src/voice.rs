@@ -354,6 +354,9 @@ impl VoiceHandler for Coordinator {
             if !current() {
                 return Err(VoiceError::Denied);
             }
+            if options.check {
+                return Ok(());
+            }
             let model = config.model.clone();
             let connecting = live::connect(config, key).fuse();
             futures_util::pin_mut!(connecting);

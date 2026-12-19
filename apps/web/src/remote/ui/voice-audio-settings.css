@@ -9,10 +9,10 @@
   --lab-row: #ffffff05;
   --lab-row-line: #ffffff14;
   --lab-hero: linear-gradient(110deg, #412c4a, #292642 68%, #262542);
-  --lab-select: linear-gradient(110deg, #bf9aff1b, #9994ff10);
-  --lab-select-line: #bea1fa88;
-  --lab-disc-on: #dfcaff;
-  --lab-accent: #dbc2ff;
+  --lab-select: color-mix(in srgb, var(--yc-accent-graphic, #bf9aff) 16%, transparent);
+  --lab-select-line: color-mix(in srgb, var(--yc-accent-graphic, #bea1fa) 55%, transparent);
+  --lab-disc-on: var(--yc-accent-graphic, #dfcaff);
+  --lab-accent: var(--yc-accent-graphic, #dbc2ff);
   --lab-foot: #18161f5e;
   --lab-primary: #f8f1ff;
   --lab-primary-ink: #211b2a;
@@ -30,7 +30,7 @@
   outline: none;
   overflow: hidden;
   letter-spacing: -0.18px;
-  font-family: -apple-system, BlinkMacSystemFont, "Inter", system-ui, sans-serif;
+  font-family: var(--yc-font-app, "Geist Pixel Square", "Geist", system-ui, sans-serif);
   font-size: 14px;
   line-height: normal;
   -webkit-font-smoothing: antialiased;
@@ -47,10 +47,10 @@
   --lab-row: #ffffff99;
   --lab-row-line: #2a1d3a17;
   --lab-hero: linear-gradient(110deg, #f6dcef, #e4dcfb 68%, #dfe1fb);
-  --lab-select: linear-gradient(110deg, #9b6bff1f, #7a74ff12);
-  --lab-select-line: #8a63e899;
-  --lab-disc-on: #5b3ea8;
-  --lab-accent: #6b47c7;
+  --lab-select: color-mix(in srgb, var(--yc-accent-solid, #9b6bff) 12%, transparent);
+  --lab-select-line: color-mix(in srgb, var(--yc-accent-solid, #8a63e8) 60%, transparent);
+  --lab-disc-on: var(--yc-accent-solid, #5b3ea8);
+  --lab-accent: var(--yc-accent-ink, #6b47c7);
   --lab-foot: #ece6f3cc;
   --lab-primary: #2b2036;
   --lab-primary-ink: #fbf7ff;
@@ -58,7 +58,10 @@
   box-shadow: 0 30px 84px #2a124233, 0 5px 14px #2a124214;
 }
 
-.voice-lab[open] { display: flex; flex-direction: column; }
+.voice-lab[open] { display: flex; flex-direction: column; animation: voice-lab-fade 0.32s ease-out both; }
+@keyframes voice-lab-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes voice-lab-arrive { from { opacity: 0; transform: translateY(7px); } to { opacity: 1; transform: none; } }
+@keyframes voice-lab-wave { from { transform: scaleY(0.3); } to { transform: scaleY(1.17); } }
 @media (min-width: 611px) { .voice-lab { min-height: min(624px, calc(100dvh - 38px)); } }
 @media (min-width: 611px) and (min-height: 700px) {
   .voice-lab__frame[data-tab="persona"] { height: 653px; }
@@ -97,6 +100,8 @@
 .voice-lab__name { font-size: 14px; font-weight: 600; letter-spacing: -0.25px; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
 .voice-lab__state { flex: none; font-size: 11.5px; font-weight: 450; font-variant-numeric: tabular-nums; opacity: 0.85; }
 .voice-lab__bars { height: 37px; display: flex; gap: 2px; align-items: center; margin: 4px 0 6px; overflow: hidden; }
+.voice-lab__bars[data-loading="true"] b { animation: voice-lab-wave 0.65s ease-in-out alternate infinite; animation-delay: calc(var(--i) * -0.16s); }
+.voice-lab__state { animation: voice-lab-arrive 0.32s ease-out both; }
 .voice-lab__bars b { flex: 1; min-width: 0; border-radius: 7px; opacity: 0.9; }
 .voice-lab__bars[data-measured="false"] b { opacity: 0.55; }
 .voice-lab__bars b.past { background: #fff !important; box-shadow: 0 0 4px #eae1ff5c; opacity: 1; }
@@ -107,7 +112,7 @@
 .voice-lab__tabs { flex-wrap: wrap; display: flex; border-bottom: 1px solid var(--lab-line); gap: 22px; margin: 12px 0 18px; }
 .voice-lab__tabs button { position: relative; padding: 8px 1px 12px; font-size: 13px; color: var(--lab-soft); font-weight: 520; letter-spacing: -0.15px; min-height: 38px; }
 .voice-lab__tabs button:hover, .voice-lab__tabs button[aria-pressed="true"] { color: var(--lab-ink); }
-.voice-lab__tabs button[aria-pressed="true"]::after { content: ""; height: 2px; border-radius: 4px; position: absolute; bottom: -1px; inset-inline: 0; background: linear-gradient(90deg, #f4aacd, #b7a0ff, #90d8ff); }
+.voice-lab__tabs button[aria-pressed="true"]::after { content: ""; height: 2px; border-radius: 4px; position: absolute; bottom: -1px; inset-inline: 0; background: var(--lab-accent); }
 .voice-lab__tabs .voice-lab__icon { width: 16px; height: 16px; }
 
 .voice-lab__sources { flex-wrap: wrap; display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 0 0 12px; }
@@ -146,10 +151,10 @@
 .voice-lab__cues .voice-lab__icon { width: 13px; height: 13px; }
 
 .voice-lab__speed { flex-wrap: wrap; font-size: 13px; padding-top: 14px; gap: 14px; }
-.voice-lab__speed input { flex: 1; min-width: 0; accent-color: #ccb8ff; height: 18px; }
+.voice-lab__speed input { flex: 1; min-width: 0; accent-color: var(--lab-accent); height: 18px; }
 .voice-lab__speed output { font-variant-numeric: tabular-nums; min-width: 49px; text-align: center; border-radius: 6px; padding: 4px 6px; font-size: 12px; background: var(--lab-fill); }
 
-.voice-lab__foot { padding: 15px 24px; flex: none; max-block-size: 45%; overflow: auto; overscroll-behavior: contain; flex-wrap: wrap; background: var(--lab-foot); border-top: 1px solid var(--lab-line); }
+.voice-lab__foot { padding: 15px 24px; flex: none; max-block-size: calc((100dvh - 38px) * 0.45); overflow: auto; overscroll-behavior: contain; flex-wrap: wrap; background: var(--lab-foot); border-top: 1px solid var(--lab-line); }
 .voice-lab__foot .voice-lab__disclosure { flex: 1 0 100%; margin: 0; }
 .voice-lab__foot button { min-height: 34px; padding: 0 13px !important; background: var(--lab-fill) !important; border-radius: 9px; white-space: nowrap; font-size: 13px; font-weight: 530; letter-spacing: -0.2px; }
 .voice-lab__foot button:hover { background: var(--lab-fill-strong) !important; }
@@ -164,6 +169,7 @@
 @media (max-width: 610px) {
   .voice-lab { border-radius: 16px; width: calc(100vw - 18px); max-height: calc(100dvh - 20px); }
   .voice-lab__head, .voice-lab__foot { padding: 14px 15px; }
+  .voice-lab__foot { max-block-size: calc((100dvh - 20px) * 0.45); }
   .voice-lab__head h1 { font-size: 17px; gap: 7px; }
   .voice-lab__preview { padding: 0 14px; }
   .voice-lab__sources { flex-direction: column; align-items: stretch; gap: 8px; }
@@ -214,7 +220,7 @@
 }
 @media (min-width: 611px) {
   .voice-lab__foot { gap: 8px 16px; }
-  .voice-lab__foot .voice-lab__disclosure { order: 1; flex: 1 1 14rem; min-width: 0; }
+  .voice-lab__foot .voice-lab__disclosure { order: 1; flex: 1 1 14rem; min-width: 0; font-size: 11px; line-height: 1.35; }
   .voice-lab__foot .voice-lab__lineup { order: 2; }
 }
 @media (max-height: 480px) {

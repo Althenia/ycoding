@@ -42,7 +42,7 @@ const open = async (width = 1440, height = 900, view = "focus") => {
   const page = await browser.openPage()
   await page.setViewport(width, height)
   await page.setReducedMotion(true)
-  await page.navigate(`${url}?scenario=connected-evidence-${width >= 1000 ? 1440 : 390}&sessionView=${view}&theme=light`)
+  await page.navigate(`${url}?scenario=connected-evidence-${width >= 1000 ? 1440 : 390}&sessionView=${view}&theme=light&telemetryConsent=undecided`)
   await until(page, `!!${editor}`, "composer")
   await page.evaluate(`responseSnapshot([{ id:'msg_ask', type:'user', text:'Show me how it works.', time: {created: Date.now()} }], [], false)`)
   return page
@@ -63,11 +63,34 @@ const drag = async (page: Page, from: readonly [number, number], to: readonly [n
 }
 const block = (id: string) => `[data-block="${id}"]`
 const output = (id: string, node: string) => `${el(`${block(id)} [data-output="${node}"]`)}?.textContent`
-const setNumber = (page: Page, selector: string, value: number) => page.evaluate(`(() => {
-  const input = ${el(selector)}
+const quiet = (page: Page, expression: string) => page.evaluate(`new Promise((resolve, reject) => {
+  const deadline = performance.now() + 20000
+  let last = '', stable = 0
+  const tick = () => {
+    const now = ${expression}
+    stable = now === last ? stable + 1 : 0
+    last = now
+    if (stable >= 30) return resolve(now)
+    if (performance.now() > deadline) return reject(new Error('never settled: ' + now))
+    requestAnimationFrame(tick)
+  }
+  tick()
+})`, decodeString)
+const waitFor = (find: string, act: string, label: string) => `new Promise((resolve, reject) => {
+  const deadline = performance.now() + 20000
+  const step = () => {
+    const found = ${find}
+    if (found) return resolve((${act})(found))
+    if (performance.now() > deadline) return reject(new Error(${JSON.stringify(`Timed out waiting for ${label}`)}))
+    requestAnimationFrame(step)
+  }
+  step()
+})`
+const setNumber = (page: Page, selector: string, value: number) => page.evaluate(waitFor(el(selector), `input => {
   input.focus(); input.value = '${value}'
   input.dispatchEvent(new Event('change', { bubbles: true })); input.blur()
-})()`)
+  return true
+}`, selector))
 const segments = (page: Page) => page.evaluate(`[...document.querySelector('[data-message-id="msg_follow"] .transcript-md').children].flatMap(node => node.matches('[data-block]') ? ['block:' + node.dataset.block] : node.querySelector('[data-block]') ? ['block:' + node.querySelector('[data-block]').dataset.block] : node.textContent.trim() ? ['text'] : []).filter((entry, index, all) => entry !== 'text' || all[index - 1] !== 'text')`, decodeArray(decodeString))
 
 test("bicycle: a real WebGL assembly with selectable groups, linked gears and a reversible explosion", async () => {
@@ -86,8 +109,9 @@ test("bicycle: a real WebGL assembly with selectable groups, linked gears and a 
     await until(page, `${el(block("bike"))}.dataset.expanded === "true" && ${stage} > ${inline}`, "expanded inline")
     expect(await page.evaluate(`${el(`${block("bike")} [data-action="expand"]`)}.getAttribute("aria-expanded")`)).toBe("true")
     expect(await segments(page)).toEqual(["text", "block:bike", "text"])
-    await page.evaluate(`${el(block("bike"))}.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`)
+    await page.evaluate(`${el(block("bike"))}.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`)
     await until(page, `!${el(block("bike"))}.dataset.expanded && document.activeElement === ${el(`${block("bike")} [data-action="expand"]`)}`, "collapsed with focus restored")
+    expect(await page.evaluate(`window.remoteMutationReport().filter(request => request.operation === 'session.interrupt').length`, decodeNumber)).toBe(0)
     const before = await page.evaluate(requests, decodeNumber)
 
     await page.evaluate(`${el(`${block("bike")} [data-input="gear"] [data-value="7"]`)}.click()`)
@@ -265,10 +289,10 @@ const completed = async (page: Page, name: string, id: string) => {
   const message = `{ id:'${id}', type:'assistant', agent:'YCoding', model:{ id:'illustration', providerID:'synthetic' }, content:[{ type:'text', text:${JSON.stringify(await corpus(name))} }], time:{ created: 9100, completed: 9200 } }`
   await page.evaluate(`responseSnapshot([{ id:'msg_ask', type:'user', text:'Show me how it works.', time: {created: 9000} }, ${message}], [], false)`)
 }
-const tab = (page: Page, name: string) => page.evaluate(`[...document.querySelectorAll('.atelier-tabs [role=tab]')].find(t => t.textContent.trim().toLowerCase() === '${name}').click()`)
+const tab = (page: Page, name: string) => page.evaluate(waitFor(`[...document.querySelectorAll('.atelier-tabs [role=tab]')].find(t => t.textContent.trim().toLowerCase() === '${name}')`, "tab => { tab.click(); return true }", `${name} tab`))
 const typeDraft = (page: Page, text: string) => page.evaluate(`(() => { const input = ${editor}; input.focus(); document.execCommand('insertText', false, ${JSON.stringify(text)}) })()`)
 
-test("cross-view: Board and Timeline show the same part, live and saved values; Focus keeps draft and camera; restoring a copy keeps history", async () => {
+test("cross-view: Board and Timeline show the same part, live and saved values; Focus keeps draft and camera; restoring a snapshot appends a new revision and keeps history", async () => {
   const page = await open()
   try {
     await completed(page, "cooler", "msg_cross_view")
@@ -302,13 +326,15 @@ test("cross-view: Board and Timeline show the same part, live and saved values; 
     await until(page, `!!${el(`[data-answer-trail="cooler"]`)}`, "timeline trail")
     const trail = (part: string) => `${el(`[data-answer-trail="cooler"] ${part}`)}?.textContent`
     expect(await page.evaluate(trail("[data-trail-live]"))).toContain("68.2 °C")
-    expect(await page.evaluate(trail(`[data-trail-saved="cooler#1"]`))).toContain("65.8 °C")
-    await page.evaluate(`${el(`[data-answer-trail="cooler"] [data-trail-saved="cooler#1"] [data-action="compare"]`)}.click()`)
+    expect(await page.evaluate(trail(`[data-trail-saved]:nth-child(1)`))).toContain("65.8 °C")
+    await page.evaluate(`${el(`[data-answer-trail="cooler"] [data-trail-saved]:nth-child(1) [data-action="compare"]`)}.click()`)
     await until(page, `${trail("[data-trail-compare]")}?.includes('−2.4 °C') === true`, "compare saved with live")
     expect(await page.evaluate(trail("[data-trail-live]"))).toContain("68.2 °C")
-    await page.evaluate(`${el(`[data-answer-trail="cooler"] [data-trail-saved="cooler#1"] [data-action="restore"]`)}.click()`)
-    await until(page, `${trail("[data-trail-live]")}?.includes('65.8 °C') === true`, "restored copy")
-    expect(await page.evaluate(`document.querySelectorAll('[data-answer-trail="cooler"] [data-trail-saved]').length`)).toBe(1)
+    await page.evaluate(`${el(`[data-answer-trail="cooler"] [data-trail-saved]:nth-child(1) [data-action="restore"]`)}.click()`)
+    await until(page, `${trail("[data-trail-live]")}?.includes('65.8 °C') === true`, "restored snapshot")
+    expect(await page.evaluate(`document.querySelectorAll('[data-answer-trail="cooler"] [data-trail-saved]').length`)).toBe(2)
+    expect(await page.evaluate(trail(`[data-trail-saved]:nth-child(1) span`))).toBe("Scenario 1 · CPU temperature 65.8 °C · revision 1")
+    expect(await page.evaluate(trail(`[data-trail-count]`))).toBe("2 snapshots")
 
     await tab(page, "focus")
     await until(page, `!!${el(`${block("cooler")} [data-output="temp"]`)}`, "focus restored")
@@ -316,7 +342,7 @@ test("cross-view: Board and Timeline show the same part, live and saved values; 
     expect(await page.evaluate(`${el(`${block("cooler")} .scene-view__part[data-part="plate"]`)}.getAttribute('aria-pressed')`)).toBe("true")
     expect(await page.evaluate(`${el(canvas)}.dataset.yaw`, decodeString)).toBe(yaw)
     expect(await page.evaluate(`${editor}.value ?? ${editor}.textContent`)).toContain("Why does this run hot?")
-    expect(await page.evaluate(`document.querySelectorAll('${block("cooler")} [data-saved]').length`)).toBe(1)
+    expect(await page.evaluate(`document.querySelectorAll('${block("cooler")} [data-saved]').length`)).toBe(2)
     await capture(page, "cross-view")
   } finally { await page.close() }
 }, 60_000)
@@ -511,19 +537,31 @@ test("release gate §7: 100 slider updates send no relay, RPC or model frame, an
       const global = target => target === window || target === document || target === document.documentElement || target === document.body
       EventTarget.prototype.addEventListener = function (...args) { if (global(this)) counts.listeners++; return add.apply(this, args) }
       EventTarget.prototype.removeEventListener = function (...args) { if (global(this)) counts.listeners--; return remove.apply(this, args) }
-      const observing = new Map(), contexts = new Set()
-      Object.defineProperty(counts, 'observers', { get: () => [...observing.values()].reduce((sum, targets) => sum + targets.size, 0) })
+      const registry = new Map(), contexts = new Set()
+      const Native = ResizeObserver
+      window.ResizeObserver = class extends Native {
+        constructor(callback) {
+          super(callback)
+          const site = (new Error().stack ?? '').split('\\n').filter(line => line.includes('/src/')).slice(0, 3).map(line => line.trim().replace(/^at /, '').replace(/\\?t=\\d+/g, '')).join(' < ')
+          registry.set(this, { site, targets: new Set() })
+        }
+      }
+      const live = () => [...registry.values()].flatMap(entry => [...entry.targets].map(target => ({ site: entry.site, target, connected: target.isConnected })))
+      const name = target => target.tagName.toLowerCase() + (typeof target.className === 'string' && target.className ? '.' + target.className.split(' ')[0] : '') + (target.dataset?.block ? '[' + target.dataset.block + ']' : '')
+      Object.defineProperty(counts, 'observers', { get: () => live().length })
+      Object.defineProperty(counts, 'detached', { get: () => live().filter(item => !item.connected).length })
+      Object.defineProperty(counts, 'observerSites', { get: () => Object.entries(live().reduce((sum, item) => ({ ...sum, [name(item.target) + ' @ ' + item.site]: (sum[name(item.target) + ' @ ' + item.site] ?? 0) + 1 }), {})).sort(([a], [b]) => a < b ? -1 : 1) })
       Object.defineProperty(counts, 'contexts', { get: () => [...contexts].filter(context => !context.isContextLost()).length })
-      const observe = ResizeObserver.prototype.observe, unobserve = ResizeObserver.prototype.unobserve, disconnect = ResizeObserver.prototype.disconnect
-      ResizeObserver.prototype.observe = function (target, ...rest) { observing.set(this, (observing.get(this) ?? new Set()).add(target)); return observe.call(this, target, ...rest) }
-      ResizeObserver.prototype.unobserve = function (target) { observing.get(this)?.delete(target); return unobserve.call(this, target) }
-      ResizeObserver.prototype.disconnect = function () { observing.delete(this); return disconnect.call(this) }
+      const observe = Native.prototype.observe, unobserve = Native.prototype.unobserve, disconnect = Native.prototype.disconnect
+      Native.prototype.observe = function (target, ...rest) { registry.get(this)?.targets.add(target); return observe.call(this, target, ...rest) }
+      Native.prototype.unobserve = function (target) { registry.get(this)?.targets.delete(target); return unobserve.call(this, target) }
+      Native.prototype.disconnect = function () { registry.get(this)?.targets.clear(); return disconnect.call(this) }
       const context = HTMLCanvasElement.prototype.getContext
       HTMLCanvasElement.prototype.getContext = function (kind, ...rest) { const value = context.call(this, kind, ...rest); if (value && kind.startsWith('webgl')) contexts.add(value); return value }
     })()`)
     await page.setViewport(1440, 900)
     await page.setReducedMotion(true)
-    await page.navigate(`${url}?scenario=connected-evidence-1440&sessionView=focus&theme=light`)
+    await page.navigate(`${url}?scenario=connected-evidence-1440&sessionView=focus&theme=light&telemetryConsent=undecided`)
     await until(page, `!!${editor}`, "composer")
     const fetches = `window.requestLog.length`
     await page.evaluate(`(() => { const original = window.fetch; window.fetch = (...args) => { window.__frames.fetch++; return original(...args) } })()`)
@@ -541,7 +579,9 @@ test("release gate §7: 100 slider updates send no relay, RPC or model frame, an
       range.dispatchEvent(new Event('change', { bubbles: true }))
     })()`)
     await until(page, `${el(numberInput("cooler", "power"))}.value === '109'`, "100 updates applied")
-    await Bun.sleep(400)
+    await quiet(page, `JSON.stringify([window.requestLog.length, window.remoteDeviceRequests.length, window.__frames.ws, window.__frames.fetch, window.__frames.xhr, window.__frames.beacon])`)
+    expect(await page.evaluate(`window.requestLog.filter(r => r.operation === 'telemetry.append').length`, decodeNumber)).toBe(0)
+    expect(await page.evaluate(`window.requestLog.filter(r => r.operation === 'telemetry.consent.get').length`, decodeNumber)).toBeGreaterThan(0)
     expect(await page.evaluate(operationsSince(beforeRequests))).toBe("[]")
     expect(await page.evaluate(`window.requestLog.slice(${beforeLog}).map(r => r.operation).filter(op => !/(\\.(get|list|read)|usageReport)$/.test(op)).length`, decodeNumber)).toBe(0)
     expect(await page.evaluate(`window.__frames.ws`, decodeNumber)).toBe(JSON.parse(beforeFrames)[0])
@@ -551,7 +591,7 @@ test("release gate §7: 100 slider updates send no relay, RPC or model frame, an
 
     await completed(page, "queue", "msg_baseline")
     await until(page, `!!${el(block("queue"))}`, "baseline answer")
-    const snapshot = `JSON.stringify({ listeners: window.__frames.listeners, observers: window.__frames.observers, contexts: window.__frames.contexts, canvases: document.querySelectorAll('canvas').length, nodes: document.getElementsByTagName('*').length, stored: ${storedScopes}.length })`
+    const snapshot = `JSON.stringify({ listeners: window.__frames.listeners, observers: window.__frames.observers, detached: window.__frames.detached, sites: window.__frames.observerSites, contexts: window.__frames.contexts, canvases: document.querySelectorAll('canvas').length, nodes: document.getElementsByTagName('*').length, stored: ${storedScopes}.length, ui: JSON.stringify([...document.querySelectorAll('.atelier-tabs [role=tab][aria-selected=true]')].map(t => t.textContent.trim()).concat([...document.querySelectorAll('[data-block]')].map(b => b.dataset.block))) })`
     const cycle = async (index: number) => {
       await completed(page, "cooler", `msg_cycle_${index}`)
       await until(page, `!!${el(numberInput("cooler", "fan"))}`, `open ${index}`)
@@ -562,12 +602,17 @@ test("release gate §7: 100 slider updates send no relay, RPC or model frame, an
       await completed(page, "queue", "msg_baseline")
       await until(page, `!${el(block("cooler"))} && !!${el(block("queue"))}`, `close ${index}`)
     }
-    for (let index = 0; index < 10; index++) await cycle(index)
-    const warm = JSON.parse(await page.evaluate(snapshot, decodeString))
-    for (let index = 10; index < 100; index++) await cycle(index)
-    await Bun.sleep(500)
-    const settled = JSON.parse(await page.evaluate(snapshot, decodeString))
-    console.log("CYCLES warm(10)", JSON.stringify(warm), "settled(100)", JSON.stringify(settled))
+    const configuredCycles = Number(process.env.YCODING_WEB_CYCLES ?? 100)
+    const cycles = Number.isInteger(configuredCycles) && configuredCycles > 0 ? configuredCycles : 100
+    const warmAt = cycles > 10 ? 10 : Math.max(1, Math.floor(cycles / 2))
+    for (let index = 0; index < warmAt; index++) await cycle(index)
+    const warm = JSON.parse(await quiet(page, snapshot))
+    for (let index = warmAt; index < cycles; index++) await cycle(index)
+    const settled = JSON.parse(await quiet(page, snapshot))
+    console.log(`CYCLES warm(${warmAt})`, JSON.stringify(warm), `settled(${cycles})`, JSON.stringify(settled))
+    expect(settled.ui).toBe(warm.ui)
+    expect(settled.detached).toBe(0)
+    expect(settled.sites).toEqual(warm.sites)
     expect(settled.canvases).toBe(0)
     expect(settled.contexts).toBe(0)
     expect(settled.listeners).toBeLessThanOrEqual(warm.listeners + 2)

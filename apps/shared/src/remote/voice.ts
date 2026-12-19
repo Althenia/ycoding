@@ -22,6 +22,7 @@ export type VoiceOptions = {
   readonly speedPercent?: number
   readonly preview?: boolean
   readonly profile?: string
+  readonly check?: boolean
   readonly signal?: AbortSignal
 }
 export type VoiceChoice = { readonly id: string; readonly description: string }

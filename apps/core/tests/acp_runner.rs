@@ -30,7 +30,8 @@ use ycoding_core::{
     },
 };
 use ycoding_schema::{
-    DomainDecode, JsonObject, model::Ref, parse_json, permission, project_id::ProjectId, session,
+    DomainDecode, JsonObject, JsonValue, model::Ref, parse_json, permission, project_id::ProjectId,
+    session,
 };
 
 #[path = "attachment_support/mod.rs"]
@@ -790,6 +791,270 @@ async fn exercise_acp_image_prompt(negotiated: bool) {
 }
 
 #[test]
+fn an_acp_turn_over_the_measured_window_is_refused_before_it_is_sent_though_the_configured_window_fits()
+ {
+    let fitting = format!("FITS-MARKER {}", "lorem ".repeat(5_300));
+    let oversized = format!("OVERSIZED-MARKER {}", "lorem ".repeat(16_000));
+    let floor = text_tokens(&["Opening request", &fitting, &oversized]);
+    compio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(exercise_measured_window(
+            "ACP_FIXTURE_ACTIVE_SIZE=20000 ACP_FIXTURE_FIRST_PROMPT_USED=0",
+            vec![
+                ("msg_window_small", "Opening request".to_owned()),
+                ("msg_window_fits", fitting),
+            ],
+            oversized,
+            Expect {
+                measured: 20_000,
+                configured: 100_000,
+                floor,
+                compaction: false,
+            },
+        ));
+}
+
+const CONFIGURED_WINDOW: i64 = 500_000;
+const MEASURED_WINDOW: i64 = 350_000;
+const COMPACTION_SAFETY_MARGIN: i64 = 4_096;
+const MAX_COMPACTION_RESTARTS: usize = 8;
+const PROMPT_BYTE_CAP: usize = 180_000;
+
+struct Expect {
+    measured: i64,
+    configured: i64,
+    floor: i64,
+    compaction: bool,
+}
+
+fn text_tokens(texts: &[&str]) -> i64 {
+    texts.iter().map(|text| text.len() as i64).sum::<i64>() / 4
+}
+
+fn refused_by_the_budget(error: &Error, measured: i64, configured: i64, estimate: i64) {
+    let message = error.to_string();
+    let (pressure, cap) = message
+        .split("The request exceeds the input budget of ")
+        .nth(1)
+        .and_then(|rest| rest.split(" tokens").next())
+        .and_then(|pair| pair.split_once('/'))
+        .and_then(|(pressure, cap)| Some((pressure.parse::<i64>().ok()?, cap.parse::<i64>().ok()?)))
+        .unwrap_or_else(|| {
+            panic!("expected only the context-limit budget refusal, got: {message}")
+        });
+    assert_eq!(
+        cap,
+        measured - COMPACTION_SAFETY_MARGIN,
+        "the cap follows the measured window, not the configured {configured}: {message}"
+    );
+    assert!(
+        (estimate..configured - COMPACTION_SAFETY_MARGIN).contains(&pressure),
+        "the estimate fits the configured window but not the measured one: {message}"
+    );
+}
+
+#[test]
+fn a_measured_350k_window_without_a_usage_sample_refuses_an_estimated_400k_turn_before_dispatch_and_sends_the_fitting_turn_once()
+ {
+    let fitting = format!("FITS-MARKER {}FITS-MARKER", "lorem ".repeat(29_000));
+    let oversized = format!("OVERSIZED-MARKER {}", "lorem ".repeat(238_000));
+    assert!(
+        fitting.len() < 180_000,
+        "the fitting prompt is never cut by the prompt byte cap"
+    );
+    let tokens = text_tokens(&["Opening request", &fitting, &oversized]);
+    assert!(
+        (400_000..CONFIGURED_WINDOW - COMPACTION_SAFETY_MARGIN).contains(&tokens),
+        "the three prompts alone estimate {tokens} tokens"
+    );
+    assert!(
+        oversized.len() as i64 / 4 > MEASURED_WINDOW - COMPACTION_SAFETY_MARGIN,
+        "the oversized prompt alone exceeds the measured input cap, so no compaction can make it fit"
+    );
+    compio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(exercise_measured_window(
+            "ACP_FIXTURE_CAPACITY_SIZE=500000 ACP_FIXTURE_ACTIVE_SIZE=350000 ACP_FIXTURE_FIRST_PROMPT_USED=1000",
+            vec![
+                ("msg_window_small", "Opening request".to_owned()),
+                ("msg_window_fits", fitting),
+            ],
+            oversized,
+            Expect {
+                measured: MEASURED_WINDOW,
+                configured: CONFIGURED_WINDOW,
+                floor: 400_000,
+                compaction: true,
+            },
+        ));
+}
+
+async fn exercise_measured_window(
+    agent_environment: &str,
+    turns: Vec<(&'static str, String)>,
+    oversized: String,
+    expect: Expect,
+) {
+    ycoding_core::exec::timeout(Duration::from_secs(20), async {
+        let fixture = filesystem_fixture::Fixture::new();
+        let record = fixture.0.join("prompts");
+        let executable = fixture.write("agent", format!("#!/bin/sh\nif [ \"$3\" = models ]; then\n  printf '%s\\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'gemini-4-neon    Gemini 4 Neon (High)'\n  exit 0\nfi\nexec 3>&1\nACP_FIXTURE_IMAGES=false {} ACP_FIXTURE_RECORD='{}' exec '{}' --ignored --exact acp_image_agent --nocapture 1>&2\n", agent_environment, record.display(), std::env::current_exe().unwrap().display()));
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let store = support::store();
+        let directory = fixture.0.to_str().unwrap();
+        let mut row = support::record("ses_window");
+        row.directory = directory.into();
+        row.agent = Some("build".into());
+        store.submit(move |tx| { ycoding_store::session::SessionTable::put(tx, &row)?; Ok(()) }).unwrap().await.unwrap();
+        let rules = permission::Ruleset::decode(&parse_json(r#"[{"action":"*","resource":"*","effect":"allow"}]"#).unwrap()).unwrap();
+        let authority = Authority { store: store.client(), agents: Arc::new(move |_| Some(("build".into(), rules.clone()))) };
+        let publish: ycoding_core::tools::policy::Publisher = Arc::new(|_| Ok(()));
+        let permissions = Permissions::new(authority.clone(), ProjectId::new("prj_one").unwrap(), publish.clone());
+        let guardrails = Guardrails::new(authority, Settings { workdir: directory.into(), custom: Arc::new(Vec::new), enabled: false, limits: Limits::default() }, publish);
+        let tools = Arc::new(Registry::new(Arc::new(tool_output_store::Store::new(&ycoding_core::resources::config::Roots::development(&fixture.0).unwrap())), None, Default::default(), Arc::new(|left, right| left.cmp(right))));
+        let clock = Arc::new(WallClock);
+        let service = Service::new(store.client());
+        let services = Services {
+            generation: ycoding_core::generation_activity::Service::new(clock.now(), clock.nanos()),
+            store: service.clone(), events: ycoding_core::event_feed::Feed::attach(&store.client()),
+            location: ycoding_schema::location::Ref::decode(&parse_json(&json!({"directory":directory}).to_string()).unwrap()).unwrap(),
+            models: Arc::new(model::Resolver::new(Catalog::new(Vec::new()))),
+            agents: DomainState::new(agent::Service::new(vec![agent::empty("build".into())])),
+            credentials: credential::Service::new(store.client()), tools,
+            attachments: Arc::new(attachment_store::Store::new(fixture.0.join("attachments")).unwrap()), instructions: vec![], analysis: None, clock,
+            executor: Arc::new(ycoding_ai::route::Executor::new(ycoding_ai::route::Executor::http_client().unwrap())),
+            compaction: Default::default(), guardrails: guardrails.clone(), helpers: Default::default(), skill_resolver: None, snapshots: None,
+            configuration: None, image_analyzer: None, extensions: vec![], session_tools: None, claude: None, auth: None,
+        };
+        let autonomy = AutonomyService::new(store.client());
+        let host = AntigravityHost::new(CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())), Some(executable), LeafPolicy { permissions, guardrails }, autonomy.clone());
+        let runner = Arc::new(Local::new(services).with_antigravity(host));
+        let coordinator = Coordinator::new(runner.clone());
+        let id = session::Id::new("ses_window").unwrap();
+        autonomy.set_execution(&id, ExecutionMode::FullAccess).await.unwrap();
+        let model = Ref::decode(&parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#).unwrap()).unwrap();
+        runner.switch_model(&coordinator, &id, &model, None).await.unwrap();
+        let prompts = || fs::read_to_string(&record).unwrap_or_default().lines().map(str::to_owned).collect::<Vec<_>>();
+        let sent = turns.len();
+        for (turn, (name, text)) in turns.into_iter().enumerate() {
+            let marker = text.split(' ').next().unwrap().to_owned();
+            checkpoint::admit(&service, "ses_window", name, &text, 4 + turn as i64).await;
+            coordinator.run(&id).await.unwrap_or_else(|error| panic!("{name} must be sent: {error}"));
+            assert_eq!(prompts().len(), turn + 1, "{name} is sent exactly once");
+            assert!(prompts()[turn].contains(&marker), "{name} reaches the agent");
+        }
+        assert!(
+            prompts().iter().all(|prompt| !prompt.contains("OVERSIZED-MARKER")),
+            "nothing oversized has been sent before the refused turn"
+        );
+        let events = || {
+            let snapshot = store.snapshot().unwrap();
+            let mut events: Vec<_> = snapshot
+                .scan::<ycoding_store::session::EventTable>(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded, 500)
+                .unwrap()
+                .into_iter()
+                .filter(|event| event.aggregate_id.as_str() == Some("ses_window"))
+                .collect();
+            events.sort_by_key(|event| event.seq);
+            events
+        };
+        let before = events().last().map_or(0, |event| event.seq);
+        checkpoint::admit(&service, "ses_window", "msg_window_over", &oversized, 4 + sent as i64).await;
+        let outcome = coordinator.run(&id).await;
+        let turn: Vec<_> = events().into_iter().filter(|event| event.seq > before).collect();
+        let jobs = |kind: &str| -> Vec<(i64, String)> {
+            turn.iter()
+                .filter(|event| event.type_.as_str() == Some(kind))
+                .map(|event| {
+                    let JsonValue::Object(data) = &event.data else {
+                        panic!("{kind} carries an object payload");
+                    };
+                    assert_eq!(
+                        data.get(&"sessionID".into()),
+                        Some(&JsonValue::String("ses_window".into())),
+                        "{kind} belongs to the session under test"
+                    );
+                    let Some(JsonValue::String(job)) = data.get(&"jobID".into()) else {
+                        panic!("{kind} names its job with a string jobID: {data:?}");
+                    };
+                    (event.seq, job.as_str().unwrap().to_owned())
+                })
+                .collect()
+        };
+        let admitted = jobs("session.compaction.admitted.2");
+        let ended = jobs("session.compaction.ended.2");
+        let failed = jobs("session.compaction.failed.2");
+        assert!(
+            admitted.len() <= MAX_COMPACTION_RESTARTS,
+            "{} compactions were admitted for one turn",
+            admitted.len()
+        );
+        for (admitted_at, job) in &admitted {
+            let settlements = ended.iter().chain(&failed).filter(|(settled_at, other)| other == job && settled_at > admitted_at).count();
+            assert_eq!(settlements, 1, "admitted job {job} settles exactly once (admitted {admitted:?}, ended {ended:?}, failed {failed:?})");
+        }
+        for (ended_at, job) in &ended {
+            assert!(
+                admitted.iter().any(|(admitted_at, other)| other == job && admitted_at < ended_at),
+                "ended job {job} was admitted earlier in this turn (admitted {admitted:?})"
+            );
+        }
+        match outcome {
+            Err(refusal) => {
+                refused_by_the_budget(&refusal, expect.measured, expect.configured, expect.floor);
+                assert!(
+                    prompts().len() <= sent + MAX_COMPACTION_RESTARTS,
+                    "the refused turn dispatches at most one compaction prompt per restart"
+                );
+                assert!(
+                    prompts().iter().all(|prompt| !prompt.contains("OVERSIZED-MARKER")),
+                    "nothing over the measured window reaches the agent when the gate refuses"
+                );
+            }
+            Ok(()) => {
+                assert!(
+                    expect.compaction,
+                    "the turn over the measured {} window must be refused, not dispatched",
+                    expect.measured
+                );
+                let lines = prompts();
+                for line in &lines {
+                    serde_json::from_str::<Value>(line).unwrap_or_else(|error| panic!("a recorded prompt is complete JSON: {error}"));
+                }
+                let marked: Vec<usize> = (0..lines.len()).filter(|index| lines[*index].contains("OVERSIZED-MARKER")).collect();
+                assert_eq!(marked.len(), 1, "the compacted turn reaches the agent once");
+                assert_eq!(marked[0], lines.len() - 1, "the marked prompt is the last prompt the agent received");
+                assert!(failed.is_empty(), "no compaction of the dispatched turn failed: {failed:?}");
+                assert!(
+                    !ended.is_empty(),
+                    "a compaction admitted and ended for this turn (admitted {admitted:?}) precedes the dispatch"
+                );
+                let dispatch = turn
+                    .iter()
+                    .rev()
+                    .find(|event| event.type_.as_str() == Some("session.step.started.1"))
+                    .map(|event| event.seq)
+                    .expect("the turn that reached the agent recorded its step start");
+                assert!(
+                    ended.iter().all(|(at, _)| *at < dispatch),
+                    "every compaction of this turn ended ({ended:?}) before the step that dispatched the marked prompt started ({dispatch})"
+                );
+                let bytes: usize = serde_json::from_str::<Value>(&lines[marked[0]])
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|block| block["text"].as_str())
+                    .map(str::len)
+                    .sum();
+                assert!(bytes <= PROMPT_BYTE_CAP, "the marked prompt carries {bytes} text bytes, over the {PROMPT_BYTE_CAP} cap");
+            }
+        }
+        coordinator.shutdown().await.unwrap();
+    }).await.unwrap();
+}
+
+#[test]
 #[ignore = "stdio peer launched by the ACP image attachment case"]
 fn acp_image_agent() {
     let images = std::env::var("ACP_FIXTURE_IMAGES").unwrap() == "true";
@@ -815,9 +1080,15 @@ fn acp_image_agent() {
                     "high"
                 };
                 let options = [("model", "gemini-4-neon"), ("thought_level", selected)].map(|(id, value)| json!({"id":id,"name":id,"type":"select","currentValue":value,"options":[{"value":value,"name":value}]}));
+                let size = fixture_number(if params["sessionId"] == "active" {
+                    "ACP_FIXTURE_ACTIVE_SIZE"
+                } else {
+                    "ACP_FIXTURE_CAPACITY_SIZE"
+                })
+                .unwrap_or(100000);
                 for update in [
                     json!({"sessionUpdate":"config_option_update","configOptions":options}),
-                    json!({"sessionUpdate":"usage_update","used":0,"size":100000}),
+                    json!({"sessionUpdate":"usage_update","used":0,"size":size}),
                 ] {
                     write_json(
                         &mut out,
@@ -827,12 +1098,22 @@ fn acp_image_agent() {
                 json!({"configOptions":options})
             }
             Some("session/prompt") => {
+                let first = fs::read_to_string(&record).unwrap_or_default().is_empty();
                 let mut file = File::options()
                     .create(true)
                     .append(true)
                     .open(&record)
                     .unwrap();
                 writeln!(file, "{}", params["prompt"]).unwrap();
+                if let Some(used) =
+                    fixture_number("ACP_FIXTURE_FIRST_PROMPT_USED").filter(|_| first)
+                {
+                    let size = fixture_number("ACP_FIXTURE_ACTIVE_SIZE").unwrap_or(100000);
+                    write_json(
+                        &mut out,
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":params["sessionId"],"update":{"sessionUpdate":"usage_update","used":used,"size":size}}}),
+                    );
+                }
                 write_json(
                     &mut out,
                     json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":params["sessionId"],"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Image reply complete"}}}}),
@@ -1030,6 +1311,12 @@ fn acp_wire_agent() {
         );
     }
     drop(connection);
+}
+
+fn fixture_number(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
 }
 
 fn write_json(output: &mut impl Write, value: Value) {

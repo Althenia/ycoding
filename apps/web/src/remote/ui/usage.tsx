@@ -14,7 +14,7 @@ import { GenerationOverview, ModelSpeedComparison, UsageTrends } from "./usage-s
 import { UsageHeading, UsageSectionFeedback } from "./usage-sections"
 import { dailyScopeLabel, speedCells } from "./usage-speed-model"
 import { consumptionNeedsProfile, consumptionRow, forecastDetails, joinParts, providerProvenanceLines } from "./usage-accounting"
-import { breakdownRowNote, compactUsageTotal, dailySpend, dayCostText, donutGeometry, matchingQuotaForecast, reportIdentity, reportLabel, reportCost, reportCostText, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, spendMetrics, spendCostText, tokenCount, tokenFigure, tooltipPosition, usageReportInputs, usageStatsInputs, usageReportSlots, usageScopeLabel, usageZoneKey, visibleProviders, providerLimitStatus, zonedTime, type SpendDay, usageCoverage, usageProviderKey, usageStageReportKey, type UsageReportSlot, type UsageSectionName, type UsageProvider, type UsageReportInput, type UsageBreakdown, type UsageReportRow, type UsageWindow } from "./usage-model"
+import { usageStatus, breakdownRowNote, compactUsageTotal, dailySpend, dayCostText, donutGeometry, matchingQuotaForecast, reportIdentity, reportLabel, reportCost, reportCostText, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, spendMetrics, spendCostText, tokenCount, tokenFigure, tooltipPosition, usageReportInputs, usageStatsInputs, usageReportSlots, usageScopeLabel, usageZoneKey, visibleProviders, providerLimitStatus, zonedTime, type SpendDay, usageCoverage, usageProviderKey, usageStageReportKey, type UsageReportSlot, type UsageSectionName, type UsageProvider, type UsageReportInput, type UsageBreakdown, type UsageReportRow, type UsageWindow } from "./usage-model"
 import "./usage.css"
 
 const views = [
@@ -214,23 +214,22 @@ export function UsagePage(props: { readonly active?: boolean }) {
   const holdRows = () => setMinimumRowsHeight(Math.max(minimumRowsHeight(), mobileRows?.offsetHeight ?? 0))
   const providers = createMemo(() => visibleProviders(providerData() ?? []))
   const providerKeys = createMemo(() => providers().map(usageProviderKey))
-  const freshness = createMemo(() => {
-    const phases = usagePhases()
-    const retained = [overview(), daily(), monthly(), breakdown(), quota()].some((section) => section?.data !== undefined)
-    const asOf = Math.min(...[overview(), daily(), monthly(), breakdown()].map((section) => section?.asOf ?? 0))
-    const updated = asOf && asOf <= now() ? `Updated ${zonedTime(asOf, selectedZone())}` : undefined
-    if (!connected()) return retained ? "Offline · showing saved usage" : "Offline · connect this machine to read usage"
-    if (phases.includes("loading")) return retained ? "Updating" : `Reading usage from ${machine() ?? "this machine"}`
-    if (phases.includes("preparing")) return "Preparing reports on this machine"
-    if (providers().some((provider) => provider.status === "stale")) return "Some limits are stale"
-    if (phases.includes("error") || phases.includes("unsupported")) return retained ? "Latest read failed · showing saved usage" : "Could not read usage from this machine"
-    if (info()?.backfilling) return "Importing earlier usage"
-    return updated ?? "Waiting for the first usage report"
-  })
   const machine = () => {
     const connection = remote.state().connection
     return connection.kind === "connected" || connection.kind === "offline" ? connection.deviceName : undefined
   }
+  const freshness = createMemo(() => {
+    const sections = [overview(), daily(), monthly(), breakdown(), quota()]
+    const sampled = [overview(), daily(), monthly(), breakdown()].flatMap((section) => (section?.asOf ? [section.asOf] : []))
+    const asOf = sampled.length === 0 ? 0 : Math.min(...sampled)
+    const failed = sections.find((section) => section?.phase === "error" || section?.phase === "unsupported")
+    const time = asOf && asOf <= now() ? zonedTime(asOf, selectedZone()) : undefined
+    return usageStatus({
+      connected: connected(), machine: machine(), phases: usagePhases(), retained: sections.some((section) => section?.data !== undefined), time,
+      failure: failed === undefined ? undefined : { message: failed.message, unsupported: failed.phase === "unsupported" },
+      staleLimits: providers().some((provider) => provider.status === "stale"), backfilling: info()?.backfilling === true,
+    })
+  })
   const distribution = createMemo(() => providerDistribution(monthlyData(), providerData() ?? [], distributionMetric()))
   const monthlyTokenNote = () => {
     const report = monthlyData()

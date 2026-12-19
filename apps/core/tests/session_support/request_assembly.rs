@@ -1680,6 +1680,12 @@ async fn hooked_definitions_preserve_the_advertised_handlers_and_canonicalize_sc
     assert!(second.contains("child output") || second.contains("yyyy"));
 }
 
+async fn bounded<T>(constraint: &str, stage: &str, future: impl Future<Output = T>) -> T {
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(30), future)
+        .await
+        .unwrap_or_else(|_| panic!("{constraint}: {stage} did not settle within 30s"))
+}
+
 #[compio::test]
 async fn context_hooks_cannot_resurrect_denied_step_limited_or_recovery_tools() {
     for constraint in ["permission", "step-limit", "recovery", "omit", "restore"] {
@@ -1739,22 +1745,30 @@ async fn context_hooks_cannot_resurrect_denied_step_limited_or_recovery_tools() 
             input.extensions.insert(0, omitted.clone());
         }
         let coordinator = Coordinator::new(Arc::new(Local::new(input)));
-        coordinator
-            .run(&session::Id::new("ses_one").unwrap())
+        let id = session::Id::new("ses_one").unwrap();
+        bounded(constraint, "run", coordinator.run(&id))
             .await
             .unwrap();
-        let first = requests.recv().await.unwrap();
+        let first = bounded(constraint, "first request", requests.recv())
+            .await
+            .unwrap();
         let last = if constraint == "recovery" {
-            requests.recv().await.unwrap()
+            bounded(constraint, "recovery request", requests.recv())
+                .await
+                .unwrap()
         } else {
             first
         };
-        server.await.unwrap();
-        coordinator.shutdown().await.unwrap();
-        extension.shutdown().await;
-        if let Some(omitted) = omitted {
-            omitted.shutdown().await;
-        }
+        bounded(constraint, "server drain", server).await.unwrap();
+        assert!(requests.try_recv().is_err(), "{constraint}: extra request");
+        bounded(constraint, "shutdown", async {
+            coordinator.shutdown().await.unwrap();
+            extension.shutdown().await;
+            if let Some(omitted) = omitted {
+                omitted.shutdown().await;
+            }
+        })
+        .await;
         fixture.cleanup();
         let body = wire(last);
         if constraint == "restore" {

@@ -1,11 +1,11 @@
-use std::{rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-use gpui::{AnyElement, ImageFormat, ObjectFit, Role, div, img, prelude::*, px, rgb};
+use gpui::{AnyElement, ImageFormat, ObjectFit, Role, ScrollHandle, div, img, prelude::*, px, rgb};
 
 use crate::{
     artifact::{
-        ArtifactError, Command, FileBody, FilePreview, SaveState, SelectedFileState, ViewerContent,
-        ViewerState,
+        ArtifactError, Command, FileBody, FilePreview, PositionBook, SaveState, SelectedFileState,
+        ViewerContent, ViewerState, position_scope,
     },
     presentation::ShellPalette,
     ui::{self, Intent},
@@ -215,7 +215,7 @@ fn render_drawer(
             .child("Loading artifact…")
             .into_any_element(),
         ViewerContent::Error(error) => render_error_card(error, palette),
-        ViewerContent::File(preview) => render_file_preview(preview, drawer.save.as_ref(), palette),
+        ViewerContent::File(preview) => render_file_preview(drawer, preview, palette),
         ViewerContent::Folder {
             subpath,
             entries,
@@ -236,7 +236,7 @@ fn render_drawer(
                 .into_any_element(),
             Some(SelectedFileState::Error { error, .. }) => render_error_card(error, palette),
             Some(SelectedFileState::Ready(preview)) => {
-                render_file_preview(preview, drawer.save.as_ref(), palette)
+                render_file_preview(drawer, preview, palette)
             }
             None => {
                 let mut filters = div().flex().flex_wrap().gap_1();
@@ -463,6 +463,25 @@ fn render_drawer(
         .into_any_element()
 }
 
+thread_local! {
+    static TEXT_SCROLL: RefCell<PositionBook<ScrollHandle>> = RefCell::new(PositionBook::new(16));
+}
+
+fn text_scroll(drawer: &ViewerState, preview: &FilePreview) -> ScrollHandle {
+    let Some(resolved) = drawer.resolved.as_ref() else {
+        return ScrollHandle::new();
+    };
+    let scope = position_scope(&drawer.session_id, resolved, &preview.rel_path);
+    TEXT_SCROLL.with_borrow_mut(|book| match book.recall(&scope, &preview.revision) {
+        Some(handle) => handle,
+        None => {
+            let handle = ScrollHandle::new();
+            book.remember(&scope, &preview.revision, handle.clone());
+            handle
+        }
+    })
+}
+
 fn render_error_card(error: &ArtifactError, palette: ShellPalette) -> AnyElement {
     div()
         .id("artifact-error-card")
@@ -488,10 +507,11 @@ fn render_error_card(error: &ArtifactError, palette: ShellPalette) -> AnyElement
 }
 
 fn render_file_preview(
+    drawer: &ViewerState,
     preview: &FilePreview,
-    save: Option<&SaveState>,
     palette: ShellPalette,
 ) -> AnyElement {
+    let save = drawer.save.as_ref();
     let mut container = div()
         .id("artifact-file-preview")
         .debug_selector(|| "artifact-file-preview".into())
@@ -587,6 +607,7 @@ fn render_file_preview(
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&text_scroll(drawer, preview))
                     .rounded(px(6.))
                     .bg(rgb(palette.recess))
                     .p_3()
@@ -626,6 +647,66 @@ mod tests {
 
     use super::*;
     use crate::artifact::{ArtifactEntry, ArtifactErrorKind, ResolvedArtifact};
+
+    fn task_file(session: &str, owner: &str, revision: &str) -> (ViewerState, FilePreview) {
+        let resolved = ResolvedArtifact {
+            artifact_id: format!("task:{owner}:notes"),
+            owner_session_id: owner.into(),
+            run_id: None,
+            display_name: "notes.txt".into(),
+            resolved_path: format!("/runtime/tasks/{owner}/notes.txt"),
+            kind: "file".into(),
+            mime: "text/plain".into(),
+            size: 16,
+            modified_ms: 1,
+            revision: revision.into(),
+            status: "ready".into(),
+            report_entry: None,
+            entry_count: None,
+            actions: Vec::new(),
+        };
+        let preview = FilePreview {
+            rel_path: "notes.txt".into(),
+            name: "notes.txt".into(),
+            kind: "file".into(),
+            mime: "text/plain".into(),
+            size: 16,
+            revision: revision.into(),
+            body: FileBody::Text {
+                text: "0123456789abcdef".into(),
+                truncated: false,
+            },
+        };
+        let mut state = ViewerState::loading(3, session.into(), "notes.txt".into());
+        state.resolved = Some(resolved);
+        state.content = ViewerContent::File(preview.clone());
+        (state, preview)
+    }
+
+    #[test]
+    fn a_task_file_keeps_its_scroll_across_tabs_and_reconnect_until_scope_or_revision_changes() {
+        let (focus, preview) = task_file("ses_main", "ses_owner", "v1:16:1");
+        text_scroll(&focus, &preview).set_offset(gpui::point(px(0.), px(-120.)));
+
+        let (board, preview_again) = task_file("ses_main", "ses_owner", "v1:16:1");
+        assert_eq!(text_scroll(&board, &preview_again).offset().y, px(-120.));
+
+        let (reconnected, preview_again) = task_file("ses_main", "ses_owner", "v1:16:1");
+        assert_eq!(
+            text_scroll(&reconnected, &preview_again).offset().y,
+            px(-120.)
+        );
+
+        for (session, owner) in [("ses_other", "ses_owner"), ("ses_main", "ses_stranger")] {
+            let (state, preview) = task_file(session, owner, "v1:16:1");
+            assert_eq!(text_scroll(&state, &preview).offset().y, px(0.));
+        }
+
+        let (changed, changed_preview) = task_file("ses_main", "ses_owner", "v1:16:2");
+        assert_eq!(text_scroll(&changed, &changed_preview).offset().y, px(0.));
+        let (stale, stale_preview) = task_file("ses_main", "ses_owner", "v1:16:1");
+        assert_eq!(text_scroll(&stale, &stale_preview).offset().y, px(0.));
+    }
 
     #[test]
     fn artifact_preview_decodes_both_frames_of_animated_evidence() {

@@ -177,8 +177,21 @@ async function control(browser, label) {
     .toMatchObject({ outcome: "completed", value: expect.any(String) })
   expect((await rpc("detach", { ...lease, reason: "stopped" })).type).toBe("result")
 
-  const selected = await browser.cdp.send("Target.createTarget", { url: `${address}/settings?selected=${label.replace(" ", "-")}` })
+  const selectedURL = `${address}/settings?selected=${label.replace(" ", "-")}`
+  const selected = await browser.cdp.send("Target.createTarget", { url: selectedURL })
   await browser.cdp.send("Target.activateTarget", { targetId: selected.targetId })
+  await evaluate(browser.worker, `new Promise((resolve) => {
+    const ready = async () => {
+      const [tab] = await chrome.tabs.query({ url: ${JSON.stringify(selectedURL)} })
+      if (!tab?.active || tab.status !== "complete" || tab.pendingUrl) return
+      chrome.tabs.onUpdated.removeListener(ready)
+      chrome.tabs.onActivated.removeListener(ready)
+      resolve(true)
+    }
+    chrome.tabs.onUpdated.addListener(ready)
+    chrome.tabs.onActivated.addListener(ready)
+    void ready()
+  })`, browser.cdp)
   const existing = { candidateID: crypto.randomUUID(), sessionID: offer.sessionID, sessionLabel: label, purpose: "attach",
     expiresAt: Date.now() + 60_000, selection: { platform: "chrome", mode: "tab" } }
   send({ type: "pending", input: existing })

@@ -29,7 +29,7 @@ impl Service {
     pub async fn remove(&self, id: &session::Id) -> Result<Vec<session::Id>, Error> {
         match self.remove_covered(id, None, None).await? {
             Removal::Committed(ids) => Ok(ids),
-            Removal::Missing => Ok(Vec::new()),
+            Removal::Missing | Removal::Replayed => Ok(Vec::new()),
             _ => Err(Error::Rejected("unexpected removal disposition")),
         }
     }
@@ -59,7 +59,11 @@ impl Service {
                     return Ok(Removal::Replayed);
                 }
                 if tx.get::<SessionTable>(&key(&id))?.is_none() {
-                    return Ok(Removal::Missing);
+                    return Ok(if ycoding_store::session::deleted(tx, &id)? {
+                        Removal::Replayed
+                    } else {
+                        Removal::Missing
+                    });
                 }
                 let family = family(tx, &id)?;
                 if covered.is_some_and(|covered| {

@@ -74,13 +74,16 @@ export type Node = { readonly id: string; readonly label: string; readonly unit?
 export type Check = { readonly id: string; readonly input: string; readonly expr: Expr; readonly message: string }
 
 export type ViewBody =
-  | { readonly type: "scene"; readonly yaw: number; readonly pitch: number }
+  | { readonly type: "scene"; readonly yaw: number; readonly pitch: number; readonly selected?: string }
   | { readonly type: "chart"; readonly x: string; readonly points: number; readonly series: readonly { readonly node: string; readonly label?: string }[] }
   | { readonly type: "values"; readonly items: readonly string[] }
   | { readonly type: "text"; readonly template: string }
   | { readonly type: "table"; readonly columns: readonly string[]; readonly rows: readonly (readonly string[])[] }
   | { readonly type: "diagram"; readonly nodes: readonly { readonly id: string; readonly label: string; readonly part?: string }[]; readonly edges: readonly { readonly from: string; readonly to: string; readonly label?: string }[] }
   | { readonly type: "steps"; readonly steps: readonly { readonly id: string; readonly title: string; readonly text: string; readonly parts: readonly string[] }[] }
+  | { readonly type: "blur"; readonly node: string; readonly label: string }
+
+export const blurLabel = "Background blur · illustration"
 
 export type View = { readonly id: string; readonly title?: string; readonly body: ViewBody }
 export type Units = "mm" | "cm" | "m"
@@ -491,15 +494,17 @@ function expression(value: Json, path: string, depth: number): Expr {
 }
 
 function view(value: Json, path: string): View {
-  const type = tag(typed(value, path), `${path}.type`, ["scene", "chart", "values", "text", "table", "diagram", "steps"] as const)
+  const type = tag(typed(value, path), `${path}.type`, ["scene", "chart", "values", "text", "table", "diagram", "steps", "blur"] as const)
   const extra: Readonly<Record<typeof type, readonly string[]>> = {
-    scene: ["yaw", "pitch"], chart: ["x", "points", "series"], values: ["items"], text: ["template"], table: ["columns", "rows"], diagram: ["nodes", "edges"], steps: ["steps"],
+    scene: ["yaw", "pitch", "selected"], chart: ["x", "points", "series"], values: ["items"], text: ["template"], table: ["columns", "rows"], diagram: ["nodes", "edges"], steps: ["steps"], blur: ["node", "label"],
   }
   const head = fields(value, path, ["id", "type", "title", ...extra[type]])
   const decodeBody = (): ViewBody => {
     if (type === "scene") {
       const yaw = head.optionalNumber("yaw") ?? 30
-      return { type, yaw, pitch: head.optionalNumber("pitch") ?? 20 }
+      const pitch = head.optionalNumber("pitch") ?? 20
+      const selected = head.optionalId("selected")
+      return { type, yaw, pitch, ...(selected === undefined ? {} : { selected }) }
     }
     if (type === "chart") {
       const x = head.id("x")
@@ -536,6 +541,7 @@ function view(value: Json, path: string): View {
       })
       return { type, nodes, edges }
     }
+    if (type === "blur") return { type, node: head.id("node"), label: head.optionalText("label", 80) ?? blurLabel }
     return {
       type: "steps",
       steps: each(head.list("steps", 1, 32), head.at("steps"), (item, at) => {
@@ -922,6 +928,7 @@ function validateViews(spec: Spec, types: Types) {
     const missing = () => fail("reference", item.id)
     const part = (id: string) => parts.some(entry => entry.id === id) || missing()
     if (body.type === "scene" && !spec.scene) missing()
+    if (body.type === "scene" && body.selected !== undefined) part(body.selected)
     if (body.type === "chart") {
       if (!spec.inputs.some(entry => entry.id === body.x && entry.control.type === "slider")) missing()
       for (const series of body.series) {
@@ -944,6 +951,10 @@ function validateViews(spec: Spec, types: Types) {
         if (entry.part !== undefined) part(entry.part)
       }
       if (body.edges.some(edge => !seen.has(edge.from) || !seen.has(edge.to))) missing()
+    }
+    if (body.type === "blur") {
+      if (!spec.nodes.some(entry => entry.id === body.node)) missing()
+      if (types.get(body.node)?.[0] !== "number") fail("type", item.id)
     }
     if (body.type === "steps") {
       const seen = new Set<string>()

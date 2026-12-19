@@ -3321,11 +3321,12 @@ failed writes do not return a fabricated saved-output path.
 
 Run the component checks from the repository root:
 
-````sh
+```sh
 cargo test --locked --manifest-path Cargo.toml -p ycoding-core \
   --test shell_process --test shell_lifetime --test shell_output \
   --test shell_ledger --test shell_select --test process_spawner \
   --test pty_platform --test pty_transport --test tool_output_store
+```
 
 ## Location-scoped platform effects
 
@@ -3464,7 +3465,7 @@ Bun/ICU oracle. Run the platform boundary checks from the repository root with:
 
 ```sh
 cargo test --locked -p ycoding-core --test 'filesystem_*' --test 'file_mutation_*' --test 'git_*' --test 'worktree_*'
-````
+```
 
 ## Code Mode
 

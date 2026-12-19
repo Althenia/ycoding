@@ -7,6 +7,7 @@ export type Failure = "domain" | "upstream"
 export type Outcome = { readonly value: Value } | { readonly failure: Failure }
 export type Evaluation = ReadonlyMap<string, Outcome>
 export type Chart = { readonly x: readonly number[]; readonly series: readonly (readonly (number | undefined)[])[] }
+export type Blur = { readonly level: number | undefined; readonly alt: string }
 export type Difference = { readonly absolute: number; readonly relative?: number }
 export type CheckResult = { readonly id: string; readonly input: string; readonly passed: boolean; readonly message: string }
 
@@ -193,11 +194,14 @@ export function affected(spec: Spec, changed: readonly string[]): readonly strin
 }
 
 export function update(spec: Spec, state: State, previous: Evaluation, changed: readonly string[]): { readonly evaluation: Evaluation; readonly recomputed: readonly string[] } {
-  const ids = affected(spec, changed)
+  const missing = spec.nodes.map(node => node.id).filter(id => !previous.has(id))
+  const dirty = affected(spec, [...changed, ...missing])
+  const indices = ordered(spec).filter(index => missing.includes(spec.nodes[index]!.id) || dirty.includes(spec.nodes[index]!.id))
+  const recomputed = indices.map(index => spec.nodes[index]!.id)
   const evaluation = new Map(previous)
-  ids.forEach(id => evaluation.delete(id))
-  compute(spec, state, evaluation, ordered(spec).filter(index => ids.includes(spec.nodes[index]!.id)))
-  return { evaluation, recomputed: ids }
+  recomputed.forEach(id => evaluation.delete(id))
+  compute(spec, state, evaluation, indices)
+  return { evaluation, recomputed }
 }
 
 export function chart(spec: Spec, viewID: string, state: State): Chart | undefined {
@@ -286,6 +290,14 @@ export function checks(spec: Spec, state: State, evaluation: Evaluation): readon
     const outcome = expression(item.expr, reader(state, evaluation))
     return { id: item.id, input: item.input, passed: "value" in outcome && outcome.value === true, message: item.message }
   })
+}
+
+export function blur(spec: Spec, evaluation: Evaluation, viewID: string): Blur | undefined {
+  const body = spec.views.find(item => item.id === viewID)?.body
+  if (body?.type !== "blur") return undefined
+  const outcome = evaluation.get(body.node)
+  const level = outcome && "value" in outcome && typeof outcome.value === "number" && Number.isFinite(outcome.value) ? clamp(outcome.value, 0, 1) : undefined
+  return { level, alt: level === undefined ? `${body.label}: unavailable.` : `${body.label}: ${format(level * 100, 0)}% of maximum blur strength. Illustration, not a photograph.` }
 }
 
 export function difference(current: number, baseline: number): Difference {

@@ -70,6 +70,28 @@ export function appendArtifactPage(current: ArtifactListPage, next: ArtifactList
   return { ...current, items, nextCursor: next.nextCursor }
 }
 
+export function positionBook(limit = 64) {
+  const entries = new Map<string, { readonly revision: string; readonly at: number }>()
+  return {
+    remember(artifactID: string, revision: string, at: number) {
+      entries.delete(artifactID)
+      entries.set(artifactID, { revision, at: Math.max(0, at) })
+      const oldest = entries.size > limit ? entries.keys().next().value : undefined
+      if (oldest !== undefined) entries.delete(oldest)
+    },
+    recall(artifactID: string, revision: string) {
+      const entry = entries.get(artifactID)
+      if (entry?.revision !== revision) entries.delete(artifactID)
+      return entry?.revision === revision ? entry.at : undefined
+    },
+  }
+}
+
+export const artifactPositions = positionBook()
+
+export const artifactPositionKey = (scope: { readonly deviceID: string; readonly sessionID: string; readonly ownerSessionID: string; readonly artifactID: string }, path = "") =>
+  JSON.stringify([scope.deviceID, scope.sessionID, scope.ownerSessionID, scope.artifactID, path])
+
 export type ArtifactErrorKind = "missing" | "expired" | "generating" | "offline" | "unsupported" | "denied" | "changed" | "error"
 
 const taskArtifactPattern = /^(?:~\/\.ycoding\/data\/tasks\/|\/.*\/\.ycoding\/data\/tasks\/)[^/]+\/.+/
@@ -88,6 +110,10 @@ export function isManagedArtifactLink(reference: ResolvedFileReference, sessionD
   if (!normalized.startsWith(`${directory}/`)) return false
   if (reference.path.endsWith("/")) return true
   return previewable(reference.path, reference.line)
+}
+
+export function previewBlocked(state: { readonly transport: { readonly kind: string }; readonly connection: { readonly kind: string } }): boolean {
+  return state.transport.kind !== "open" || state.connection.kind === "offline"
 }
 
 export function classifyArtifactError(reason: unknown): { readonly kind: ArtifactErrorKind; readonly message: string } {

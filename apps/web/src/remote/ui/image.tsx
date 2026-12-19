@@ -53,7 +53,7 @@ export function UserImage(props: { readonly deviceID: string; readonly sessionID
       if (!entries.some((entry) => entry.isIntersecting)) return
       setVisible(true)
       observer.disconnect()
-    }, { root: container.closest(".workspace__scroll"), rootMargin: "200px" })
+    }, { root: container.closest(".workspace__scroll"), rootMargin: "300px" })
     observer.observe(container)
     onCleanup(() => observer.disconnect())
   })

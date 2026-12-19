@@ -46,6 +46,7 @@
   "session.instructions.updated": 2,
   "session.lifecycle.recorded": 1,
   "session.message.rated": 1,
+  "session.scenario.saved": 1,
   "session.model.selected": 1,
   "session.moved": 1,
   "session.permission.assessed": 1,

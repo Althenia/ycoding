@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
-import { launchBrowser, decodeString, type Page } from "./cdp"
+import { launchBrowser, decodeArray, decodeRecord, decodeString, type Page } from "./cdp"
 
 const port = 4206
 const browserPath = process.env.YCODING_WEB_CHROME
@@ -91,7 +91,7 @@ describe("web color schemes", () => {
       await waitFor(page, `document.documentElement.dataset.scheme === 'onedark-pro'`)
       await page.evaluate(`[...document.querySelectorAll('section[aria-labelledby="appearance-settings"] [role="radio"]')].find(option => option.textContent?.trim() === 'Light')?.click()`)
       await waitFor(page, `document.documentElement.dataset.theme === 'light'`)
-      expect(await page.evaluate(`({ scheme: document.documentElement.dataset.scheme, background: getComputedStyle(document.documentElement).getPropertyValue('--yc-plane-canvas').trim() })`)).toEqual({ scheme: "onedark-pro", background: "#fbf9f4" })
+      expect(await page.evaluate(`({ scheme: document.documentElement.dataset.scheme, background: getComputedStyle(document.documentElement).getPropertyValue('--yc-plane-canvas').trim() })`)).toEqual({ scheme: "onedark-pro", background: "#f3f3f9" })
 
       await selectScheme(page, "High contrast")
       await waitFor(page, `document.documentElement.dataset.scheme === 'high-contrast'`)
@@ -145,6 +145,36 @@ describe("web color schemes", () => {
     }
   }, 20_000)
 
+  test("keeps the browser theme-color on the plane each page paints: the workbench canvas in the app, the paper on the public site, through client navigation", async () => {
+    const page = await requireBrowser().openPage()
+    const tags = `({ tags: [...document.querySelectorAll('meta[name="theme-color"]')].map(tag => tag.getAttribute('content') ?? ''), canvas: getComputedStyle(document.documentElement).getPropertyValue('--yc-plane-canvas').trim() })`
+    const settle = async (route: string, scheme: string, theme: string) => {
+      await page.navigate(url())
+      await page.evaluate(`localStorage.setItem('ycoding.theme', '${theme}'); localStorage.setItem('ycoding.theme-scheme', '${scheme}')`)
+      await page.navigate(`${url()}${route}`)
+      await waitFor(page, `document.documentElement.dataset.scheme === '${scheme}' && document.documentElement.dataset.theme === '${theme}' && document.querySelector('${route === "/" ? ".marketing" : ".app"}') !== null`)
+    }
+    try {
+      for (const [scheme, theme] of [["default", "light"], ["default", "dark"], ["onedark-pro", "light"]] as const) {
+        await settle("/remote", scheme, theme)
+        const app = await page.evaluate(tags, decodeThemeColor)
+        expect(app, `app ${scheme} ${theme}`).toEqual({ tags: [app.canvas], canvas: app.canvas })
+        expect(app.canvas).toBe(theme === "light" ? "#f3f3f9" : "#0d0e13")
+      }
+      await settle("/", "default", "light")
+      expect(await page.evaluate(tags, decodeThemeColor)).toEqual({ tags: ["#fbf9f4"], canvas: "#fbf9f4" })
+      await settle("/", "default", "dark")
+      expect(await page.evaluate(tags, decodeThemeColor)).toEqual({ tags: ["#0b0e15"], canvas: "#0b0e15" })
+      await settle("/", "default", "light")
+      await page.evaluate(`document.querySelector('a[href^="/remote"]').click()`)
+      await waitFor(page, `document.querySelector('.app') !== null`)
+      await waitFor(page, `document.querySelector('meta[name="theme-color"]').getAttribute('content') === '#f3f3f9'`)
+      expect(await page.evaluate(tags, decodeThemeColor)).toEqual({ tags: ["#f3f3f9"], canvas: "#f3f3f9" })
+    } finally {
+      await page.close()
+    }
+  }, 60_000)
+
   test("applies High contrast for System and Default but preserves explicit scheme or mode choices", async () => {
     const page = await requireBrowser().openPage()
     try {
@@ -180,7 +210,7 @@ describe("web color schemes", () => {
       await selectScheme(page, "Default")
       await page.evaluate(`[...document.querySelectorAll('section[aria-labelledby="appearance-settings"] [role="radio"]')].find(option => option.textContent?.trim() === 'Light')?.click()`)
       await waitFor(page, `document.documentElement.dataset.scheme === 'default' && document.documentElement.dataset.themePreference === 'light'`)
-      expect(await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-accent-ink').trim()`)).toBe("#004ac6")
+      expect(await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-accent-ink').trim()`)).toBe("#06614a")
     } finally {
       await page.close()
     }
@@ -215,4 +245,9 @@ function url(): string {
 function requireBrowser() {
   if (!browser) throw new Error("Browser setup did not complete")
   return browser
+}
+
+const decodeThemeColor = (value: unknown) => {
+  const record = decodeRecord(value)
+  return { tags: decodeArray(decodeString)(record["tags"]), canvas: decodeString(record["canvas"]) }
 }

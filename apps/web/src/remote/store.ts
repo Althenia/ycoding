@@ -82,6 +82,7 @@ import {
 } from "./projection"
 import { autonomyCategories, type AutonomyModes, type ExecutionMode } from "./autonomy"
 import type { ModelRefView, ReplyRating } from "./projection"
+import { applyScenarioEntry, newScenarioID, readScenarioAck, readScenarioList, replaceScenarios, scenarioKey, scenarioOutcome, type ScenarioAction, type ScenarioContent, type ScenarioKey, type ScenarioOutcome } from "./scenario-sync"
 import { assertRemoteRequestSize, uploadAttachments } from "./attachment-upload"
 import type {
   RemoteRequestOutcome,
@@ -426,7 +427,7 @@ export type RemoteStore = {
   readonly callMcpAppTool: (sessionID: string, messageID: string, callID: string, tool: string, args?: Record<string, unknown>) => Promise<unknown>
   readonly readMcpAppResource: (sessionID: string, messageID: string, callID: string, uri: string) => Promise<unknown>
   readonly loadShellOutputPage: (shellID: string) => Promise<void>
-  readonly sendPrompt: (input: { readonly text: string; readonly delivery: "steer" | "queue"; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[]; readonly skills?: readonly string[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean; readonly evidenceCurrent?: () => boolean }) => Promise<boolean>
+  readonly sendPrompt: (input: { readonly id?: string; readonly text: string; readonly delivery: "steer" | "queue"; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[]; readonly skills?: readonly string[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean; readonly evidenceCurrent?: () => boolean }) => Promise<boolean>
   readonly runCommand: (input: { readonly command: string; readonly arguments?: string; readonly delivery: "steer" | "queue"; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[]; readonly agent?: string; readonly model?: ModelRefView; readonly forceModelSwitch?: boolean }) => Promise<boolean>
   readonly activateSkill: (skill: string) => Promise<boolean>
   readonly compactSession: () => Promise<boolean>
@@ -444,6 +445,10 @@ export type RemoteStore = {
   readonly settlePendingInput: (kind: "remove" | "steer", messageID: string) => Promise<string | undefined>
   readonly deleteMessage: (messageID: string) => Promise<string | undefined>
   readonly rateReply: (messageID: string, rating: ReplyRating | undefined) => Promise<string | undefined>
+  readonly loadScenarios: (messageID?: string) => Promise<void>
+  readonly saveScenario: (key: ScenarioKey, scenario: { readonly id?: string; readonly label: string; readonly revision: number; readonly content: ScenarioContent }) => Promise<ScenarioOutcome>
+  readonly forkScenario: (key: ScenarioKey, from: string, label: string, id?: string) => Promise<ScenarioOutcome>
+  readonly restoreScenario: (key: ScenarioKey, from: string, id?: string) => Promise<ScenarioOutcome>
   readonly regenerateReply: (messageID: string) => Promise<string | undefined>
   readonly dismissPrediction: (sessionID: string, scope: string, source: string) => void
   readonly requestPrediction: (input: { readonly memory: readonly ("repository" | "knowledge")[]; readonly hint?: string }) => Promise<boolean>
@@ -2921,6 +2926,54 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     return { outcome: await readHead(owner, owned), validator: undefined }
   }
 
+  const sessionGone = (outcome: RemoteRequestOutcome | undefined, sessionID: string) =>
+    outcome?.status === "failed" && outcome.error.code === "not_found" && !outcome.error.message.startsWith("History exceeds") && container.state.live?.sessionID === sessionID && container.state.live.verified
+
+  const retireRemovedSession = (sessionID: string) => {
+    purgeAnswers(container.state.activeDeviceID, sessionID)
+    sessionPages = sessionPages.map((page) => ({ ...page, rows: page.rows.filter((row) => row.id !== sessionID) }))
+    setState({
+      sessions: container.state.sessions.filter((row) => row.id !== sessionID),
+      advertised: container.state.advertised.filter((id) => id !== sessionID),
+      ...(container.state.activeSessionID === sessionID ? { activeSessionID: undefined, view: undefined, selectedSessionInfo: undefined, team: undefined } : {}),
+    })
+  }
+
+  const loadScenarios = async (messageID?: string) => {
+    const owner = transport
+    const sessionID = container.state.activeSessionID
+    const token = selectionToken
+    if (owner === undefined || sessionID === undefined) return
+    const outcome = await owner.request("session.scenario.list", { sessionID, input: messageID === undefined ? {} : { messageID }, timeoutMs: 5_000 }).catch(() => undefined)
+    const view = container.state.view
+    if (outcome?.status !== "ok" || token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID || view === undefined || view.id !== sessionID) return
+    setState({ view: { ...view, scenarios: replaceScenarios(view.scenarios, readScenarioList(outcome.value)) } })
+  }
+
+  const changeScenario = async (key: ScenarioKey, action: ScenarioAction, input: Record<string, unknown>): Promise<ScenarioOutcome> => {
+    const owner = transport
+    const sessionID = container.state.activeSessionID
+    const token = selectionToken
+    if (owner === undefined || sessionID === undefined) return "offline"
+    const scenarioID = typeof input.scenarioID === "string" ? input.scenarioID : newScenarioID()
+    const outcome = await owner.request("session.scenario.save", { sessionID, input: { messageID: key.messageID, part: key.part, blockID: key.blockID, action, ...input, scenarioID } })
+    if (token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return "stale"
+    const result = scenarioOutcome(outcome)
+    if (result === "conflict" || result === "unknown") void loadScenarios(key.messageID)
+    if (outcome.status !== "ok") return result
+    const ack = readScenarioAck(outcome.value)
+    const view = container.state.view
+    if (ack === undefined || ack.entry.id !== scenarioID || ack.entry.action !== action) {
+      void loadScenarios(key.messageID)
+      return "unknown"
+    }
+    if (view === undefined || view.id !== sessionID) return "stale"
+    setState({ view: { ...view, scenarios: applyScenarioEntry(view.scenarios, key, ack.entry, ack.head, ack.current) } })
+    return result
+  }
+
+  const scenarioHead = (key: ScenarioKey) => container.state.view?.scenarios?.[scenarioKey(key)]?.head ?? 0
+
   const loadCompactionHistory = async (sessionID: string, token: number) => {
     const owner = transport
     if (!owner || token !== selectionToken || container.state.activeSessionID !== sessionID || compactionAttemptedToken === token ||
@@ -3036,6 +3089,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     try {
       const { outcome, validator } = await settleHead(owner, owned, readHead(owner, owned, owned.validator))
       if (hydration !== owned || !owned.owns()) return "unavailable"
+      if (sessionGone(outcome, sessionID)) {
+        retireRemovedSession(sessionID)
+        return "unavailable"
+      }
       if (outcome.status !== "ok") {
         setState({ notice: historyFailure(outcome), ...liveCause(sessionID, refusalCause("snapshot", outcome)) })
         return "unavailable"
@@ -3058,6 +3115,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (view.title !== undefined) syncSessionTitle(sessionID, view.title)
       settleConfirmedSends(sessionID, view.messages)
       void loadCompactionHistory(sessionID, token)
+      void loadScenarios()
       void loadRecall(stream)
       view.messages.filter((message) => message.kind === "oversized" && message.state === "pending").forEach((message) => { void loadOversizedMessage(message.id) })
       if (teamWatching && container.state.team !== undefined) void loadTeam(owner, token, container.state.team.rootID, undefined, true)
@@ -3650,6 +3708,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     try {
       const { outcome, validator } = await settleHead(active, owned, snapshotRead)
       if (hydration !== owned || !owned.owns()) return
+      if (sessionGone(outcome, sessionID)) {
+        selectionReadyToken = token
+        endHydration(owned)
+        snapshotStage.resolve(true)
+        if (reconcilingSession === reconciliation) reconcilingSession = undefined
+        retireRemovedSession(sessionID)
+        return
+      }
       if (outcome.status !== "ok") {
         return await continueWithoutHistory(historyFailure(outcome), refusalCause("snapshot", outcome))
       }
@@ -3678,6 +3744,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (view.title !== undefined) syncSessionTitle(sessionID, view.title)
       settleConfirmedSends(sessionID, view.messages)
       void loadCompactionHistory(sessionID, token)
+      void loadScenarios()
       void loadCapturedChanges(active, sessionID, token)
       void loadReview(active, sessionID, token)
       void confirmWatermark(active, sessionID, token, true)
@@ -5250,7 +5317,6 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (outcome.status !== "ok") return teamActionFailure(outcome, "Kill shell")
       teamShellRead?.controller.abort()
       teamShellRead = undefined
-      setState({ team: { ...container.state.team, shells: container.state.team.shells.filter((shell) => shell.id !== shellID) } })
       return { status: "ok", message: "" }
     },
     teamShellOutput: async (ownerID, shellID, cursor) => {
@@ -5761,7 +5827,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         stagedText = Array.from({ length: Math.ceil(bytes.length / 21000) }, (_, index) => btoa(String.fromCharCode(...bytes.subarray(index * 21000, (index + 1) * 21000)))).join("")
         if (!requestFits("session.prompt", sessionID, { ...payload, text: "", textUpload: `ycoding-upload://${"x".repeat(36)}` }, input.files)) return false
       }
-      const messageID = createMessageID()
+      const messageID = input.id ?? createMessageID()
       const accepted = acceptSend({ id: messageID, kind: "prompt", label: delivery === "queue" ? "Queued prompt" : "Prompt", state: "sending", phase: "preparing",
         created: now(), sessionID, operation: "session.prompt", input: { id: messageID, ...payload,
           ...(input.files === undefined ? {} : { files: input.files }) } }, { ...input, stagedText })
@@ -5878,6 +5944,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (outcome.status === "ok" || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return undefined
       return describeOutcome(outcome, "Rate reply")
     },
+    loadScenarios,
+    saveScenario: (key, scenario) => changeScenario(key, "save", { ...(scenario.id === undefined ? {} : { scenarioID: scenario.id }), label: scenario.label, revision: scenario.revision, content: JSON.stringify(scenario.content) }),
+    forkScenario: (key, from, label, id) => changeScenario(key, "fork", { ...(id === undefined ? {} : { scenarioID: id }), from, label, revision: 0, expectedHead: scenarioHead(key) }),
+    restoreScenario: (key, from, id) => changeScenario(key, "restore", { ...(id === undefined ? {} : { scenarioID: id }), from, label: "Restored", revision: 0, expectedHead: scenarioHead(key) }),
     regenerateReply: async (messageID) => {
       const owner = transport
       const sessionID = container.state.activeSessionID

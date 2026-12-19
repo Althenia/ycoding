@@ -29,6 +29,7 @@ pub(crate) mod live_overlay;
 pub mod management;
 pub mod meeting;
 pub mod members;
+pub mod mesh_artifact;
 mod model_picker;
 pub mod palette;
 pub mod paste;
@@ -42,6 +43,7 @@ mod reasoning_markdown;
 mod reasoning_syntax;
 pub mod resources;
 pub mod runtime;
+pub mod scenario_sync;
 #[cfg(test)]
 mod session_rail_tests;
 pub mod session_tools;
@@ -52,6 +54,7 @@ pub mod stash;
 #[cfg(test)]
 mod surface_inventory_tests;
 pub mod team;
+pub mod team_control;
 pub mod timeline;
 pub mod ui;
 #[cfg(test)]

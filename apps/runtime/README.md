@@ -276,6 +276,8 @@ the synchronous Host listener alone runs only after the setter resumes.
 
 `Core::register_voice_handler` installs one `VoiceHandler` shared by local connections and the outbound connector. The handler receives `VoiceContext`, `VoiceStart` and `VoiceDuplex`. Its future runs on the runtime pool and must release resources on cancellation; either a terminal event or the return value settles the stream. A handler must compare a provider interruption’s output ID with its active output before emitting `Interrupted`. For server-detected speech, emit that status in order after the associated audio and keep the item eligible for one played-sample cursor. The transport maps only typed, payload-free errors. See the [media contract](../../specs/moq-transport.md#conversational-voice) and `tests/voice_media.rs` for local WebTransport, QMux and browser-to-connector loopback coverage.
 
+A start with `check = true` runs the handler's admission and credential resolution up to the provider connect and returns there, so a route check and a conversation start share one authoritative validation; `voice_media` answers a successful check with `Ready` then `End`, and a refusal with an unbound `Error`.
+
 ## Remote request placement
 
 Remote dispatch resolves placement from backend state, independently of local

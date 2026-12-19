@@ -40,6 +40,8 @@ export const remoteOperations = [
   "session.message.delete",
   "session.message.rate",
   "session.regenerate",
+  "session.scenario.save",
+  "session.scenario.list",
   "session.attachment.read",
   "session.artifact.read",
   "session.artifact.resolve",
@@ -155,6 +157,8 @@ export const remoteSessionOperations = [
   "session.message.delete",
   "session.message.rate",
   "session.regenerate",
+  "session.scenario.save",
+  "session.scenario.list",
   "session.attachment.read",
   "session.artifact.read",
   "session.artifact.resolve",
@@ -351,6 +355,8 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.message.delete": "mutation",
   "session.message.rate": "mutation",
   "session.regenerate": "mutation",
+  "session.scenario.save": "mutation",
+  "session.scenario.list": "read",
   "session.attachment.read": "read",
   "session.artifact.read": "read",
   "session.artifact.resolve": "read",
@@ -1160,6 +1166,22 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) && input.messageID.length <= 128 &&
     (input.rating === undefined || input.rating === "up" || input.rating === "down") &&
     Object.keys(input).every((key) => key === "messageID" || key === "rating")
+  if (operation === "session.scenario.save") return isRecord(input) && typeof input.messageID === "string" &&
+    /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) && input.messageID.length <= 128 &&
+    Number.isInteger(input.part) && (input.part as number) >= 0 && (input.part as number) <= 255 &&
+    typeof input.blockID === "string" && input.blockID.length >= 1 && input.blockID.length <= 128 &&
+    typeof input.scenarioID === "string" && input.scenarioID.length >= 1 && input.scenarioID.length <= 128 &&
+    (input.action === "save" || input.action === "fork" || input.action === "restore") &&
+    (input.from === undefined || typeof input.from === "string" && input.from.length >= 1 && input.from.length <= 128) &&
+    typeof input.label === "string" && input.label.length <= 64 &&
+    Number.isInteger(input.revision) && (input.revision as number) >= 0 && (input.revision as number) <= 4294967295 &&
+    (input.content === undefined || typeof input.content === "string" && input.content.length <= 16384) &&
+    (input.expectedHead === undefined || Number.isInteger(input.expectedHead) && (input.expectedHead as number) >= 0) &&
+    Object.keys(input).every((key) => ["messageID", "part", "blockID", "scenarioID", "action", "from", "label", "revision", "content", "expectedHead"].includes(key))
+  if (operation === "session.scenario.list") return isRecord(input) &&
+    (input.messageID === undefined || typeof input.messageID === "string" && /^msg_[A-Za-z0-9_-]+$/.test(input.messageID)) &&
+    (input.limit === undefined || Number.isInteger(input.limit) && (input.limit as number) >= 1 && (input.limit as number) <= 256) &&
+    Object.keys(input).every((key) => key === "messageID" || key === "limit")
   if (operation === "session.regenerate") return isRecord(input) && typeof input.messageID === "string" &&
     /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) && input.messageID.length <= 128 && Object.keys(input).length === 1
   if (operation === "session.message.stream") return isRecord(input) && typeof input.messageID === "string" &&

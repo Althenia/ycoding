@@ -67,7 +67,13 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 impl From<ycoding_store::Error> for Error {
     fn from(error: ycoding_store::Error) -> Self {
-        Self::Store(Arc::new(error))
+        match error {
+            ycoding_store::Error::Domain {
+                kind: "aggregate_deleted",
+                ..
+            } => Self::Interrupted(InterruptReason::User),
+            error => Self::Store(Arc::new(error)),
+        }
     }
 }
 

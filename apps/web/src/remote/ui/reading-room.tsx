@@ -144,7 +144,7 @@ export function ReaderSwitch(props: { readonly room: ReadingRoom }): JSX.Element
     setMenu(false)
     group?.querySelector<HTMLButtonElement>(".reader-switch__menu")?.focus()
   }}>
-    <Show when={room.phone()}><button class="reader-switch__menu" type="button" aria-expanded={menu()} aria-controls="reader-options" onClick={() => setMenu(!menu())}>Panels<Icon name={menu() ? "chevron-up" : "chevron-down"} size={14} /></button></Show>
+    <Show when={room.phone()}><button class="reader-switch__menu" type="button" aria-label="Panels" aria-expanded={menu()} aria-controls="reader-options" onClick={() => setMenu(!menu())}><Icon name="panel-left" size={18} class="reader-switch__icon" /><span class="reader-switch__label">Panels</span><Icon name={menu() ? "chevron-up" : "chevron-down"} size={14} class="reader-switch__chevron" /></button></Show>
     <Show when={!room.phone() || menu()}><div class="reader-switch__options" id="reader-options">
       <Show when={room.evidence.followed()}><button type="button" aria-label="Return to evidence" data-tooltip="Return to evidence" onClick={() => {
         setMenu(false)

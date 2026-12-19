@@ -155,9 +155,9 @@ test("expanded Session and landing capsules route paste to their own selection a
   } finally { await page.close() }
 }, 30_000)
 
-const cobaltDominant = (color: string) => {
+const accentDominant = (color: string) => {
   const [red, green, blue] = (color.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number)
-  return blue! > red! && blue! > green!
+  return green! > red! && green! > blue!
 }
 const openSessionsSheet = async (page: Page) => {
   await wait(page, `document.querySelector('.top-bar__switcher') !== null`)
@@ -354,7 +354,7 @@ describe("composer", () => {
     } finally { await page.close() }
   }, 30_000)
 
-  test("send, composer focus, user bubble, working dots and the current view use the cobalt accent", async () => {
+  test("send, composer focus, working dots and the current view use the brand accent, and the user bubble is neutral with no composer leading bar", async () => {
     const page = await browser!.openPage()
     try {
       for (const scheme of ["dark", "light"] as const) {
@@ -367,17 +367,21 @@ describe("composer", () => {
         await click(page, ".mini-composer__mount .composer__input")
         await type(page, "Draft")
         await wait(page, `document.querySelector('.mini-composer__send:not(:disabled)') !== null`)
-        const colors = decodeRecord(await page.evaluate(`(() => { const style = (selector, property, pseudo) => { const node = document.querySelector(selector); return node ? getComputedStyle(node, pseudo)[property] : '' }; const typing = document.querySelector('.transcript-activity__typing span'); return { send: style('.mini-composer__send', 'color'), fill: style('.mini-composer__send', 'backgroundColor'), bubble: style('.transcript-message__bubble', 'backgroundColor'), focus: style('.mini-composer__mount .composer__body', 'borderTopColor'), bar: style('.mini-composer__mount .composer__body', 'backgroundColor', '::before'), typing: typing ? getComputedStyle(typing).backgroundColor : '' } })()`))
-        expect(cobaltDominant(decodeString(colors["fill"])), `${scheme} send fill ${colors["fill"]}`).toBe(true)
-        for (const key of ["bubble", "focus", "bar"]) expect(cobaltDominant(decodeString(colors[key])), `${scheme} ${key} ${colors[key]}`).toBe(true)
-        if (decodeString(colors["typing"]) !== "") expect(cobaltDominant(decodeString(colors["typing"])), `${scheme} working dots`).toBe(true)
+        await wait(page, `document.getAnimations().every((animation) => !(animation instanceof CSSTransition))`)
+        const colors = decodeRecord(await page.evaluate(`(() => { const style = (selector, property, pseudo) => { const node = document.querySelector(selector); return node ? getComputedStyle(node, pseudo)[property] : '' }; const typing = document.querySelector('.transcript-activity__typing span'); return { send: style('.mini-composer__send', 'color'), fill: style('.mini-composer__send', 'backgroundColor'), bubble: style('.transcript-message__bubble', 'backgroundColor'), focus: style('.mini-composer__mount .composer__body', 'borderTopColor'), bar: style('.mini-composer__mount .composer__body', 'content', '::before'), recess: (() => { const probe = document.createElement('div'); probe.style.background = 'var(--yc-plane-recess)'; document.body.append(probe); const color = getComputedStyle(probe).backgroundColor; probe.remove(); return color })(), typing: typing ? getComputedStyle(typing).backgroundColor : '' } })()`))
+        expect(accentDominant(decodeString(colors["fill"])), `${scheme} send fill ${colors["fill"]}`).toBe(true)
+        expect(accentDominant(decodeString(colors["focus"])), `${scheme} focus ${colors["focus"]}`).toBe(true)
+        expect(decodeString(colors["bubble"]), `${scheme} user bubble is the neutral recess plane`).toBe(decodeString(colors["recess"]))
+        expect(decodeString(colors["bar"]), `${scheme} composer has no leading bar`).toBe("none")
+        if (decodeString(colors["typing"]) !== "") expect(accentDominant(decodeString(colors["typing"])), `${scheme} working dots`).toBe(true)
         await page.navigate(shell(`&theme=${scheme}`))
         await wait(page, `document.querySelector('.atelier-tabs__tab[aria-selected="true"]') !== null`)
-        await wait(page, `document.querySelector('.atelier-tabs__indicator--ready') !== null && document.querySelector('.atelier-tabs__indicator').getAnimations().length === 0`)
-        const current = decodeRecord(await page.evaluate(`(() => { const tab = document.querySelector('.atelier-tabs__tab[aria-selected="true"]'), indicator = document.querySelector('.atelier-tabs__indicator'), t = tab.getBoundingClientRect(), i = indicator.getBoundingClientRect(); return { color: getComputedStyle(tab).color, underline: getComputedStyle(indicator).backgroundColor, under: Math.abs(i.left - t.left) <= 1 && Math.abs(i.width - t.width) <= 1 && i.height >= 1.5 } })()`))
-        expect(cobaltDominant(decodeString(current["color"])), `${scheme} current view text ${current["color"]}`).toBe(true)
+        await wait(page, `document.querySelector('.atelier-tabs__indicator--ready') !== null && document.querySelector('.atelier-tabs__indicator').getAnimations().length === 0 && document.querySelector('.atelier-tabs__tab[aria-selected="true"]').getAnimations().length === 0`)
+        const current = decodeRecord(await page.evaluate(`(() => { const tab = document.querySelector('.atelier-tabs__tab[aria-selected="true"]'), indicator = document.querySelector('.atelier-tabs__indicator'), t = tab.getBoundingClientRect(), i = indicator.getBoundingClientRect(); const token = (name) => { const probe = document.createElement('span'); probe.style.color = 'var(' + name + ')'; document.body.append(probe); const value = getComputedStyle(probe).color; probe.remove(); return value }; return { color: getComputedStyle(tab).color, ink: token('--yc-ink'), icon: getComputedStyle(tab.querySelector('.atelier-tabs__icon')).color, underline: getComputedStyle(indicator).borderTopColor, graphic: token('--yc-accent-graphic'), under: Math.abs(i.left - t.left) <= 1 && Math.abs(i.width - t.width) <= 1 && i.height >= 1.5 } })()`))
+        expect(decodeString(current["color"]), `${scheme} current view text is the ink token`).toBe(decodeString(current["ink"]))
+        expect(decodeString(current["icon"]), `${scheme} current view icon is the accent graphic`).toBe(decodeString(current["graphic"]))
         expect(decodeBoolean(current["under"]), `${scheme} current view underline sits under the selected tab`).toBe(true)
-        expect(cobaltDominant(decodeString(current["underline"])), `${scheme} current view underline ${current["underline"]}`).toBe(true)
+        expect(accentDominant(decodeString(current["underline"])), `${scheme} current view marker edge is accent-hued ${current["underline"]}`).toBe(true)
       }
     } finally { await page.close() }
   }, 60_000)
@@ -423,7 +427,7 @@ describe("composer", () => {
       expect(decodeNumber(picker["groups"])).toBeGreaterThanOrEqual(2)
       expect(decodeString(picker["overflow"])).toBe("auto")
       expect(decodeString(picker["ringStyle"])).toBe("solid")
-      expect(cobaltDominant(decodeString(picker["ring"])), decodeString(picker["ring"])).toBe(true)
+      expect(accentDominant(decodeString(picker["ring"])), decodeString(picker["ring"])).toBe(true)
       expect(decodeNumber(picker["top"])).toBeGreaterThanOrEqual(0)
       expect(decodeNumber(picker["bottom"])).toBeLessThanOrEqual(900)
     } finally { await page.close() }
@@ -502,7 +506,7 @@ describe("transcript", () => {
       expect(decodeString(read["state"])).toBe("read")
       expect(decodeBoolean(read["double"])).toBe(true)
       expect(decodeString(read["label"])).toBe("Read by YCoding")
-      expect(cobaltDominant(decodeString(read["color"]))).toBe(true)
+      expect(accentDominant(decodeString(read["color"]))).toBe(true)
       expect(contrast(decodeString(read["color"]), decodeString(done["canvas"]))).toBeGreaterThanOrEqual(3)
       expect(decodeString(read["hint"])).toMatch(/Read by YCoding · .*\d/)
       expect(decodeBoolean(done["visibleTime"])).toBe(false)
@@ -910,6 +914,45 @@ describe("markdown", () => {
     } finally { await page.close() }
   }, 40_000)
 
+  for (const outcome of ["ok", "failed"] as const) test(`a prompt acknowledged as ${outcome === "ok" ? "accepted" : "rejected"} after a newer draft was typed leaves that draft, its selection and attachment untouched`, async () => {
+    const page = await browser!.openPage()
+    const scope = ".composer-resident:not([inert])"
+    const field = `document.querySelector('${scope} textarea')`
+    const intact = (from: number, to: number, focused = true) => page.evaluate(`${field} === window.sentField && ${field}.value === 'Draft B notes' && ${field}.selectionStart === ${from} && ${field}.selectionEnd === ${to} && (document.activeElement === ${field} || ${!focused}) && document.querySelectorAll('${scope} .composer__attachment').length === 1`)
+    try {
+      await page.setViewport(1440, 900)
+      await page.navigate(shell("&promptOutcome=hold"))
+      await wait(page, `${field} && !${field}.disabled`)
+      await click(page, `${scope} textarea`)
+      await page.evaluate(`window.sentField = ${field}`)
+      await type(page, "Prompt A")
+      await page.pressKey("Enter", "Enter", 13, "\r")
+      await wait(page, `window.remoteOperationReport().operations['session.prompt'] === 1 && ${field}.value === ''`)
+      await type(page, "Draft B notes")
+      await page.evaluate(`(() => {
+        const input = ${field}
+        const data = new DataTransfer()
+        data.items.add(new File([Uint8Array.from(atob('${png}'), c => c.charCodeAt(0))], 'newer.png', { type: 'image/png' }))
+        for (const type of ['dragover', 'drop']) input.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: data }))
+      })()`)
+      await wait(page, `document.querySelectorAll('${scope} .composer__attachment').length === 1`)
+      await page.evaluate(`${field}.focus(); ${field}.setSelectionRange(2, 7)`)
+      expect(await intact(2, 7), "before the acknowledgement").toBe(true)
+      await page.evaluate(`window.remoteReleasePrompt(${JSON.stringify(outcome)})`)
+      if (outcome === "failed") {
+        await wait(page, `!!document.querySelector('${scope} .composer__held-switch')`)
+        expect(decodeString(await page.evaluate(`document.querySelector('${scope} .composer__held-preview').textContent`))).toBe("Prompt A")
+        expect(await intact(2, 7), "after the rejection").toBe(true)
+        await click(page, `${scope} .composer__held-switch button.button--ghost`)
+        await wait(page, `!document.querySelector('${scope} .composer__held-switch')`)
+      } else {
+        await wait(page, `document.querySelectorAll('.transcript-message__receipt[aria-label="Sending"]').length === 0`)
+        expect(await page.evaluate(`!document.querySelector('${scope} .composer__held-switch')`)).toBe(true)
+      }
+      expect(await intact(2, 7, outcome === "ok"), "after the acknowledgement settled").toBe(true)
+    } finally { await page.close() }
+  }, 60_000)
+
   test("syntax colors and the card keep 4.5:1 in dark and light", async () => {
     const page = await browser!.openPage()
     try {
@@ -921,7 +964,7 @@ describe("markdown", () => {
         await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(scheme)}`)
         await page.evaluate(`window.composerSetMessages([${JSON.stringify(assistant)}])`)
         await wait(page, `document.querySelectorAll('.transcript-md__code').length === 3`)
-        expect(decodeString(await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-plane-canvas').trim()`))).toBe(scheme === "dark" ? "#0b0e15" : "#fbf9f4")
+        expect(decodeString(await page.evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--yc-plane-canvas').trim()`))).toBe(scheme === "dark" ? "#0d0e13" : "#f3f3f9")
         const colors = decodeRecord(await page.evaluate(`(() => {
           const card = document.querySelector('.transcript-md__code'), head = card.querySelector('.transcript-md__code-head')
           const spans = {}
@@ -939,4 +982,104 @@ describe("markdown", () => {
       }
     } finally { await page.close() }
   }, 40_000)
+})
+
+describe("F06 held acknowledgements keep the draft typed after the send", () => {
+  const scope = ".composer-resident:not([inert])"
+  const field = `document.querySelector('${scope} textarea')`
+  const prompts = (page: Page) => page.evaluate(`window.remoteOperationReport().operations['session.prompt'] ?? 0`, decodeNumber)
+  const bubbles = (page: Page) => page.evaluate(`[...document.querySelectorAll('.transcript-message')].filter(node => node.textContent.includes('Prompt A')).length`, decodeNumber)
+  const sendA = async (page: Page, controls = false) => {
+    await page.setViewport(1440, 900)
+    await page.navigate(controls ? `${origin}/verify/remote.html?view=chat&team=two&promptOutcome=hold` : shell("&promptOutcome=hold"))
+    await wait(page, `${field} && !${field}.disabled`)
+    await click(page, `${scope} textarea`)
+    await page.evaluate(`window.sentField = ${field}`)
+    await type(page, "Prompt A")
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await wait(page, `window.remoteOperationReport().operations['session.prompt'] === 1 && ${field}.value === ''`)
+  }
+  const holds = (page: Page, value: string, from: number, to: number, focused = true) => page.evaluate(`${field} === window.sentField && ${field}.value === ${JSON.stringify(value)} && ${field}.selectionStart === ${from} && ${field}.selectionEnd === ${to} && (document.activeElement === ${field} || ${!focused})`)
+  const disconnect = async (page: Page) => {
+    await page.evaluate(`[...document.querySelectorAll('.fixture__controls button')].find(button => button.textContent.includes('disconnect and reconnect')).click()`)
+    await Bun.sleep(900)
+    await wait(page, `${field} && !${field}.disabled`)
+  }
+
+  for (const outcome of ["ok", "failed"] as const) test(`a ${outcome === "ok" ? "late acknowledgement" : "late rejection"} after a disconnect and reconnect leaves the newer draft and its selection and sends nothing twice`, async () => {
+    const page = await browser!.openPage()
+    try {
+      await sendA(page, true)
+      await type(page, "Draft B notes")
+      await page.evaluate(`${field}.focus(); ${field}.setSelectionRange(2, 7)`)
+      await disconnect(page)
+      expect(await holds(page, "Draft B notes", 2, 7), "after the reconnect").toBe(true)
+      await page.evaluate(`window.remoteReleasePrompt(${JSON.stringify(outcome)})`)
+      await Bun.sleep(300)
+      expect(await holds(page, "Draft B notes", 2, 7), "after the acknowledgement").toBe(true)
+      expect(await prompts(page)).toBe(1)
+      expect(await bubbles(page)).toBeLessThanOrEqual(1)
+    } finally { await page.close() }
+  }, 60_000)
+
+  for (const outcome of ["ok", "failed"] as const) test(`a ${outcome === "ok" ? "acknowledgement" : "rejection"} that settles while another Session is open leaves each Session's draft and selection as typed and sends nothing twice`, async () => {
+    const page = await browser!.openPage()
+    try {
+      await sendA(page)
+      await type(page, "Draft B notes")
+      await page.evaluate(`${field}.focus(); ${field}.setSelectionRange(2, 7)`)
+      const origin = decodeString(await page.evaluate(`location.search`))
+      await openSessionsSheet(page)
+      await click(page, '.overlay--sessions-sheet [data-session-id="ses_running"]')
+      await wait(page, `document.querySelector('.overlay--sessions-sheet') === null && location.search.includes('ses_running')`)
+      await wait(page, `${field} && !${field}.disabled && ${field}.value === ''`)
+      expect(decodeString(await page.evaluate(`${field}.value`))).toBe("")
+      await click(page, `${scope} textarea`)
+      await type(page, "Other draft")
+      await page.evaluate(`${field}.setSelectionRange(1, 4)`)
+      await page.evaluate(`window.remoteReleasePrompt(${JSON.stringify(outcome)})`)
+      await Bun.sleep(300)
+      expect(await page.evaluate(`${field}.value === 'Other draft' && ${field}.selectionStart === 1 && ${field}.selectionEnd === 4`), "the open Session").toBe(true)
+      await page.evaluate(`history.back()`)
+      await wait(page, `location.search === ${JSON.stringify(origin)} && ${field} === window.sentField`)
+      expect(decodeRecord(await page.evaluate(`({ same: ${field} === window.sentField, value: ${field}.value, from: ${field}.selectionStart, to: ${field}.selectionEnd })`))).toEqual({ same: true, value: "Draft B notes", from: 2, to: 7 })
+      expect(await prompts(page)).toBe(1)
+      expect(await bubbles(page)).toBeLessThanOrEqual(1)
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("switching to another Session and straight back before it settles restores the first Session's draft, selection direction and sends nothing twice", async () => {
+    const page = await browser!.openPage()
+    try {
+      await sendA(page)
+      await type(page, "Draft B notes")
+      await page.evaluate(`${field}.focus(); ${field}.setSelectionRange(2, 7, 'backward')`)
+      const origin = decodeString(await page.evaluate(`location.search`))
+      await openSessionsSheet(page)
+      await click(page, '.overlay--sessions-sheet [data-session-id="ses_running"]')
+      await page.evaluate(`history.back()`)
+      await page.evaluate(`window.remoteReleasePrompt("ok")`)
+      await wait(page, `location.search === ${JSON.stringify(origin)} && ${field}.value === 'Draft B notes'`)
+      await Bun.sleep(300)
+      expect(decodeRecord(await page.evaluate(`({ value: ${field}.value, from: ${field}.selectionStart, to: ${field}.selectionEnd, direction: ${field}.selectionDirection })`))).toEqual({ value: "Draft B notes", from: 2, to: 7, direction: "backward" })
+      expect(await prompts(page)).toBe(1)
+      expect(await bubbles(page)).toBeLessThanOrEqual(1)
+    } finally { await page.close() }
+  }, 60_000)
+
+  for (const [name, caret] of [["a collapsed caret in the middle", 3], ["a collapsed caret at the end", 8], ["a collapsed caret at the start", 0]] as const) test(`${name} survives an acknowledgement of A after the draft was edited back to exactly A's text`, async () => {
+    const page = await browser!.openPage()
+    try {
+      await sendA(page)
+      await type(page, "Prompt AX")
+      await page.pressKey("Backspace", "Backspace", 8)
+      expect(decodeString(await page.evaluate(`${field}.value`))).toBe("Prompt A")
+      await page.evaluate(`${field}.setSelectionRange(${caret}, ${caret})`)
+      await page.evaluate(`window.remoteReleasePrompt("ok")`)
+      await wait(page, `document.querySelectorAll('.transcript-message__receipt[aria-label="Sending"]').length === 0`)
+      expect(decodeRecord(await page.evaluate(`({ same: ${field} === window.sentField, value: ${field}.value, from: ${field}.selectionStart, to: ${field}.selectionEnd, focused: document.activeElement === ${field} })`))).toEqual({ same: true, value: "Prompt A", from: caret, to: caret, focused: true })
+      expect(await prompts(page)).toBe(1)
+      expect(await bubbles(page)).toBeLessThanOrEqual(1)
+    } finally { await page.close() }
+  }, 60_000)
 })

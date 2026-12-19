@@ -21,6 +21,7 @@ struct Capture {
     halo_peak: Option<u64>,
     halo_ends: Option<[u8; 2]>,
     gutter_dot: Option<u64>,
+    mark_font: Option<String>,
     wires: BTreeMap<String, Vec<[f32; 2]>>,
     paint_order: Vec<String>,
     palette: serde_json::Value,
@@ -64,6 +65,36 @@ fn top(rect: Rect) -> f32 {
 }
 fn right(rect: Rect) -> f32 {
     rect[0] + rect[2]
+}
+
+#[test]
+fn a_short_window_folds_the_composer_to_one_row_with_the_same_controls() {
+    let scene = capture("atelier-focus", (1000, 600));
+    let dock = scene.rect("composer-dock");
+    let (input, tools) = (scene.rect("composer-input"), scene.rect("composer-tools"));
+    assert!(dock[3] <= 64., "single-row compact composer: {dock:?}");
+    assert_inside(input, tools, "the compact editor shares the tool row");
+    for control in ["composer-attach", "voice-entry", "compose"] {
+        assert_inside(scene.rect(control), dock, control);
+    }
+}
+
+#[test]
+fn user_prompts_hug_their_text_up_to_the_reading_measure() {
+    for viewport in [(1440, 900), (1600, 1000)] {
+        let scene = capture("atelier-focus", viewport);
+        for id in ["msg_atelier_prompt_1", "msg_atelier_prompt_2"] {
+            let bubble = scene.rect(&format!("user-bubble-{id}"));
+            assert!(
+                bubble[2] <= 673.,
+                "{id} stays inside the 672 point measure instead of a fixed share of the page: {bubble:?}"
+            );
+            assert!(
+                right(scene.rect("focus-manuscript")) - right(bubble) <= 40.,
+                "{id} stays right-aligned in the page: {bubble:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -226,6 +257,7 @@ fn capture(scene: &str, viewport: (u32, u32)) -> Capture {
         halo_peak: manifest["haloPeak"].as_u64(),
         halo_ends: serde_json::from_value(manifest["haloEnds"].clone()).expect("halo samples"),
         gutter_dot: manifest["gutterDot"].as_u64(),
+        mark_font: manifest["markFont"].as_str().map(str::to_owned),
         palette: manifest["palette"].clone(),
         paint_order: manifest["paintOrder"]
             .as_array()
@@ -284,9 +316,17 @@ fn assert_top_bar(scene: &Capture) {
         "the top bar spans the window edge to edge: {header:?} in {:?}",
         scene.viewport
     );
-    assert!(
-        (48.0..=64.0).contains(&header[3]),
-        "one slim top bar row: {header:?}"
+    let expected = if scene.viewport.0 <= 590. {
+        54.
+    } else if scene.viewport.1 <= 830. {
+        58.
+    } else {
+        66.
+    };
+    assert_eq!(
+        header[3], expected,
+        "the top bar is {expected}pt at {:?}: {header:?}",
+        scene.viewport
     );
 }
 
@@ -299,7 +339,12 @@ fn assert_status_footer(scene: &Capture) {
         "the status footer spans the window bottom: {footer:?} in {:?}",
         scene.viewport
     );
-    for item in ["composer-agent", "commands"] {
+    assert_eq!(footer[3], 32., "the status strip is 32pt: {footer:?}");
+    assert!(
+        right(scene.rect("commands")) <= left(scene.rect("footer-shortcuts")),
+        "Shortcuts ends the strip after Commands"
+    );
+    for item in ["composer-agent", "commands", "footer-shortcuts"] {
         assert_inside(scene.rect(item), footer, item);
     }
 }
@@ -704,6 +749,54 @@ fn running_history_survives_changes_to_the_head_in_every_view() {
 }
 
 #[test]
+fn each_view_parks_its_own_panel_zoom_and_scroll_across_switches() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let output = std::env::temp_dir().join(format!(
+        "ycoding-atelier-view-parking-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&output);
+    let result = Command::new(fixture())
+        .arg("--offscreen")
+        .arg("--workbench-journey")
+        .arg(&output)
+        .arg("1360x860-parking")
+        .output()
+        .expect("run the view parking journey");
+    let _ = fs::remove_dir_all(&output);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).expect("journey report");
+    assert_eq!(report["error"], serde_json::Value::Null);
+    assert_eq!(report["steps"], 7);
+    let parking = &report["results"]["parking"];
+    assert_eq!(parking["zoom"], 115);
+    let [collapsed, expanded] = ["collapsed", "expanded"].map(|key| parking[key].as_f64().unwrap());
+    assert!(
+        expanded > collapsed,
+        "Focus expands its own panel: {parking}"
+    );
+    let board = &report["results"]["parking_board"];
+    let [initial, scrolled] = ["initial", "scrolled"].map(|key| board[key].as_f64().unwrap());
+    assert!(
+        initial < 0. && scrolled < 0. && scrolled > initial,
+        "a real wheel moved the Board off its pinned offset: {board}"
+    );
+    let views = &report["results"]["parking_views"];
+    assert_eq!(views["board_panel"], "absent");
+    let timeline = views["timeline"].as_f64().unwrap();
+    assert!(
+        (timeline - expanded).abs() > 1.,
+        "the Timeline keeps its own panel height: {views}"
+    );
+}
+
+#[test]
 fn recorded_failure_to_explicit_question() {
     let _serial = SERIAL
         .lock()
@@ -803,10 +896,31 @@ fn focus_and_timeline_replace_the_canvas_controls_with_their_own_surfaces() {
         focus.has("focus-patch"),
         "incomplete captured hunks still have an inline excerpt"
     );
-    assert_inside(
-        focus.rect("composer-input"),
-        focus.rect("composer-tools"),
-        "single-row Focus composer",
+    let dock = focus.rect("composer-dock");
+    let (input, tools) = (focus.rect("composer-input"), focus.rect("composer-tools"));
+    assert!(
+        (dock[3] - 97.).abs() <= 4.,
+        "two-row Focus composer is about 97 high: {dock:?}"
+    );
+    assert!(
+        bottom(input) <= top(tools) + 0.5
+            && top(input) >= top(dock)
+            && bottom(tools) <= bottom(dock),
+        "the editor sits above the tool row inside the card: {input:?} {tools:?} {dock:?}"
+    );
+    let send = focus.rect("compose");
+    assert!(
+        (send[2] - 37.).abs() <= 0.5
+            && (send[3] - 37.).abs() <= 0.5
+            && right(send) <= right(tools) + 0.5
+            && top(send) >= top(tools) - 0.5
+            && bottom(send) <= bottom(tools) + 0.5,
+        "the 37 point action closes the tool row: {send:?} in {tools:?}"
+    );
+    assert!(
+        left(focus.rect("composer-attach")) < left(focus.rect("voice-entry"))
+            && right(focus.rect("voice-entry")) < left(send),
+        "Attach and Voice precede the action"
     );
     assert!(!timeline.has("atelier-timeline-units"));
     assert!(
@@ -1453,6 +1567,18 @@ fn the_living_canvas_sits_behind_the_centered_signal_landing_at_both_widths() {
         "a backdrop behind the hero"
     );
     assert!(narrow.has("composer-dock"));
+}
+
+#[test]
+fn the_brand_lockup_resolves_the_bundled_geist_pixel_face_in_both_themes() {
+    for name in ["atelier-default", "atelier-daylight"] {
+        let scene = capture(name, (1440, 900));
+        assert_eq!(
+            scene.mark_font.as_deref(),
+            Some("Geist Pixel"),
+            "{name} lockup font"
+        );
+    }
 }
 
 #[test]
@@ -2372,8 +2498,13 @@ fn focus_is_one_continuous_chat_without_prompt_pages() {
             right(chip) >= right(manuscript) - 2.,
             "{name}: tool rows run to the manuscript's edge, nothing is reserved for the map: {chip:?} {manuscript:?}"
         );
+        let track = if scene.viewport.0 >= 1600. {
+            1080.
+        } else {
+            1000.
+        };
         assert!(
-            page[2] == scene.viewport.0.min(1094.)
+            page[2] == scene.viewport.0.min(track + 70.)
                 && (left(page) + right(page) - scene.viewport.0).abs() <= 1.
                 && right(manuscript) >= right(page) - 64.,
             "{name}: the manuscript spans the centered Signal track: {manuscript:?} {page:?}"

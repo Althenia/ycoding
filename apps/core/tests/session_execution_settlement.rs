@@ -1252,6 +1252,118 @@ async fn successful_child_settles_after_execution_with_bounded_latest_text_and_o
 }
 
 #[compio::test]
+async fn a_completed_childs_shell_notice_wakes_the_child_and_its_second_completion_wakes_the_parent_once()
+ {
+    use ycoding_core::{
+        session::completion::shell_waiter,
+        tools::builtin::shell::{Job, Jobs, Notice},
+    };
+    let _execution = EXECUTION_TESTS.lock().await;
+    let parent = seed("ses_settle_shell_wake_parent");
+    let stranger = seed("ses_settle_shell_wake_stranger");
+    let child = task(&parent, "running").await;
+    run(&child).await.unwrap();
+    assert_eq!(task_state(&child), "completed");
+    idle(&parent).await;
+    assert_eq!((calls(&child), calls(&parent)), (1, 1));
+    let waiting = shell_waiter(WORLD.client.clone(), WORLD.jobs.clone());
+    assert!(!waiting(&parent));
+    let shells = WORLD.execution.job_shells();
+    let job = || Job {
+        session_id: child.clone(),
+        shell_id: "shl_settle_shell_wake".into(),
+        call_id: "call_settle_shell_wake".into(),
+        command: "make test".into(),
+    };
+    drop(shells.background(&job()));
+    assert!(
+        waiting(&parent),
+        "a completed child's shell is a wakeable wait"
+    );
+    assert!(!waiting(&stranger));
+    assert!(waiting(&child));
+    ycoding_core::exec::timeout(
+        std::time::Duration::from_secs(30),
+        shells.deliver(Notice::Completed {
+            job: job(),
+            state: "completed",
+            text: "all green".into(),
+            resume: true,
+        }),
+    )
+    .await
+    .expect("notice delivery settles")
+    .unwrap();
+    idle(&child).await;
+    idle(&parent).await;
+    assert_eq!(task_state(&child), "completed");
+    assert_eq!(calls(&child), 2);
+    assert_eq!(calls(&parent), 2);
+    assert_eq!(events(&parent, "session.input.admitted.1").len(), 2);
+    assert!(!waiting(&parent));
+    assert!(!WORLD.jobs.outstanding_sessions().contains(&child));
+    let admitted = |id: &session::Id| events(id, "session.input.admitted.1").len();
+    let (child_inputs, parent_inputs) = (admitted(&child), admitted(&parent));
+    ycoding_core::exec::timeout(
+        std::time::Duration::from_secs(30),
+        shells.deliver(Notice::Completed {
+            job: job(),
+            state: "completed",
+            text: "all green".into(),
+            resume: true,
+        }),
+    )
+    .await
+    .expect("repeated notice delivery settles")
+    .unwrap();
+    idle(&child).await;
+    idle(&parent).await;
+    assert_eq!(task_state(&child), "completed");
+    assert_eq!((calls(&child), calls(&parent)), (2, 2));
+    assert_eq!(
+        (admitted(&child), admitted(&parent)),
+        (child_inputs, parent_inputs),
+        "a repeated completion admits, wakes and notifies nothing"
+    );
+}
+
+#[compio::test]
+async fn a_quiet_shell_notice_leaves_a_completed_child_completed_and_unwoken() {
+    use ycoding_core::tools::builtin::shell::{Job, Jobs, Notice};
+    let _execution = EXECUTION_TESTS.lock().await;
+    let parent = seed("ses_settle_quiet_shell_parent");
+    let child = task(&parent, "running").await;
+    run(&child).await.unwrap();
+    idle(&parent).await;
+    assert_eq!((calls(&child), calls(&parent)), (1, 1));
+    let shells = WORLD.execution.job_shells();
+    let job = Job {
+        session_id: child.clone(),
+        shell_id: "shl_settle_quiet_shell".into(),
+        call_id: "call_settle_quiet_shell".into(),
+        command: "make test".into(),
+    };
+    drop(shells.background(&job));
+    ycoding_core::exec::timeout(
+        std::time::Duration::from_secs(30),
+        shells.deliver(Notice::Completed {
+            job,
+            state: "cancelled",
+            text: "cancelled before it started".into(),
+            resume: false,
+        }),
+    )
+    .await
+    .expect("quiet notice delivery settles")
+    .unwrap();
+    idle(&child).await;
+    idle(&parent).await;
+    assert_eq!(task_state(&child), "completed");
+    assert_eq!((calls(&child), calls(&parent)), (1, 1));
+    assert!(!WORLD.jobs.outstanding_sessions().contains(&child));
+}
+
+#[compio::test]
 async fn missing_assistant_and_reasoning_only_assistant_remain_distinct_for_goal_steers() {
     let _execution = EXECUTION_TESTS.lock().await;
     for kind in ["absent", "reasoning"] {

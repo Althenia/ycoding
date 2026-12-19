@@ -273,3 +273,5 @@ function sessionStatus(
   if (session.failed === true) return "failed"
   return "idle"
 }
+
+export const routePanelExitMs = (root: { readonly motion?: string; readonly animations?: string }) => root.motion === "on" && root.animations !== "off" ? 140 : 0

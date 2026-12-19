@@ -4,6 +4,8 @@ import { Icon } from "../../ui/icon"
 import { streamURL } from "../../pwa/artifact-stream"
 import {
   appendArtifactPage,
+  artifactPositionKey,
+  artifactPositions,
   artifactBlob,
   artifactResponse,
   artifactThumbnail,
@@ -144,6 +146,10 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
     return resolved !== undefined && (resolved.kind === "directory" || resolved.kind === "bundle")
   })
   const viewingFolder = createMemo(() => isFolderRoot() && selectedEntry() === undefined)
+  const positionKey = () => {
+    const resolved = resolution()
+    return resolved === undefined ? undefined : artifactPositionKey({ deviceID: target.deviceID, sessionID: target.sessionID, ownerSessionID: resolved.ownerSessionID, artifactID: resolved.artifactID }, selectedEntry()?.path)
+  }
 
   const activeName = createMemo(() => {
     const entry = selectedEntry()
@@ -616,7 +622,35 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
       <Show when={confirm()}><div class="artifact-preview__actions"><span>The Session machine may be a different device. Interactive content can access the network and local resources under the default application's permissions.</span>
         <button class="button" type="button" disabled={opening()} onClick={() => void openNative()}>Open on Session machine</button>
         <button class="button button--ghost" type="button" disabled={opening()} onClick={() => setConfirm(false)}>Cancel</button></div></Show>
-      <div class="artifact-preview__body">
+      <div class="artifact-preview__body" ref={body => {
+        const track = (event: Event) => {
+          const item = content()
+          const key = positionKey()
+          const source = event.target
+          if (viewingFolder() || !item?.revision || key === undefined) return
+          if (source instanceof HTMLMediaElement) artifactPositions.remember(key, item.revision, source.currentTime)
+          else if (source instanceof HTMLElement && (source === body || source.parentElement === body)) artifactPositions.remember(key, item.revision, source.scrollTop)
+        }
+        body.addEventListener("scroll", track, true)
+        body.addEventListener("timeupdate", track, true)
+        body.addEventListener("loadedmetadata", event => {
+          const key = positionKey()
+          const revision = content()?.revision
+          const at = key === undefined || revision === undefined ? undefined : artifactPositions.recall(key, revision)
+          if (at !== undefined && event.target instanceof HTMLMediaElement) event.target.currentTime = at
+        }, true)
+        createEffect(() => {
+          const item = content()
+          const key = positionKey()
+          if (!item?.revision || viewingFolder() || key === undefined) return
+          const at = artifactPositions.recall(key, item.revision)
+          if (at === undefined) return
+          queueMicrotask(() => {
+            body.scrollTop = at
+            if (body.firstElementChild instanceof HTMLElement) body.firstElementChild.scrollTop = at
+          })
+        })
+      }}>
         <Show when={viewingFolder()} fallback={
           <Show when={content()} keyed fallback={!error() && <p role="status">Loading {activeName()}…</p>}>{item => renderFile(item)}</Show>
         }>

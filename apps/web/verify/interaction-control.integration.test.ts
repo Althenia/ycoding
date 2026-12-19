@@ -52,6 +52,10 @@ async function capture(page: Page, name: string) {
   writeFileSync(join(directory, `${name}.png`), Buffer.from(await page.screenshot(), "base64"))
 }
 
+async function settledTop(page: Page) {
+  await page.evaluate(`new Promise((resolve, reject) => { const until = performance.now() + 4000; let last = NaN, since = performance.now(); const check = () => { const top = document.querySelector('.workspace__scroll').getBoundingClientRect().top; if (top !== last) { last = top; since = performance.now() } if (performance.now() - since >= 400) return resolve(true); if (performance.now() >= until) return reject(new Error('scroll top never settled')); requestAnimationFrame(check) }; check() })`)
+}
+
 async function open(width: number) {
   const page = await browser!.openPage()
   await page.setViewport(width, 900)
@@ -66,6 +70,7 @@ test("Interaction row is hidden when unavailable or errored and adds no offset a
     await baseline.setViewport(1440, 900)
     await baseline.navigate(`${origin}/verify/remote.html`)
     await wait(baseline, `document.querySelector('.workspace__scroll') !== null`)
+    await settledTop(baseline)
     baselineTop = await baseline.evaluate(`document.querySelector('.workspace__scroll').getBoundingClientRect().top`)
   } finally { await baseline.close() }
 
@@ -74,11 +79,13 @@ test("Interaction row is hidden when unavailable or errored and adds no offset a
     await wait(page, `requestLog.some(call => call.operation === 'session.interaction.status')`)
     expect(await page.evaluate(`document.querySelector(${JSON.stringify(status)})`)).toBeNull()
     expect(await page.evaluate(`document.body.textContent.includes('Interaction unavailable') || document.body.textContent.includes('Interaction status unavailable')`)).toBe(false)
+    await settledTop(page)
     expect(await page.evaluate(`document.querySelector('.workspace__scroll').getBoundingClientRect().top`)).toBe(baselineTop)
 
     await page.evaluate(`interactionFixture.change({ invalid: true, generation: ${JSON.stringify(first)} })`)
     await wait(page, `requestLog.filter(call => call.operation === 'session.interaction.status').length >= 2 && document.querySelector(${JSON.stringify(status)}) === null`)
     expect(await page.evaluate(`document.body.textContent.includes('Interaction status unavailable')`)).toBe(false)
+    await settledTop(page)
     expect(await page.evaluate(`document.querySelector('.workspace__scroll').getBoundingClientRect().top`)).toBe(baselineTop)
 
     const beforeRefresh = await page.evaluate(`requestLog.filter(call => call.operation === 'session.interaction.status').length`)
@@ -393,6 +400,124 @@ test("Live control sends a typed correction once and keeps Stop control reachabl
   } finally { await page.close() }
 }, 30_000)
 
+async function realClick(page: Page, selector: string) {
+  const point = await page.evaluate(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); el.scrollIntoView({ block: "nearest" }); const box = el.getBoundingClientRect(); return { x: box.x + box.width / 2, y: box.y + box.height / 2, hit: document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)?.closest('button') === el } })()`)
+  const { x, y, hit } = point as { x: number; y: number; hit: boolean }
+  expect(hit).toBe(true)
+  await page.mouse("mouseMoved", x, y)
+  await page.mouse("mousePressed", x, y)
+  await page.mouse("mouseReleased", x, y)
+}
+
+async function holdCorrection(page: Page) {
+  await wait(page, `requestLog.some(call => call.operation === 'session.interaction.status')`)
+  await page.evaluate(`interactionFixture.change(${JSON.stringify(attended("active"))}); interactionFixture.holdControl()`)
+  await wait(page, `document.querySelector(${JSON.stringify(correction)}) !== null`)
+  await page.evaluate(`(() => { const field = document.querySelector(${JSON.stringify(correction)}); field.focus(); field.value = 'Set parallel jobs to 8'; field.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' })) })()`)
+  await page.pressKey("Enter", "Enter", 13, "\r")
+  await wait(page, `${controlCalls}.length === 1`)
+  expect(await page.evaluate(`document.querySelector('button[aria-label="Send correction"]').getAttribute('aria-busy')`)).toBe("true")
+}
+
+const frame = "iVBORw0KGgoAAAANSUhEUgAAAEAAAAAwCAIAAAAuKetIAAAAZElEQVR4nO3PsQkAIBDAwB/HwtL9Z3MIi0MIZIDLrH2+brigAS1oQAsa0IIGtKABLWhACxrQgga0oAEtaEALGtCCBrSgAS1oQAsa0IIGtKABLWhACxrQgga0oAEtaEALGtCCxy5WwWBbEg8eJgAAAABJRU5ErkJggg=="
+
+async function drag(page: Page, selector: string, from: readonly [number, number], to: readonly [number, number]) {
+  const box = await page.evaluate(`(() => { const box = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { x: box.x, y: box.y, width: box.width, height: box.height } })()`) as { x: number; y: number; width: number; height: number }
+  const at = (point: readonly [number, number]) => [box.x + box.width * point[0], box.y + box.height * point[1]] as const
+  const [x1, y1] = at(from)
+  const [x2, y2] = at(to)
+  await page.mouse("mouseMoved", x1, y1)
+  await page.mouse("mousePressed", x1, y1)
+  await page.mouse("mouseMoved", (x1 + x2) / 2, (y1 + y2) / 2, true)
+  await page.mouse("mouseMoved", x2, y2, true)
+  await page.mouse("mouseReleased", x2, y2)
+}
+
+test("Interaction pen draws, undoes, clears and puts itself away on the authorized Chrome preview, then drops the ink when the grant pauses", async () => {
+  const page = await open(1440)
+  const ink = `[aria-label="Interaction preview"] .interaction-preview__ink`
+  const paths = `document.querySelectorAll(${JSON.stringify(`${ink} path`)}).length`
+  try {
+    await wait(page, `${interactionCalls}.some(call => call.operation === 'session.interaction.status')`)
+    await page.evaluate(`interactionFixture.change({ state: 'active', platform: 'chrome', label: 'Synthetic tab', generation: ${JSON.stringify(first)} }); interactionFixture.holdPreview()`)
+    await wait(page, text(status, "Synthetic tab"))
+    await click(page, reveal)
+    await wait(page, `requestLog.some(call => call.operation === 'session.interaction.preview')`)
+    await page.evaluate(`interactionFixture.releasePreview({ state: 'ready', generation: ${JSON.stringify(first)}, frame: { mimeType: 'image/png', base64: ${JSON.stringify(frame)}, width: 64, height: 48 } })`)
+    await wait(page, `document.querySelector(${JSON.stringify(ink)}) !== null`)
+    expect(await page.evaluate(`getComputedStyle(document.querySelector(${JSON.stringify(ink)})).pointerEvents`)).toBe("none")
+    await drag(page, ink, [0.2, 0.2], [0.8, 0.7])
+    expect(await page.evaluate(paths)).toBe(0)
+    await realClick(page, `button[aria-label="Draw on preview"]`)
+    expect(await page.evaluate(`document.querySelector('button[aria-label="Draw on preview"]').getAttribute('aria-pressed')`)).toBe("true")
+    await drag(page, ink, [0.2, 0.2], [0.8, 0.7])
+    await drag(page, ink, [0.1, 0.9], [0.9, 0.9])
+    expect(await page.evaluate(paths)).toBe(2)
+    await realClick(page, `button[aria-label="Undo last stroke"]`)
+    expect(await page.evaluate(paths)).toBe(1)
+    await page.pressEscape()
+    expect(await page.evaluate(`document.querySelector('button[aria-label="Draw on preview"]').getAttribute('aria-pressed')`)).toBe("false")
+    expect(await page.evaluate(`getComputedStyle(document.querySelector(${JSON.stringify(ink)})).pointerEvents`)).toBe("none")
+    expect(await page.evaluate(paths)).toBe(1)
+    await realClick(page, `button[aria-label="Clear drawing"]`)
+    expect(await page.evaluate(paths)).toBe(0)
+    await realClick(page, `button[aria-label="Draw on preview"]`)
+    await drag(page, ink, [0.3, 0.3], [0.6, 0.6])
+    expect(await page.evaluate(paths)).toBe(1)
+    expect(await page.evaluate(`requestLog.filter(call => call.operation !== 'session.interaction.status' && call.operation !== 'session.interaction.preview' && call.operation.startsWith('session.interaction.')).length`)).toBe(0)
+    await page.evaluate(`interactionFixture.change({ state: 'paused', platform: 'chrome', label: 'Synthetic tab', generation: ${JSON.stringify(first)}, reason: 'user_takeover' })`)
+    await wait(page, `document.querySelector(${JSON.stringify(ink)}) === null`)
+  } finally { await page.close() }
+}, 30_000)
+
+test("Interaction pen is absent for a macOS grant, whose native pill owns drawing", async () => {
+  const page = await open(1440)
+  try {
+    await wait(page, `${interactionCalls}.some(call => call.operation === 'session.interaction.status')`)
+    await page.evaluate(`interactionFixture.change(${JSON.stringify(attended("active"))}); interactionFixture.holdPreview()`)
+    await wait(page, `document.querySelector(${JSON.stringify(reveal)}) !== null`)
+    await click(page, reveal)
+    await wait(page, `document.querySelector(${JSON.stringify(preview)}) !== null`)
+    expect(await page.evaluate(`document.querySelector('button[aria-label="Draw on preview"]')`)).toBeNull()
+    expect(await page.evaluate(`document.querySelector('.interaction-preview__ink')`)).toBeNull()
+  } finally { await page.close() }
+}, 30_000)
+
+test("Live control Pause, Stop action and Stop control reach the runtime by real clicks while a correction is held, each once", async () => {
+  const page = await open(1440)
+  try {
+    await holdCorrection(page)
+    await realClick(page, `button[aria-label="Pause control"]`)
+    await wait(page, `${controlCalls}.length === 2`)
+    await realClick(page, `button[aria-label="Pause control"]`)
+    await realClick(page, `button[aria-label="Stop action"]`)
+    await wait(page, `${controlCalls}.length === 3`)
+    await realClick(page, `button[aria-label="Stop action"]`)
+    await realClick(page, stop)
+    await wait(page, `requestLog.filter(call => call.operation === 'session.interaction.stop').length === 1`)
+    expect((await page.evaluate(controlCalls) as Array<{ action: string }>).map((call) => call.action)).toEqual(["steer", "pause", "stop_action"])
+    expect(await page.evaluate(`requestLog.filter(call => call.operation === 'session.interaction.stop').length`)).toBe(1)
+    await page.evaluate(`interactionFixture.releaseControl()`)
+    await wait(page, `document.querySelector(${JSON.stringify(correction)}) === null`)
+    expect(await page.evaluate(controlCalls)).toHaveLength(3)
+    expect(await page.evaluate(`requestLog.filter(call => call.operation === 'session.prompt').length`)).toBe(0)
+  } finally { await page.close() }
+}, 30_000)
+
+test("Live control keeps Send and the preview toggle blocked while a correction is held, so only the priority controls act", async () => {
+  const page = await open(1440)
+  try {
+    await holdCorrection(page)
+    await realClick(page, `button[aria-label="Send correction"]`)
+    await realClick(page, reveal)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    expect(await page.evaluate(controlCalls)).toHaveLength(1)
+    expect(await page.evaluate(`document.querySelector(${JSON.stringify(reveal)}).getAttribute('aria-expanded')`)).toBe("false")
+    expect(await page.evaluate(`requestLog.filter(call => call.operation === 'session.interaction.preview').length`)).toBe(0)
+    await page.evaluate(`interactionFixture.releaseControl()`)
+  } finally { await page.close() }
+}, 30_000)
+
 test("Live control Pause and Stop action keep the grant and are distinct from Stop control", async () => {
   const page = await open(1440)
   try {
@@ -408,6 +533,22 @@ test("Live control Pause and Stop action keep the grant and are distinct from St
     await wait(page, text(status, "Not verified whether the last step took effect"))
     expect(await page.evaluate(`requestLog.filter(call => call.operation === 'session.interaction.stop').length`)).toBe(0)
     expect(await page.evaluate(`document.querySelector(${JSON.stringify(stop)}) !== null`)).toBe(true)
+  } finally { await page.close() }
+}, 30_000)
+
+test("One unsent draft keeps its text, caret and selection across Board, Timeline and Focus, and nothing is stored for another device", async () => {
+  const page = await open(1440)
+  try {
+    const composer = `document.querySelector('.composer-resident:not([inert]) .composer__input')`
+    await wait(page, `requestLog.some(call => call.operation === 'session.interaction.status') && ${composer} !== null`)
+    await page.evaluate(`(() => { const field = ${composer}; field.focus(); field.value = 'Keep this unsent draft'; field.dispatchEvent(new InputEvent('input', { bubbles: true })); field.setSelectionRange(5, 9); window.__draft = field })()`)
+    for (const view of ["board", "timeline", "focus", "timeline", "board"]) {
+      await click(page, `#atelier-tab-${view}`)
+      await wait(page, `document.querySelector('#atelier-tab-${view}')?.getAttribute('aria-selected') === 'true'`)
+      await new Promise((resolve) => setTimeout(resolve, 600))
+      expect(await page.evaluate(`(() => { const field = ${composer}; return [field === window.__draft, field.value, field.selectionStart, field.selectionEnd, document.querySelectorAll('.composer__input').length] })()`)).toEqual([true, "Keep this unsent draft", 5, 9, 1])
+    }
+    expect(await page.evaluate(`Object.keys(localStorage).concat(Object.keys(sessionStorage)).filter(key => (localStorage.getItem(key) ?? sessionStorage.getItem(key) ?? '').includes('Keep this unsent draft'))`)).toEqual([])
   } finally { await page.close() }
 }, 30_000)
 

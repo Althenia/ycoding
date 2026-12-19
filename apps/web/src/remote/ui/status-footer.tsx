@@ -1,8 +1,8 @@
-import { For, Show, createMemo, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Show, createMemo, createUniqueId, onCleanup, onMount, type JSX } from "solid-js"
 import { catalogKey } from "../catalog"
 import { effortLabel, footerModelName, modelSpeeds } from "./composer-logic"
 import { useRemote } from "../context"
-import { footerIdentity, footerStatus, type FooterItem } from "./status-footer-model"
+import { footerIdentity, footerReadiness, footerStatus, type FooterItem } from "./status-footer-model"
 import { Icon } from "../../ui/icon"
 import { activityCounts } from "./team-model"
 import "./status-footer.css"
@@ -21,7 +21,7 @@ export type StatusFooterActions = {
 }
 
 function Item(props: { readonly item: FooterItem }): JSX.Element {
-  return <span class="status-footer__item" data-key={props.item.key} data-tone={props.item.tone}>{props.item.text}</span>
+  return <span class="status-footer__item" data-key={props.item.key} data-tone={props.item.tone} title={props.item.text}>{props.item.text}</span>
 }
 
 export function fitFooter(row: HTMLElement, fitControls?: () => void) {
@@ -56,10 +56,11 @@ export function fitFooter(row: HTMLElement, fitControls?: () => void) {
 
 /**
  * The shared tail of the status footer: defer and running work at the left, then the meters,
- * Usage and Commands at the right. `context` is false where the composer owns the ctx trigger.
+ * Usage and Shortcuts (the command palette) at the right. `context` is false where the composer owns the ctx trigger.
  */
 export function StatusFooterTail(props: StatusFooterActions & { readonly context: boolean; readonly session?: boolean }): JSX.Element {
   const remote = useRemote()
+  const commandsID = createUniqueId()
   const status = createMemo<ReturnType<typeof footerStatus>>((previous) => props.session === false ? footerStatus(undefined, undefined) : footerStatus(remote.state().view, remote.state().team, remote.state().selectedSessionInfo?.model, previous))
   const running = () => status().tail.filter((item) => item.key === "subagents" || item.key === "shells")
   const activity = createMemo(() => {
@@ -69,6 +70,7 @@ export function StatusFooterTail(props: StatusFooterActions & { readonly context
     return `Activity · Active direct subagents: ${say(counts?.subagents, counts?.partialTasks)} · Running shells: ${say(counts?.shells, counts?.partialShells)}`
   })
   return <>
+    <Show when={props.session === false ? undefined : footerReadiness(remote.state().view)}>{(item) => <Item item={item()} />}</Show>
     <For each={status().tail.filter((item) => item.key === "defer")}>{(item) => <Item item={item} />}</For>
     <Show when={props.onTeam} fallback={<For each={running()}>{(item) => <Item item={item} />}</For>}>{(open) =>
       <button type="button" class="status-footer__item status-footer__action app-header__team" data-key="team" aria-label="Open Team"
@@ -80,8 +82,8 @@ export function StatusFooterTail(props: StatusFooterActions & { readonly context
     <span class="status-footer__spacer" aria-hidden="true" />
     <For each={status().meters.filter((item) => props.context || item.key !== "context")}>{(item) => <Item item={item} />}</For>
     <button type="button" class="status-footer__item status-footer__action" data-key="usage" aria-label="Usage" onClick={() => props.onUsage()}><Icon name="usage" size={16} class="status-footer__icon" /><span>Usage</span></button>
-    <button type="button" class="status-footer__item status-footer__action app-header__palette" data-key="commands" aria-label="Open command palette"
-      data-tooltip="Command palette (Ctrl+K)" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K Control+P" onClick={(event) => openCommandPalette(event.currentTarget)}><Icon name="terminal" size={16} class="status-footer__icon" /><span>Commands</span></button>
+    <button type="button" class="status-footer__item status-footer__action app-header__palette" data-key="commands" id={commandsID} aria-labelledby={`${commandsID}-label ${commandsID}`} aria-label="Open command palette"
+      data-tooltip="Command palette (Ctrl+K)" aria-haspopup="dialog" aria-keyshortcuts="Control+K Meta+K Control+P" onClick={(event) => openCommandPalette(event.currentTarget)}><Icon name="terminal" size={16} class="status-footer__icon" /><span id={`${commandsID}-label`}>Shortcuts</span></button>
   </>
 }
 
@@ -106,7 +108,7 @@ export function StatusFooter(props: StatusFooterActions & { readonly session: bo
   let footer!: HTMLElement
   onMount(() => fitFooter(footer))
   return <footer ref={footer} class="status-footer status-footer--standalone" aria-label="Session status">
-    <For each={identity()}>{(item) => <Show when={item.key === "model"} fallback={<Item item={item} />}><span class="status-footer__item" data-key="model" data-tone="label"><span class="status-footer__bolt" data-tier={speeds()?.active ?? "standard"} aria-hidden="true">ϟ</span> {item.text}</span></Show>}</For>
+    <For each={identity()}>{(item) => <Show when={item.key === "model"} fallback={<Item item={item} />}><span class="status-footer__item" data-key="model" data-tone="label" title={item.text}><span class="status-footer__bolt" data-tier={speeds()?.active ?? "standard"} aria-hidden="true">ϟ</span> {item.text}</span></Show>}</For>
     <StatusFooterTail context session={props.session} onUsage={props.onUsage} onTeam={props.session ? props.onTeam : undefined} teamExpanded={props.teamExpanded} />
   </footer>
 }

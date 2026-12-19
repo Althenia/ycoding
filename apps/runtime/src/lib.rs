@@ -73,6 +73,7 @@ mod session_read_models;
 mod session_reply;
 mod session_revert;
 mod session_review;
+mod session_scenario;
 mod session_services;
 mod session_state;
 mod session_subagent;

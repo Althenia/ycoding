@@ -276,6 +276,7 @@ struct KeyboardState {
     recording: bool,
     tools: bool,
     workbench: bool,
+    plain: bool,
 }
 
 type CompletionAnchor = Rc<std::cell::Cell<Option<(Bounds<gpui::Pixels>, Bounds<gpui::Pixels>)>>>;
@@ -375,10 +376,12 @@ struct Desktop {
     panel_switches: [FocusHandle; 4],
     atelier_zoom: u8,
     atelier_floating: Rc<std::cell::Cell<f32>>,
+    viewport: Rc<std::cell::Cell<(f32, f32)>>,
     atelier_scroll: ScrollHandle,
     atelier_board_newest: bool,
     atelier_board_anchor: Rc<RefCell<Option<String>>>,
     atelier_timeline_scroll: ScrollHandle,
+    atelier_fit: Rc<std::cell::Cell<[f32; 2]>>,
     find_page: Option<Intent>,
     scroll: ScrollHandle,
     transcript_ui: gpui_view::TranscriptUi,
@@ -423,38 +426,45 @@ struct CompletionKeys {
     pasted_labels: Vec<String>,
 }
 
+type Marks = (usize, usize);
+
 #[derive(Default)]
 struct DraftSlots {
     owner: Option<String>,
-    parked: HashMap<Option<String>, DraftEditor>,
+    parked: HashMap<Option<String>, (DraftEditor, Marks)>,
+}
+
+fn holds_work(draft: &DraftEditor) -> bool {
+    !draft.text().is_empty()
+        || !draft.evidence.is_empty()
+        || draft.locked()
+        || draft.directory.is_some()
+        || draft.model.is_some()
+        || draft.autonomy.is_some()
+}
+
+fn clamp_marks((caret, selection): Marks, text: &str) -> Marks {
+    let length = text.encode_utf16().count();
+    let caret = caret.min(length);
+    (caret, selection.min(length - caret))
 }
 
 impl DraftSlots {
-    fn sync(&mut self, draft: &mut DraftEditor, state: &State) -> bool {
+    fn sync(&mut self, draft: &mut DraftEditor, state: &State, marks: &mut Marks) -> bool {
         draft.sync(state);
-        self.parked.retain(|_, draft| {
+        self.parked.retain(|_, (draft, _)| {
             draft.sync(state);
-            !draft.text().is_empty()
-                || !draft.evidence.is_empty()
-                || draft.locked()
-                || draft.directory.is_some()
-                || draft.model.is_some()
-                || draft.autonomy.is_some()
+            holds_work(draft)
         });
         let owner = &state.chat.selected_session;
         if state.connection.revision().is_none() || self.owner == *owner {
             return false;
         }
-        let next = self.parked.remove(owner).unwrap_or_default();
+        let (next, next_marks) = self.parked.remove(owner).unwrap_or_default();
         let prior = std::mem::replace(draft, next);
-        if !prior.text().is_empty()
-            || !prior.evidence.is_empty()
-            || prior.locked()
-            || prior.directory.is_some()
-            || prior.model.is_some()
-            || prior.autonomy.is_some()
-        {
-            self.parked.insert(self.owner.clone(), prior);
+        let prior_marks = std::mem::replace(marks, clamp_marks(next_marks, draft.text()));
+        if holds_work(&prior) {
+            self.parked.insert(self.owner.clone(), (prior, prior_marks));
         }
         self.owner.clone_from(owner);
         true
@@ -550,16 +560,14 @@ impl Desktop {
                     let traverse = matches!(input.key.as_str(), "Escape" | "Tab");
                     return keys.try_send(Action::Shortcut(input)).is_ok() && !traverse;
                 }
-                keyboard::desktop_shortcut(
-                    &input,
-                    keyboard::Focus {
-                        editable,
-                        modal,
-                        palette: state.palette,
-                    },
-                    &state.shortcuts,
-                )
-                .is_some_and(|action| keys.try_send(Action::RunShortcut(action)).is_ok())
+                let focus = keyboard::Focus {
+                    editable,
+                    modal,
+                    palette: state.palette,
+                };
+                keyboard::desktop_shortcut(&input, focus, &state.shortcuts)
+                    .or_else(|| keyboard::plain_shortcut(&input, focus, state.plain))
+                    .is_some_and(|action| keys.try_send(Action::RunShortcut(action)).is_ok())
             }),
         )?;
         let focus = cx.focus_handle();
@@ -799,10 +807,12 @@ impl Desktop {
             panel_switches: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             atelier_zoom: 100,
             atelier_floating: Rc::new(std::cell::Cell::new(168.)),
+            viewport: Rc::new(std::cell::Cell::new((1440., 900.))),
             atelier_scroll: ScrollHandle::new(),
             atelier_board_newest: true,
             atelier_board_anchor: Rc::default(),
             atelier_timeline_scroll: ScrollHandle::new(),
+            atelier_fit: Rc::default(),
             find_page: None,
             scroll: transcript_scroll.clone(),
             transcript_ui: gpui_view::TranscriptUi::new(transcript_scroll),
@@ -905,7 +915,9 @@ impl Desktop {
         }
         if !matches!(
             intent,
-            Intent::ReadSystem { .. } | Intent::ManageSystem { .. }
+            Intent::ReadSystem { .. }
+                | Intent::ManageSystem { .. }
+                | Intent::LoadMeetingCapabilities(_)
         ) {
             if self.system.is_some() {
                 self.reset_service_form();
@@ -1077,7 +1089,12 @@ impl Desktop {
             self.model_cursor = None;
             self.profile = None;
             self.variant = None;
-            self.scroll.scroll_to_bottom();
+            gpui_view::intelligent::BlockView::reset_focus_stage_reveal(window, cx);
+            if latest_has_interactive(&snapshot) {
+                self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+            } else {
+                self.scroll.scroll_to_bottom();
+            }
             self.find = false;
             self.inputs.remove("find");
             self.retained_transcript = None;
@@ -1126,6 +1143,7 @@ impl Desktop {
                 });
             } else if self.scroll.max_offset().y + self.scroll.offset().y <= px(24.)
                 && self.state.chat.transcript != snapshot.chat.transcript
+                && !latest_has_interactive(&snapshot)
             {
                 self.scroll.scroll_to_bottom();
             }
@@ -1196,16 +1214,16 @@ impl Desktop {
         self.sync_interaction(window, cx);
         self.read_composer();
         let prior_draft = self.draft.text().to_owned();
-        let changed_owner = self.drafts.sync(&mut self.draft, &self.state);
+        let mut marks = (self.caret, self.selection);
+        let changed_owner = self.drafts.sync(&mut self.draft, &self.state, &mut marks);
         if changed_owner || self.draft.text() != prior_draft {
             self.draft_sync = true;
             self.reset_composer_undo |= changed_owner;
-            self.caret = if changed_owner {
-                self.draft.text().encode_utf16().count()
+            (self.caret, self.selection) = if changed_owner {
+                clamp_marks(marks, self.draft.text())
             } else {
-                0
+                (0, 0)
             };
-            self.selection = 0;
         }
         if self
             .opening_session
@@ -1405,9 +1423,9 @@ impl Desktop {
         let composing = self.composer.is_composing();
         self.composing = composing;
         if self.draft_sync && self.composer.set_text(self.draft.text()) {
-            self.caret = self.caret.min(self.draft.text().encode_utf16().count());
-            self.selection = 0;
-            self.composer.set_selection(self.caret, 0);
+            (self.caret, self.selection) =
+                clamp_marks((self.caret, self.selection), self.draft.text());
+            self.composer.set_selection(self.caret, self.selection);
             if std::mem::take(&mut self.reset_composer_undo) {
                 self.composer.clear_undo();
             }
@@ -1500,6 +1518,16 @@ impl Desktop {
             recording: self.shortcuts.recording() && self.state.page == Page::Settings,
             tools: self.tools.is_some() || self.appearance_dialog.is_some(),
             workbench: self.workbench.state.keyboard(),
+            plain: self.state.page == Page::Chat
+                && self.pane == Pane::Transcript
+                && commands::Scope::of(&self.state).session.is_some()
+                && !self.palette.is_open()
+                && !self.atelier_switcher
+                && !self.picker_open
+                && !self.find
+                && !self.voice.open()
+                && self.voice.gate.is_none()
+                && self.request.is_none(),
         };
         let (announcement, error) = view::connection_announcement(
             &self.state.connection,
@@ -1528,7 +1556,7 @@ impl Desktop {
                 .drafts
                 .parked
                 .values()
-                .any(DraftEditor::blocks_update_relaunch)
+                .any(|(draft, _)| draft.blocks_update_relaunch())
             || self.connection.changed
             || self.appearance_dialog.is_some()
             || self.tools.is_some()
@@ -2546,6 +2574,9 @@ impl Desktop {
                 self.shortcuts.capture(&key, true);
                 self.shortcut_notice();
             }
+            Action::RunShortcut("focus-composer") => {
+                window.focus(&self.composer.focus_handle(cx), cx);
+            }
             Action::RunShortcut(action) => {
                 if let Some(effect) =
                     palette::shortcut_effect(action, &commands::Scope::of(&self.state))
@@ -3169,11 +3200,20 @@ impl Desktop {
                 _ => None,
             };
             let new_chat = matches!(&intent, Intent::Send(draft) if matches!(draft.target, ui::DraftTarget::New { .. }));
+            let sent = match &intent {
+                Intent::Send(draft) => Some(draft.ids.message_id.clone()),
+                _ => None,
+            };
             if !self.write(intent) {
                 return;
             }
             if had_asks {
-                gpui_view::intelligent::store(&self.transcript_ui).clear_asks();
+                match &sent {
+                    Some(message) => {
+                        gpui_view::intelligent::record_submission(&self.transcript_ui, message)
+                    }
+                    None => gpui_view::intelligent::store(&self.transcript_ui).clear_asks(),
+                }
             }
             self.draft = next;
             self.draft_sync = true;
@@ -4031,6 +4071,8 @@ impl Desktop {
             ..
         } = palette;
         let width = f32::from(window.viewport_size().width);
+        self.viewport
+            .set((width, f32::from(window.viewport_size().height)));
         if self.tools.is_some() {
             return div()
                 .font_family("Geist Pixel")
@@ -4072,8 +4114,14 @@ impl Desktop {
         let top_bar = if self.meeting.is_some() {
             self.meeting_header(palette, animate).into_any_element()
         } else {
-            self.top_bar(&state, palette, bar_width, animate)
-                .into_any_element()
+            self.top_bar(
+                &state,
+                palette,
+                bar_width,
+                presentation::shell_header_height(width, f32::from(window.viewport_size().height)),
+                animate,
+            )
+            .into_any_element()
         };
         let anchor = CompletionAnchor::default();
         let body = if self.chrome_proposal.is_some() {
@@ -5088,8 +5136,10 @@ impl Desktop {
     fn composer_in(&self, palette: presentation::ShellPalette, focused: bool) -> Div {
         let state = &self.state;
         let revision = state.connection.revision();
-        let radius = 12.;
+        let radius = presentation::tokens::RADIUS_COMPOSER;
         let edge = self.glow == glow::Glow::Off;
+        let (width, height) = self.viewport.get();
+        let compact = height <= 725. || width <= 590.;
         let mut composer = column()
             .scene_probe("composer-dock")
             .relative()
@@ -5124,7 +5174,8 @@ impl Desktop {
                         .rounded_full()
                         .bg(rgb(palette.accent_graphic)),
                 )
-            });
+            })
+            .when(!compact, |card| card.pr(px(12.)).py(px(5.)).gap_1());
         if let Some(report) = &state.editor_context
             && crate::editor_context::Owner::current(state, self.draft.directory.as_deref())
                 .as_ref()
@@ -5300,19 +5351,49 @@ impl Desktop {
             .children(self.live_entry(palette))
             .children(self.meeting_entry(palette));
         let composer = composer.relative().children(self.voice_strip(palette));
-        if stacked {
-            return composer.child(editor.w_full()).child(
-                tools
-                    .w_full()
-                    .justify_between()
-                    .pt_1()
-                    .border_t_1()
-                    .border_color(rgb(palette.divider))
-                    .child(attach)
-                    .child(send),
-            );
+        if compact && !stacked {
+            return composer.child(tools.child(attach).child(editor.flex_1()).child(send));
         }
-        composer.child(tools.child(attach).child(editor.flex_1()).child(send))
+        composer.child(editor.w_full()).child(
+            tools
+                .w_full()
+                .h(px(presentation::tokens::SEND_SLOT))
+                .child(attach)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .pl_2()
+                        .children(self.mode_chip(palette)),
+                )
+                .child(send),
+        )
+    }
+
+    fn mode_chip(&self, palette: presentation::ShellPalette) -> Option<gpui::Stateful<Div>> {
+        if self.tools.is_some() {
+            return None;
+        }
+        let facts = self.footer_facts();
+        let (label, action) = match (facts.agent, facts.model) {
+            (Some(agent), _) => (agent, Action::System(management::Tab::AgentsSkills)),
+            (None, Some(model)) => (model, Action::Pane(Pane::Models)),
+            (None, None) => return None,
+        };
+        Some(
+            self.button("composer-mode", label, None, action)
+                .h(px(28.))
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded(px(presentation::tokens::RADIUS_CONTROL))
+                .text_size(px(13.))
+                .text_color(rgb(palette.secondary_ink))
+                .truncate()
+                .hover(move |style| shell::raise(style, palette))
+                .focus_visible(move |style| style.shadow(shell::glow(palette))),
+        )
     }
 
     fn completion_menu(
@@ -5560,6 +5641,17 @@ fn session_scope_changed(previous: &State, next: &State) -> bool {
         })
 }
 
+fn latest_has_interactive(state: &State) -> bool {
+    view::displayable(&state.chat.transcript, &state.connection).is_some_and(|messages| {
+        crate::atelier::units(
+            messages.as_slice(),
+            state.chat.session.as_ref().is_some_and(|row| row.running),
+        )
+        .last()
+        .is_some_and(|unit| !unit.blocks.is_empty())
+    })
+}
+
 fn composer_on_page(state: &State) -> bool {
     state.page == Page::Chat || state.page == Page::Team && state.chat.session.is_some()
 }
@@ -5628,25 +5720,64 @@ mod tests {
         };
         let mut drafts = DraftSlots::default();
         let mut draft = DraftEditor::default();
+        let mut marks = (0, 0);
         state.chat.selected_session = Some("ses_master".into());
-        assert!(drafts.sync(&mut draft, &state));
+        assert!(drafts.sync(&mut draft, &state, &mut marks));
         draft.edit("Unsent master draft".into());
         state.page = Page::Team;
-        assert!(!drafts.sync(&mut draft, &state));
+        assert!(!drafts.sync(&mut draft, &state, &mut marks));
         assert_eq!(draft.text(), "Unsent master draft");
 
         state.page = Page::Chat;
         state.chat.selected_session = Some("ses_child".into());
-        assert!(drafts.sync(&mut draft, &state));
+        assert!(drafts.sync(&mut draft, &state, &mut marks));
         assert!(draft.text().is_empty());
         draft.edit("Unsent child draft".into());
 
         state.chat.selected_session = Some("ses_master".into());
-        assert!(drafts.sync(&mut draft, &state));
+        assert!(drafts.sync(&mut draft, &state, &mut marks));
         assert_eq!(draft.text(), "Unsent master draft");
         state.chat.selected_session = Some("ses_child".into());
-        assert!(drafts.sync(&mut draft, &state));
+        assert!(drafts.sync(&mut draft, &state, &mut marks));
         assert_eq!(draft.text(), "Unsent child draft");
+    }
+
+    #[test]
+    fn switching_sessions_a_b_a_restores_each_caret_and_selection() {
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 5,
+            version: "test".into(),
+            pid: 1,
+        };
+        let mut drafts = DraftSlots::default();
+        let mut draft = DraftEditor::default();
+        let mut marks = (0, 0);
+        state.chat.selected_session = Some("ses_a".into());
+        assert!(drafts.sync(&mut draft, &state, &mut marks));
+        draft.edit("alpha draft text".into());
+        marks = (6, 5);
+
+        state.chat.selected_session = Some("ses_b".into());
+        assert!(drafts.sync(&mut draft, &state, &mut marks));
+        assert_eq!(marks, (0, 0));
+        draft.edit("beta".into());
+        marks = (2, 1);
+
+        state.chat.selected_session = Some("ses_a".into());
+        assert!(drafts.sync(&mut draft, &state, &mut marks));
+        assert_eq!((draft.text(), marks), ("alpha draft text", (6, 5)));
+
+        state.chat.selected_session = Some("ses_b".into());
+        assert!(drafts.sync(&mut draft, &state, &mut marks));
+        assert_eq!((draft.text(), marks), ("beta", (2, 1)));
+    }
+
+    #[test]
+    fn restored_marks_stay_inside_a_draft_that_shrank_while_parked() {
+        assert_eq!(clamp_marks((9, 4), "abc"), (3, 0));
+        assert_eq!(clamp_marks((1, 9), "abc"), (1, 2));
+        assert_eq!(clamp_marks((2, 1), "a😀"), (2, 1));
     }
 
     #[test]

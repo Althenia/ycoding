@@ -105,16 +105,28 @@ pub fn composer_button(
         ComposerButton::Stop => (Icon::Stop, palette.danger_ink, palette.sheet),
     };
     let button = if enabled {
-        action_button_with_body(
-            id.to_owned(),
-            icons::icon(glyph, tokens::ICON_ROW, ink),
-            label.to_owned(),
-            None,
-            activate,
-        )
-        .bg(rgb(fill))
-        .hover(move |style| style.shadow(crate::gpui_host::shell::glow(palette)))
-        .focus_visible(move |style| style.shadow(crate::gpui_host::shell::glow(palette)))
+        let glow = crate::gpui_host::shell::glow(palette);
+        let lifted = glow.clone();
+        let visual = div()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(tokens::SEND_SLOT))
+            .rounded(px(tokens::SEND_RADIUS))
+            .bg(rgb(fill))
+            .id(format!("{id}-visual"))
+            .group_hover(id.to_owned(), move |style| {
+                style.top(px(-1.)).shadow(lifted.clone())
+            })
+            .group_active(id.to_owned(), |style| {
+                style.size(px(tokens::SEND_SLOT * 0.96)).top(px(0.))
+            })
+            .child(icons::icon(glyph, tokens::ICON_ROW, ink));
+        action_button_with_body(id.to_owned(), visual, label.to_owned(), None, activate)
+            .group(id.to_owned())
+            .active(|style| style.bg(gpui::transparent_black()))
+            .focus_visible(move |style| style.shadow(glow.clone()))
     } else {
         div()
             .scene_probe(id)
@@ -129,13 +141,11 @@ pub fn composer_button(
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(COMPOSER_BUTTON))
+        .size(px(tokens::SEND_SLOT))
         .p_0()
-        .rounded(px(tokens::RADIUS_CONTROL))
+        .rounded(px(tokens::SEND_RADIUS))
         .tooltip(crate::gpui_host::icons::hint(label, palette))
 }
-
-const COMPOSER_BUTTON: f32 = 32.;
 
 pub(crate) fn disabled_button(id: String, text: &str, label: String) -> Stateful<Div> {
     div()
@@ -348,7 +358,9 @@ pub fn connection_banner(
 pub(crate) const SHELL_INLINE_INSET: f32 = 16.;
 const CONVERSATION_INLINE_GUTTER: f32 = 48.;
 const CONVERSATION_SCROLL_CLEARANCE: f32 = 6.;
-pub(crate) const FOCUS_WIDTH: f32 = 1024.;
+pub(crate) fn focus_width(viewport: f32) -> f32 {
+    crate::presentation::reading_layout(viewport).0
+}
 pub(crate) const FOCUS_INSET: f32 =
     CONVERSATION_INLINE_GUTTER - SHELL_INLINE_INSET + CONVERSATION_SCROLL_CLEARANCE / 2.;
 

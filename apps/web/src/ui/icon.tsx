@@ -79,6 +79,9 @@ export type IconName =
   | "edit"
   | "thumbs-up"
   | "thumbs-down"
+  | "columns"
+  | "scan"
+  | "history"
 
 const paths: Record<IconName, readonly string[]> = {
   microphone: ["M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0V5z", "M5 10v1a7 7 0 0 0 14 0v-1M12 18v4m-3 0h6"],
@@ -159,6 +162,9 @@ const paths: Record<IconName, readonly string[]> = {
   edit: ["M4 20h4l10.5-10.5-4-4L4 16v4z", "M13.5 6.5l4 4"],
   "thumbs-up": ["M3 10h4v10H3z", "M7 10l4-7a2.5 2.5 0 0 1 3 2.5V9h5a2 2 0 0 1 2 2.3l-1.3 7A2 2 0 0 1 17.7 20H7"],
   "thumbs-down": ["M3 14h4V4H3z", "M7 14l4 7a2.5 2.5 0 0 0 3-2.5V15h5a2 2 0 0 0 2-2.3l-1.3-7A2 2 0 0 0 17.7 4H7"],
+  columns: ["M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", "M9 3v18", "M15 3v18"],
+  scan: ["M3 7V5a2 2 0 0 1 2-2h2", "M17 3h2a2 2 0 0 1 2 2v2", "M21 17v2a2 2 0 0 1-2 2h-2", "M7 21H5a2 2 0 0 1-2-2v-2"],
+  history: ["M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8", "M3 3v5h5", "M12 7v5l4 2"],
 }
 
 export function Icon(props: { readonly name: IconName; readonly size?: number; readonly class?: string }): JSX.Element {

@@ -54,9 +54,14 @@ pub enum WorkspaceError {
         "Side chat {0} was created, but setup was not confirmed. Open it from Sessions instead of creating another."
     )]
     SideChatSetup(String),
+    #[error("This Session was removed from the runtime. Choose another Session.")]
+    SessionRemoved,
 }
 
 pub(crate) fn snapshot_error(error: v5::TypedPayload) -> WorkspaceError {
+    if error.type_name == "ycoding.v5.SessionNotFoundError" {
+        return WorkspaceError::SessionRemoved;
+    }
     let Ok(payload) = domain_json::decode(&error.type_name, &error.payload) else {
         return INVALID_DATA;
     };
@@ -411,6 +416,7 @@ pub struct Workspace {
     inner: Arc<Mutex<Connection>>,
     default_directory: Option<String>,
     snapshot_cache: ycoding_client::transcript::Cache,
+    pub(crate) scenarios: crate::scenario_sync::Store,
 }
 
 #[derive(Clone)]
@@ -1798,6 +1804,123 @@ impl Workspace {
         )
         .await
         .map(drop)
+    }
+
+    pub async fn load_scenarios(
+        &self,
+        revision: Revision,
+        id: &str,
+        message: Option<&str>,
+        fence: &crate::scenario_sync::Fence,
+    ) -> Result<(), WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(Some(revision), false)?;
+        let query = message.map_or_else(|| json!({}), |message| json!({"messageID": message}));
+        let value = self
+            .read(
+                &lease,
+                "session.scenario.list",
+                session_scope(id),
+                json!({"params":{"sessionID":id},"query":query}),
+            )
+            .await?;
+        if self.revision() != Some(revision) || !fence.holds() {
+            return Err(WorkspaceError::Read(CHANGED));
+        }
+        self.scenarios.replace(
+            id,
+            message,
+            crate::scenario_sync::parse_blocks(&value["data"]),
+        );
+        Ok(())
+    }
+
+    pub async fn change_scenario(
+        &self,
+        revision: Revision,
+        id: &str,
+        key: &crate::scenario_sync::Key,
+        change: crate::scenario_sync::Save<'_>,
+        fence: &crate::scenario_sync::Fence,
+    ) -> Result<crate::scenario_sync::Entry, WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(Some(revision), true)?;
+        let outcome = self
+            .mutate(
+                &lease,
+                "session.scenario.save",
+                session_scope(id),
+                json!({"params":{"sessionID":id},"payload":crate::scenario_sync::save_payload(key, &change)}),
+            )
+            .await;
+        let data = match outcome {
+            Ok(value) => value["data"].clone(),
+            Err(error) => {
+                let _ = self
+                    .load_scenarios(revision, id, Some(&key.message), fence)
+                    .await;
+                return Err(error);
+            }
+        };
+        let Some((entry, head)) = crate::scenario_sync::acknowledged(&change, &data) else {
+            let _ = self
+                .load_scenarios(revision, id, Some(&key.message), fence)
+                .await;
+            return Err(WorkspaceError::NotConfirmed(
+                "The scenario acknowledgement did not match this save. The list was reloaded.",
+            ));
+        };
+        if self.revision() != Some(revision) || !fence.holds() {
+            return Err(WorkspaceError::NotConfirmed(
+                "The Session or connection changed before the save was confirmed.",
+            ));
+        }
+        self.scenarios.record(
+            id,
+            key,
+            entry.clone(),
+            head,
+            data["current"].as_str().map(str::to_owned),
+        );
+        Ok(entry)
+    }
+
+    pub async fn apply_scenario(
+        &self,
+        change: &crate::scenario_sync::Change,
+        fence: &crate::scenario_sync::Fence,
+    ) -> Result<crate::scenario_sync::Entry, WorkspaceError> {
+        let scenario = crate::application::new_id("scn_")?;
+        let save = match &change.operation {
+            crate::scenario_sync::Operation::Save {
+                label,
+                revision,
+                content,
+            } => crate::scenario_sync::Save {
+                id: &scenario,
+                action: crate::scenario_sync::Action::Save,
+                from: None,
+                label: label.as_str(),
+                revision: *revision,
+                content: Some(content),
+                expected_head: None,
+            },
+            crate::scenario_sync::Operation::Branch {
+                action,
+                from,
+                label,
+            } => crate::scenario_sync::Save {
+                id: &scenario,
+                action: *action,
+                from: Some(from.as_str()),
+                label: label.as_str(),
+                revision: 0,
+                content: None,
+                expected_head: Some(self.scenarios.head(&change.session, &change.key)),
+            },
+        };
+        self.change_scenario(change.connection, &change.session, &change.key, save, fence)
+            .await
     }
 
     pub(crate) async fn upload_bytes(

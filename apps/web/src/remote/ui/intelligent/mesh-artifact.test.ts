@@ -15,7 +15,9 @@ function binary(triangles: number, seed = 0) {
   return bytes
 }
 
-type Reply = { revision: string; bytes: Uint8Array; gate?: Promise<void>; fail?: string }
+type Reply = { revision: string; bytes: Uint8Array; gate?: Promise<void>; stall?: Promise<void>; fail?: string }
+
+const probe = { inflight: 0, peakInflight: 0 }
 
 function source(replies: Record<string, Reply>, session = "s1"): MeshSource {
   const reply = (id: string | undefined) => replies[(id ?? "").replace("mesh:", "")]!
@@ -32,6 +34,13 @@ function source(replies: Record<string, Reply>, session = "s1"): MeshSource {
     },
     read: async input => {
       const found = reply(input.artifactID)
+      probe.inflight++
+      probe.peakInflight = Math.max(probe.peakInflight, probe.inflight)
+      try {
+        if (found.stall && input.offset >= 3 * 1024 * 1024) await found.stall
+      } finally {
+        probe.inflight--
+      }
       return { data: found.bytes.slice(input.offset, input.offset + input.length), size: found.bytes.length }
     },
   }
@@ -279,5 +288,115 @@ test("failed decode, cancellation and replacement release every reservation and 
   expect(meshUsage().session).toBe(10 * 36 * 4)
   setMeshSource(source(replies, "s2"))
   expect(meshUsage()).toEqual({ session: 0, process: 0 })
+  releaseMeshes(holder)
+})
+
+test("17 distinct 4 MiB reads stalled on their last chunk reserve before reading, never exceed the budgets and settle at zero", async () => {
+  const stall = Promise.withResolvers<void>()
+  const bytes = binary(83_884)
+  const names = Array.from({ length: 17 }, (_, index) => `last${index}`)
+  const replies: Record<string, Reply> = Object.fromEntries(names.map(name => [name, { revision: "v1", bytes, stall: stall.promise }]))
+  Object.assign(probe, { inflight: 0, peakInflight: 0 })
+  setMeshSource(source(replies))
+  const holder = {}
+  holdMeshes(holder, names)
+  names.forEach(ready)
+  await settle()
+  expect(probe.inflight).toBeGreaterThan(0)
+  expect(probe.inflight).toBeLessThanOrEqual(2)
+  expect(meshLoads().reserved).toBeGreaterThanOrEqual(3 * bytes.length)
+  expect(meshLoads().reserved).toBeLessThanOrEqual(32 * 1024 * 1024)
+  stall.resolve()
+  await settle()
+  const finished = names.map(name => meshState(name)?.status)
+  expect(finished.every(state => state === "ready" || state === "failed")).toBe(true)
+  expect(finished.filter(state => state === "ready").length).toBeGreaterThan(0)
+  expect(meshUsage().session).toBeLessThanOrEqual(32 * 1024 * 1024)
+  expect(meshUsage().process).toBeLessThanOrEqual(64 * 1024 * 1024)
+  releaseMeshes(holder)
+  expect(meshUsage()).toEqual({ session: 0, process: 0 })
+  expect(meshLoads()).toEqual({ active: 0, queued: 0, reserved: 0 })
+})
+
+test("a cancelled read that ignores cancellation keeps its reservation and slot until the transport settles", async () => {
+  const stall = Promise.withResolvers<void>()
+  setMeshSource(source({ plate: { revision: "v1", bytes: binary(83_884), stall: stall.promise } }))
+  const holder = {}
+  holdMeshes(holder, ["plate"])
+  ready("plate")
+  await settle()
+  const held = meshLoads()
+  expect(held.reserved).toBeGreaterThan(0)
+  releaseMeshes(holder)
+  expect(meshLoads()).toEqual(held)
+  stall.resolve()
+  await settle()
+  expect(meshLoads()).toEqual({ active: 0, queued: 0, reserved: 0 })
+  expect(meshUsage()).toEqual({ session: 0, process: 0 })
+})
+
+test("A to B to A over a stalled read keeps the stalled reservation until it settles and then retains only the newer plate", async () => {
+  const stall = Promise.withResolvers<void>()
+  const replies: Record<string, Reply> = { plate: { revision: "v1", bytes: binary(83_884), stall: stall.promise } }
+  setMeshSource(source(replies))
+  const holder = {}
+  holdMeshes(holder, ["plate"])
+  ready("plate")
+  await settle()
+  const stalled = meshLoads().reserved
+  expect(stalled).toBeGreaterThan(0)
+  holdMeshes(holder, ["other"])
+  expect(meshLoads().reserved).toBe(stalled)
+  replies.plate = { revision: "v2", bytes: binary(4) }
+  holdMeshes(holder, ["plate"])
+  ready("plate")
+  await settle()
+  stall.resolve()
+  await settle()
+  expect(ready("plate")).toBe("plate@v2")
+  expect(meshLoads()).toEqual({ active: 0, queued: 0, reserved: 0 })
+  expect(meshUsage().session).toBe(4 * 36 * 4)
+  releaseMeshes(holder)
+  expect(meshUsage()).toEqual({ session: 0, process: 0 })
+})
+
+test("repeated A to B to A cancellation over a stalled transport never exceeds the budgets or the read bound and settles at zero", async () => {
+  const stall = Promise.withResolvers<void>()
+  const bytes = binary(83_884)
+  const replies: Record<string, Reply> = { a: { revision: "v1", bytes, stall: stall.promise }, b: { revision: "v1", bytes, stall: stall.promise } }
+  Object.assign(probe, { inflight: 0, peakInflight: 0 })
+  setMeshSource(source(replies))
+  const holder = {}
+  for (let round = 0; round < 24; round++) {
+    const artifact = round % 2 ? "a" : "b"
+    holdMeshes(holder, [artifact])
+    ready(artifact)
+    await settle()
+    expect(meshLoads().reserved).toBeLessThanOrEqual(32 * 1024 * 1024)
+    expect(meshLoads().active).toBeLessThanOrEqual(2)
+    expect(probe.inflight).toBeLessThanOrEqual(2)
+  }
+  expect(probe.peakInflight).toBeLessThanOrEqual(2)
+  stall.resolve()
+  await settle()
+  releaseMeshes(holder)
+  await settle()
+  expect(probe.inflight).toBe(0)
+  expect(meshLoads()).toEqual({ active: 0, queued: 0, reserved: 0 })
+  expect(meshUsage()).toEqual({ session: 0, process: 0 })
+})
+
+test("the first read of a mesh already has at least three times its size reserved before any buffer is allocated", async () => {
+  const bytes = binary(1000)
+  const seen: number[] = []
+  const base = source({ plate: { revision: "v1", bytes } })
+  setMeshSource({ ...base, read: async (input, signal) => { seen.push(meshLoads().reserved); return base.read(input, signal) } })
+  const holder = {}
+  holdMeshes(holder, ["plate"])
+  ready("plate")
+  await settle()
+  expect(seen.length).toBeGreaterThan(0)
+  expect(Math.min(...seen)).toBeGreaterThanOrEqual(3 * bytes.length)
+  expect(meshLoads().reserved).toBe(0)
   releaseMeshes(holder)
 })

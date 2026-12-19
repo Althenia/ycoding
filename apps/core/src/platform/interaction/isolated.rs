@@ -307,7 +307,7 @@ impl Isolated {
             .cloned()
             .ok_or(Error("target_lost"))?;
         match op {
-            Operation::Observe => active.page.observe(cancel).await,
+            Operation::Observe => active.page.observe(input.get("check"), cancel).await,
             Operation::Perform => active.page.perform(&input["action"], cancel).await,
             Operation::Preview => active.page.preview(cancel).await,
             Operation::Resume => Ok(json!(false)),
@@ -739,17 +739,28 @@ impl Page {
         }
         Ok(result["result"]["value"].clone())
     }
-    pub async fn observe(&self, cancel: watch::Receiver<bool>) -> Result<Value, Error> {
+    pub async fn observe(
+        &self,
+        check: Option<&Value>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<Value, Error> {
+        let mut request = json!({"operation":"observe"});
+        if let Some(check) = check {
+            request["check"] = observation_check(check).ok_or(Error("invalid"))?;
+        }
         self.verify(cancel.clone()).await?;
-        let result = self
-            .page(json!({"operation":"observe"}), cancel.clone())
-            .await?;
+        let result = self.page(request, cancel.clone()).await?;
         self.verify(cancel).await?;
         let elements = result["elements"].as_array().ok_or(Error("unavailable"))?;
         let revision = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
         *self.refs.lock().unwrap_or_else(|e| e.into_inner()) =
             elements.iter().map(|e| text(e, "id").to_owned()).collect();
-        Ok(json!({"revision":revision,"pathname":self.pathname,"elements":elements}))
+        let mut observation =
+            json!({"revision":revision,"pathname":self.pathname,"elements":elements});
+        if let Some(check) = result.get("check") {
+            observation["check"] = check.clone();
+        }
+        Ok(observation)
     }
     pub async fn perform(
         &self,
@@ -895,6 +906,52 @@ impl Drop for Page {
         let _ = self.lost.send_replace(true);
         if let Some(mut task) = self.events.lock().unwrap_or_else(|e| e.into_inner()).take() {
             task.abort();
+        }
+    }
+}
+
+fn observation_check(check: &Value) -> Option<Value> {
+    let fields = check.as_object()?;
+    let anchor = check["anchor"]
+        .as_str()
+        .filter(|anchor| validation::id(anchor))?;
+    match (fields.len(), check.get("absent"), check["value"].as_str()) {
+        (2, Some(absent), None) if absent == true => Some(json!({"anchor":anchor,"absent":true})),
+        (2, None, Some(value))
+            if value.chars().count() <= 256 && !value.chars().any(char::is_control) =>
+        {
+            Some(json!({"anchor":anchor,"value":value}))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod observation_checks {
+    use super::*;
+
+    const ANCHOR: &str = "10000000-0000-4000-8000-0000000000a1";
+
+    #[test]
+    fn only_an_anchored_value_or_removal_check_reaches_the_page() {
+        assert_eq!(
+            observation_check(&json!({"anchor":ANCHOR,"value":"8"})),
+            Some(json!({"anchor":ANCHOR,"value":"8"}))
+        );
+        assert_eq!(
+            observation_check(&json!({"anchor":ANCHOR,"absent":true})),
+            Some(json!({"anchor":ANCHOR,"absent":true}))
+        );
+        for check in [
+            json!({"anchor":ANCHOR}),
+            json!({"anchor":ANCHOR,"value":"8","absent":true}),
+            json!({"anchor":ANCHOR,"absent":false}),
+            json!({"anchor":"not-an-anchor","value":"8"}),
+            json!({"anchor":ANCHOR,"value":"line\nbreak"}),
+            json!({"anchor":ANCHOR,"value":"8","extra":1}),
+            json!("8"),
+        ] {
+            assert_eq!(observation_check(&check), None, "{check}");
         }
     }
 }

@@ -11,6 +11,7 @@ test("the design system owns cursor values for existing web interactions", async
     "--yc-cursor-busy": "progress",
     "--yc-cursor-pan": "grab",
     "--yc-cursor-panning": "grabbing",
+    "--yc-cursor-draw": "crosshair",
     "--yc-cursor-zoom-in": "zoom-in",
     "--yc-cursor-adjust-x": "ew-resize",
     "--yc-cursor-resize-y": "ns-resize",

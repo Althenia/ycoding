@@ -226,6 +226,8 @@ pub(crate) struct App {
     clipboard_serial: u64,
     clipboard_pending: bool,
     pub(crate) clipboard_notice: Option<(String, bool)>,
+    link_issued: u64,
+    link_settled: u64,
     pub(crate) pictures: crate::pictures::Pictures,
     scroll_remainder: f64,
     terminal_focused: bool,
@@ -970,7 +972,7 @@ enum Reply {
     RailSwarm(u64, String, String, String, Result<Value, String>),
     Recall(u64, String, io::Result<crate::recall::Recall>),
     Editor(String, Result<Option<Value>, String>),
-    Link(io::Result<crate::services::OpenLinkOutcome>),
+    Link(u64, io::Result<crate::services::OpenLinkOutcome>),
     EditorSent(u64, String, String, Value, Box<Prompt>, io::Result<Value>),
     EditorSocketClosed,
     Attention(
@@ -2620,6 +2622,8 @@ impl App {
             clipboard_serial: 0,
             clipboard_pending: false,
             clipboard_notice: None,
+            link_issued: 0,
+            link_settled: 0,
             pictures: crate::pictures::Pictures::default(),
             scroll_remainder: 0.0,
             terminal_focused: false,
@@ -2976,6 +2980,37 @@ impl App {
         self.notice = text.into();
         self.danger = danger;
         self.list_notices.clear();
+    }
+
+    fn link_settled(&mut self, serial: u64, result: io::Result<crate::services::OpenLinkOutcome>) {
+        if serial < self.link_settled {
+            return;
+        }
+        self.link_settled = serial;
+        let failure = match result {
+            Ok(crate::services::OpenLinkOutcome::Opened) => {
+                if self
+                    .actions
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.title.as_deref() == Some(LINK_FAILURE_TITLE))
+                {
+                    self.actions.toast = None;
+                }
+                return;
+            }
+            Ok(crate::services::OpenLinkOutcome::RemotePath(path)) => {
+                format!("{path} is on the remote runtime and cannot be opened on this device")
+            }
+            Err(error) => error.to_string(),
+        };
+        crate::actions::toast(
+            self,
+            crate::actions::Variant::Error,
+            Some(LINK_FAILURE_TITLE),
+            failure,
+            5000,
+        );
     }
 
     fn list_failed(&mut self, source: ListNotice, error: io::Error) {
@@ -9724,6 +9759,8 @@ impl RenderTelemetry {
     }
 }
 
+const LINK_FAILURE_TITLE: &str = "Could not open link";
+
 fn next_visual(app: &App, size: (usize, usize), now: Instant) -> Option<Instant> {
     let time = app.presentation_time();
     let mut next = [
@@ -12357,11 +12394,13 @@ async fn connected(
                             Action::OpenUrl(url)=>{
                                 let directory=app.session_directory().to_owned();
                                 let remote=app.remote_runtime;
-                                jobs.spawn_blocking(move || Reply::Link(crate::services::open_link(&url,std::path::Path::new(&directory),remote)));
+                                app.link_issued+=1;let serial=app.link_issued;
+                                jobs.spawn_blocking(move || Reply::Link(serial,crate::services::open_link(&url,std::path::Path::new(&directory),remote)));
                             }
                             Action::Companion(link)=>{
                                 let client=client.clone();
-                                jobs.spawn(async move {Reply::Link(crate::answer::open_companion(&client,link).await)});
+                                app.link_issued+=1;let serial=app.link_issued;
+                                jobs.spawn(async move {Reply::Link(serial,crate::answer::open_companion(&client,link).await)});
                             }
                             Action::Attachment(digest,serial)=>if let Some(id)=app.id.clone() {
                                 let client=client.clone();let epoch=app.epoch.clone();
@@ -12647,11 +12686,7 @@ async fn connected(
                     Reply::Recall(session_gen,id,result)=>if session_gen==state.session_gen && app.id.as_deref()==Some(id.as_str()) {
                         match result {Ok(mut recall)=>{for mut event in std::mem::take(&mut app.recall.entries) {event["type"]=json!("session.recall.recorded");recall.event(&event);} app.recall=recall;},Err(error)=>app.status(format!("Recall history unavailable: {error}"),true)}
                     },
-                    Reply::Link(result)=>match result {
-                        Ok(crate::services::OpenLinkOutcome::Opened)=>{}
-                        Ok(crate::services::OpenLinkOutcome::RemotePath(path))=>app.status(format!("{path} is on the remote runtime and cannot be opened on this device"),true),
-                        Err(error)=>app.status(format!("Could not open link: {error}"),true),
-                    },
+                    Reply::Link(serial,result)=>app.link_settled(serial,result),
                     Reply::Editor(directory,result)=>{
                         app.editor_loading=false;
                         if !app.editor_connected && app.location.directory==directory && let Ok(selection)=result {app.update_editor_selection(selection);}
@@ -13616,6 +13651,97 @@ mod sheet_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LINK_FAILURE: &str = "/synthetic/project/draft/comments.md does not exist";
+
+    fn missing_link() -> io::Result<crate::services::OpenLinkOutcome> {
+        Err(io::Error::new(io::ErrorKind::NotFound, LINK_FAILURE))
+    }
+
+    fn opened_link() -> io::Result<crate::services::OpenLinkOutcome> {
+        Ok(crate::services::OpenLinkOutcome::Opened)
+    }
+
+    fn shown(app: &App, size: (usize, usize)) -> String {
+        let mut frame = view::session_frame(app, size, "local", None, 0);
+        crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
+        frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_link_that_cannot_open_shows_timed_feedback_that_expires_while_idle() {
+        let size = (110, 50);
+        let mut app = crate::browse::sample();
+        app.status("Reconnecting to the runtime", true);
+        let now = Instant::now();
+        app.link_settled(1, missing_link());
+        let toast = app.actions.toast.as_ref().unwrap();
+        assert_eq!(toast.title.as_deref(), Some("Could not open link"));
+        let until = toast.until;
+        assert!(until > now && until <= Instant::now() + Duration::from_secs(5));
+        assert_eq!(next_visual(&app, size, now), Some(until));
+        let before = shown(&app, size);
+        assert!(before.contains("Could not open link") && before.contains(LINK_FAILURE));
+        assert!(before.contains("Reconnecting to the runtime"));
+        app.actions.toast.as_mut().unwrap().until = Instant::now() - Duration::from_millis(1);
+        let after = shown(&app, size);
+        assert!(!after.contains("Could not open link") && !after.contains(LINK_FAILURE));
+        assert!(after.contains("Reconnecting to the runtime"));
+        assert_eq!(
+            (app.notice.as_str(), app.danger),
+            ("Reconnecting to the runtime", true)
+        );
+    }
+
+    #[test]
+    fn a_remote_path_that_cannot_open_is_timed_feedback_beside_the_persistent_status() {
+        let size = (110, 50);
+        let mut app = crate::browse::sample();
+        app.status("Reconnecting to the runtime", true);
+        app.link_settled(
+            1,
+            Ok(crate::services::OpenLinkOutcome::RemotePath(
+                "/synthetic/project/draft/comments.md".into(),
+            )),
+        );
+        let before = shown(&app, size);
+        assert!(before.contains("cannot be opened on this device"));
+        assert!(before.contains("Reconnecting to the runtime"));
+        app.actions.toast.as_mut().unwrap().until = Instant::now() - Duration::from_millis(1);
+        let after = shown(&app, size);
+        assert!(!after.contains("cannot be opened on this device"));
+        assert!(after.contains("Reconnecting to the runtime"));
+    }
+
+    #[test]
+    fn only_a_newer_open_clears_a_link_failure_and_never_other_feedback() {
+        let size = (110, 50);
+        let mut app = crate::browse::sample();
+        app.link_settled(2, missing_link());
+        app.link_settled(1, opened_link());
+        assert!(shown(&app, size).contains(LINK_FAILURE));
+        app.link_settled(3, opened_link());
+        assert!(!shown(&app, size).contains(LINK_FAILURE));
+        app.link_settled(5, missing_link());
+        app.link_settled(4, missing_link());
+        assert_eq!(app.actions.toast.as_ref().unwrap().message, LINK_FAILURE);
+        crate::actions::toast(
+            &mut app,
+            crate::actions::Variant::Success,
+            None,
+            "Goal accepted",
+            3000,
+        );
+        app.status("Reconnecting to the runtime", true);
+        app.link_settled(6, opened_link());
+        assert_eq!(app.actions.toast.as_ref().unwrap().message, "Goal accepted");
+        assert_eq!(app.notice, "Reconnecting to the runtime");
+    }
 
     #[test]
     fn review_tui_workspaces_refreshes_relative_time_without_motion() {

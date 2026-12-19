@@ -133,7 +133,7 @@ Operational `model_fallback` counts a committed reroute incident, not a skipped 
 
 ## Conversational Voice
 
-Gemini Live and OpenAI Realtime handle speech separately from a coding model. Neither executes tools. Reported speech counters use the `voice` agent and route rather than Step usage; a failed connection does not fall back or replay. A named API-key profile for the provider is optional, resolved exactly and never changes the active profile or coding model; opt-in Desktop Live Control speech uses the same route as output-only summary speech.[^runtime-doc][^config-doc]
+Gemini Live and OpenAI Realtime handle speech separately from a coding model. Neither executes tools. Reported speech counters use the `voice` agent and route rather than Step usage; a failed connection does not fall back or replay. A named API-key profile for the provider is optional, resolved exactly and never changes the active profile or coding model; opt-in Desktop Live Control speech uses the same route as output-only summary speech.[^runtime-doc][^config-doc] Before opening the microphone or provider stream on any start, including a fresh start after connection loss, the client sends a `VoiceStart` route check (`check: true`, fresh epoch) that resolves the named API-key profile without contacting the provider, refuses unavailable routes with a typed `VoiceError`, and requires Ready followed by a clean End to open capture; a reconnect never starts capture by itself.[^runtime-doc][^config-doc]
 
 ## Related Concepts
 

@@ -91,7 +91,7 @@ export function renderScene(scene: AtelierSpec.Scene, bound: ReadonlyMap<string,
     if (binding?.visible === false) return []
     const shape = primitive(part.shape, meshes)
     const matrix = resolve(part)
-    const solids: Solid[] = shape ? [{ shape, color: TONES[part.tone], matrices: copies(part.instances).map(copy => multiply(matrix, copy)) }] : []
+    const solids: Solid[] = shape ? [{ shape, color: TONES[part.tone], tone: part.tone, matrices: copies(part.instances).map(copy => multiply(matrix, copy)) }] : []
     return [{
       id: part.id, label: part.label, group: part.group, description: part.text ?? "", connects: part.connects, meshes: solids, explode: explode(part),
       anchor: apply(matrix, part.anchor), value: binding?.label, highlighted: binding?.highlight,

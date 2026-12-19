@@ -415,6 +415,7 @@ pub struct Unit {
     pub tools: usize,
     pub agent: Option<String>,
     pub answer: Option<String>,
+    pub source: String,
     pub blocks: Vec<AnswerBlock>,
     pub tool_children: Vec<String>,
     pub shells: Vec<Shell>,
@@ -422,6 +423,29 @@ pub struct Unit {
     pub message_ids: Vec<String>,
     pub started: u64,
     pub ended: Option<u64>,
+}
+
+pub(crate) fn text_run_start(parts: &[MessagePart], ordinal: usize) -> usize {
+    let kind = |part: &MessagePart| match part {
+        MessagePart::Tool { .. } => 0,
+        MessagePart::Reasoning(_) => 1,
+        _ => 2,
+    };
+    let mut start = ordinal;
+    let mut last = None;
+    for (index, part) in parts.iter().enumerate().take(ordinal + 1) {
+        let visible = match part {
+            MessagePart::Text(text) | MessagePart::Reply { text, .. } => !text.trim().is_empty(),
+            MessagePart::Reasoning(part) => !part.text.trim().is_empty(),
+            MessagePart::Compaction(_) => false,
+            _ => true,
+        };
+        if visible && last != Some(kind(part)) {
+            start = index;
+            last = Some(kind(part));
+        }
+    }
+    start
 }
 
 fn tool_field(input: &str, field: &str) -> Option<String> {
@@ -522,6 +546,7 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
                 tools: 0,
                 agent: None,
                 answer: None,
+                source: String::new(),
                 blocks: Vec::new(),
                 tool_children: Vec::new(),
                 shells: Vec::new(),
@@ -542,6 +567,7 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
                 tools: 0,
                 agent: None,
                 answer: None,
+                source: String::new(),
                 blocks: Vec::new(),
                 tool_children: Vec::new(),
                 shells: Vec::new(),
@@ -581,7 +607,7 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
                     unit.record_reply(
                         &mut step,
                         &message.id,
-                        ordinal,
+                        (ordinal, text_run_start(&message.parts, ordinal)),
                         text,
                         failed,
                         message.streaming,
@@ -660,7 +686,7 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
             unit.record_reply(
                 &mut step,
                 &message.id,
-                message.parts.len(),
+                (message.parts.len(), message.parts.len()),
                 &message.text,
                 false,
                 message.streaming,
@@ -682,12 +708,14 @@ impl Unit {
         &mut self,
         step: &mut Step,
         message: &str,
-        ordinal: usize,
+        (ordinal, part): (usize, usize),
         text: &str,
         failed: bool,
         streaming: bool,
     ) {
-        let text = &self.read_answer(message, text);
+        self.source.push_str(text);
+        self.source.push_str("\n\n");
+        let text = &self.read_answer(message, part, text);
         self.answer = Some(text.to_owned());
         self.status = if failed {
             Status::Failed
@@ -707,6 +735,7 @@ impl Unit {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AnswerBlock {
     pub message: String,
+    pub part: u64,
     pub block: String,
     pub title: String,
     pub scenario: String,
@@ -786,7 +815,7 @@ pub fn scenario_line(spec: &Spec, values: &State) -> String {
 }
 
 impl Unit {
-    fn read_answer(&mut self, message: &str, text: &str) -> String {
+    fn read_answer(&mut self, message: &str, part: usize, text: &str) -> String {
         if !text.contains("```ycoding-ui") {
             return text.to_owned();
         }
@@ -800,10 +829,12 @@ impl Unit {
                         continue;
                     };
                     readable.push_str(&format!("▸ {}\n", block.spec.title));
-                    self.blocks
-                        .retain(|known| known.message != message || known.block != *id);
+                    self.blocks.retain(|known| {
+                        known.message != message || known.block != *id || known.part != part as u64
+                    });
                     self.blocks.push(AnswerBlock {
                         message: message.to_owned(),
+                        part: part as u64,
                         block: id.clone(),
                         title: block.spec.title.clone(),
                         scenario: scenario_line(&block.spec, &eval::defaults(&block.spec)),
@@ -1543,6 +1574,7 @@ mod tests {
             units[0].blocks,
             [AnswerBlock {
                 message: "a1".into(),
+                part: 0,
                 block: "cooler".into(),
                 title: "Tower cooler under load".into(),
                 scenario: "60.5 °C · 60 W · 60 % · 60 s · Build preset".into(),
@@ -2006,5 +2038,32 @@ mod tests {
         assert_eq!(View::Canvas.next(-1), View::Timeline);
         assert_eq!(View::Timeline.next(1), View::Canvas);
         assert_eq!(View::ALL.map(View::label), ["Board", "Focus", "Timeline"]);
+    }
+
+    #[test]
+    fn a_block_part_index_matches_the_focus_text_run_it_renders_in() {
+        use crate::ui::{MessagePart, ReasoningPart};
+        let cooler = include_str!("../../schema/tests/fixtures/ui-v2/cooler.md");
+        let mut reply = message("a1", false, "", 11);
+        reply.parts = vec![
+            MessagePart::Reasoning(ReasoningPart::from("thinking")),
+            MessagePart::Text("First.".into()),
+            MessagePart::Text(cooler.into()),
+        ];
+        let units = units(&[message("u1", true, "Explain", 10), reply.clone()], false);
+        let part = units[0].blocks[0].part;
+        let focus = crate::view::transcript_blocks(&reply, Default::default());
+        let index = focus
+            .iter()
+            .find_map(|block| match block {
+                crate::view::TranscriptBlock::Text { index, .. } => Some(*index),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(part as usize, index);
+        assert_eq!(
+            index, 1,
+            "zero-based index of the first part in the text run"
+        );
     }
 }

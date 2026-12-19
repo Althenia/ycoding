@@ -369,6 +369,9 @@
            "pattern": "^[^\\u0000-\\u001f\\u007f]*$"
           }
          ]
+        },
+        "anchor": {
+         "$ref": "#/$defs/Interaction.ID"
         }
        },
        "required": [
@@ -384,6 +387,18 @@
         "maxItems": 200
        }
       ]
+     },
+     "check": {
+      "type": "object",
+      "properties": {
+       "verified": {
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "verified"
+      ],
+      "additionalProperties": false
      }
     },
     "required": [

@@ -519,6 +519,49 @@ pub fn sanitize_save_filename(name: &str) -> String {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct PositionBook<T> {
+    limit: usize,
+    entries: Vec<(String, String, T)>,
+}
+
+impl<T: Clone> PositionBook<T> {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn remember(&mut self, scope: &str, revision: &str, position: T) {
+        self.entries.retain(|(key, _, _)| key != scope);
+        self.entries
+            .push((scope.to_owned(), revision.to_owned(), position));
+        if self.entries.len() > self.limit {
+            self.entries.remove(0);
+        }
+    }
+
+    pub fn recall(&mut self, scope: &str, revision: &str) -> Option<T> {
+        let index = self.entries.iter().position(|(key, _, _)| key == scope)?;
+        if self.entries[index].1 == revision {
+            return Some(self.entries[index].2.clone());
+        }
+        self.entries.remove(index);
+        None
+    }
+}
+
+pub fn position_scope(session_id: &str, resolved: &ResolvedArtifact, rel_path: &str) -> String {
+    [
+        session_id,
+        resolved.owner_session_id.as_str(),
+        resolved.artifact_id.as_str(),
+        rel_path,
+    ]
+    .join("\u{1f}")
+}
+
 fn non_empty(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -860,6 +903,67 @@ fn optional_u32(value: &Domain, name: &str) -> Result<Option<u32>, ArtifactError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_position_returns_only_for_the_same_scope_and_revision_and_stays_bounded() {
+        let mut book = PositionBook::new(3);
+        book.remember("a", "v1:10:1", 120.);
+        book.remember("b", "v1:20:1", 7.5);
+        assert_eq!(book.recall("a", "v1:10:1"), Some(120.));
+        assert_eq!(book.recall("b", "v1:20:1"), Some(7.5));
+        assert_eq!(book.recall("a", "v1:10:2"), None);
+        assert_eq!(book.recall("a", "v1:10:1"), None);
+        book.remember("c", "r", 1.);
+        book.remember("d", "r", 2.);
+        book.remember("e", "r", 3.);
+        assert_eq!(book.recall("b", "v1:20:1"), None);
+        assert_eq!(book.recall("e", "r"), Some(3.));
+    }
+
+    #[test]
+    fn reading_position_scope_separates_session_owner_artifact_and_file() {
+        let resolved = |owner: &str, artifact: &str| ResolvedArtifact {
+            artifact_id: artifact.into(),
+            owner_session_id: owner.into(),
+            run_id: None,
+            display_name: "notes".into(),
+            resolved_path: "/runtime/tasks/ses_owner/notes.txt".into(),
+            kind: "file".into(),
+            mime: "text/plain".into(),
+            size: 16,
+            modified_ms: 1,
+            revision: "v1:16:1".into(),
+            status: "ready".into(),
+            report_entry: None,
+            entry_count: None,
+            actions: Vec::new(),
+        };
+        let base = position_scope("ses_a", &resolved("ses_owner", "task:ses_owner:notes"), "");
+        assert_ne!(
+            base,
+            position_scope("ses_b", &resolved("ses_owner", "task:ses_owner:notes"), "")
+        );
+        assert_ne!(
+            base,
+            position_scope("ses_a", &resolved("ses_other", "task:ses_owner:notes"), "")
+        );
+        assert_ne!(
+            base,
+            position_scope("ses_a", &resolved("ses_owner", "task:ses_owner:other"), "")
+        );
+        assert_ne!(
+            base,
+            position_scope(
+                "ses_a",
+                &resolved("ses_owner", "task:ses_owner:notes"),
+                "sub/a.txt"
+            )
+        );
+        assert_eq!(
+            base,
+            position_scope("ses_a", &resolved("ses_owner", "task:ses_owner:notes"), "")
+        );
+    }
 
     #[test]
     fn managed_artifact_link_classification_never_touches_filesystem() {

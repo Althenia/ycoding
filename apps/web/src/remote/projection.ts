@@ -6,6 +6,7 @@
  * guessed. Nothing here invents content the agent did not send.
  */
 
+import { applyScenarioEvent, type ScenarioIndex } from "./scenario-sync"
 import { ToolInvocation } from "./presentation/tool-invocation"
 import type { FormAnswer, FormAssessment, FormField, FormFieldAssessment, FormInfo, FormOptionGrade, FormWhen } from "./presentation/contracts"
 import { browserScriptPermission, escapeDisplayText, toolDisplayName } from "./presentation/tool-display"
@@ -498,6 +499,7 @@ export function autonomyModeParts(autonomy: Pick<SessionAutonomyView, "permissio
 }
 
 export type SessionView = {
+  readonly scenarios?: ScenarioIndex
   readonly scope?: "bound" | "standalone"
   readonly prediction?: { readonly sessionID: string; readonly sourceMessageID: string; readonly text: string }
   readonly id: string
@@ -1461,6 +1463,11 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
     case "session.harness.rolled-back":
     case "session.harness.reflected":
       return applyLifecycleEvent(view, payload)
+    case "session.scenario.saved": {
+      if (data.sessionID !== view.id) return view
+      const scenarios = applyScenarioEvent(view.scenarios, data)
+      return scenarios === view.scenarios ? view : { ...view, scenarios }
+    }
     case "session.message.rated": {
       const reply = view.messages.find((message) => message.id === data.messageID)
       if (reply?.kind !== "assistant") return view

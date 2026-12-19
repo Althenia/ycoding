@@ -630,6 +630,10 @@ impl Input {
             let inset = if image_paste {
                 let layout: *mut AnyObject = msg_send![&*editor, layoutManager];
                 let line: f64 = msg_send![layout, defaultLineHeightForFont: &*font];
+                let style: Retained<AnyObject> = msg_send![class!(NSMutableParagraphStyle), new];
+                let _: () = msg_send![&*style, setMinimumLineHeight: line];
+                let _: () = msg_send![&*style, setMaximumLineHeight: line];
+                let _: () = msg_send![&*editor, setDefaultParagraphStyle: &*style];
                 ((f64::from(COMPOSER_HEIGHT) - line) / 2.).max(0.)
             } else {
                 4.

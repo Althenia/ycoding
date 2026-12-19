@@ -56,11 +56,14 @@ test("the expanded dock sits above the card at its end edge so the status footer
   expect(base(".composer__dock-toggle")).toMatchObject({ "min-inline-size": "var(--yc-hit-min)", "min-block-size": "var(--yc-hit-min)" })
 })
 
-test("the composer card is one raised text-only sheet with a cobalt leading bar whose border carries focus", () => {
+test("the composer card is one raised two-row sheet without a leading bar whose border carries focus", () => {
   const row = base(".composer .composer__row, .composer .composer__row:has(.composer__input:focus)")
   expect(row).toMatchObject({ padding: "0", border: "0", background: "transparent", "box-shadow": "none" })
   expect(base(".composer .composer__body")).toMatchObject({ border: "var(--yc-border-width) solid var(--yc-line-field)", "border-radius": "var(--yc-radius-composer)", "box-shadow": "var(--yc-elevation-raised)" })
-  expect(base(".composer .composer__body::before")).toMatchObject({ "inline-size": "3px", background: "var(--yc-accent-graphic)" })
+  expect(composer.rules.some((rule) => rule.header.includes(".composer__body::before"))).toBe(false)
+  expect(base(".composer .composer__body").background).toBe("var(--yc-plane-sheet)")
+  expect(base(".composer .mini-composer__input-wrap")).toMatchObject({ "grid-template-columns": "minmax(0, 1fr)", padding: "var(--yc-space-3) var(--yc-space-4)" })
+  expect(base(".composer__actions")).toMatchObject({ "grid-column": "1", order: "1" })
   expect(base(".composer .composer__row:has(.composer__input:focus-visible) .composer__body")["border-color"]).toBe("var(--yc-accent-line)")
   expect(composer.rules.some((rule) => rule.header.includes('[data-theme="dark"] .composer .composer__row'))).toBe(false)
   expect(base(".mini-composer__input-wrap")).toMatchObject({ border: "0", "border-radius": "0", background: "transparent", padding: "0" })
@@ -91,12 +94,16 @@ test("Signal preserves attach and delivery actions before the footer pickers, wi
   expect(source).not.toContain('class="composer__effort"')
 })
 
-test("at fine-pointer desktop widths the expanded dock takes no row: the transparent hide control rests in the composer's top-end gutter and an empty prediction slot collapses", () => {
+test("at fine-pointer desktop widths the expanded dock takes no row: the hide control keeps its 44px target in the composer's top-end gutter, is inert and transparent at rest, shows on hover and focus, and an empty prediction slot collapses", () => {
   const desk = (header: string) => declarationsWhere(composer, (rule) => rule.header === header && rule.conditions.includes("@media (min-width: 1024px) and (pointer: fine)"))
-  const hidden = desk(".composer:not(.composer--collapsed) .composer__dock-toggle:not(:focus-visible), .app--conversation.app--selected .workspace__main > .composer-resident:not(.route-panel--idle) .composer:not(.composer--collapsed) .composer__dock-toggle:not(:focus-visible)")
-  expect(hidden).toMatchObject({ position: "absolute", "inset-block-start": "0", "inset-inline-end": "0", "z-index": "3", "inline-size": "24px", "block-size": "24px", "min-inline-size": "24px", "min-block-size": "24px", opacity: "0", margin: "0", padding: "0", border: "0" })
-  expect(hidden["pointer-events"]).toBeUndefined()
-  expect(hidden["clip-path"]).toBeUndefined()
+  const hoverDesk = (header: string) => declarationsWhere(composer, (rule) => rule.header === header && rule.conditions.includes("@media (min-width: 1024px) and (pointer: fine) and (hover: hover)"))
+  const toggle = ".composer:not(.composer--collapsed) .composer__dock-toggle, .app--conversation.app--selected .workspace__main > .composer-resident:not(.route-panel--idle) .composer:not(.composer--collapsed) .composer__dock-toggle"
+  const focused = ".composer:not(.composer--collapsed):focus-within .composer__dock-toggle, .app--conversation.app--selected .workspace__main > .composer-resident:not(.route-panel--idle) .composer:not(.composer--collapsed):focus-within .composer__dock-toggle"
+  const hovered = ".composer:not(.composer--collapsed):hover .composer__dock-toggle, .app--conversation.app--selected .workspace__main > .composer-resident:not(.route-panel--idle) .composer:not(.composer--collapsed):hover .composer__dock-toggle"
+  expect(desk(toggle)).toMatchObject({ position: "absolute", "inset-block-start": "0", "inset-inline-end": "calc(var(--conversation-inset, var(--yc-gutter)) - var(--yc-hit-min))", "z-index": "3", "inline-size": "var(--yc-hit-min)", "block-size": "var(--yc-hit-min)", opacity: "0", "pointer-events": "none", margin: "0", padding: "0" })
+  expect(desk(focused)).toMatchObject({ opacity: "1", "pointer-events": "auto" })
+  expect(hoverDesk(hovered)).toMatchObject({ opacity: "1", "pointer-events": "auto" })
+  expect(desk(".composer:not(.composer--collapsed) .composer__dock-toggle > span").display).toBe("none")
   expect(base(".composer__prediction-slot:not(:has(.composer__use-prediction))").display).toBe("none")
 })
 
@@ -143,6 +150,11 @@ test("an open keyboard lifts the composer by the shell inset and drops the safe-
   expect(lifted["margin-block-end"]).toBe("var(--yc-keyboard-inset, 0px)")
   expect(lifted["padding-block-end"]).toBe("var(--yc-space-1)")
   expect(lifted["padding-block-end"]).not.toContain("safe-area-inset-bottom")
+})
+
+test("an open keyboard keeps the jump pill clear of the dock toggle through its arrival travel", () => {
+  const controls = phoneRule(":is(:root, .app)[data-keyboard-open] .conversation-jump-slot .transcript-navigation__controls")
+  expect(controls["inset-block-end"]).toBe("var(--yc-space-1)")
 })
 
 const phone = "@media (max-width: 767px)"

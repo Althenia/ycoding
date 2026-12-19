@@ -129,6 +129,61 @@ impl Drop for LocationServices {
     }
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let services = std::mem::take(
+            self.services
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let retired = std::mem::take(
+            self.retired
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let standalone = std::mem::take(
+            self.standalone
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let restored = std::mem::take(
+            self.restored_forms
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if services.is_empty() && retired.is_empty() && standalone.is_empty() && restored.is_empty()
+        {
+            return;
+        }
+        let factory = self.factory.take();
+        let _ = std::thread::spawn(move || {
+            let mut removed = services
+                .into_values()
+                .map(|cached| cached.services)
+                .collect::<Vec<_>>();
+            removed.extend(retired);
+            if let Some(factory) = factory {
+                for set in &removed {
+                    if Arc::strong_count(set) == 1 {
+                        if let Some(prediction) = &set.prediction {
+                            prediction.shutdown();
+                        }
+                        set.pending().shutdown();
+                        let _ = factory.close(set);
+                    }
+                }
+            }
+            drop(removed);
+            drop(standalone);
+            drop(restored);
+        })
+        .join();
+    }
+}
+
 pub struct ServiceSet {
     pub info: location::Info,
     pub permissions: Permissions,
@@ -146,6 +201,26 @@ pub struct ServiceSet {
     loaded: u64,
     directory_lease: Arc<DirectoryLease>,
     _lifecycle: ycoding_core::exec::lifecycle::ResourceGuard,
+}
+
+impl Drop for ServiceSet {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let prediction = self.prediction.take();
+        let standalone = self.standalone.take();
+        let production = self.production.take();
+        if prediction.is_none() && standalone.is_none() && production.is_none() {
+            return;
+        }
+        let _ = std::thread::spawn(move || {
+            drop(prediction);
+            drop(standalone);
+            drop(production);
+        })
+        .join();
+    }
 }
 
 #[derive(Clone)]

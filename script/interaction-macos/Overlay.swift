@@ -480,6 +480,7 @@ final class LiveOverlay {
     var revision: String? { anchor?.revision }
     var penActive: Bool { canvas.model.penActive }
     var penStrokeCount: Int { canvas.model.pen.count }
+    var passesPointer: Bool { panel.ignoresMouseEvents }
 
     var focus: NSPoint? {
         guard panel.isVisible, let shape = canvas.model.layers.last?.shapes.first else { return nil }

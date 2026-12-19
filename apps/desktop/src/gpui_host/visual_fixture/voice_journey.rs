@@ -647,6 +647,7 @@ impl Journey {
             || "Choosing a cloud voice started audio before consent".into(),
         )?;
         self.lab_frame(cx, "09-lab-cloud-disclosure")?;
+        self.busy_sample(cx).await?;
         check(
             probe("voice-lab-key").is_some()
                 && probe("voice-lab-live-cloud").is_some()
@@ -887,6 +888,109 @@ impl Journey {
         })?;
         check(self.fixture.session_actions.borrow().is_empty(), || {
             "Voice & audio sent Session input".into()
+        })
+    }
+
+    async fn busy_sample(&self, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+        use crate::interaction::{Generation, Owner, Platform, Status, View};
+        const NOTICE: &str = "End voice chat or Live control before playing a sample. Changes apply on the next connection.";
+        let calls = self.fixture.calls.borrow().len();
+        let reads = self.fixture.integration_reads.borrow().len();
+        let (previous_tool_session, previous_interaction) = {
+            let mut snapshot = self.fixture.state.borrow_mut();
+            let state = Arc::make_mut(&mut snapshot);
+            let previous_tool_session = state.chat.tool_session.clone();
+            let previous_interaction = state.interaction.clone();
+            let session_id = state
+                .chat
+                .session
+                .as_ref()
+                .ok_or("Missing synthetic Session for busy sample")?
+                .id
+                .clone();
+            state.chat.tool_session = Some(crate::session_tools::Session {
+                id: session_id,
+                directory: DIRECTORY.into(),
+                workspace_id: None,
+                parent_id: None,
+                btw: false,
+                standalone: false,
+            });
+            let owner =
+                Owner::current(state).ok_or("Missing synthetic live owner for busy sample")?;
+            state.interaction = Some(View {
+                owner,
+                local: true,
+                status: Read::Ready(Status::Active {
+                    platform: Platform::Macos,
+                    generation: Generation("voice-busy-fixture".into()),
+                    label: "Selected macOS window".into(),
+                }),
+                revealed: None,
+                preview: Read::Unavailable,
+                busy: None,
+                notice: None,
+                live: None,
+                report: None,
+                pill_action: None,
+            });
+            (previous_tool_session, previous_interaction)
+        };
+        self.update(cx, |desktop, window, cx| desktop.refresh(window, cx))?;
+        draw_scene(self.window.into(), cx)?;
+        check(
+            self.update(cx, |desktop, _, _| desktop.live_holds_voice())?,
+            || "Live control did not hold the voice before the busy sample".into(),
+        )?;
+        for press in 1..=2 {
+            self.click(cx, "voice-lab-voice-2")?;
+            self.lab_until(cx, "the busy sample notice", |lab| {
+                lab.error.as_deref() == Some(NOTICE)
+            })
+            .await?;
+            draw_scene(self.window.into(), cx)?;
+            check(
+                probe("voice-lab-disclosure").is_none() && probe("voice-lab-error").is_some(),
+                || {
+                    format!(
+                        "Busy sample press {press} did not replace the disclosure with one notice"
+                    )
+                },
+            )?;
+            check(
+                self.lab(cx, |lab| {
+                    lab.playing().is_none() && lab.draft.voice().is_some()
+                })? && self.update(cx, |desktop, _, _| desktop.voice.tryout.is_none())?,
+                || format!("Busy sample press {press} started playback"),
+            )?;
+        }
+        self.capture(cx, "09c-lab-voice-busy", None)?;
+        check(
+            self.fixture.calls.borrow().len() == calls
+                && self.fixture.session_actions.borrow().is_empty()
+                && self.fixture.integration_reads.borrow().len() == reads,
+            || "A busy sample reached the microphone, a Session or an account".into(),
+        )?;
+        {
+            let mut snapshot = self.fixture.state.borrow_mut();
+            let state = Arc::make_mut(&mut snapshot);
+            state.chat.tool_session = previous_tool_session;
+            state.interaction = previous_interaction;
+        }
+        self.update(cx, |desktop, window, cx| desktop.refresh(window, cx))?;
+        self.click(cx, "voice-lab-voice-1")?;
+        self.until(cx, "the cloud disclosure after the busy sample", |_, _| {
+            probe("voice-lab-disclosure").is_some()
+        })
+        .await
+        .or_else(|_| {
+            draw_scene(self.window.into(), cx)?;
+            check(probe("voice-lab-disclosure").is_some(), || {
+                "The cloud disclosure did not return once the voice was free".into()
+            })
+        })?;
+        check(self.lab(cx, |lab| lab.error.is_none())?, || {
+            "The busy notice outlived the next free sample".into()
         })
     }
 

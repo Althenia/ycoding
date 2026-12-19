@@ -403,6 +403,11 @@ fn view_rows(spec: &Spec, state: &State, evaluation: &Evaluation) -> Vec<Vec<Spa
                     ]);
                 }
             }
+            ViewBody::Blur { .. } => {
+                if let Some(blur) = eval::blur(spec, evaluation, &view.id) {
+                    rows.push(vec![(blur.alt, SUBDUED, false)]);
+                }
+            }
         }
     }
     rows

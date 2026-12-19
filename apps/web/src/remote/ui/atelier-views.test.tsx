@@ -216,6 +216,15 @@ test("the view tabs are one tablist with the active tab selected, roving focus a
   expect(html).toMatch(/Board[\s\S]*Focus[\s\S]*Timeline/)
 })
 
+test("each view tab pairs its label with a decorative 16px icon, in the order Board, Focus, Timeline", () => {
+  const html = renderToString(() => <AtelierViewTabs value="board" onChange={() => {}} />)
+  const tabs = [...html.matchAll(/<button[^>]*role="tab"[^>]*>([\s\S]*?)<\/button>/g)].map((match) => match[1]!)
+  expect(tabs).toHaveLength(3)
+  expect(tabs.map((tab) => tab.replace(/<[^>]*>/g, ""))).toEqual(["Board", "Focus", "Timeline"])
+  for (const tab of tabs) expect(tab).toMatch(/<svg[^>]*class="atelier-tabs__icon"[^>]*width="16"[^>]*height="16"[^>]*aria-hidden="true"/)
+  expect(new Set(tabs.map((tab) => tab.match(/<svg[\s\S]*?<\/svg>/)![0])).size).toBe(3)
+})
+
 test("the shell renders the top bar once, keeps no inert copy of it, and mounts only the active route and view", async () => {
   const shell = await source("./shell.tsx")
   expect(shell.match(/<AtelierTopBar/g)).toHaveLength(1)
@@ -233,7 +242,7 @@ test("the shell renders the top bar once, keeps no inert copy of it, and mounts 
 test("the view tabs and shortcuts are wired from the shell", async () => {
   const shell = await source("./shell.tsx")
   expect(shell).toContain("<AtelierViewTabs value={atelier.view()} onChange={atelier.set} />")
-  expect(shell).toContain("runAtelierShortcut(event, atelier.view(), atelier.set)")
+  expect(shell).toContain("runAtelierShortcut(event, atelier.view(), atelier.set, () => plainShortcutBlocked(event.target))")
 })
 
 test("the model control shows provider and catalog base name alongside effort and speed", () => {

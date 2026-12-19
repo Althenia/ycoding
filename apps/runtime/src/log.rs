@@ -811,6 +811,19 @@ pub fn record(
                 rating: opt_literal(data, "rating", payload::RATING)?
             }
         ),
+        Some("session.scenario.saved") => item!(
+            Value88,
+            SessionLogItemValue88,
+            v5::SessionLogItemValue88Data {
+                session_id: text(data, "sessionID")?,
+                message_id: text(data, "messageID")?,
+                part: count(data, "part")?,
+                block_id: text(data, "blockID")?,
+                entry: payload::scenario_entry(data.field("entry")?)?,
+                head: count(data, "head")?,
+                current: opt_text(data, "current")?
+            }
+        ),
         Some("session.guardrail.dismissed") => item!(
             Value53,
             SessionLogItemValue53,

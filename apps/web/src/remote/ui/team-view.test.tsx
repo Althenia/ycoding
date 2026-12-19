@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { renderToString } from "solid-js/web"
-import { RunningExecution, TeamView } from "./team-view"
+import { RunningExecution, TeamView, shellStatusLabel, recordKillOutcome } from "./team-view"
 import { SwarmHierarchy } from "./swarm-board"
 import type { SwarmMember, TeamPanelData } from "./team-model"
 
@@ -130,4 +130,20 @@ test("TeamView never renders a free-text subagent form for deferred or restart-r
   expect(html).not.toContain("Answer subagent question")
   expect(html).not.toContain("<textarea")
   expect(html).toContain("This question is waiting in Review.")
+})
+
+const running = { id: "sh_live", ownerID: "ses_root", command: "fixture live", status: "running", startedAt: 1 } as const
+
+test("an accepted kill is shown as requested until the shell reports an exit", () => {
+  expect(shellStatusLabel(running, false)).toBe("running")
+  expect(shellStatusLabel(running, true)).toBe("kill requested · exit not confirmed")
+  expect(shellStatusLabel({ ...running, status: "killed", completedAt: 2 }, true)).toBe("killed")
+  expect(shellStatusLabel({ ...running, status: "exited", completedAt: 2 }, true)).toBe("exited")
+})
+
+test("only an accepted kill is remembered; a failed or unknown outcome leaves the shell killable", () => {
+  expect(recordKillOutcome({}, "sh_live", { status: "ok" })).toEqual({ sh_live: true })
+  expect(recordKillOutcome({}, "sh_live", { status: "failed", message: "Shell is not running" })).toEqual({})
+  expect(recordKillOutcome({}, "sh_live", { status: "unknown", message: "Check this shell before retrying" })).toEqual({})
+  expect(recordKillOutcome({ sh_other: true }, "sh_live", { status: "ok" })).toEqual({ sh_other: true, sh_live: true })
 })

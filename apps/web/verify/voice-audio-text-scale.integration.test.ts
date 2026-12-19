@@ -15,6 +15,11 @@ beforeAll(async () => {
   server = await createServer({ root: new URL("../", import.meta.url).pathname, server: { host: "127.0.0.1", port: 0 } })
   await server.listen()
   origin = server.resolvedUrls!.local[0]!
+  for (const page of ["/verify/voice-audio-fixture.html", "/verify/remote.html?voiceFixture"]) {
+    const html = await fetch(new URL(page, origin)).then((response) => response.text())
+    for (const match of html.matchAll(/<script[^>]*\ssrc="([^"]+)"/g)) await server.warmupRequest(new URL(match[1]!, new URL(page, origin)).pathname)
+  }
+  await server.waitForRequestsIdle()
 }, 30_000)
 afterAll(async () => { await server?.close(); for (const profile of profiles) rmSync(profile, { recursive: true, force: true }) })
 

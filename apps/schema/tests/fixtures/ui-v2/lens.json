@@ -1,0 +1,1043 @@
+{
+  "segments": [
+    [
+      "text",
+      "A 50 mm lens is built from five groups of parts. Open the exploded view to see each group, then change the stop to watch the iris and the depth of field respond.\n\n"
+    ],
+    [
+      "block",
+      "lens"
+    ],
+    [
+      "text",
+      "\nThe iris sets the opening to 50 mm divided by the f-number, so smaller numbers pass more light and give a shallower sharp zone. Blur and rays are illustrations, and depth of field is an estimate.\n"
+    ]
+  ],
+  "blocks": [
+    {
+      "id": "lens",
+      "revision": 1,
+      "state": "final",
+      "kind": "assembly",
+      "parts": 40,
+      "title": "50 mm ƒ/1.8 lens and aperture"
+    }
+  ],
+  "issues": [],
+  "evaluations": [
+    {
+      "block": "lens",
+      "set": [],
+      "expect": {
+        "aperture": "2.8",
+        "opening": "17.9 mm",
+        "light": "41.3 %",
+        "light-ratio": "2.4 ×",
+        "depth": "26 cm",
+        "near-m": "1.88 m",
+        "far-m": "2.14 m",
+        "blade-angle": "29.7 °",
+        "blur": "0.62",
+        "focal": "50 mm",
+        "coc": "0.03 mm",
+        "preset": "Everyday",
+        "distance": "2,000 mm",
+        "stop": "4",
+        "rays": "off",
+        "rays-on": "no",
+        "ray-0": "no",
+        "ray-5": "no"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          0
+        ]
+      ],
+      "expect": {
+        "aperture": "1.8",
+        "opening": "27.8 mm",
+        "light": "100.0 %",
+        "light-ratio": "1.0 ×",
+        "depth": "17 cm",
+        "near-m": "1.92 m",
+        "far-m": "2.09 m",
+        "blade-angle": "50.5 °",
+        "blur": "1.00"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          1
+        ]
+      ],
+      "expect": {
+        "aperture": "2.0",
+        "opening": "25.0 mm",
+        "light": "81.0 %",
+        "light-ratio": "1.2 ×",
+        "depth": "19 cm",
+        "near-m": "1.91 m",
+        "far-m": "2.10 m",
+        "blade-angle": "44.0 °",
+        "blur": "0.89"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          2
+        ]
+      ],
+      "expect": {
+        "aperture": "2.2",
+        "opening": "22.7 mm",
+        "light": "66.9 %",
+        "light-ratio": "1.5 ×",
+        "depth": "21 cm",
+        "near-m": "1.90 m",
+        "far-m": "2.11 m",
+        "blade-angle": "39.1 °",
+        "blur": "0.80"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          3
+        ]
+      ],
+      "expect": {
+        "aperture": "2.5",
+        "opening": "20.0 mm",
+        "light": "51.8 %",
+        "light-ratio": "1.9 ×",
+        "depth": "23 cm",
+        "near-m": "1.89 m",
+        "far-m": "2.12 m",
+        "blade-angle": "33.7 °",
+        "blur": "0.70"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          5
+        ]
+      ],
+      "expect": {
+        "aperture": "3.2",
+        "opening": "15.6 mm",
+        "light": "31.6 %",
+        "light-ratio": "3.2 ×",
+        "depth": "30 cm",
+        "near-m": "1.86 m",
+        "far-m": "2.16 m",
+        "blade-angle": "25.7 °",
+        "blur": "0.53"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          6
+        ]
+      ],
+      "expect": {
+        "aperture": "3.5",
+        "opening": "14.3 mm",
+        "light": "26.4 %",
+        "light-ratio": "3.8 ×",
+        "depth": "33 cm",
+        "near-m": "1.85 m",
+        "far-m": "2.18 m",
+        "blade-angle": "23.4 °",
+        "blur": "0.48"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          7
+        ]
+      ],
+      "expect": {
+        "aperture": "4.0",
+        "opening": "12.5 mm",
+        "light": "20.3 %",
+        "light-ratio": "4.9 ×",
+        "depth": "38 cm",
+        "near-m": "1.83 m",
+        "far-m": "2.21 m",
+        "blade-angle": "20.3 °",
+        "blur": "0.42"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          8
+        ]
+      ],
+      "expect": {
+        "aperture": "4.5",
+        "opening": "11.1 mm",
+        "light": "16.0 %",
+        "light-ratio": "6.3 ×",
+        "depth": "42 cm",
+        "near-m": "1.81 m",
+        "far-m": "2.23 m",
+        "blade-angle": "18.0 °",
+        "blur": "0.36"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          9
+        ]
+      ],
+      "expect": {
+        "aperture": "5.0",
+        "opening": "10.0 mm",
+        "light": "13.0 %",
+        "light-ratio": "7.7 ×",
+        "depth": "47 cm",
+        "near-m": "1.79 m",
+        "far-m": "2.26 m",
+        "blade-angle": "16.1 °",
+        "blur": "0.33"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          10
+        ]
+      ],
+      "expect": {
+        "aperture": "5.6",
+        "opening": "8.9 mm",
+        "light": "10.3 %",
+        "light-ratio": "9.7 ×",
+        "depth": "53 cm",
+        "near-m": "1.77 m",
+        "far-m": "2.30 m",
+        "blade-angle": "14.4 °",
+        "blur": "0.29"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          11
+        ]
+      ],
+      "expect": {
+        "aperture": "6.3",
+        "opening": "7.9 mm",
+        "light": "8.2 %",
+        "light-ratio": "12.3 ×",
+        "depth": "60 cm",
+        "near-m": "1.74 m",
+        "far-m": "2.34 m",
+        "blade-angle": "12.7 °",
+        "blur": "0.25"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          12
+        ]
+      ],
+      "expect": {
+        "aperture": "7.1",
+        "opening": "7.0 mm",
+        "light": "6.4 %",
+        "light-ratio": "15.6 ×",
+        "depth": "68 cm",
+        "near-m": "1.72 m",
+        "far-m": "2.40 m",
+        "blade-angle": "11.3 °",
+        "blur": "0.22"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          13
+        ]
+      ],
+      "expect": {
+        "aperture": "8.0",
+        "opening": "6.3 mm",
+        "light": "5.1 %",
+        "light-ratio": "19.8 ×",
+        "depth": "77 cm",
+        "near-m": "1.69 m",
+        "far-m": "2.46 m",
+        "blade-angle": "10.0 °",
+        "blur": "0.19"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          14
+        ]
+      ],
+      "expect": {
+        "aperture": "9.0",
+        "opening": "5.6 mm",
+        "light": "4.0 %",
+        "light-ratio": "25.0 ×",
+        "depth": "88 cm",
+        "near-m": "1.65 m",
+        "far-m": "2.53 m",
+        "blade-angle": "8.9 °",
+        "blur": "0.17"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          15
+        ]
+      ],
+      "expect": {
+        "aperture": "10.0",
+        "opening": "5.0 mm",
+        "light": "3.2 %",
+        "light-ratio": "30.9 ×",
+        "depth": "98 cm",
+        "near-m": "1.62 m",
+        "far-m": "2.61 m",
+        "blade-angle": "8.0 °",
+        "blur": "0.15"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          16
+        ]
+      ],
+      "expect": {
+        "aperture": "11.0",
+        "opening": "4.5 mm",
+        "light": "2.7 %",
+        "light-ratio": "37.3 ×",
+        "depth": "109 cm",
+        "near-m": "1.59 m",
+        "far-m": "2.69 m",
+        "blade-angle": "7.3 °",
+        "blur": "0.14"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          17
+        ]
+      ],
+      "expect": {
+        "aperture": "13.0",
+        "opening": "3.8 mm",
+        "light": "1.9 %",
+        "light-ratio": "52.2 ×",
+        "depth": "133 cm",
+        "near-m": "1.54 m",
+        "far-m": "2.86 m",
+        "blade-angle": "6.1 °",
+        "blur": "0.11"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          18
+        ]
+      ],
+      "expect": {
+        "aperture": "14.0",
+        "opening": "3.6 mm",
+        "light": "1.7 %",
+        "light-ratio": "60.5 ×",
+        "depth": "145 cm",
+        "near-m": "1.51 m",
+        "far-m": "2.96 m",
+        "blade-angle": "5.7 °",
+        "blur": "0.10"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          19
+        ]
+      ],
+      "expect": {
+        "aperture": "16.0",
+        "opening": "3.1 mm",
+        "light": "1.3 %",
+        "light-ratio": "79.0 ×",
+        "depth": "172 cm",
+        "near-m": "1.46 m",
+        "far-m": "3.18 m",
+        "blade-angle": "5.0 °",
+        "blur": "0.09"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          0
+        ],
+        [
+          "rays",
+          true
+        ]
+      ],
+      "expect": {
+        "rays-on": "yes",
+        "ray-0": "yes",
+        "ray-1": "yes",
+        "ray-2": "yes",
+        "ray-3": "yes",
+        "ray-4": "yes",
+        "ray-5": "yes"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          4
+        ],
+        [
+          "rays",
+          true
+        ]
+      ],
+      "expect": {
+        "rays-on": "yes",
+        "ray-0": "yes",
+        "ray-1": "yes",
+        "ray-2": "yes",
+        "ray-3": "yes",
+        "ray-4": "no",
+        "ray-5": "no"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          13
+        ],
+        [
+          "rays",
+          true
+        ]
+      ],
+      "expect": {
+        "rays-on": "yes",
+        "ray-0": "yes",
+        "ray-1": "yes",
+        "ray-2": "no",
+        "ray-3": "no",
+        "ray-4": "no",
+        "ray-5": "no"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          19
+        ],
+        [
+          "rays",
+          true
+        ]
+      ],
+      "expect": {
+        "rays-on": "yes",
+        "ray-0": "yes",
+        "ray-1": "no",
+        "ray-2": "no",
+        "ray-3": "no",
+        "ray-4": "no",
+        "ray-5": "no"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          13
+        ],
+        [
+          "rays",
+          true
+        ]
+      ],
+      "expect": {
+        "aperture": "8.0",
+        "opening": "6.3 mm",
+        "light": "5.1 %",
+        "light-ratio": "19.8 ×",
+        "depth": "77 cm",
+        "near-m": "1.69 m",
+        "far-m": "2.46 m",
+        "blade-angle": "10.0 °",
+        "blur": "0.19",
+        "rays-on": "yes",
+        "ray-0": "yes",
+        "ray-1": "yes",
+        "ray-2": "no",
+        "ray-3": "no",
+        "ray-4": "no",
+        "ray-5": "no",
+        "rays": "on"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "distance",
+          500
+        ],
+        [
+          "stop",
+          13
+        ]
+      ],
+      "expect": {
+        "depth": "4 cm",
+        "near-m": "0.48 m",
+        "far-m": "0.52 m"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "distance",
+          1000
+        ],
+        [
+          "stop",
+          13
+        ]
+      ],
+      "expect": {
+        "depth": "18 cm",
+        "near-m": "0.92 m",
+        "far-m": "1.10 m"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "distance",
+          4000
+        ],
+        [
+          "stop",
+          13
+        ]
+      ],
+      "expect": {
+        "depth": "352 cm",
+        "near-m": "2.90 m",
+        "far-m": "6.42 m"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "preset",
+          0
+        ]
+      ],
+      "expect": {
+        "aperture": "1.8",
+        "opening": "27.8 mm",
+        "light": "100.0 %",
+        "light-ratio": "1.0 ×",
+        "depth": "17 cm",
+        "near-m": "1.92 m",
+        "far-m": "2.09 m",
+        "blade-angle": "50.5 °",
+        "blur": "1.00",
+        "preset": "Portrait",
+        "stop": "0",
+        "rays": "off",
+        "distance": "2,000 mm"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "preset",
+          1
+        ]
+      ],
+      "expect": {
+        "aperture": "2.8",
+        "opening": "17.9 mm",
+        "light": "41.3 %",
+        "light-ratio": "2.4 ×",
+        "depth": "26 cm",
+        "near-m": "1.88 m",
+        "far-m": "2.14 m",
+        "blade-angle": "29.7 °",
+        "blur": "0.62",
+        "preset": "Everyday",
+        "stop": "4",
+        "rays": "off",
+        "distance": "2,000 mm"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "preset",
+          2
+        ]
+      ],
+      "expect": {
+        "aperture": "8.0",
+        "opening": "6.3 mm",
+        "light": "5.1 %",
+        "light-ratio": "19.8 ×",
+        "depth": "77 cm",
+        "near-m": "1.69 m",
+        "far-m": "2.46 m",
+        "blade-angle": "10.0 °",
+        "blur": "0.19",
+        "preset": "Landscape",
+        "stop": "13",
+        "rays": "off",
+        "distance": "2,000 mm"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "distance",
+          1000
+        ],
+        [
+          "preset",
+          0
+        ]
+      ],
+      "expect": {
+        "depth": "4 cm",
+        "near-m": "0.98 m",
+        "far-m": "1.02 m",
+        "preset": "Portrait",
+        "aperture": "1.8",
+        "distance": "1,000 mm"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "rays",
+          true
+        ],
+        [
+          "preset",
+          2
+        ]
+      ],
+      "expect": {
+        "aperture": "8.0",
+        "opening": "6.3 mm",
+        "light": "5.1 %",
+        "light-ratio": "19.8 ×",
+        "depth": "77 cm",
+        "near-m": "1.69 m",
+        "far-m": "2.46 m",
+        "blade-angle": "10.0 °",
+        "blur": "0.19",
+        "preset": "Landscape",
+        "rays": "off",
+        "rays-on": "no"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "preset",
+          2
+        ],
+        [
+          "stop",
+          0
+        ]
+      ],
+      "expect": {
+        "aperture": "1.8",
+        "opening": "27.8 mm",
+        "light": "100.0 %",
+        "light-ratio": "1.0 ×",
+        "depth": "17 cm",
+        "near-m": "1.92 m",
+        "far-m": "2.09 m",
+        "blade-angle": "50.5 °",
+        "blur": "1.00",
+        "preset": "Landscape",
+        "stop": "0"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "preset",
+          0.5
+        ]
+      ],
+      "expect": {
+        "aperture": "2.2",
+        "opening": "22.7 mm",
+        "light": "66.9 %",
+        "light-ratio": "1.5 ×",
+        "depth": "21 cm",
+        "near-m": "1.90 m",
+        "far-m": "2.11 m",
+        "blade-angle": "39.1 °",
+        "blur": "0.80",
+        "stop": "2",
+        "rays": "off"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "preset",
+          9
+        ]
+      ],
+      "expect": {
+        "aperture": "8.0",
+        "opening": "6.3 mm",
+        "light": "5.1 %",
+        "light-ratio": "19.8 ×",
+        "depth": "77 cm",
+        "near-m": "1.69 m",
+        "far-m": "2.46 m",
+        "blade-angle": "10.0 °",
+        "blur": "0.19",
+        "preset": "Landscape",
+        "stop": "13"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          4.4
+        ]
+      ],
+      "expect": {
+        "aperture": "2.8",
+        "stop": "4"
+      }
+    },
+    {
+      "block": "lens",
+      "set": [
+        [
+          "stop",
+          25
+        ]
+      ],
+      "expect": {
+        "aperture": "16.0",
+        "stop": "19"
+      }
+    }
+  ],
+  "blurs": [
+    {
+      "block": "lens",
+      "view": "background",
+      "set": [
+        [
+          "stop",
+          0
+        ]
+      ],
+      "level": "1.000",
+      "alt": "Background blur · illustration: 100% of maximum blur strength. Illustration, not a photograph."
+    },
+    {
+      "block": "lens",
+      "view": "background",
+      "set": [
+        [
+          "stop",
+          4
+        ]
+      ],
+      "level": "0.615",
+      "alt": "Background blur · illustration: 62% of maximum blur strength. Illustration, not a photograph."
+    },
+    {
+      "block": "lens",
+      "view": "background",
+      "set": [
+        [
+          "stop",
+          13
+        ]
+      ],
+      "level": "0.194",
+      "alt": "Background blur · illustration: 19% of maximum blur strength. Illustration, not a photograph."
+    },
+    {
+      "block": "lens",
+      "view": "background",
+      "set": [
+        [
+          "stop",
+          19
+        ]
+      ],
+      "level": "0.090",
+      "alt": "Background blur · illustration: 9% of maximum blur strength. Illustration, not a photograph."
+    }
+  ],
+  "rejected": [
+    {
+      "block": "lens",
+      "input": "preset",
+      "value": true
+    },
+    {
+      "block": "lens",
+      "input": "stop",
+      "value": true
+    },
+    {
+      "block": "lens",
+      "input": "rays",
+      "value": 1
+    },
+    {
+      "block": "lens",
+      "input": "aperture",
+      "value": 2.8
+    }
+  ],
+  "affected": [
+    {
+      "block": "lens",
+      "changed": [
+        "stop"
+      ],
+      "expect": [
+        "aperture",
+        "blade-angle",
+        "blur",
+        "depth",
+        "far",
+        "far-m",
+        "hyperfocal",
+        "light",
+        "light-ratio",
+        "near",
+        "near-m",
+        "opening",
+        "radius",
+        "ray-0",
+        "ray-1",
+        "ray-2",
+        "ray-3",
+        "ray-4",
+        "ray-5"
+      ]
+    },
+    {
+      "block": "lens",
+      "changed": [
+        "distance"
+      ],
+      "expect": [
+        "depth",
+        "far",
+        "far-m",
+        "near",
+        "near-m"
+      ]
+    },
+    {
+      "block": "lens",
+      "changed": [
+        "rays"
+      ],
+      "expect": [
+        "ray-0",
+        "ray-1",
+        "ray-2",
+        "ray-3",
+        "ray-4",
+        "ray-5",
+        "rays-on"
+      ]
+    }
+  ],
+  "texts": [
+    {
+      "block": "lens",
+      "view": "story",
+      "set": [],
+      "expect": "At ƒ/2.8 the iris opens 17.9 mm and passes 41.3 % of the light at ƒ/1.8. A subject 2,000 mm away stays sharp over about 26 cm. Blur and rays are illustrations; depth of field is estimated with a 0.03 mm circle of confusion."
+    },
+    {
+      "block": "lens",
+      "view": "story",
+      "set": [
+        [
+          "stop",
+          13
+        ]
+      ],
+      "expect": "At ƒ/8.0 the iris opens 6.3 mm and passes 5.1 % of the light at ƒ/1.8. A subject 2,000 mm away stays sharp over about 77 cm. Blur and rays are illustrations; depth of field is estimated with a 0.03 mm circle of confusion."
+    }
+  ],
+  "charts": [
+    {
+      "block": "lens",
+      "view": "light-curve",
+      "set": [],
+      "points": 20,
+      "samples": [
+        [
+          0,
+          "0",
+          "100.0"
+        ],
+        [
+          4,
+          "4",
+          "41.3"
+        ],
+        [
+          13,
+          "13",
+          "5.1"
+        ],
+        [
+          19,
+          "19",
+          "1.3"
+        ]
+      ]
+    },
+    {
+      "block": "lens",
+      "view": "depth-curve",
+      "set": [],
+      "points": 20,
+      "samples": [
+        [
+          0,
+          "0",
+          "17"
+        ],
+        [
+          4,
+          "4",
+          "26"
+        ],
+        [
+          13,
+          "13",
+          "77"
+        ],
+        [
+          19,
+          "19",
+          "172"
+        ]
+      ]
+    }
+  ],
+  "differences": [
+    {
+      "current": 5.0625,
+      "baseline": 100.0,
+      "absolute": "-94.94",
+      "relative": "-0.949"
+    },
+    {
+      "current": 100.0,
+      "baseline": 5.0625,
+      "absolute": "94.94",
+      "relative": "18.753"
+    }
+  ]
+}

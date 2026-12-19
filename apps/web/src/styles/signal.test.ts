@@ -8,8 +8,8 @@ const rule = async (file: string, selector: string) => declarationsWhere(await r
 test("Signal matches browser chrome, the offline fallback and installed launch colors", async () => {
   const offline = await Bun.file(new URL("../../public/offline.html", import.meta.url)).text()
   const manifest = await Bun.file(new URL("../../public/manifest.webmanifest", import.meta.url)).json()
-  const light = await rule("tokens.css", ":root")
-  const dark = await rule("tokens.css", '[data-theme="dark"]')
+  const light = { ...await rule("tokens.css", ":root"), ...await rule("tokens.css", ':root[data-scheme="default"]:not(:has(.app))') }
+  const dark = { ...await rule("tokens.css", '[data-theme="dark"]'), ...await rule("tokens.css", ':root[data-scheme="default"][data-theme="dark"]:not(:has(.app))') }
   expect(DEFAULT_CANVAS).toEqual({ light: "#fbf9f4", dark: "#0b0e15" })
   expect(manifest).toMatchObject({ background_color: DEFAULT_CANVAS.dark, theme_color: DEFAULT_CANVAS.dark })
   for (const palette of [light, dark]) {
@@ -22,9 +22,12 @@ test("Signal matches browser chrome, the offline fallback and installed launch c
 test("the grid stays crisp behind lit paper and the moving view marker", async () => {
   const bar = "../remote/ui/top-bar.css"
   expect((await rule(bar, ".app"))["background-image"]).not.toContain("grain")
-  expect((await rule(bar, ".atelier-tabs__indicator"))["box-shadow"]).toContain("var(--yc-accent-graphic)")
+  expect((await rule(bar, ".atelier-tabs__indicator")).border).toContain("var(--yc-accent-graphic)")
   expect((await rule("../remote/ui/board.css", ".sheet.board-sheet"))["background-image"]).toContain("var(--sheet-hue)")
-  expect((await rule("../remote/ui/transcript.css", ".transcript-message__bubble"))["box-shadow"]).toContain("var(--yc-accent-line)")
+  const bubble = await rule("../remote/ui/transcript.css", ".transcript-message__bubble")
+  expect(bubble.border).toContain("var(--yc-line-divider)")
+  expect(bubble.background).toBe("var(--yc-plane-recess)")
+  expect(bubble["box-shadow"]).toBe("none")
 })
 
 test("dialogs and commands separate headers from results, and feedback respects motion preferences", async () => {

@@ -1,18 +1,23 @@
-use std::rc::Rc;
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use gpui::{
-    AnyElement, App, Bounds, Div, FontWeight, IntoElement, Role, Stateful, Window, canvas, div,
-    point, prelude::*, px, rgb, size,
+    AnyElement, App, Bounds, Div, FontWeight, Global, IntoElement, Role, ScrollHandle, Stateful,
+    Window, WindowId, canvas, div, point, prelude::*, px, rgb, size,
 };
 use ycoding_client::atelier::{
     Block, BlockState,
     eval::{self, Evaluation, State},
-    spec::{Control, Input, Kind, Layout, Spec, Value, View, ViewBody},
+    spec::{Control, Expr, Input, Kind, Property, Spec, Value, View, ViewBody},
 };
 
 use super::{
     Ask, Store,
     controls::{Step, Track, track},
+    layout,
     scene::{self, Built},
     viewport::{inspect, viewport},
 };
@@ -32,7 +37,38 @@ pub(crate) struct BlockView {
     pub stale: bool,
 }
 
+struct FocusStageTarget {
+    scroll: ScrollHandle,
+    session: String,
+    key: String,
+    allow: bool,
+}
+
+#[derive(Default)]
+struct FocusStageState {
+    active: HashMap<WindowId, FocusStageTarget>,
+    settled: HashSet<(WindowId, String, String)>,
+}
+
+#[derive(Default)]
+struct FocusStageReveal(RefCell<FocusStageState>);
+
+impl Global for FocusStageReveal {}
+
 type Change = Rc<dyn Fn(&mut super::assembly::Inspection, &super::assembly::Assembly, f32)>;
+
+pub(super) fn mapped_display(
+    spec: &Spec,
+    values: &State,
+    evaluation: &Evaluation,
+    input: &str,
+) -> Option<String> {
+    let node = spec.nodes.iter().find(|node| {
+        matches!(&node.expr, Expr::Lookup(key, ..) if matches!(key.as_ref(), Expr::Ref(id) if id == input))
+    })?;
+    let shown = eval::display(spec, values, evaluation, &node.id)?;
+    Some(format!("{} {shown}", node.label))
+}
 
 fn kind_word(kind: Kind) -> &'static str {
     match kind {
@@ -89,6 +125,105 @@ impl RenderOnce for BlockView {
 }
 
 impl BlockView {
+    pub(crate) fn clear_focus_stage_reveal(window: &Window, cx: &mut App) {
+        if let Some(state) = cx.try_global::<FocusStageReveal>() {
+            state
+                .0
+                .borrow_mut()
+                .active
+                .remove(&window.window_handle().window_id());
+        }
+    }
+
+    pub(crate) fn reset_focus_stage_reveal(window: &Window, cx: &mut App) {
+        let id = window.window_handle().window_id();
+        if let Some(state) = cx.try_global::<FocusStageReveal>() {
+            let mut state = state.0.borrow_mut();
+            state.active.remove(&id);
+            state.settled.retain(|(window_id, _, _)| *window_id != id);
+        }
+    }
+
+    pub(crate) fn set_focus_stage_reveal(
+        window: &Window,
+        cx: &mut App,
+        scroll: ScrollHandle,
+        session: String,
+        key: String,
+        allow: bool,
+    ) {
+        if !cx.has_global::<FocusStageReveal>() {
+            cx.set_global(FocusStageReveal::default());
+        }
+        if let Some(state) = cx.try_global::<FocusStageReveal>() {
+            state.0.borrow_mut().active.insert(
+                window.window_handle().window_id(),
+                FocusStageTarget {
+                    scroll,
+                    session,
+                    key,
+                    allow,
+                },
+            );
+        }
+    }
+
+    fn focus_stage_reveal_canvas(&self) -> impl IntoElement {
+        let key = self.key.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, cx| {
+                let window_id = window.window_handle().window_id();
+                let Some(global) = cx.try_global::<FocusStageReveal>() else {
+                    return;
+                };
+                let mut state = global.0.borrow_mut();
+                let Some(target) = state.active.get(&window_id) else {
+                    return;
+                };
+                if target.key != key {
+                    return;
+                }
+                let area = target.scroll.bounds();
+                if f32::from(area.size.height) <= 0. || f32::from(bounds.size.height) <= 0. {
+                    return;
+                }
+                let settled_key = (window_id, target.session.clone(), key.clone());
+                let scroll = target.scroll.clone();
+                if !target.allow {
+                    state.settled.insert(settled_key);
+                    return;
+                }
+                if !state.settled.insert(settled_key) {
+                    return;
+                }
+                drop(state);
+                let pad = 8.;
+                let visible_top = f32::from(area.top());
+                let visible_bottom = f32::from(area.bottom());
+                let stage_top = f32::from(bounds.top());
+                let stage_bottom = f32::from(bounds.bottom());
+                let mut offset = scroll.offset();
+                let current_y = f32::from(offset.y);
+                let min_y = (-f32::from(scroll.max_offset().y)).min(0.);
+                let stage_h = stage_bottom - stage_top;
+                let next_y = if stage_bottom > visible_bottom || stage_top < visible_top {
+                    let target_top = (visible_bottom - stage_h - pad).max(visible_top);
+                    (current_y + (target_top - stage_top)).clamp(min_y, 0.)
+                } else {
+                    current_y
+                };
+                if (next_y - current_y).abs() > 0.5 {
+                    offset.y = px(next_y);
+                    scroll.set_offset(offset);
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
     fn id(&self, part: &str) -> String {
         format!("{part}-{}", self.key)
     }
@@ -208,7 +343,7 @@ impl BlockView {
             }))
     }
 
-    fn header(&self, live_view: Option<usize>, revision: u32) -> Div {
+    fn header(&self, live_view: Option<usize>, revision: u32, frame: layout::Frame) -> Div {
         let p = self.palette;
         let spec = &self.block.spec;
         let state = match &self.block.state {
@@ -216,23 +351,34 @@ impl BlockView {
             BlockState::Final => None,
             BlockState::Invalid(_) => Some(("Withdrawn", p.warning_ink)),
         };
+        let [top, right, bottom, left] = frame.head_pad;
         let mut header = div()
             .flex()
             .items_center()
             .flex_wrap()
             .gap_2()
-            .child(mono(
-                &format!(
-                    "Generated by the assistant · illustrative · {} · r{revision}",
-                    kind_word(spec.kind)
-                ),
-                p.secondary_ink,
-            ))
+            .min_h(px(frame.head_min))
+            .pt(px(top))
+            .pr(px(right))
+            .pb(px(bottom))
+            .pl(px(left))
+            .border_b_1()
+            .border_color(rgb(p.divider))
+            .child(
+                mono(
+                    &format!(
+                        "Generated by the assistant · illustrative · {} · r{revision}",
+                        kind_word(spec.kind)
+                    ),
+                    p.secondary_ink,
+                )
+                .when(frame.wrap, |label| label.w_full()),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(16.))
+                    .text_size(px(frame.title))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(safe_text(&spec.title)),
             )
@@ -261,8 +407,8 @@ impl BlockView {
                 ))
                 .child(button(
                     self.id("live"),
-                    "Return to live",
-                    "Return to the live scenario".into(),
+                    "Back to live",
+                    "Leave the preview and return to the live scenario".into(),
                     None,
                     p,
                     move |cx| {
@@ -276,7 +422,13 @@ impl BlockView {
 
     fn scene(&self, built: Rc<Built>, height: f32, window: &mut Window, cx: &mut App) -> Div {
         let p = self.palette;
-        let inspection = self.store.inspection(&self.key);
+        let mut inspection = self.store.inspection(&self.key);
+        if !crate::gpui_view::frame_motion()
+            && (inspection.glide.is_some() || inspection.camera_glide.is_some())
+        {
+            inspect(&self.store, &self.key, &built, |i, _, _| i.land());
+            inspection = self.store.inspection(&self.key);
+        }
         let assembly = &built.assembly;
         let act = |name: &str, text: &str, pressed: Option<bool>, change: Change| {
             let (store, key, built) = (self.store.clone(), self.key.clone(), built.clone());
@@ -304,13 +456,26 @@ impl BlockView {
                 "fit",
                 "Fit",
                 None,
-                Rc::new(|i, a, aspect| i.fit(a, aspect)),
+                Rc::new(|i, a, aspect| {
+                    i.fit(
+                        a,
+                        aspect,
+                        super::motion::now_ms(),
+                        crate::gpui_view::frame_motion(),
+                    )
+                }),
             ))
             .child(act(
                 "reset-view",
                 "Reset view",
                 None,
-                Rc::new(|i, _, _| i.camera = None),
+                Rc::new(|i, a, aspect| {
+                    i.reset_view(
+                        a.home(aspect),
+                        super::motion::now_ms(),
+                        crate::gpui_view::frame_motion(),
+                    )
+                }),
             ));
         if let Some(id) = selected.clone() {
             let hide = id.clone();
@@ -339,7 +504,27 @@ impl BlockView {
                 "restore",
                 "Restore assembly",
                 None,
-                Rc::new(|i, _, _| i.restore()),
+                Rc::new(|i, _, _| {
+                    i.restore(super::motion::now_ms(), crate::gpui_view::frame_motion())
+                }),
+            ))
+            .child(act(
+                "assemble",
+                if inspection.explode > 0.5 {
+                    "Assemble"
+                } else {
+                    "Explode"
+                },
+                None,
+                Rc::new(|i, _, _| {
+                    let target = if i.explode > 0.5 { 0. } else { 1. };
+                    i.glide_explode(
+                        target,
+                        super::motion::now_ms(),
+                        super::motion::ASSEMBLE_MS,
+                        crate::gpui_view::frame_motion(),
+                    )
+                }),
             ));
         let explode = inspection.explode;
         let percent = (explode * 100.).round();
@@ -362,11 +547,13 @@ impl BlockView {
                     disabled: false,
                     set: Rc::new(move |fraction, _, _| {
                         inspect(&store, &key, &b, |i, _, _| {
+                            i.glide = None;
                             i.explode = (fraction * 100.).round() / 100.
                         })
                     }),
                     nudge: Rc::new(move |step, _, _| {
                         inspect(&store2, &key2, &b2, |i, _, _| {
+                            i.glide = None;
                             i.explode = match step {
                                 Step::Down => i.explode - 0.01,
                                 Step::Up => i.explode + 0.01,
@@ -390,6 +577,15 @@ impl BlockView {
                     .w(px(44.))
                     .flex_none(),
             );
+        let camera = built.assembly.camera(&inspection, 1.);
+        let separation = separation.child(
+            probe(format!(
+                "camera-{}=yaw:{:.2},pitch:{:.2}",
+                self.key, camera.yaw, camera.pitch
+            ))
+            .absolute()
+            .size_0(),
+        );
         let parts = div()
             .flex()
             .flex_wrap()
@@ -483,7 +679,13 @@ impl BlockView {
             .flex_col()
             .gap_2()
             .min_w_0()
-            .child(viewport(self, built.clone(), height, window, cx))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(viewport(self, built.clone(), height, window, cx))
+                    .child(self.focus_stage_reveal_canvas()),
+            )
             .child(mono(
                 &format!(
                     "Illustrative reconstruction from the answer · dimensions in {}",
@@ -496,8 +698,9 @@ impl BlockView {
         if !built.missing.is_empty() {
             column = column.child(mono(
                 &format!(
-                    "Geometry unavailable for {}; listed below without a shape.",
-                    built.missing.join(", ")
+                    "Geometry unavailable for {}; listed below without a shape. {}",
+                    built.missing.join(", "),
+                    built.reasons.join(" ")
                 ),
                 p.warning_ink,
             ));
@@ -522,6 +725,7 @@ impl BlockView {
         let p = self.palette;
         let spec = &self.block.spec;
         let shown = eval::display(spec, values, evaluation, &input.id).unwrap_or_default();
+        let shown = mapped_display(spec, values, evaluation, &input.id).unwrap_or(shown);
         let fault = self
             .store
             .fault(&self.key)
@@ -549,7 +753,7 @@ impl BlockView {
                             .child(safe_text(&input.label)),
                     )
                     .child(
-                        probe(format!("value-{}-{}", self.key, input.id))
+                        probe(format!("value-{}-{}={shown}", self.key, input.id))
                             .child(mono(&shown, p.ink).font_weight(FontWeight::SEMIBOLD)),
                     ),
             );
@@ -571,7 +775,7 @@ impl BlockView {
                         input.id.clone(),
                         spec.clone(),
                     );
-                    move |value: f64| store.set(&key, &spec, &id, Value::Number(value))
+                    move |value: f64| store.set_direct(&key, &spec, &id, Value::Number(value))
                 };
                 let nudge = {
                     let set = set.clone();
@@ -657,7 +861,7 @@ impl BlockView {
                 );
                 row = row.child(self.entry(
                     input,
-                    eval::format(current, eval::step_decimals(step)),
+                    eval::format(current, eval::step_decimals(step)).replace(',', ""),
                     unit.as_deref().unwrap_or_default(),
                     disabled,
                     window,
@@ -786,9 +990,21 @@ impl BlockView {
         values: &State,
         evaluation: &Evaluation,
         baseline: Option<(&State, &Evaluation)>,
+        built: Option<&Rc<Built>>,
+        dial_size: f32,
     ) -> Div {
         let p = self.palette;
         let spec = &self.block.spec;
+        let dial = built.and_then(|built| {
+            let part = items.iter().find_map(|id| {
+                spec.bindings.iter().find_map(|binding| {
+                    (binding.property == Property::Label && &binding.node == id)
+                        .then_some(&binding.part)
+                })
+            })?;
+            built.assembly.dial(part)?;
+            Some((built.clone(), part.clone()))
+        });
         let label = |id: &str| {
             spec.nodes
                 .iter()
@@ -807,9 +1023,11 @@ impl BlockView {
             Some(_) => None,
             None => number(state.get(id)),
         };
-        div()
+        let rows = div()
             .flex()
             .flex_col()
+            .flex_1()
+            .min_w_0()
             .gap_1()
             .children(items.iter().map(|id| {
                 let shown = eval::display(spec, values, evaluation, id)
@@ -861,7 +1079,24 @@ impl BlockView {
                     .when_some(change, |d, change| {
                         d.child(mono(&change, p.secondary_ink).min_w(px(150.)))
                     })
-            }))
+            }));
+        div()
+            .flex()
+            .items_start()
+            .gap_3()
+            .when_some(dial, |d, (built, part)| {
+                d.child(probe(format!("value-dial-{}", self.key)).flex_none().child(
+                    super::viewport::dial(
+                        self.store.clone(),
+                        self.key.clone(),
+                        built,
+                        part,
+                        p,
+                        dial_size,
+                    ),
+                ))
+            })
+            .child(rows)
     }
 
     fn chart(
@@ -993,7 +1228,12 @@ impl BlockView {
                     window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, window, _| {
                         let (store, key, id, spec, hitbox) = &scrub;
                         if phase == gpui::DispatchPhase::Bubble && hitbox.is_hovered(window) {
-                            store.set(key, spec, id, Value::Number(value_at(event.position)));
+                            store.set_direct(
+                                key,
+                                spec,
+                                id,
+                                Value::Number(value_at(event.position)),
+                            );
                             window.refresh();
                         }
                     });
@@ -1010,7 +1250,12 @@ impl BlockView {
                             && event.pressed_button == Some(gpui::MouseButton::Left)
                             && hitbox.is_hovered(window)
                         {
-                            store.set(key, spec, id, Value::Number(value_at(event.position)));
+                            store.set_direct(
+                                key,
+                                spec,
+                                id,
+                                Value::Number(value_at(event.position)),
+                            );
                             window.refresh();
                         }
                     });
@@ -1137,6 +1382,45 @@ impl BlockView {
         )
     }
 
+    fn blur(
+        &self,
+        view: &View,
+        label: &str,
+        blur: &eval::Blur,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Div {
+        let p = self.palette;
+        let level = super::blur::level(blur.level);
+        let reading = level.map_or_else(
+            || "unavailable".to_owned(),
+            |level| format!("{} %", super::blur::percent(level)),
+        );
+        let focus = window
+            .use_keyed_state(
+                format!("blur-focus-{}-{}", self.key, view.id),
+                cx,
+                |_, cx| cx.focus_handle().tab_stop(true),
+            )
+            .read(cx)
+            .clone();
+        probe(format!("blur-{}-{}={reading}", self.key, view.id))
+            .track_focus(&focus)
+            .role(Role::Group)
+            .aria_label(safe_text(&blur.alt))
+            .focus(move |style| style.border_color(rgb(p.focus)))
+            .border_1()
+            .border_color(rgb(p.divider))
+            .rounded(px(8.))
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(mono(&format!("{label} · {reading}"), p.secondary_ink))
+            .children(level.map(|level| super::blur::sample(level, p)))
+            .into_div()
+    }
+
     fn footer(&self, viewing: Option<usize>) -> Div {
         let p = self.palette;
         let saved = self.store.saved(&self.key);
@@ -1187,52 +1471,88 @@ impl BlockView {
                     )
                 });
         }
-        let saves = saved.into_iter().map(|(number, revision, summary)| {
-            let (store, key) = (self.store.clone(), self.key.clone());
-            let (store2, key2) = (self.store.clone(), self.key.clone());
-            probe(format!("saved-{}-{number}", self.key))
+        let saves = saved.into_iter().map(|saved| {
+            let number = saved.number;
+            let act = |name: &str, text: &str, help: String, run: fn(&Store, &str, usize), toggles: bool| {
+                let (store, key) = (self.store.clone(), self.key.clone());
+                button(
+                    format!("{name}-saved-{}-{number}", self.key),
+                    text,
+                    help,
+                    toggles.then_some(viewing == Some(number)),
+                    p,
+                    move |cx| {
+                        run(&store, &key, number);
+                        cx.refresh_windows();
+                    },
+                )
+            };
+            let differences = (viewing == Some(number)).then(|| {
+                self.store
+                    .compare(&self.key, number)
+                    .into_iter()
+                    .map(|change| {
+                        probe(format!("compare-{}-{number}-{}", self.key, change.label)).child(mono(
+                            &format!("{} · {} → {}", change.label, change.saved, change.live),
+                            p.secondary_ink,
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            });
+            div()
                 .flex()
-                .items_center()
+                .flex_col()
                 .gap_1()
-                .px_2()
-                .rounded(px(6.))
-                .bg(rgb(if viewing == Some(number) {
-                    p.current
-                } else {
-                    p.recess
-                }))
-                .child(mono(
-                    &format!("Saved {number} · r{revision} · {summary}"),
-                    p.ink,
-                ))
-                .child(button(
-                    format!("view-saved-{}-{number}", self.key),
-                    "View",
-                    format!("View saved scenario {number}"),
-                    Some(viewing == Some(number)),
-                    p,
-                    move |cx| {
-                        store.view_saved(&key, Some(number));
-                        cx.refresh_windows();
-                    },
-                ))
-                .child(button(
-                    format!("restore-saved-{}-{number}", self.key),
-                    "Restore copy",
-                    format!("Restore a working copy of saved scenario {number}"),
-                    None,
-                    p,
-                    move |cx| {
-                        store2.restore(&key2, number);
-                        cx.refresh_windows();
-                    },
-                ))
+                .child(
+                    probe(format!("saved-{}-{number}", self.key))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_2()
+                        .rounded(px(6.))
+                        .bg(rgb(if viewing == Some(number) {
+                            p.current
+                        } else {
+                            p.recess
+                        }))
+                        .child(mono(
+                            &format!("{} · r{} · {}", saved.label, saved.revision, saved.summary),
+                            p.ink,
+                        ))
+                        .child(act(
+                            "view",
+                            "View",
+                            format!("View saved scenario {number}"),
+                            |s, k, n| s.view_saved(k, Some(n)),
+                            true,
+                        ))
+                        .child(act(
+                            "restore",
+                            "Restore",
+                            format!("Restore saved scenario {number} as a new revision and keep the original"),
+                            Store::restore,
+                            false,
+                        ))
+                        .child(act(
+                            "fork",
+                            "Fork",
+                            format!("Fork a new branch from saved scenario {number}"),
+                            Store::fork,
+                            false,
+                        )),
+                )
+                .children(differences.into_iter().flatten())
         });
+        let note = self
+            .store
+            .notice(&self.key)
+            .map(|text| probe(format!("save-note-{}", self.key)).child(mono(&text, p.warning_ink)));
         div()
             .flex()
             .flex_col()
             .gap_1()
             .child(row)
+            .children(note)
             .children(saves)
             .children(self.asks())
     }
@@ -1316,37 +1636,44 @@ impl BlockView {
         let base = baseline
             .as_ref()
             .map(|state| (state, eval::evaluate(spec, state)));
+        let (shown, moving) = self.store.present(
+            &self.key,
+            &values,
+            super::motion::now_ms(),
+            crate::gpui_view::frame_motion(),
+        );
+        if moving {
+            window.request_animation_frame();
+        }
         let built = spec.scene.as_ref().and_then(|_| {
-            self.store.built(&self.key, revision, &values, || {
+            self.store.built(&self.key, revision, &shown, || {
                 scene::build(
                     spec,
-                    &values,
-                    &evaluation,
+                    &shown,
+                    &eval::evaluate(spec, &shown),
                     [
                         (p.accent_graphic >> 16) as u8,
                         (p.accent_graphic >> 8) as u8,
                         p.accent_graphic as u8,
                     ],
+                    &self.store.meshes(),
                 )
             })
         });
-        let width =
-            f32::from(window.viewport_size().width).min(crate::gpui_view::FOCUS_WIDTH) - 100.;
+        let window_size = window.viewport_size();
+        let window_width = f32::from(window_size.width);
+        let width = window_width.min(crate::gpui_view::focus_width(window_width)) - 100.;
         let expanded = self.store.expanded(&self.key);
-        let wide =
-            !expanded && width >= 760. && matches!(spec.layout, Layout::Wide | Layout::Split);
+        let window_height = f32::from(window_size.height);
+        let dial_size = super::viewport::dial_size(width, window_width, window_height);
+        let frame = layout::frame(width, spec.layout, expanded).at_height(window_height);
+        let wide = frame.split;
         let mut primary = div().flex().flex_col().gap_3().min_w_0();
         let mut secondary = div().flex().flex_col().gap_3().min_w_0();
         if let Some(built) = built.clone() {
             primary = primary.child(self.scene(
                 built,
-                if expanded {
-                    560.
-                } else if wide {
-                    360.
-                } else {
-                    280.
-                },
+                layout::stage_height(window_height, wide, expanded),
                 window,
                 cx,
             ));
@@ -1355,7 +1682,7 @@ impl BlockView {
             let inputs = spec
                 .inputs
                 .iter()
-                .map(|input| self.input(input, &values, &evaluation, viewing.is_some(), window, cx))
+                .map(|input| self.input(input, &values, &evaluation, false, window, cx))
                 .collect::<Vec<_>>();
             secondary = secondary.child(
                 probe(format!("controls-{}", self.key))
@@ -1373,6 +1700,8 @@ impl BlockView {
                     &values,
                     &evaluation,
                     base.as_ref().map(|(s, e)| (*s, e)),
+                    built.as_ref(),
+                    dial_size,
                 )),
                 ViewBody::Text { template } => Some(
                     probe(format!("story-{}-{}", self.key, view.id))
@@ -1384,9 +1713,7 @@ impl BlockView {
                         ))))
                         .into_div(),
                 ),
-                ViewBody::Chart { .. } => {
-                    self.chart(view, &values, baseline.as_ref(), viewing.is_some())
-                }
+                ViewBody::Chart { .. } => self.chart(view, &values, baseline.as_ref(), false),
                 ViewBody::Table { columns, rows } => Some(
                     div()
                         .flex()
@@ -1398,6 +1725,8 @@ impl BlockView {
                 ViewBody::Diagram { nodes, edges } => {
                     Some(self.diagram(nodes, edges, built.as_deref()))
                 }
+                ViewBody::Blur { label, .. } => eval::blur(spec, &evaluation, &view.id)
+                    .map(|blur| self.blur(view, label, &blur, window, cx)),
                 ViewBody::Steps { steps } => Some(div().flex().flex_col().gap_1().children(
                     steps.iter().enumerate().map(|(i, step)| {
                         div()
@@ -1425,7 +1754,7 @@ impl BlockView {
                 .flex()
                 .gap_4()
                 .child(primary.flex_1())
-                .child(secondary.w(px(340.)).flex_none())
+                .child(secondary.w(px(layout::CONTROLS)).flex_none())
         } else {
             div()
                 .flex()
@@ -1442,25 +1771,29 @@ impl BlockView {
             })
         };
         let (inside, outside, typed) = (settle.clone(), settle.clone(), settle);
+        let model_live = built.as_ref().is_some_and(|built| built.missing.is_empty());
+        let label = format!(
+            "Model {}: {}",
+            kind_word(spec.kind).to_lowercase(),
+            safe_text(&spec.title)
+        );
         probe(format!("intelligent-{}", self.key))
             .capture_any_mouse_up(move |_, _, cx| inside(cx))
             .on_mouse_up_out(gpui::MouseButton::Left, move |_, _, cx| outside(cx))
             .capture_key_up(move |_, _, cx| typed(cx))
             .role(Role::Group)
-            .aria_label(format!(
-                "Model {}: {}",
-                kind_word(spec.kind).to_lowercase(),
-                safe_text(&spec.title)
-            ))
+            .aria_label(if model_live {
+                format!("{label}. {}", safe_text(&spec.fallback))
+            } else {
+                label
+            })
             .flex()
             .flex_col()
-            .gap_3()
             .w_full()
             .min_w_0()
-            .p_3()
             .text_color(rgb(p.ink))
             .bg(rgb(p.sheet))
-            .rounded(px(8.))
+            .rounded(px(frame.radius))
             .shadow(shell::paper_shadow(p))
             .border_1()
             .border_color(rgb(if viewing.is_some() {
@@ -1468,14 +1801,28 @@ impl BlockView {
             } else {
                 p.divider
             }))
-            .child(self.header(viewing, revision))
+            .child(self.header(viewing, revision, frame))
+            .when(!model_live, |d| {
+                d.child(
+                    div()
+                        .px_3()
+                        .pt_2()
+                        .text_color(rgb(p.secondary_ink))
+                        .child(safe_text(&spec.fallback)),
+                )
+            })
             .child(
-                div()
-                    .text_color(rgb(p.secondary_ink))
-                    .child(safe_text(&spec.fallback)),
+                body.px_3()
+                    .pt(px(if window_height <= layout::COMPACT_WINDOW {
+                        6.
+                    } else {
+                        12.
+                    }))
+                    .pb_3(),
             )
-            .child(body)
-            .when(!spec.inputs.is_empty(), |d| d.child(self.footer(viewing)))
+            .when(!spec.inputs.is_empty(), |d| {
+                d.child(self.footer(viewing).px_3().pb_3())
+            })
             .into_any_element()
     }
 

@@ -26,24 +26,26 @@ function rowIndexOfNode(list: HTMLElement, node: Node | null): number | undefine
 }
 
 export function selectionRowIndexes(list: HTMLElement | undefined, selection: Selection | null): readonly number[] {
-  if (!list || !selection || selection.isCollapsed) return []
+  if (!list || !selection) return []
   const anchor = rowIndexOfNode(list, selection.anchorNode)
   const focus = rowIndexOfNode(list, selection.focusNode)
   const found = new Set<number>()
-  if (anchor !== undefined) found.add(anchor)
-  if (focus !== undefined) found.add(focus)
-  if (anchor !== undefined && focus !== undefined) {
-    const start = Math.min(anchor, focus)
-    const end = Math.max(anchor, focus)
-    for (let index = start; index <= end; index += 1) found.add(index)
-  }
-  if (found.size === 0 && selection.rangeCount > 0) {
+  if (anchor === undefined && focus === undefined) {
+    if (selection.rangeCount === 0) return []
     const range = selection.getRangeAt(0)
-    const start = rowIndexOfNode(list, range.startContainer)
-    const end = rowIndexOfNode(list, range.endContainer)
-    if (start !== undefined) found.add(start)
-    if (end !== undefined) found.add(end)
+    if (range.collapsed || !range.intersectsNode(list)) return []
+    for (const row of list.querySelectorAll<HTMLElement>("[data-index]")) {
+      if (!range.intersectsNode(row)) continue
+      const parsed = Number(row.dataset.index)
+      if (Number.isInteger(parsed) && parsed >= 0) found.add(parsed)
+    }
+    return [...found].sort((left, right) => left - right)
   }
+  if (selection.isCollapsed) return []
+  if (anchor !== undefined && focus !== undefined) {
+    for (let index = Math.min(anchor, focus); index <= Math.max(anchor, focus); index += 1) found.add(index)
+  } else if (anchor !== undefined) found.add(anchor)
+  else if (focus !== undefined) found.add(focus)
   return [...found].sort((left, right) => left - right)
 }
 

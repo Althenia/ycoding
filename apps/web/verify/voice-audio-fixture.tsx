@@ -5,6 +5,7 @@ import { VoiceAudioDialog } from "../src/remote/ui/voice-audio-settings"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
 import "../src/styles/remote.css"
+import "../src/styles/workbench.css"
 
 const starts: Omit<VoiceOptions, "signal">[] = []
 const sent: string[] = []

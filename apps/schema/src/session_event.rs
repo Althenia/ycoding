@@ -157,6 +157,7 @@ pub fn definitions() -> Vec<crate::event::Definition> {
         durable("session.revert.cleared", 1),
         durable("session.revert.committed", 1),
         durable("session.message.rated", 1),
+        durable("session.scenario.saved", 1),
     ]
 }
 pub fn durable_definitions() -> Vec<crate::event::Definition> {
@@ -1122,6 +1123,15 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
         "session.revert.cleared" => &[("sessionID", false)],
         "session.revert.committed" => &[("sessionID", false), ("to", false)],
         "session.message.rated" => &[("sessionID", false), ("messageID", false), ("rating", true)],
+        "session.scenario.saved" => &[
+            ("sessionID", false),
+            ("messageID", false),
+            ("part", false),
+            ("blockID", false),
+            ("entry", false),
+            ("head", false),
+            ("current", true),
+        ],
         "session.review.deferred" => &[
             ("sessionID", false),
             ("itemID", false),
@@ -1742,6 +1752,7 @@ event_data_type!(RevertStaged, "session.revert.staged", Some(1));
 event_data_type!(RevertCleared, "session.revert.cleared", Some(1));
 event_data_type!(RevertCommitted, "session.revert.committed", Some(1));
 event_data_type!(MessageRated, "session.message.rated", Some(1));
+event_data_type!(ScenarioSaved, "session.scenario.saved", Some(1));
 event_data_type!(ReviewDeferred, "session.review.deferred", Some(1));
 event_data_type!(ReviewDecided, "session.review.decided", Some(1));
 event_data_type!(ReviewWithdrawn, "session.review.withdrawn", Some(1));

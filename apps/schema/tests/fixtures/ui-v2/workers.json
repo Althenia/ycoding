@@ -1,0 +1,291 @@
+{
+  "segments": [
+    [
+      "text",
+      "Concurrency raises capacity, and a burst only hurts while arrivals exceed it.\n\n"
+    ],
+    [
+      "block",
+      "workers"
+    ],
+    [
+      "text",
+      "\nThese are estimates from a constant-rate model; observed latency also depends on variance and queueing discipline.\n"
+    ]
+  ],
+  "blocks": [
+    {
+      "id": "workers",
+      "revision": 1,
+      "state": "final",
+      "kind": "simulator",
+      "parts": 0,
+      "title": "Worker concurrency, backlog and latency"
+    }
+  ],
+  "issues": [],
+  "evaluations": [
+    {
+      "block": "workers",
+      "set": [],
+      "expect": {
+        "capacity": "80 items/s",
+        "utilisation": "75 %",
+        "stable": "yes",
+        "peak": "800 items",
+        "peak-wait": "10,050 ms",
+        "depth-at": "400 items",
+        "wait-at": "5,050 ms",
+        "drain": "40 s",
+        "steady-wait": "50 ms"
+      }
+    },
+    {
+      "block": "workers",
+      "set": [
+        [
+          "profile",
+          1
+        ]
+      ],
+      "expect": {
+        "capacity": "120 items/s",
+        "utilisation": "50 %",
+        "stable": "yes",
+        "peak": "400 items",
+        "peak-wait": "3,383 ms",
+        "depth-at": "0 items",
+        "wait-at": "50 ms",
+        "drain": "7 s",
+        "steady-wait": "50 ms",
+        "workers": "6"
+      }
+    },
+    {
+      "block": "workers",
+      "set": [
+        [
+          "profile",
+          2
+        ]
+      ],
+      "expect": {
+        "capacity": "133 items/s",
+        "utilisation": "45 %",
+        "stable": "yes",
+        "peak": "267 items",
+        "peak-wait": "2,030 ms",
+        "depth-at": "0 items",
+        "wait-at": "30 ms",
+        "drain": "4 s",
+        "steady-wait": "30 ms",
+        "service": "30 ms"
+      }
+    },
+    {
+      "block": "workers",
+      "set": [
+        [
+          "arrival",
+          100
+        ]
+      ],
+      "expect": {
+        "capacity": "80 items/s",
+        "utilisation": "125 %",
+        "stable": "no",
+        "peak": "800 items",
+        "peak-wait": "10,050 ms",
+        "depth-at": "1,200 items",
+        "wait-at": "15,050 ms"
+      }
+    },
+    {
+      "block": "workers",
+      "set": [
+        [
+          "arrival",
+          20
+        ],
+        [
+          "burst",
+          30
+        ],
+        [
+          "burst-rate",
+          300
+        ]
+      ],
+      "expect": {
+        "capacity": "80 items/s",
+        "utilisation": "25 %",
+        "stable": "yes",
+        "peak": "6,600 items",
+        "peak-wait": "82,550 ms",
+        "depth-at": "6,600 items",
+        "wait-at": "82,550 ms",
+        "drain": "110 s",
+        "steady-wait": "50 ms"
+      }
+    },
+    {
+      "block": "workers",
+      "set": [
+        [
+          "burst",
+          0
+        ]
+      ],
+      "expect": {
+        "capacity": "80 items/s",
+        "utilisation": "75 %",
+        "stable": "yes",
+        "peak": "0 items",
+        "peak-wait": "50 ms",
+        "depth-at": "0 items",
+        "wait-at": "50 ms",
+        "drain": "0 s",
+        "steady-wait": "50 ms"
+      }
+    },
+    {
+      "block": "workers",
+      "set": [
+        [
+          "elapsed",
+          60
+        ]
+      ],
+      "expect": {
+        "capacity": "80 items/s",
+        "utilisation": "75 %",
+        "stable": "yes",
+        "peak": "800 items",
+        "peak-wait": "10,050 ms",
+        "depth-at": "0 items",
+        "wait-at": "50 ms",
+        "drain": "40 s",
+        "steady-wait": "50 ms"
+      }
+    },
+    {
+      "block": "workers",
+      "set": [
+        [
+          "elapsed",
+          5
+        ]
+      ],
+      "expect": {
+        "capacity": "80 items/s",
+        "utilisation": "75 %",
+        "stable": "yes",
+        "peak": "800 items",
+        "peak-wait": "10,050 ms",
+        "depth-at": "400 items",
+        "wait-at": "5,050 ms",
+        "drain": "40 s",
+        "steady-wait": "50 ms"
+      }
+    },
+    {
+      "block": "workers",
+      "set": [
+        [
+          "workers",
+          0
+        ]
+      ],
+      "expect": {
+        "workers": "1",
+        "capacity": "20 items/s"
+      }
+    }
+  ],
+  "failures": [
+    {
+      "block": "workers",
+      "set": [
+        [
+          "arrival",
+          100
+        ]
+      ],
+      "expect": {
+        "stable": "value",
+        "gap": "domain",
+        "drain": "upstream",
+        "steady-wait": "domain"
+      }
+    },
+    {
+      "block": "workers",
+      "set": [
+        [
+          "arrival",
+          80
+        ]
+      ],
+      "expect": {
+        "stable": "value",
+        "gap": "domain",
+        "drain": "upstream",
+        "steady-wait": "domain"
+      }
+    },
+    {
+      "block": "workers",
+      "set": [],
+      "expect": {
+        "gap": "value",
+        "drain": "value",
+        "steady-wait": "value"
+      }
+    }
+  ],
+  "rejected": [
+    {
+      "block": "workers",
+      "input": "burst",
+      "value": true
+    }
+  ],
+  "texts": [
+    {
+      "block": "workers",
+      "view": "story",
+      "set": [],
+      "expect": "With 4 workers at 50 ms, capacity is 80 items/s. A 10 s burst at 160 items/s leaves 800 items waiting, a wait of 10,050 ms, and clears in 40 s at 60 items/s steady."
+    }
+  ],
+  "charts": [
+    {
+      "block": "workers",
+      "view": "curve",
+      "set": [],
+      "points": 121,
+      "samples": [
+        [
+          0,
+          "0",
+          "0"
+        ],
+        [
+          10,
+          "10",
+          "800"
+        ],
+        [
+          30,
+          "30",
+          "400"
+        ],
+        [
+          50,
+          "50",
+          "0"
+        ]
+      ]
+    }
+  ]
+}

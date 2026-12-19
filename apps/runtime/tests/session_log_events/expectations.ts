@@ -113,6 +113,7 @@ const variants = [
   "harness.composed",
   "autonomy.updated",
   "message.rated",
+  "scenario.saved",
 ]
 const itemID = "rvw_fixture"
 const fingerprint = "a".repeat(64)
@@ -1004,6 +1005,11 @@ add(86, "sandboxed", { ...autonomy({ execution: "sandboxed" }), effectiveChanged
 add(87, "cleared", { ...base, messageID })
 add(87, "up", { ...base, messageID, rating: "up" }, true)
 add(87, "down", { ...base, messageID, rating: "down" })
+const scenarioEntry = { id: "scn_fixture", action: "save", label: "ƒ/4", revision: 1, content: "{\"values\":{}}", created: 42 }
+const scenario = { ...base, messageID, part: 0, blockID: "lens", entry: scenarioEntry, head: 1 }
+add(88, "save", { ...scenario, current: "scn_fixture" }, true)
+add(88, "fork", { ...scenario, entry: { ...scenarioEntry, action: "fork", from: "scn_origin" } })
+add(88, "restore", { ...scenario, entry: { ...scenarioEntry, action: "restore", from: "scn_origin" }, head: 3 })
 const mapping = variants.flatMap((name, index) =>
   name === undefined
     ? []

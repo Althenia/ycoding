@@ -1434,7 +1434,7 @@ async fn voice_tracks(
         .unwrap()
         .unwrap();
     assert!(
-        matches!(voice_input(&mut input, epoch, 1).await, Body::Start(start) if start.session_id == SESSION && start.provider == v5::VoiceProvider::OpenAiRealtime as i32)
+        matches!(voice_input(&mut input, epoch, 1).await, Body::Start(start) if start.session_id == SESSION && start.provider == v5::VoiceProvider::OpenAiRealtime as i32 && start.check == epoch.starts_with("check").then_some(true))
     );
     (input, output)
 }
@@ -1517,6 +1517,138 @@ async fn voice_pairs_tracks_filters_stale_audio_and_orders_input() {
         Body::Stop(_)
     ));
     timeout(GUARD, output.closed()).await.unwrap();
+}
+
+async fn voice_check(
+    epoch: &str,
+    answer: impl FnOnce(ycoding_moq::TrackPublisher) -> Option<ycoding_moq::TrackPublisher>,
+) -> (
+    Result<(), Error>,
+    (Client, Peer),
+    ycoding_moq::TrackReceiver,
+    Option<ycoding_moq::TrackPublisher>,
+) {
+    use v5::voice_packet::Body;
+    let (client, mut peer) = boot_with_digest(SOURCE, SOURCE, false).await;
+    let client = client.unwrap();
+    let (result, (input, output)) = futures_util::join!(
+        timeout(GUARD, client.check_voice(voice_start(epoch))),
+        async {
+            let (input, output) = voice_tracks(&mut peer, epoch).await;
+            assert!(output.send(voice_packet(epoch, 1, Body::Ready(v5::Empty {}))));
+            (input, answer(output))
+        }
+    );
+    (result.unwrap(), (client, peer), input, output)
+}
+
+#[compio::test]
+async fn voice_check_succeeds_only_on_ready_then_end() {
+    use v5::voice_packet::Body;
+    let (result, _client, _input, _output) = voice_check("check_ok", |output| {
+        assert!(output.send(voice_packet("check_ok", 2, Body::End(v5::Empty {}))));
+        Some(output)
+    })
+    .await;
+    assert!(result.is_ok());
+}
+
+#[compio::test]
+async fn voice_check_refuses_an_error_a_different_event_and_a_stream_that_closes() {
+    use v5::voice_packet::Body;
+    let (refused, _client, _input, _output) = voice_check("check_error", |output| {
+        assert!(output.send(voice_packet(
+            "check_error",
+            2,
+            Body::Error(v5::VoiceError::Unavailable as i32)
+        )));
+        Some(output)
+    })
+    .await;
+    assert!(matches!(
+        refused,
+        Err(Error::Transport("voice unavailable"))
+    ));
+    let (other, _client, mut input, _output) = voice_check("check_status", |output| {
+        assert!(output.send(voice_packet(
+            "check_status",
+            2,
+            Body::Status(v5::VoiceStatus::Listening as i32)
+        )));
+        Some(output)
+    })
+    .await;
+    assert!(matches!(
+        other,
+        Err(Error::Domain("voice route not confirmed"))
+    ));
+    assert!(matches!(
+        voice_input(&mut input, "check_status", 2).await,
+        Body::Stop(_)
+    ));
+    let (closed, _client, _input, _output) = voice_check("check_eof", |_| None).await;
+    assert!(closed.is_err());
+}
+
+const VOICE_REFUSALS: [(v5::VoiceError, &str); 6] = [
+    (v5::VoiceError::Unavailable, "voice unavailable"),
+    (v5::VoiceError::Denied, "voice denied"),
+    (v5::VoiceError::Invalid, "invalid voice request"),
+    (v5::VoiceError::Overloaded, "voice overloaded"),
+    (v5::VoiceError::Provider, "voice provider failed"),
+    (
+        v5::VoiceError::Unsupported,
+        "the selected voice settings are not supported by this provider route",
+    ),
+];
+
+#[compio::test]
+async fn voice_check_keeps_each_typed_refusal_the_runtime_sends_after_ready() {
+    use v5::voice_packet::Body;
+    for (code, expected) in VOICE_REFUSALS {
+        let epoch = format!("check_after_{}", code as i32);
+        let (result, _client, _input, _output) = voice_check(&epoch, |output| {
+            assert!(output.send(voice_packet(&epoch, 2, Body::Error(code as i32))));
+            Some(output)
+        })
+        .await;
+        assert!(
+            matches!(result, Err(Error::Transport(shown)) if shown == expected),
+            "{code:?}: {result:?}"
+        );
+    }
+}
+
+#[compio::test]
+async fn voice_check_keeps_each_typed_refusal_the_runtime_sends_before_ready() {
+    use v5::voice_packet::Body;
+    for (code, expected) in VOICE_REFUSALS {
+        let epoch = format!("check_before_{}", code as i32);
+        let (client, mut peer) = boot_with_digest(SOURCE, SOURCE, false).await;
+        let client = client.unwrap();
+        let (result, _tracks) = futures_util::join!(
+            timeout(GUARD, client.check_voice(voice_start(&epoch))),
+            async {
+                let (input, output) = voice_tracks(&mut peer, &epoch).await;
+                assert!(
+                    output.send(
+                        v5::VoicePacket {
+                            client_epoch: epoch.clone(),
+                            sequence: 1,
+                            conversation_id: String::new(),
+                            body: Some(Body::Error(code as i32)),
+                        }
+                        .encode_to_vec()
+                    )
+                );
+                (input, output)
+            }
+        );
+        assert!(
+            matches!(result.unwrap(), Err(Error::Transport(shown)) if shown == expected),
+            "{code:?}"
+        );
+    }
 }
 
 #[compio::test]

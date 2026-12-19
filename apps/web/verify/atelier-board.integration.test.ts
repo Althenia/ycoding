@@ -48,6 +48,9 @@ test("the Canvas lays the unit out as role lanes, opens the Focus Sheet at its p
     await until(page, `document.querySelector('.decision-dock__collapsed') !== null`, "the pending decision folded first")
     expect(await page.evaluate(`document.querySelector('.conversation-pane').dataset.sessionView`)).toBe("focus")
     await page.pressEscape()
+    await until(page, `remoteMutationReport().filter(entry => entry.operation === 'session.interrupt').length === 1`, "the running step interrupted before leaving")
+    expect(await page.evaluate(`document.querySelector('.conversation-pane').dataset.sessionView`)).toBe("focus")
+    await page.pressEscape()
     await until(page, `document.querySelector('.conversation-pane')?.dataset.sessionView === 'board'`, "the Canvas again")
     await until(page, `document.activeElement?.closest('.canvas') !== null && document.activeElement?.dataset.sheetId === ${JSON.stringify(agent)}`, "focus back on the agent sheet")
   } finally { await page.close() }

@@ -13,6 +13,9 @@ struct Speaker {
     output: Vec<i16>,
     played: u64,
     interrupted: usize,
+    cut_at: Option<std::time::Instant>,
+    cuts: Vec<std::time::Instant>,
+    played_after_cut: usize,
 }
 
 impl Device for Speaker {
@@ -27,6 +30,7 @@ impl Device for Speaker {
     fn play(&mut self, samples: &[i16]) -> bool {
         self.output.extend_from_slice(samples);
         self.queued += 1;
+        self.played_after_cut += usize::from(self.cut_at.is_some());
         true
     }
 
@@ -36,6 +40,8 @@ impl Device for Speaker {
 
     fn interrupt(&mut self) -> u64 {
         self.interrupted += 1;
+        self.cut_at.get_or_insert_with(std::time::Instant::now);
+        self.cuts.push(std::time::Instant::now());
         self.queued = 0;
         std::mem::take(&mut self.played)
     }
@@ -558,6 +564,284 @@ fn live_onset_to_silence_takes_three_10_ms_frames_and_never_inhibits_twice() {
     );
     assert_eq!(audio_ms, 30);
     assert!(audio_ms as u128 + p95.as_millis() < 100);
+}
+
+#[test]
+fn live_onset_to_playback_suppression_is_measured_over_100_paced_onsets() {
+    use std::time::{Duration, Instant};
+    const ONSETS: usize = 100;
+    const FRAME: Duration = Duration::from_millis(10);
+    let mut decisive = Vec::new();
+    let mut from_onset = Vec::new();
+    let mut wall = Vec::new();
+    for onset in 0..ONSETS {
+        let mut rig = Rig::new(&[]);
+        rig.say("Working on the parallel jobs slider.");
+        assert_eq!(rig.device.queued, 4, "onset {onset}: reply is playing");
+        rig.hear(30, 5);
+        assert_eq!(rig.device.interrupted, 0, "onset {onset}: quiet room");
+        let first_speech_frame = Instant::now();
+        let mut compute = Duration::ZERO;
+        let mut last = Duration::ZERO;
+        let mut frames = 0;
+        while rig.device.interrupted == 0 {
+            frames += 1;
+            assert!(
+                frames <= 3,
+                "onset {onset}: no cut after {frames} speech frames"
+            );
+            std::thread::sleep(
+                (first_speech_frame + FRAME * frames).saturating_duration_since(Instant::now()),
+            );
+            let started = Instant::now();
+            rig.hear(5000, 1);
+            last = started.elapsed();
+            compute += last;
+        }
+        assert_eq!(
+            (frames, rig.authority.counts()),
+            (3, (1, 0)),
+            "onset {onset}"
+        );
+        decisive.push(last);
+        from_onset.push(FRAME * frames + compute);
+        wall.push(
+            rig.device
+                .cut_at
+                .expect("playback was never cut")
+                .duration_since(first_speech_frame),
+        );
+
+        assert_eq!(rig.device.interrupted, 1, "onset {onset}");
+        assert_eq!(rig.device.queued, 0, "onset {onset}: device queue drained");
+        assert_eq!(
+            rig.voice.as_ref().unwrap().cancelled,
+            1,
+            "onset {onset}: synthesizer cancelled"
+        );
+        assert_eq!(
+            rig.voice.as_ref().unwrap().frames,
+            0,
+            "onset {onset}: no rendered speech left"
+        );
+        for expected in [LiveVoiceEvent::Onset, LiveVoiceEvent::AudioClear] {
+            assert_eq!(
+                rig.events
+                    .iter()
+                    .filter(|event| **event == expected)
+                    .count(),
+                1,
+                "onset {onset}: {expected:?} reported once"
+            );
+        }
+
+        let output = rig.device.output.len();
+        let spoken = rig.voice.as_ref().unwrap().spoken.len();
+        rig.hear(5000, 30);
+        rig.hear(30, 30);
+        assert_eq!(
+            rig.device.output.len(),
+            output,
+            "onset {onset}: stale playback reached the device after the cut"
+        );
+        assert_eq!(rig.device.played_after_cut, 0, "onset {onset}");
+        assert_eq!(rig.device.queued, 0, "onset {onset}");
+        assert_eq!(rig.device.interrupted, 1, "onset {onset}: cut twice");
+        assert_eq!(rig.voice.as_ref().unwrap().spoken.len(), spoken);
+        assert_eq!(
+            rig.authority.counts(),
+            (1, 0),
+            "onset {onset}: inhibited twice"
+        );
+    }
+    let percentile = |values: &mut Vec<Duration>, per_cent: usize| {
+        values.sort();
+        values[(values.len() * per_cent).div_ceil(100) - 1]
+    };
+    for (name, values) in [
+        ("decisive_frame_to_cut", &mut decisive),
+        ("onset_to_cut_with_3_frames", &mut from_onset),
+        ("onset_to_device_cut_wall_clock", &mut wall),
+    ] {
+        println!(
+            "{name} n={} p50={:?} p95={:?} p99={:?} max={:?}",
+            values.len(),
+            percentile(values, 50),
+            percentile(values, 95),
+            percentile(values, 99),
+            values.last().unwrap()
+        );
+    }
+    assert!(
+        percentile(&mut wall, 50) >= FRAME * 3,
+        "a cut before the three-frame decision is not an onset: {:?}",
+        percentile(&mut wall, 50)
+    );
+    assert!(percentile(&mut from_onset, 95) < Duration::from_millis(100));
+    assert!(
+        percentile(&mut wall, 95) < Duration::from_millis(100),
+        "onset to suppression p95 {:?}",
+        percentile(&mut wall, 95)
+    );
+}
+
+const PACED_FRAME: std::time::Duration = std::time::Duration::from_millis(10);
+
+struct PacedOnset {
+    started: std::time::Instant,
+    frames: u32,
+    compute: std::time::Duration,
+}
+
+fn paced_onset(rig: &mut Rig, label: &str) -> PacedOnset {
+    use std::time::{Duration, Instant};
+    let cuts = rig.device.cuts.len();
+    let started = Instant::now();
+    let mut compute = Duration::ZERO;
+    let mut frames = 0;
+    while rig.device.cuts.len() == cuts {
+        frames += 1;
+        assert!(frames <= 3, "{label}: no cut after {frames} speech frames");
+        std::thread::sleep(
+            (started + PACED_FRAME * frames).saturating_duration_since(Instant::now()),
+        );
+        let tick = Instant::now();
+        rig.hear(5000, 1);
+        compute += tick.elapsed();
+    }
+    PacedOnset {
+        started,
+        frames,
+        compute,
+    }
+}
+
+#[test]
+fn live_failed_onsets_and_a_re_enabled_voice_are_suppressed_in_three_frames_over_100_trials() {
+    use std::time::Duration;
+    const TRIALS: usize = 100;
+    let mut series: [(&str, Vec<Duration>, Vec<Duration>); 2] = [
+        ("onset_after_a_failed_onset", Vec::new(), Vec::new()),
+        ("onset_after_re_enable", Vec::new(), Vec::new()),
+    ];
+    for trial in 0..TRIALS {
+        let mut rig = Rig::new(&[]);
+        rig.say("Working on the parallel jobs slider.");
+        assert_eq!(rig.device.queued, 4, "trial {trial}: reply is playing");
+        rig.hear(30, 5);
+        rig.hear(5000, 1 + trial % 2);
+        rig.hear(30, 5);
+        assert_eq!(
+            (
+                rig.device.interrupted,
+                rig.device.queued,
+                rig.authority.counts()
+            ),
+            (0, 4, (0, 0)),
+            "trial {trial}: a failed onset cut the reply or inhibited control"
+        );
+        assert!(
+            !rig.events.contains(&LiveVoiceEvent::Onset),
+            "trial {trial}: a failed onset was reported as an onset"
+        );
+
+        let first = paced_onset(
+            &mut rig,
+            &format!("trial {trial} onset after a failed onset"),
+        );
+        assert_eq!(first.frames, 3, "trial {trial}: first onset");
+        assert_eq!(
+            (
+                rig.device.interrupted,
+                rig.device.queued,
+                rig.authority.counts()
+            ),
+            (1, 0, (1, 0)),
+            "trial {trial}: first onset"
+        );
+        series[0]
+            .1
+            .push(rig.device.cuts[0].duration_since(first.started));
+        series[0].2.push(PACED_FRAME * first.frames + first.compute);
+
+        rig.hear(30, 40);
+        let heard = rig.device.output.len();
+        rig.say("Back on the parallel jobs slider.");
+        assert_eq!(
+            rig.device.queued, 4,
+            "trial {trial}: the re-enabled reply is playing"
+        );
+        rig.hear(30, 5);
+        assert_eq!(
+            rig.device.interrupted, 1,
+            "trial {trial}: quiet cut the re-enabled reply"
+        );
+
+        let second = paced_onset(&mut rig, &format!("trial {trial} onset after re-enable"));
+        assert_eq!(second.frames, 3, "trial {trial}: second onset");
+        assert_eq!(
+            (
+                rig.device.interrupted,
+                rig.device.queued,
+                rig.authority.counts()
+            ),
+            (2, 0, (2, 0)),
+            "trial {trial}: second onset"
+        );
+        assert_eq!(rig.voice.as_ref().unwrap().cancelled, 2, "trial {trial}");
+        series[1]
+            .1
+            .push(rig.device.cuts[1].duration_since(second.started));
+        series[1]
+            .2
+            .push(PACED_FRAME * second.frames + second.compute);
+
+        let output = rig.device.output.len();
+        assert!(
+            output > heard,
+            "trial {trial}: re-enabled reply never played"
+        );
+        rig.hear(5000, 30);
+        rig.hear(30, 30);
+        assert_eq!(
+            rig.device.output.len(),
+            output,
+            "trial {trial}: stale playback reached the device after the second cut"
+        );
+        assert_eq!(
+            (rig.device.interrupted, rig.authority.counts()),
+            (2, (2, 0)),
+            "trial {trial}: cut or inhibited twice for one onset"
+        );
+    }
+    let percentile = |values: &mut Vec<Duration>, per_cent: usize| {
+        values.sort();
+        values[(values.len() * per_cent).div_ceil(100) - 1]
+    };
+    for (name, wall, from_onset) in &mut series {
+        for (kind, values) in [
+            ("wall_clock", &mut *wall),
+            ("three_frames_plus_compute", &mut *from_onset),
+        ] {
+            println!(
+                "{name} {kind} n={} p50={:?} p95={:?} p99={:?} max={:?}",
+                values.len(),
+                percentile(values, 50),
+                percentile(values, 95),
+                percentile(values, 99),
+                values.last().unwrap()
+            );
+            assert!(
+                percentile(values, 95) < Duration::from_millis(100),
+                "{name} {kind} p95 {:?}",
+                percentile(values, 95)
+            );
+        }
+        assert!(
+            percentile(wall, 50) >= PACED_FRAME * 3,
+            "{name}: a cut before the three-frame decision is not an onset"
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]

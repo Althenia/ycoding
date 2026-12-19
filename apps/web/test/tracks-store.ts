@@ -74,8 +74,17 @@ const defaultAutonomy = {
   },
 }
 
-function answer(request: RelayRequestView, dispatch: Dispatch, peer: BinarySocket, snapshots: Map<string, number>) {
+function answer(request: RelayRequestView, dispatch: Dispatch, peer: BinarySocket, snapshots: Map<string, number>, malformed: string[]) {
   if (request.operation === "workspace.list") return peer.result(dispatch, { data: [] })
+  if (request.operation === "session.scenario.list") {
+    const input = request.input ?? {}
+    const unexpected = Object.keys(input).filter((key) => key !== "messageID" && key !== "limit")
+    if (request.sessionID === undefined || unexpected.length > 0 || (input.messageID !== undefined && typeof input.messageID !== "string")) {
+      malformed.push(`session.scenario.list ${JSON.stringify({ sessionID: request.sessionID, input })}`)
+      return
+    }
+    return peer.result(dispatch, { data: { blocks: [], truncated: false } })
+  }
   if (request.operation === "session.list")
     return peer.result(dispatch, { data: { data: [fixtureSession("ses_a"), fixtureSession("ses_b")], cursor: {} } })
   if (request.operation === "session.status") return peer.result(dispatch, { running: [], attention: [] })
@@ -163,6 +172,7 @@ export function storeTracksFixture(options: TracksStoreOptions = {}) {
     await flushMicrotasks()
   }
   const snapshotCounts = new Map<string, number>()
+  const malformed: string[] = []
   const store = createRemoteStore({
     http: createRemoteHttp(),
     batchMs: 0,
@@ -187,7 +197,7 @@ export function storeTracksFixture(options: TracksStoreOptions = {}) {
             () => clock.now,
             (request, dispatch, peer) => {
               if (options.respond?.(request, dispatch, peer)) return
-              answer(request, dispatch, peer, snapshotCounts)
+              answer(request, dispatch, peer, snapshotCounts, malformed)
             },
             options.sourceEpoch?.(sockets.length) ?? fixtureSourceEpoch,
             undefined,
@@ -227,6 +237,7 @@ export function storeTracksFixture(options: TracksStoreOptions = {}) {
     cleanup: () => {
       unsubscribe()
       store.dispose()
+      if (malformed.length > 0) throw new Error(`Malformed fixture requests: ${malformed.join("; ")}`)
     },
   }
 }

@@ -33,6 +33,11 @@ const open = async (width: number, mode = "focus") => {
 }
 
 const settle = (page: Page) => page.evaluate(`document.fonts.ready.then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))).then(() => Promise.allSettled(document.getAnimations().filter(a => a.effect.getTiming().iterations === 1).map(a => a.finished))).then(() => true)`)
+const openSettings = async (page: Page) => {
+  await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+  await until(page, `!!document.querySelector('.overlay--sessions-sheet a[data-destination="settings"]')`, "destinations")
+  await page.evaluate(`document.querySelector('.overlay--sessions-sheet a[data-destination="settings"]').click()`)
+}
 const click = (page: Page, selector: string) => page.evaluate(`document.querySelector('${selector}').click()`)
 const centered = async (page: Page) => {
   await settle(page)
@@ -40,7 +45,7 @@ const centered = async (page: Page) => {
     const box = s => document.querySelector(s)?.getBoundingClientRect()
     const left = 0, right = innerWidth
     const lane = box('.conversation-pane'), composer = box('.composer--footer .composer__body')
-    return [lane, composer].every(b => b && Math.abs(b.left + b.right - left - right) < 22 && b.left >= left && b.right <= right && b.width <= 1024 && (innerWidth < 1200 || !document.querySelector('.conversation-pane[data-session-view="focus"]') || b.width > 900))
+    return [lane, composer].every(b => b && Math.abs(b.left + b.right - left - right) < 22 && b.left >= left && b.right <= right && b.width <= (innerWidth >= 1600 ? 1080 : 1024) && (innerWidth < 1200 || !document.querySelector('.conversation-pane[data-session-view="focus"]') || b.width > 900))
   })()`)).toBe(true)
 }
 
@@ -531,6 +536,12 @@ for (const width of [390, 1440]) {
       await until(page, `!!document.querySelector('#pending-requests [data-review-item]')`, "ordinary dock when off")
       await page.pressEscape()
       await until(page, `!!document.querySelector('.decision-dock__collapsed')`, "collapsed dock")
+      const interrupts = () => page.evaluate(`remoteMutationReport().filter(entry=>entry.operation==='session.interrupt').length`)
+      expect(await interrupts()).toBe(0)
+      await page.pressEscape()
+      await until(page, `remoteMutationReport().some(entry=>entry.operation==='session.interrupt')`, "second Escape interrupt")
+      await settle(page)
+      expect(await interrupts()).toBe(1)
       await page.evaluate(`remoteSetDefer(true)`)
       await until(page, `!document.querySelector('#pending-requests [data-review-item], .decision-dock__collapsed')`, "stale dock removed")
       expect(await sample("toggle")).toEqual(before)
@@ -758,6 +769,57 @@ for (const reduce of [false, true]) {
     } finally { await page.close() }
   }, 60_000)
 }
+
+test("Daedalus continuity: the Settings Animations switch ends tab motion at once, keeps the reader, draft and boxes, and the next tab change honours it", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.setViewport(1440, 1000)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=reading-room-1440&sessionView=focus&details=folded&theme=dark`)
+    await until(page, `!!document.querySelector('.conversation-pane[data-session-view="focus"] .transcript-message')`, "focus")
+    await settle(page)
+    const boxes = `(() => ['.conversation-pane', '.top-bar', '.atelier-tabs', '.composer--footer .composer__body'].map(selector => { const b = document.querySelector(selector).getBoundingClientRect(); return [b.x, b.y, b.width, b.height].map(Math.round).join() }).join(' / '))()`
+    const running = `document.getAnimations().filter(a => a.playState === 'running' && a.effect.getTiming().iterations === 1).length`
+    const before = await page.evaluate(boxes, decodeString)
+    const draft = "keep this draft"
+    await page.evaluate(`(() => { const input = document.querySelector('.composer__input'); input.focus(); document.execCommand('insertText', false, ${JSON.stringify(draft)}) })()`)
+    expect(await page.evaluate(`document.documentElement.dataset.animations`, decodeString)).toBe("on")
+    await page.setAnimationPlaybackRate(0.05)
+    await page.evaluate(`document.querySelector('#atelier-tab-timeline').click()`)
+    await until(page, `!!document.querySelector('.conversation-pane[data-session-view="timeline"] .swimlanes__row')`, "timeline rows")
+    expect(await page.evaluate(running, decodeNumber)).toBeGreaterThan(0)
+    await openSettings(page)
+    await until(page, `location.pathname === '/remote/settings' && !!document.querySelector('button[aria-label="Animations"]')`, "Settings")
+    await page.evaluate(`document.querySelector('button[aria-label="Animations"]').click()`)
+    await until(page, `document.documentElement.dataset.animations === 'off' && document.querySelector('button[aria-label="Animations"]').getAttribute('aria-checked') === 'false'`, "animations off")
+    await page.setAnimationPlaybackRate(1)
+    await until(page, `${running} === 0`, "tab motion ended")
+    await page.evaluate(`history.back()`)
+    await until(page, `location.pathname !== '/remote/settings' && !!document.querySelector('.conversation-pane[data-session-view="timeline"] .swimlanes__row')`, "timeline restored")
+    await settle(page)
+    expect(await page.evaluate(`document.querySelector('#atelier-tab-timeline').getAttribute('aria-selected')`, decodeString)).toBe("true")
+    expect(await page.evaluate(`document.querySelectorAll('.conversation-pane').length`, decodeNumber)).toBe(1)
+    expect(await page.evaluate(`document.querySelector('.composer__input').value ?? document.querySelector('.composer__input').textContent`, decodeString)).toContain(draft)
+    const rows = `(() => { const rows = [...document.querySelectorAll('.timeline-view .swimlanes__row')]; return rows.length > 0 && rows.every(row => getComputedStyle(row).opacity === '1' && getComputedStyle(row).translate === 'none') })()`
+    expect(await page.evaluate(rows)).toBe(true)
+    await page.evaluate(`document.querySelector('#atelier-tab-focus').click()`)
+    await until(page, `!!document.querySelector('.conversation-pane[data-session-view="focus"] .transcript-message')`, "focus after off")
+    expect(await page.evaluate(`document.getAnimations().filter(a => a.playState === 'running' && a.effect.getTiming().iterations === 1 && /sheet-rise|view-arrive/.test(a.animationName ?? '')).length`, decodeNumber)).toBe(0)
+    await settle(page)
+    expect(await page.evaluate(boxes, decodeString)).toBe(before)
+    await openSettings(page)
+    await until(page, `location.pathname === '/remote/settings' && !!document.querySelector('button[aria-label="Animations"]')`, "Settings again")
+    await page.evaluate(`document.querySelector('button[aria-label="Animations"]').click()`)
+    await until(page, `document.documentElement.dataset.animations === 'on'`, "animations on")
+    await page.evaluate(`history.back()`)
+    await until(page, `location.pathname !== '/remote/settings' && !!document.querySelector('.conversation-pane[data-session-view="focus"] .transcript-message')`, "focus restored")
+    await settle(page)
+    await page.evaluate(`document.querySelector('#atelier-tab-timeline').click()`)
+    await until(page, `!!document.querySelector('.conversation-pane[data-session-view="timeline"] .swimlanes__row')`, "timeline with motion")
+    expect(await page.evaluate(running, decodeNumber)).toBeGreaterThan(0)
+    await settle(page)
+    expect((await page.evaluate(boxes, decodeString)).split(" / ").slice(1, 3)).toEqual(before.split(" / ").slice(1, 3))
+  } finally { await page.close() }
+}, 60_000)
 
 test("Daedalus continuity: a panel divider follows the pointer directly through a drag reversal and restores width exactly", async () => {
   const page = await browser.openPage()

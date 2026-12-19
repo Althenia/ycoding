@@ -251,6 +251,24 @@ struct OverlayTests {
         penOverlay.close()
         check(!penOverlay.penActive && announced.last == false, "Teardown left the pen on: \(announced)")
 
+        let first = WindowPlacement(windowID: 7, bounds: CGRect(x: 100, y: 100, width: 400, height: 300), displayID: 1, scale: 2, space: nil)
+        let resized = WindowPlacement(windowID: 7, bounds: CGRect(x: 100, y: 100, width: 500, height: 300), displayID: 1, scale: 2, space: nil)
+        var inkPlacement: WindowPlacement? = first
+        let inkOverlay = LiveOverlay(target: penTarget, placement: { _ in inkPlacement })
+        let firstInk = try OverlayAnchor(placement: first, revision: "r1", shapes: [OverlayShape(kind: .spotlight, rect: CGRect(x: 10, y: 20, width: 120, height: 24), points: [], label: nil)])
+        check(inkOverlay.show(firstInk) && inkOverlay.revision == "r1", "An anchored overlay was refused on its own window")
+        inkPlacement = resized
+        check(!inkOverlay.reproject() && inkOverlay.revision == nil && !inkOverlay.visible && inkOverlay.focus == nil,
+              "A target change kept the old observation's ink: revision \(String(describing: inkOverlay.revision)), visible \(inkOverlay.visible)")
+        let lateInk = try OverlayAnchor(placement: first, revision: "r1", shapes: [OverlayShape(kind: .spotlight, rect: CGRect(x: 10, y: 20, width: 120, height: 24), points: [], label: nil)])
+        check(!inkOverlay.show(lateInk) && inkOverlay.revision == nil && !inkOverlay.visible,
+              "A late old anchor drew on the changed target: revision \(String(describing: inkOverlay.revision)), visible \(inkOverlay.visible)")
+        let freshInk = try OverlayAnchor(placement: resized, revision: "r2", shapes: [OverlayShape(kind: .spotlight, rect: CGRect(x: 440, y: 20, width: 50, height: 24), points: [], label: nil)])
+        check(inkOverlay.show(freshInk) && inkOverlay.revision == "r2", "The new observation's anchor was refused on the changed target")
+        inkOverlay.clear()
+        check(inkOverlay.revision == nil && !inkOverlay.visible && inkOverlay.focus == nil, "Clear left anchored ink behind")
+        inkOverlay.close()
+
         if let directory = ProcessInfo.processInfo.environment["YCODING_OVERLAY_RENDER_DIR"] {
             try blank.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(directory)/cleared.png"))
             try early.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "\(directory)/progress.png"))

@@ -60,7 +60,7 @@ import { DecisionGrades, DecisionProvenance } from "./decision-grades"
 import { ProjectEscalationNote } from "./project-escalation"
 import { guardrailWaiting } from "../guardrail-wait"
 import { LinkifiedText, Markdown, MarkdownClipboard, MarkdownLinkContext } from "./markdown"
-import { isManagedArtifactLink } from "../artifact"
+import { isManagedArtifactLink, previewBlocked } from "../artifact"
 import type { PreviewTarget } from "./artifact-preview"
 import { matchesCapturedFile, previewImageMime, type ResolvedFileReference } from "./transcript-links"
 import { copyText as copyToClipboard } from "./clipboard"
@@ -562,6 +562,10 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
     const directory = sessionDirectory()?.replace(/\/+$/, "")
     const state = remote.state()
     if (props.preview && isManagedArtifactLink(reference, directory) && state.activeDeviceID && state.activeSessionID) {
+      if (previewBlocked(state)) {
+        showLinkNotice(`Cannot open ${reference.display}: the machine is offline or reconnecting. Try again in a moment.`)
+        return
+      }
       clearFilePreview()
       setLinkNotice(undefined)
       props.preview({ reference, deviceID: state.activeDeviceID, sessionID: state.activeSessionID,

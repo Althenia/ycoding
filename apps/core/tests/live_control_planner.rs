@@ -743,6 +743,7 @@ async fn real_local_models_plan_the_build_settings_task() {
         width: 640,
         height: 400,
         captured_ms: 1,
+        epoch: 0,
     };
     let observation = Observation::from_value(
         "macos",

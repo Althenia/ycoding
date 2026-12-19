@@ -10,7 +10,12 @@ beforeAll(async () => {
   server = Bun.spawn(["bunx", "vite", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], { cwd: import.meta.dir.replace(/\/verify$/, ""), env: { ...process.env, YCODING_WEB_VERIFY: "1" }, stdout: "ignore", stderr: "ignore" })
   for (let i = 0; i < 60; i++) { if (await fetch(`http://127.0.0.1:${port}/verify/typography-fixture.html`).then((response) => response.ok).catch(() => false)) break; await Bun.sleep(100) }
   browser = await launchBrowser(chrome, 390, 844)
-})
+  const warm = await browser.openPage()
+  try {
+    await warm.navigate(`http://127.0.0.1:${port}/`)
+    await warm.evaluate(`new Promise((resolve) => { const done = () => document.querySelector('.marketing') !== null && (observer.disconnect(), resolve(true)); const observer = new MutationObserver(done); observer.observe(document, { childList: true, subtree: true }); done() })`)
+  } finally { await warm.close() }
+}, 30_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 async function wait(page: Awaited<ReturnType<typeof browser.openPage>>, expression: string) {
   for (let i = 0; i < 100; i++) { if (await page.evaluate(expression)) return; await Bun.sleep(30) }

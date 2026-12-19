@@ -324,6 +324,7 @@ mod fixture {
 const MASTER: &str = "ses_voice_master";
 const MEMBER: &str = "ses_voice_member";
 const SESSION: &str = "ses_voice_chat";
+const DENIED: &str = "ses_voice_denied";
 const MODELS: &str = r#"{"openai":{"id":"openai","name":"OpenAI","env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai-compatible","models":{"gpt-runtime":{"id":"gpt-runtime","name":"Runtime","release_date":"2026-01-01","attachment":false,"reasoning":false,"tool_call":true,"limit":{"context":128000,"output":8192}}}}}"#;
 type Peer = WebSocketStream<TcpStream>;
 async fn wire(peer: &mut Peer) -> String {
@@ -1636,6 +1637,334 @@ async fn profiles_and_live_summary(
         .await
         .unwrap();
     assert_eq!(active(core).as_str(), Some("voice-oauth"));
+    const PROFILE_REQUIRED: &str = "Native transport failed: Voice requires an API-key profile. Add one in Integrations, then set voice.openai.profile or voice.google.profile in ycoding.json.";
+    let checked = |profile: Option<&str>| VoiceOptions {
+        profile: profile.map(str::to_owned),
+        ..Default::default()
+    };
+    client
+        .check_voice(start("route_check_named_key", checked(Some("voice-key"))))
+        .await
+        .unwrap();
+    for (index, profile) in [
+        Some("Voice-Key"),
+        Some("voice-oauth"),
+        Some("missing"),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write_voice(true, "openai", profile);
+        let refused = client
+            .check_voice(start(
+                &format!("route_check_refused_{index}"),
+                checked(Some("voice-key")),
+            ))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !refused.contains("synthetic") && !refused.contains("voice-key"),
+            "route check case {index} leaked credential detail"
+        );
+        assert_eq!(
+            refused, PROFILE_REQUIRED,
+            "route check case {index} lost the runtime's typed refusal"
+        );
+    }
+    write_voice(true, "openai", Some("voice-key"));
+    let mut excluded = checked(Some("voice-key"));
+    excluded.preview = true;
+    assert!(
+        client
+            .check_voice(start("route_check_preview", excluded))
+            .await
+            .is_err()
+    );
+    assert!(
+        exec::timeout(Duration::from_millis(200), speech.accept())
+            .await
+            .is_err(),
+        "a route check reached the provider"
+    );
+    client
+        .check_voice(start("route_check_repeat", checked(Some("voice-key"))))
+        .await
+        .unwrap();
+}
+
+async fn gemini_route_check_refuses_missing_and_recovers(
+    core: &Core,
+    client: &Client,
+    speech: &TcpListener,
+    project: &Path,
+    endpoint: &str,
+) {
+    use ycoding_core::{ycoding_schema::voice::VoiceOptions, ycoding_store::resources::Secret};
+    const PROFILE_REQUIRED: &str = "Native transport failed: Voice requires an API-key profile. Add one in Integrations, then set voice.openai.profile or voice.google.profile in ycoding.json.";
+    let write_voice = |provider: &str, profile: Option<&str>| {
+        let model = if provider == "google" {
+            "gemini-4-live"
+        } else {
+            "gpt-realtime-2.1"
+        };
+        let profile_json = profile
+            .map(|name| format!(r#","profile":"{name}""#))
+            .unwrap_or_default();
+        std::fs::write(
+            project.join("ycoding.json"),
+            format!(
+                r#"{{"model":{{"providerID":"openai","model":"gpt-runtime"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}},"voice":{{"enable":true,"provider":"{provider}","{provider}":{{"model":"{model}"{profile_json}}}}}}}"#
+            ),
+        )
+        .unwrap();
+    };
+    let check = |provider: VoiceProvider, epoch: &str, profile: Option<&str>| VoiceStart {
+        session_id: SESSION.into(),
+        provider,
+        client_epoch: epoch.into(),
+        options: VoiceOptions {
+            profile: profile.map(str::to_owned),
+            ..Default::default()
+        },
+    };
+    fn assert_refused<E: std::fmt::Debug + std::fmt::Display>(result: Result<(), E>, label: &str) {
+        let refused = result.expect_err(label).to_string();
+        assert!(
+            !refused.contains("synthetic")
+                && !refused.contains("studio-key")
+                && !refused.contains("openai-restored"),
+            "{label} leaked credential detail"
+        );
+        assert_eq!(
+            refused, PROFILE_REQUIRED,
+            "{label} lost the runtime's typed refusal"
+        );
+    }
+    for (index, profile) in [
+        Some("studio-key"),
+        Some("voice-key"),
+        Some(" "),
+        Some("missing"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write_voice("google", profile);
+        assert_refused(
+            client
+                .check_voice(check(
+                    VoiceProvider::GeminiLive,
+                    &format!("gemini_check_missing_{index}"),
+                    profile,
+                ))
+                .await,
+            &format!("gemini missing {index}"),
+        );
+    }
+    write_voice("openai", Some("openai-restored"));
+    assert_refused(
+        client
+            .check_voice(check(
+                VoiceProvider::OpenAIRealtime,
+                "openai_check_missing_restored",
+                Some("openai-restored"),
+            ))
+            .await,
+        "openai missing before create",
+    );
+    assert!(
+        exec::timeout(Duration::from_millis(200), speech.accept())
+            .await
+            .is_err(),
+        "a refused route check reached the provider"
+    );
+    for (id, provider, label, secret, version) in [
+        (
+            "credential_gemini_oauth",
+            "google",
+            "gemini-oauth",
+            r#"{"type":"oauth","methodID":"gemini-oauth","access":"synthetic-access","refresh":"synthetic-refresh","expires":9007199254740000,"metadata":{"accountID":"synthetic-google-account"}}"#,
+            10,
+        ),
+        (
+            "credential_gemini_key",
+            "google",
+            "studio-key",
+            r#"{"type":"key","key":"synthetic-google-key"}"#,
+            11,
+        ),
+        (
+            "credential_openai_restored",
+            "openai",
+            "openai-restored",
+            r#"{"type":"key","key":"synthetic-openai-restored"}"#,
+            12,
+        ),
+    ] {
+        core.credentials
+            .create(
+                id.into(),
+                provider.into(),
+                Some(label.into()),
+                Secret::new(parse_json(secret).unwrap()).unwrap(),
+                version,
+            )
+            .await
+            .unwrap();
+    }
+    core.credentials
+        .activate("credential_gemini_oauth".into(), 13)
+        .await
+        .unwrap();
+    write_voice("google", Some("studio-key"));
+    client
+        .check_voice(check(
+            VoiceProvider::GeminiLive,
+            "gemini_check_restored",
+            Some("studio-key"),
+        ))
+        .await
+        .unwrap();
+    write_voice("openai", Some("openai-restored"));
+    client
+        .check_voice(check(
+            VoiceProvider::OpenAIRealtime,
+            "openai_check_restored",
+            Some("openai-restored"),
+        ))
+        .await
+        .unwrap();
+    for (index, (provider, config_provider, profile)) in [
+        (VoiceProvider::GeminiLive, "google", Some("Studio-Key")),
+        (VoiceProvider::GeminiLive, "google", Some("gemini-oauth")),
+        (VoiceProvider::GeminiLive, "google", None),
+        (VoiceProvider::OpenAIRealtime, "openai", Some("studio-key")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write_voice(config_provider, profile);
+        assert_refused(
+            client
+                .check_voice(check(
+                    provider,
+                    &format!("cross_provider_refused_{index}"),
+                    profile,
+                ))
+                .await,
+            &format!("cross/invalid {index}"),
+        );
+    }
+    core.credentials
+        .create(
+            "credential_gemini_dup".into(),
+            "google".into(),
+            Some("studio-key-dup".into()),
+            Secret::new(parse_json(r#"{"type":"key","key":"synthetic-google-dup"}"#).unwrap())
+                .unwrap(),
+            14,
+        )
+        .await
+        .unwrap();
+    core.credentials
+        .update(
+            "credential_gemini_dup".into(),
+            Some("studio-key".into()),
+            None,
+            14,
+        )
+        .await
+        .unwrap();
+    let studio_key_count = |core: &Core| {
+        let credentials = core.credentials.clone();
+        async move {
+            exec::spawn_blocking(move || {
+                credentials
+                    .list(&"google".into())
+                    .unwrap()
+                    .into_iter()
+                    .filter(|row| row.label().as_str() == Some("studio-key"))
+                    .count()
+            })
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(studio_key_count(core).await, 2);
+    write_voice("google", Some("studio-key"));
+    assert_refused(
+        client
+            .check_voice(check(
+                VoiceProvider::GeminiLive,
+                "gemini_check_duplicate",
+                Some("studio-key"),
+            ))
+            .await,
+        "gemini duplicate label",
+    );
+    core.credentials
+        .remove("credential_gemini_dup".into(), 15)
+        .await
+        .unwrap();
+    assert_eq!(studio_key_count(core).await, 1);
+    client
+        .check_voice(check(
+            VoiceProvider::GeminiLive,
+            "gemini_check_dedup_recovered",
+            Some("studio-key"),
+        ))
+        .await
+        .unwrap();
+    write_voice("openai", Some("voice-key"));
+    assert!(
+        exec::timeout(Duration::from_millis(200), speech.accept())
+            .await
+            .is_err(),
+        "a Gemini/OpenAI route check or recovery reached the provider"
+    );
+}
+
+async fn route_check_refuses_a_provider_the_location_policy_denies(
+    client: &Client,
+    speech: &TcpListener,
+) {
+    use ycoding_core::ycoding_schema::voice::VoiceOptions;
+    let check = |session: &str, epoch: &str| VoiceStart {
+        session_id: session.into(),
+        provider: VoiceProvider::OpenAIRealtime,
+        client_epoch: epoch.into(),
+        options: VoiceOptions {
+            profile: Some("voice-key".into()),
+            ..Default::default()
+        },
+    };
+    client
+        .check_voice(check(SESSION, "policy_control"))
+        .await
+        .unwrap();
+    for epoch in ["policy_denied_first", "policy_denied_second"] {
+        let refused = client
+            .check_voice(check(DENIED, epoch))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            refused, "Native transport failed: voice denied",
+            "{epoch}: a provider the Location policy denies was not refused with the typed denial"
+        );
+    }
+    assert!(
+        exec::timeout(Duration::from_millis(200), speech.accept())
+            .await
+            .is_err(),
+        "a policy-denied route check reached the provider"
+    );
+    client
+        .check_voice(check(SESSION, "policy_restored"))
+        .await
+        .unwrap();
 }
 
 async fn live_summary_reaches_the_provider_and_is_cut(
@@ -1814,6 +2143,10 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
         .unwrap();
     };
     write_project_voice("google");
+    let denied_directory = root.join("denied-project");
+    std::fs::create_dir_all(&denied_directory).unwrap();
+    std::fs::write(denied_directory.join("ycoding.json"),format!(r#"{{"model":{{"providerID":"openai","model":"gpt-runtime"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}},"voice":{{"enable":true,"provider":"openai","openai":{{"profile":"voice-key","model":"gpt-realtime-2.1"}}}},"experimental":{{"policies":[{{"action":"provider.use","resource":"openai","effect":"deny"}}]}}}}"#)).unwrap();
+    let denied_placement = denied_directory.to_str().unwrap().to_owned();
     let placement = directory.to_str().unwrap().to_owned();
     store
         .submit(move |tx| {
@@ -1843,6 +2176,27 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
                 row.id = id.into();
                 SessionTable::insert(tx, &row)?;
             }
+            project::ProjectTable::insert(
+                tx,
+                &project::Project {
+                    id: "prj_two".into(),
+                    worktree: denied_placement.as_str().into(),
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                    sandboxes: vec![],
+                    commands: None,
+                },
+            )?;
+            row.id = DENIED.into();
+            row.project_id = "prj_two".into();
+            row.directory = denied_placement.as_str().into();
+            SessionTable::insert(tx, &row)?;
             Ok(())
         })
         .unwrap()
@@ -1964,6 +2318,9 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
         &endpoint,
     )
     .await;
+    gemini_route_check_refuses_missing_and_recovers(&core, &client, &speech, &directory, &endpoint)
+        .await;
+    route_check_refuses_a_provider_the_location_policy_denies(&client, &speech).await;
     live_summary_reaches_the_provider_and_is_cut(&client, &speech, &root.join("live-status.json"))
         .await;
     client.shutdown().await.unwrap();

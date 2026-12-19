@@ -1,0 +1,40 @@
+{
+  "reply_keys": ["elements", "pathname", "postcondition", "revision"],
+  "element_keys": ["anchor", "editable", "id", "label", "role"],
+  "cases": [
+    {
+      "name": "a fill from 4 to 8 on a rotated handle",
+      "label": "Parallel jobs",
+      "action": { "type": "fill", "text": "8" },
+      "expect": { "value": "8" },
+      "postcondition": "verified"
+    },
+    {
+      "name": "a fill the page resets to 4",
+      "label": "Pinned jobs",
+      "action": { "type": "fill", "text": "8" },
+      "expect": { "value": "8" },
+      "postcondition": "unverified"
+    },
+    {
+      "name": "the dispatched node is removed",
+      "label": "Delete A",
+      "action": { "type": "click" },
+      "expect": { "absent": true },
+      "postcondition": "verified"
+    },
+    {
+      "name": "the dispatched node is replaced by a hidden twin",
+      "label": "Swap D",
+      "action": { "type": "click" },
+      "expect": { "absent": true },
+      "postcondition": "unverified"
+    }
+  ],
+  "same_path_new_document": {
+    "label": "Reload verified page",
+    "action": { "type": "click" },
+    "expect": { "absent": true },
+    "error": { "type": "error", "code": "ownership" }
+  }
+}

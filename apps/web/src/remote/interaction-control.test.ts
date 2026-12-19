@@ -40,14 +40,15 @@ test("an unknown control mode or malformed task is never displayed as control", 
 
 function harness(initial: unknown) {
   const calls: Array<{ readonly operation: string; readonly input: unknown }> = []
-  const gates: Array<() => void> = []
+  const gates: Array<{ resolve: () => void; reject: () => void }> = []
   let status = initial
   let view: InteractionView | undefined
+  const trace: string[] = []
   const held = (operation: string, input: unknown) => {
     calls.push({ operation, input })
-    return new Promise<void>((resolve) => gates.push(resolve))
+    return new Promise<void>((resolve, reject) => gates.push({ resolve, reject: () => reject(new Error("refused")) }))
   }
-  const control = createInteractionControl((next) => { view = next })
+  const control = createInteractionControl((next) => { view = next; if (next) trace.push(`${next.busy ?? "idle"}|${interactionViewLabel(next.status)}`) })
   control.setSource({
     status: async () => readInteractionStatus(status) ?? "error",
     preview: async () => undefined,
@@ -55,7 +56,7 @@ function harness(initial: unknown) {
     resume: (generation) => held("resume", { generation }),
     control: (generation, action, text, requestID) => held("control", { generation, action, ...(text === undefined ? {} : { text, source: "typed", requestID }) }),
   })
-  return { control, calls, view: () => view, setStatus: (next: unknown) => { status = next }, release: () => gates.splice(0).forEach((resolve) => resolve()) }
+  return { control, calls, trace, view: () => view, setStatus: (next: unknown) => { status = next }, release: () => gates.splice(0).forEach((gate) => gate.resolve()), releaseFirst: () => gates.shift()?.resolve(), failFirst: () => gates.shift()?.reject() }
 }
 
 const settled = () => new Promise((resolve) => setTimeout(resolve, 0))
@@ -395,4 +396,103 @@ test("a draft acknowledges only the revision it submitted", () => {
   expect(draft.settle(unchanged, "s1", true)).toBe(true)
   expect(draft.text()).toBe("")
   expect(draft.settle(unchanged, "s1", true)).toBe(false)
+})
+
+test("Pause and Stop action reach the runtime while a steer is held and a repeated one is not sent twice", async () => {
+  const live = harness(attended)
+  await settled()
+  const steer = live.control.steer(generation, "Set parallel jobs to 8")
+  live.control.pause(generation)
+  live.control.pause(generation)
+  live.control.stopAction(generation)
+  expect(live.calls.map((call) => Reflect.get(Object(call.input), "action") ?? call.operation)).toEqual(["steer", "pause", "stop_action"])
+  live.release()
+  expect(await steer).toBe(true)
+  await settled()
+  expect(live.view()?.busy).toBeUndefined()
+})
+
+test("a steer that fails after Stop control is ignored and Stop stays pending until its own reply", async () => {
+  const live = harness(attended)
+  await settled()
+  const steer = live.control.steer(generation, "Set parallel jobs to 8")
+  live.control.stop(generation)
+  live.control.stopAction(generation)
+  live.control.pause(generation)
+  live.failFirst()
+  expect(await steer).toBe(false)
+  await settled()
+  expect(live.view()?.busy).toBe("stop")
+  expect(live.view()?.notice).toBe("Correction interrupted. Whether it arrived is unknown and it will not be resent automatically.")
+  expect(live.calls.map((call) => call.operation)).toEqual(["control", "stop"])
+})
+
+test("a steer that succeeds after Stop action cannot clear the Stop action still in flight", async () => {
+  const live = harness(attended)
+  await settled()
+  const steer = live.control.steer(generation, "Set parallel jobs to 8")
+  live.control.stopAction(generation)
+  const [first] = [live.calls.length]
+  expect(first).toBe(2)
+  live.release()
+  expect(await steer).toBe(true)
+  await settled()
+  expect(live.view()?.busy).toBeUndefined()
+  expect(live.view()?.notice).toBe("Correction interrupted. Whether it arrived is unknown and it will not be resent automatically.")
+})
+
+test("a Resume whose reply is still pending never suppresses a newer Pause, and its late reply leaves the Pause pending", async () => {
+  const live = harness({ ...attended, state: "paused", reason: "user_takeover" })
+  await settled()
+  live.control.resume(generation)
+  expect(live.view()?.busy).toBe("resume")
+  live.setStatus(attended)
+  void live.control.refresh()
+  await settled()
+  expect(live.view()?.status).toMatchObject({ state: "active" })
+  live.control.pause(generation)
+  expect(live.calls.map((call) => call.operation === "control" ? Reflect.get(Object(call.input), "action") : call.operation)).toEqual(["resume", "pause"])
+  expect(live.view()?.busy).toBe("pause")
+  live.releaseFirst()
+  await settled()
+  expect(live.view()?.busy).toBe("pause")
+  live.release()
+  await settled()
+  expect(live.view()?.busy).toBeUndefined()
+})
+
+test("Stop control is local until the backend reports it: requested, then checking, then the reported stopped state; a refused Stop never shows stopped", async () => {
+  const live = harness(attended)
+  await settled()
+  live.control.stop(generation)
+  live.setStatus({ state: "stopped", platform: "macos", generation, reason: "stopped", cleanup: "pending" })
+  live.release()
+  await settled()
+  const active = "macOS control active · Selected macOS window · Work with me"
+  const steps = live.trace.slice(live.trace.indexOf(`stop|${active}`))
+  expect(steps[0]).toBe(`stop|${active}`)
+  expect(steps).toContain("idle|Checking interaction…")
+  expect(steps.at(-1)).toBe("idle|macOS control stopped · Cleanup pending")
+  expect(steps.indexOf("idle|Checking interaction…")).toBeLessThan(steps.indexOf("idle|macOS control stopped · Cleanup pending"))
+
+  const refused = harness(attended)
+  await settled()
+  refused.control.stop(generation)
+  refused.failFirst()
+  await settled()
+  expect(refused.view()?.notice).toBe("Stop control was not confirmed. Check the reported status.")
+  expect(refused.view()?.status).not.toBe("checking")
+  expect(interactionViewLabel(refused.view()!.status)).not.toContain("stopped")
+})
+
+test("a pause keeps the step it interrupted and a resume or a stop leaves nothing timed behind", () => {
+  const active = readInteractionStatus(attended)
+  const paused = readInteractionStatus({ ...attended, state: "paused", reason: "user_takeover" })
+  const resumed = readInteractionStatus({ ...attended, state: "active" })
+  const stopped = readInteractionStatus({ state: "stopped", platform: "macos", generation, cleanup: "complete", reason: "stopped" })
+  if (!active || !paused || !resumed || !stopped) throw new Error("status")
+  expect(interactionTaskLabel(paused)).toBe(interactionTaskLabel(active))
+  expect(interactionTaskLabel(resumed)).toBe(interactionTaskLabel(active))
+  expect(interactionTaskLabel(stopped)).toBeUndefined()
+  expect(interactionViewLabel(stopped)).toBe("macOS control stopped · Cleanup complete")
 })

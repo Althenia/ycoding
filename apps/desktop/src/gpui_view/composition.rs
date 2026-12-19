@@ -454,7 +454,9 @@ impl RenderOnce for Sheet {
             ));
         }
         header = header.child(expand);
-        let width = f32::from(window.viewport_size().width).min(super::FOCUS_WIDTH) - 100.;
+        let width = f32::from(window.viewport_size().width)
+            .min(super::focus_width(f32::from(window.viewport_size().width)))
+            - 100.;
         let mut body = div()
             .id(format!("cells-{}-{expanded}", self.key))
             .flex()
@@ -538,10 +540,14 @@ impl Studio {
         let parsed = composition(text);
         if !compiled.blocks.is_empty()
             || parsed.components.is_empty()
-                && compiled
-                    .segments
-                    .iter()
-                    .any(|segment| matches!(segment, Segment::Pending))
+                && compiled.segments.iter().any(|segment| match segment {
+                    Segment::Pending => true,
+                    Segment::Issue(index) => compiled
+                        .issues
+                        .get(*index)
+                        .is_some_and(|issue| issue.block.is_some()),
+                    _ => false,
+                })
         {
             return Some(self.segments(&reply, compiled));
         }
@@ -632,9 +638,10 @@ impl Studio {
                 Segment::Block(block) => match owned.iter().position(|item| item.id == block) {
                     Some(position) => {
                         let block = owned.swap_remove(position);
+                        let key = blocks.key_for(reply.message, reply.index as u64, &block.id);
                         stack.child(probe(probe_id).child(BlockView {
                             store: blocks.clone(),
-                            key: format!("{}-{}", reply.message, block.id),
+                            key,
                             block,
                             palette: reply.palette,
                             stale: reply.stale,

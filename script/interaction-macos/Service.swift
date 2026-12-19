@@ -329,16 +329,18 @@ final class Service {
     private var isolated = IsolatedConsentFence()
     private var isolatedChannel = false
     private var isolatedPill = false
-    private var pill: LivePill?
+    private(set) var pill: LivePill?
     private let meter = VisualMeter()
     private var chooserUsed = false
     private var choosing = false
     private var attached = false
     private var connection: UUID?
     private var lastUserInput: UInt64 = 0
+    private let placement: (InteractionTarget) -> WindowPlacement?
 
-    fileprivate init(fence: InteractionFence, output: Output, gate: LiveGate, authentication: OwnerAuthentication, picking: WindowPicking,
-                     ownerPID: pid_t) {
+    init(fence: InteractionFence, output: Output, gate: LiveGate, authentication: OwnerAuthentication, picking: WindowPicking,
+         ownerPID: pid_t, placement: @escaping (InteractionTarget) -> WindowPlacement? = WindowHost.placement) {
+        self.placement = placement
         self.fence = fence
         self.output = output
         self.gate = gate
@@ -396,7 +398,7 @@ final class Service {
                     frame = try await worker.frame(lease: lease, target: active.target, revision: revision, controlID: controlID, fence: fence)
                 }
                 try fence.check(lease, target: active.target, revision: revision)
-                guard let placement = WindowHost.placement(active.target) else { throw Refusal.targetChanged }
+                guard let placement = placement(active.target) else { throw Refusal.targetChanged }
                 let shapes = try OverlayLayout.shapes(kind: request.kind, control: frame, label: request.label, points: request.points,
                                                       in: placement.bounds.size)
                 let anchor = try OverlayAnchor(placement: placement, revision: revision, shapes: shapes)
@@ -728,7 +730,7 @@ final class Service {
             }
             let (intents, barrier) = gate.bind(lease)
             await worker.gate(intents)
-            let overlay = mode == .background ? nil : LiveOverlay(target: target)
+            let overlay = mode == .background ? nil : LiveOverlay(target: target, placement: placement)
             overlay?.penChanged = { [weak self] enabled in
                 self?.pill?.penChanged(enabled)
                 self?.notice("pen", enabled: enabled)

@@ -781,6 +781,15 @@
         "session.message.rated/up",
         "session.message.rated/down"
       ]
+    },
+    {
+      "variant": 88,
+      "type": "session.scenario.saved",
+      "tests": [
+        "session.scenario.saved/save",
+        "session.scenario.saved/fork",
+        "session.scenario.saved/restore"
+      ]
     }
   ],
   "cases": [
@@ -10420,6 +10429,118 @@
       },
       "hex": "ba05770a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e74731000180142280a110a0f7365735f776972655f6576656e747312110a0f6d73675f776972655f6576656e74731802",
       "streamHex": "ba057b0a150a136576745f776972655f73747265616d5f32373711000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473109502180142280a110a0f7365735f776972655f6576656e747312110a0f6d73675f776972655f6576656e74731802"
+    },
+    {
+      "name": "session.scenario.saved/save",
+      "variant": 88,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.scenario.saved",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 9007199254740991,
+          "version": 1
+        },
+        "metadata": {
+          "": null,
+          "\ud800": {
+            "text": "\ud800😀\udfff",
+            "empty": [],
+            "zero": 0,
+            "no": false
+          }
+        },
+        "location": {
+          "directory": "/project",
+          "workspaceID": "wrk_fixture"
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "messageID": "msg_wire_events",
+          "part": 0,
+          "blockID": "lens",
+          "entry": {
+            "id": "scn_fixture",
+            "action": "save",
+            "label": "ƒ/4",
+            "revision": 1,
+            "content": "{\"values\":{}}",
+            "created": 42
+          },
+          "head": 1,
+          "current": "scn_fixture"
+        }
+      },
+      "hex": "c205cb020a120a106576745f776972655f666978747572651100000000000045401a5e0a080a020a0012020a000a520a04120200d8124a3a480a160a060a0474657874120c220a120800d83dd800deffdf0a0d0a070a05656d707479120232000a130a060a047a65726f12091900000000000000000a0a0a040a026e6f1202100022130a11736f757263652d65706f63682d746573742801321e0a110a0f7365735f776972655f6576656e747310ffffffffffffff0f18013a1b0a0a0a082f70726f6a656374120d0a0b77726b5f6669787475726542780a110a0f7365735f776972655f6576656e747312110a0f6d73675f776972655f6576656e7473180022060a046c656e732a350a0d0a0b73636e5f66697874757265100122060a04c6922f342801320f0a0d7b2276616c756573223a7b7d7d39000000000000454030013a0d0a0b73636e5f66697874757265",
+      "streamHex": "c205cb010a150a136576745f776972655f73747265616d5f32373811000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473109602180142780a110a0f7365735f776972655f6576656e747312110a0f6d73675f776972655f6576656e7473180022060a046c656e732a350a0d0a0b73636e5f66697874757265100122060a04c6922f342801320f0a0d7b2276616c756573223a7b7d7d39000000000000454030013a0d0a0b73636e5f66697874757265"
+    },
+    {
+      "name": "session.scenario.saved/fork",
+      "variant": 88,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.scenario.saved",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "messageID": "msg_wire_events",
+          "part": 0,
+          "blockID": "lens",
+          "entry": {
+            "id": "scn_fixture",
+            "action": "fork",
+            "label": "ƒ/4",
+            "revision": 1,
+            "content": "{\"values\":{}}",
+            "created": 42,
+            "from": "scn_origin"
+          },
+          "head": 1
+        }
+      },
+      "hex": "c205c6010a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e74731000180142770a110a0f7365735f776972655f6576656e747312110a0f6d73675f776972655f6576656e7473180022060a046c656e732a430a0d0a0b73636e5f6669787475726510021a0c0a0a73636e5f6f726967696e22060a04c6922f342801320f0a0d7b2276616c756573223a7b7d7d3900000000000045403001",
+      "streamHex": "c205ca010a150a136576745f776972655f73747265616d5f32373911000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473109702180142770a110a0f7365735f776972655f6576656e747312110a0f6d73675f776972655f6576656e7473180022060a046c656e732a430a0d0a0b73636e5f6669787475726510021a0c0a0a73636e5f6f726967696e22060a04c6922f342801320f0a0d7b2276616c756573223a7b7d7d3900000000000045403001"
+    },
+    {
+      "name": "session.scenario.saved/restore",
+      "variant": 88,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.scenario.saved",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "messageID": "msg_wire_events",
+          "part": 0,
+          "blockID": "lens",
+          "entry": {
+            "id": "scn_fixture",
+            "action": "restore",
+            "label": "ƒ/4",
+            "revision": 1,
+            "content": "{\"values\":{}}",
+            "created": 42,
+            "from": "scn_origin"
+          },
+          "head": 3
+        }
+      },
+      "hex": "c205c6010a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e74731000180142770a110a0f7365735f776972655f6576656e747312110a0f6d73675f776972655f6576656e7473180022060a046c656e732a430a0d0a0b73636e5f6669787475726510031a0c0a0a73636e5f6f726967696e22060a04c6922f342801320f0a0d7b2276616c756573223a7b7d7d3900000000000045403003",
+      "streamHex": "c205ca010a150a136576745f776972655f73747265616d5f32383011000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473109802180142770a110a0f7365735f776972655f6576656e747312110a0f6d73675f776972655f6576656e7473180022060a046c656e732a430a0d0a0b73636e5f6669787475726510031a0c0a0a73636e5f6f726967696e22060a04c6922f342801320f0a0d7b2276616c756573223a7b7d7d3900000000000045403003"
     }
   ],
   "synced": [

@@ -7,9 +7,9 @@ use gpui::{
 
 use super::{
     SceneProbe, Scoper, Section, TranscriptDisclosure, TranscriptText, TranscriptUi, action_button,
-    attachment_chip, conversation_inset, copy_button, delivery_status_view, desk, disabled_button,
-    feedback_view, queued_actions, receipt_row, reply_actions, scoped_markdown, section_element,
-    tracker, transcript, transcript_notice,
+    action_button_with_body, attachment_chip, conversation_inset, copy_button,
+    delivery_status_view, desk, disabled_button, feedback_view, queued_actions, receipt_row,
+    reply_actions, scoped_markdown, section_element, tracker, transcript, transcript_notice,
 };
 use crate::{
     atelier::{Status, Unit},
@@ -1419,8 +1419,8 @@ pub fn focus_sheet(
                     .flex_col()
                     .gap_2()
                     .min_w_0()
-                    .text_size(px(15.))
-                    .line_height(px(24.))
+                    .text_size(px(14.))
+                    .line_height(px(22.))
                     .text_color(rgb(palette.ink))
                     .children(prompt_images(
                         state,
@@ -1461,79 +1461,68 @@ pub fn focus_sheet(
                     .flex()
                     .items_start()
                     .scene_probe(&format!("user-bubble-{}", message.id))
-                    .rounded(px(crate::presentation::tokens::RADIUS_COMPOSER))
-                    .bg(crate::gpui_host::shell::tonal_sheen(palette))
-                    .px_5()
-                    .py_4()
-                    .child(
-                        div()
-                            .absolute()
-                            .right_0()
-                            .top_2()
-                            .bottom_2()
-                            .w(px(2.))
-                            .bg(rgb(palette.accent_graphic)),
-                    )
+                    .rounded(px(crate::presentation::tokens::RADIUS_BUBBLE))
+                    .bg(rgb(palette.sheet))
+                    .border_1()
+                    .border_color(rgb(palette.divider))
+                    .px(px(18.))
+                    .py(px(13.))
                     .child(div().flex_1().min_w_0().child(quote.w_full()).when(
                         !attachments.is_empty(),
                         |column| {
                             column.child(div().flex().flex_wrap().gap_2().children(attachments))
                         },
                     ));
-                let compact = message.text.chars().count() < 55
-                    && message
-                        .parts
-                        .iter()
-                        .all(|p| matches!(p, ui::MessagePart::Text(_)));
                 rows.push(
                     row(10.).flex().justify_end().child(
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .w(relative(0.82))
-                            .when(compact, |body| body.max_w(px(440.)))
-                            .child(bubble)
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_end()
-                                    .items_center()
-                                    .pr_2()
-                                    .pt_1()
-                                    .gap_3()
-                                    .when(!meta.is_empty(), |line| {
-                                        let id = format!("focus-stats-{}", message.id);
-                                        line.child(
-                                            mono_caps(meta, palette.tertiary_ink)
-                                                .debug_selector(move || id),
-                                        )
-                                    })
-                                    .child(
-                                        receipt_row()
-                                            .children(copy_button(
-                                                interaction,
-                                                &message.id,
-                                                message.text.clone(),
-                                                palette,
-                                            ))
-                                            .children(queued_actions(
-                                                state,
-                                                interaction,
-                                                &submit,
-                                                ("message", &message.id),
-                                                &[super::Queued::Undo, super::Queued::Edit],
-                                                palette,
-                                            ))
-                                            .child(delivery_status_view(
-                                                &message.id,
-                                                message.delivery,
-                                                palette,
-                                                animate,
-                                            )),
-                                    ),
-                            ),
+                        div().flex().min_w_0().max_w(relative(0.78)).child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .max_w(px(672.))
+                                .child(bubble)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_end()
+                                        .items_center()
+                                        .pr_2()
+                                        .pt_1()
+                                        .gap_3()
+                                        .when(!meta.is_empty(), |line| {
+                                            let id = format!("focus-stats-{}", message.id);
+                                            line.child(
+                                                mono_caps(meta, palette.tertiary_ink)
+                                                    .debug_selector(move || id),
+                                            )
+                                        })
+                                        .child(
+                                            receipt_row()
+                                                .children(copy_button(
+                                                    interaction,
+                                                    &message.id,
+                                                    message.text.clone(),
+                                                    palette,
+                                                ))
+                                                .children(queued_actions(
+                                                    state,
+                                                    interaction,
+                                                    &submit,
+                                                    ("message", &message.id),
+                                                    &[super::Queued::Undo, super::Queued::Edit],
+                                                    palette,
+                                                ))
+                                                .child(delivery_status_view(
+                                                    &message.id,
+                                                    message.delivery,
+                                                    palette,
+                                                    animate,
+                                                )),
+                                        ),
+                                ),
+                        ),
                     ),
                 );
             }
@@ -1898,10 +1887,10 @@ pub fn focus_sheet(
         .flex_col()
         .flex_1()
         .min_h_0()
+        .scene_probe("transcript-scroll")
         .child(
             div()
                 .id("transcript")
-                .scene_probe("transcript-scroll")
                 .role(Role::Group)
                 .aria_label("Focus")
                 .flex()
@@ -1922,7 +1911,44 @@ pub fn focus_sheet(
             state, submit, palette,
         ))
         .children(feedback_view(interaction, palette))
+        .children(jump_to_live(interaction, palette))
         .into_any_element()
+}
+
+const LIVE_EDGE: f32 = 160.;
+
+fn away_from_live(max_offset: f32, offset: f32) -> bool {
+    max_offset > LIVE_EDGE && max_offset + offset > LIVE_EDGE
+}
+
+fn jump_to_live(interaction: &TranscriptUi, palette: ShellPalette) -> Option<AnyElement> {
+    let scroll = interaction.scroll().clone();
+    away_from_live(
+        f32::from(scroll.max_offset().y),
+        f32::from(scroll.offset().y),
+    )
+    .then(|| {
+        div()
+            .absolute()
+            .bottom(px(crate::presentation::tokens::GROUP))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                action_button_with_body(
+                    "focus-jump-to-live".into(),
+                    "Jump to live".to_owned(),
+                    "Jump to the live answer".into(),
+                    None,
+                    Rc::new(move || scroll.scroll_to_bottom()),
+                )
+                .bg(rgb(palette.sheet))
+                .text_color(rgb(palette.ink))
+                .shadow(crate::gpui_host::shell::selected_glow(palette)),
+            )
+            .into_any_element()
+    })
 }
 
 fn gate_card(card: AnyElement, id: &str, breathe: bool, palette: ShellPalette) -> AnyElement {
@@ -2049,6 +2075,16 @@ pub fn gate_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_jump_chip_shows_only_when_the_reader_is_detached_from_the_live_edge() {
+        assert!(!away_from_live(0., 0.), "nothing to scroll");
+        assert!(!away_from_live(120., 0.), "short transcripts stay quiet");
+        assert!(!away_from_live(900., -900.), "at the live edge");
+        assert!(!away_from_live(900., -800.), "within the live edge");
+        assert!(away_from_live(900., -400.), "reading history");
+        assert!(away_from_live(900., 0.), "at the top of a long transcript");
+    }
 
     thread_local! {
         pub(super) static PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

@@ -92,8 +92,8 @@
 @media (max-width: 767px) {
   .landing .new-session-composer__headline { font-size:var(--yc-size-3xl); line-height:var(--yc-leading-3xl); }
   .landing-workspaces { display:block; }
-  .landing-starters, .landing-workspaces ul { display:flex; overflow-x:auto; gap:var(--yc-space-2); scroll-snap-type:inline proximity; margin:var(--yc-space-2) 0 0; padding:var(--yc-space-1); list-style:none; }
-  .landing-starters > li, .landing-workspaces li { flex:none; scroll-snap-align:start; }
+  .landing-starters, .landing-workspaces ul { display:flex; overflow-x:auto; gap:var(--yc-space-2); margin:var(--yc-space-2) 0 0; padding:var(--yc-space-1); list-style:none; }
+  .landing-starters > li, .landing-workspaces li { flex:none; }
   .landing-workspaces button { display:grid; gap:var(--yc-space-2); min-block-size:var(--yc-hit-min); inline-size:8rem; padding:var(--yc-space-3); border:var(--yc-border-width) solid var(--yc-line-divider); border-radius:var(--yc-radius-card); background:var(--yc-plane-sheet); color:var(--yc-ink); text-align:start; }
   .landing-workspaces button[aria-pressed="true"] { border-color:var(--yc-accent-graphic); border-style:dashed; color:var(--yc-accent-ink); }
   .landing-workspaces button span { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }

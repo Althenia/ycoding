@@ -29,11 +29,10 @@ pub(crate) fn appearance_swipe_dismisses(dx: f32, dy: f32) -> bool {
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn spring(time: f32) -> f32 {
+pub(crate) fn ease([x1, y1, x2, y2]: [f32; 4], time: f32) -> f32 {
     if time <= 0. || time >= 1. {
         return time.clamp(0., 1.);
     }
-    let [x1, y1, x2, y2] = tokens::SPRING_CURVE;
     let bezier = |t: f32, a: f32, b: f32| {
         let u = 1. - t;
         3. * u * u * t * a + 3. * u * t * t * b + t * t * t
@@ -48,6 +47,31 @@ pub(crate) fn spring(time: f32) -> f32 {
         }
     }
     bezier((low + high) * 0.5, y1, y2)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn spring(time: f32) -> f32 {
+    ease(tokens::SPRING_CURVE, time)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn shell_header_height(width: f32, height: f32) -> f32 {
+    if width <= 590. {
+        tokens::SHELL_HEADER_NARROW
+    } else if height <= 830. {
+        tokens::SHELL_HEADER_SHORT
+    } else {
+        tokens::SHELL_HEADER
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn reading_layout(width: f32) -> (f32, f32) {
+    if width >= 1600. {
+        (tokens::READING_MAX_LARGE, tokens::INSPECTOR_LARGE)
+    } else {
+        (tokens::READING_MAX, tokens::INSPECTOR)
+    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -360,7 +384,18 @@ pub mod tokens {
     pub const RADIUS_DETAIL: f32 = 4.;
     pub const RADIUS_CONTROL: f32 = 6.;
     pub const RADIUS_CARD: f32 = 8.;
-    pub const RADIUS_COMPOSER: f32 = 12.;
+    pub const RADIUS_COMPOSER: f32 = 20.;
+    pub const RADIUS_BUBBLE: f32 = 12.;
+    pub const SEND_RADIUS: f32 = 13.;
+    pub const SEND_SLOT: f32 = 37.;
+    pub const SHELL_HEADER: f32 = 66.;
+    pub const SHELL_HEADER_SHORT: f32 = 58.;
+    pub const SHELL_HEADER_NARROW: f32 = 54.;
+    pub const STATUS_STRIP: f32 = 32.;
+    pub const READING_MAX: f32 = 1000.;
+    pub const READING_MAX_LARGE: f32 = 1080.;
+    pub const INSPECTOR: f32 = 263.;
+    pub const INSPECTOR_LARGE: f32 = 282.;
 
     pub const ICON_DENSE: f32 = 14.;
     pub const ICON_ROW: f32 = 16.;
@@ -456,6 +491,11 @@ pub mod tokens {
     pub const SETTLE_MS: u64 = 420;
     pub const SHIMMER_MS: u64 = 1400;
     pub const SPRING_CURVE: [f32; 4] = [0.34, 1.56, 0.64, 1.];
+    pub const TAB_GLIDE_MS: u64 = 380;
+    pub const CONTENT_MS: u64 = 330;
+    pub const VIEWER_MS: u64 = 390;
+    pub const REFERENCE_CURVE: [f32; 4] = [0.2, 0.82, 0.26, 1.];
+    pub const VIEWER_CURVE: [f32; 4] = [0.19, 0.84, 0.23, 1.];
 }
 
 impl ShellPalette {
@@ -775,9 +815,12 @@ mod tests {
         let light = shell_palette("light", false);
         assert_eq!(
             [dark.canvas, dark.chrome, dark.sheet],
-            [0x0b0e15, 0x181b23, 0x1d2027]
+            [0x0d0e13, 0x121319, 0x181922]
         );
-        assert_eq!([light.canvas, light.chrome], [0xfbf9f4, 0xf5f3ee]);
+        assert_eq!(
+            [light.canvas, light.chrome, light.sheet],
+            [0xf3f3f9, 0xfcfbff, 0xffffff]
+        );
         for palette in [dark, light] {
             let [chrome, canvas, sheet] =
                 [palette.chrome, palette.canvas, palette.sheet].map(luminance);
@@ -829,6 +872,101 @@ mod tests {
     }
 
     #[test]
+    fn reference_palette_carries_the_approved_ink_and_green_accent_roles() {
+        let dark = shell_palette("dark", true);
+        let light = shell_palette("light", false);
+        assert_eq!(
+            [
+                dark.hover,
+                dark.ink,
+                dark.secondary_ink,
+                dark.accent_solid,
+                dark.success_ink
+            ],
+            [0x22232e, 0xf2f2fa, 0xb4b6c7, 0x73e3bd, 0x73e3bd]
+        );
+        assert_eq!(
+            [
+                light.hover,
+                light.ink,
+                light.secondary_ink,
+                light.accent_solid,
+                light.success_ink
+            ],
+            [0xededf8, 0x191927, 0x4d5065, 0x077c60, 0x245c3e]
+        );
+    }
+
+    #[test]
+    fn the_shell_header_shrinks_with_short_and_narrow_windows() {
+        assert_eq!(shell_header_height(1440., 900.), 66.);
+        assert_eq!(shell_header_height(1000., 831.), 66.);
+        assert_eq!(shell_header_height(1000., 830.), 58.);
+        assert_eq!(shell_header_height(591., 900.), 66.);
+        assert_eq!(shell_header_height(591., 830.), 58.);
+        assert_eq!(shell_header_height(590., 900.), 54.);
+        assert_eq!(shell_header_height(590., 700.), 54.);
+        assert_eq!(shell_header_height(480., 900.), 54.);
+    }
+
+    #[test]
+    fn the_reading_track_and_inspector_widen_together_from_1600_points() {
+        assert_eq!(reading_layout(1599.), (1000., 263.));
+        assert_eq!(reading_layout(1600.), (1080., 282.));
+    }
+
+    #[test]
+    fn reference_geometry_and_motion_match_the_desktop_design_front_matter() {
+        let design = include_str!("../DESIGN.md");
+        let layout = front_matter_group(design, "layout");
+        for (key, value) in [
+            ("shell-header", tokens::SHELL_HEADER),
+            ("shell-header-short", tokens::SHELL_HEADER_SHORT),
+            ("shell-header-narrow", tokens::SHELL_HEADER_NARROW),
+            ("status-strip", tokens::STATUS_STRIP),
+            ("reading-max", tokens::READING_MAX),
+            ("reading-max-large", tokens::READING_MAX_LARGE),
+            ("reference-inspector", tokens::INSPECTOR),
+            ("reference-inspector-large", tokens::INSPECTOR_LARGE),
+            ("composer-send", tokens::SEND_SLOT),
+        ] {
+            assert_eq!(token(&layout, key), value, "layout.{key}");
+        }
+        let rounded = front_matter_group(design, "rounded");
+        assert_eq!(token(&rounded, "send"), tokens::SEND_RADIUS);
+        let motion = front_matter(design).split_once("\nmotion:\n").unwrap().1;
+        let line = |prefix: &str| {
+            motion
+                .lines()
+                .find_map(|line| line.trim().strip_prefix(prefix))
+                .unwrap_or_else(|| panic!("motion.{prefix}"))
+                .trim_matches('"')
+                .to_owned()
+        };
+        for (key, value) in [
+            ("tab-glide: ", tokens::TAB_GLIDE_MS),
+            ("content: ", tokens::CONTENT_MS),
+            ("viewer: ", tokens::VIEWER_MS),
+        ] {
+            assert_eq!(line(key), format!("{value}ms"), "{key}");
+        }
+        let curve = |[x1, y1, x2, y2]: [f32; 4]| format!("cubic-bezier({x1}, {y1}, {x2}, {y2})");
+        assert_eq!(line("reference: "), curve(tokens::REFERENCE_CURVE));
+        assert_eq!(line("viewer-flip: "), curve(tokens::VIEWER_CURVE));
+    }
+
+    #[test]
+    fn the_reference_curve_decelerates_without_overshoot() {
+        let samples: Vec<f32> = (0..=20)
+            .map(|step| ease(tokens::REFERENCE_CURVE, step as f32 / 20.))
+            .collect();
+        assert_eq!((samples[0], samples[20]), (0., 1.));
+        assert!(samples.windows(2).all(|pair| pair[1] >= pair[0]));
+        assert!(samples.iter().all(|value| *value <= 1.0001));
+        assert!(samples[4] > 0.5, "starts fast: {}", samples[4]);
+    }
+
+    #[test]
     fn shared_tokens_match_the_desktop_design_front_matter() {
         let design = include_str!("../DESIGN.md");
         let spacing = front_matter_group(design, "spacing");
@@ -854,6 +992,7 @@ mod tests {
             ("control", tokens::RADIUS_CONTROL),
             ("card", tokens::RADIUS_CARD),
             ("composer", tokens::RADIUS_COMPOSER),
+            ("bubble", tokens::RADIUS_BUBBLE),
         ] {
             assert_eq!(token(&rounded, key), value, "rounded.{key}");
         }
@@ -957,7 +1096,8 @@ mod tests {
                 .unwrap()
                 .trim()
                 .to_owned();
-            let role = roles.iter().find(|(_, value)| *value == color).unwrap().0;
+            let (role, value) = roles[index];
+            assert_eq!(color, value, "chart-series-{}", index + 1);
             assert_eq!(reference, format!("backgroundColor: \"{{colors.{role}}}\""));
         }
     }

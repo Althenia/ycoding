@@ -1,4 +1,4 @@
-use gpui::{FontWeight, Stateful};
+use gpui::{ElementId, FontWeight, Stateful};
 
 use super::*;
 use crate::{companion::SessionPolicy, presentation::ShellPalette, ui::SpeedTier};
@@ -214,6 +214,34 @@ pub(crate) fn items(facts: &Facts<'_>) -> (Vec<Item>, Vec<Item>) {
     ]);
     (left, right)
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Phase {
+    Ready,
+    Responding,
+}
+
+impl Phase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "Ready",
+            Self::Responding => "Responding",
+        }
+    }
+}
+
+/// The reported run state of the selected Session. An unreported status, a pending gate or a
+/// closed connection shows no phase rather than an inferred one.
+pub(crate) fn phase(session: Option<&ui::SessionRow>, connected: bool) -> Option<Phase> {
+    let row = session.filter(|row| connected && row.status_known && !row.waiting)?;
+    Some(if row.running {
+        Phase::Responding
+    } else {
+        Phase::Ready
+    })
+}
+
+const SHORTCUTS: &str = "Shortcuts";
 
 /// Drops left items from the tail until both sides fit `width` with their fixed gaps; the gaps
 /// themselves never shrink.
@@ -447,6 +475,7 @@ impl Desktop {
             "footer-usage" => Action::Intent(Intent::Show(Page::Usage)),
             "footer-update" => Action::ShowUpdates,
             "commands" => Action::Palette,
+            "footer-shortcuts" => Action::Intent(Intent::Show(Page::Settings)),
             _ => return activity_action(id, self.state.page, self.activity_entry_available()),
         })
     }
@@ -639,7 +668,23 @@ impl Desktop {
                 left.insert(usize::from(changing).min(left.len()), item);
             }
         }
-        let left = fit(left, &right, width);
+        let phase = phase(
+            self.state.chat.session.as_ref().filter(|_| {
+                self.state.page == Page::Chat
+                    && self.state.dot_thread.is_none()
+                    && self.tools.is_none()
+            }),
+            self.state.connection.revision().is_some(),
+        );
+        let phase_width = phase.map_or(0., |phase| {
+            13. + phase.label().chars().count() as f32 * CHAR + GAP - 8.
+        });
+        let shortcuts = Item::new("footer-shortcuts", None, SHORTCUTS, Tone::Strong);
+        let left = fit(
+            left,
+            &right,
+            width - phase_width - shortcuts.width() - (GAP - 8.),
+        );
         div()
             .id("status-footer")
             .scene_probe("status-footer")
@@ -649,7 +694,7 @@ impl Desktop {
             .flex_none()
             .items_center()
             .justify_between()
-            .h(px(36.))
+            .h(px(crate::presentation::tokens::STATUS_STRIP))
             .px(px(INSET - 4.))
             .relative()
             .bg(rgb(palette.chrome))
@@ -672,6 +717,7 @@ impl Desktop {
                     .gap(px(GAP - 8.))
                     .min_w_0()
                     .overflow_hidden()
+                    .children(phase.map(|phase| self.footer_phase(phase, palette)))
                     .children(left.iter().map(|item| self.footer_item(item, palette))),
             )
             .child(
@@ -680,8 +726,40 @@ impl Desktop {
                     .flex_none()
                     .items_center()
                     .gap(px(GAP - 8.))
-                    .children(right.iter().map(|item| self.footer_item(item, palette))),
+                    .children(right.iter().map(|item| self.footer_item(item, palette)))
+                    .child(self.footer_item(&shortcuts, palette)),
             )
+    }
+
+    fn footer_phase(&self, phase: Phase, palette: ShellPalette) -> AnyElement {
+        let (dot, ink) = match phase {
+            Phase::Ready => (palette.success_graphic, palette.success_ink),
+            Phase::Responding => (palette.accent_graphic, palette.current_ink),
+        };
+        let bead = div().flex_none().size(px(7.)).rounded_full();
+        let bead = if phase == Phase::Responding && gpui_view::frame_motion() {
+            motion::breathe(bead, ElementId::Name("footer-phase-dot".into()), Some(dot))
+        } else {
+            bead.bg(rgb(dot)).into_any_element()
+        };
+        div()
+            .id("footer-phase")
+            .scene_probe("footer-phase")
+            .role(Role::Status)
+            .aria_label(phase.label())
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .whitespace_nowrap()
+            .child(bead)
+            .child(
+                div()
+                    .text_color(rgb(ink))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(phase.label()),
+            )
+            .into_any_element()
     }
 }
 
@@ -973,5 +1051,60 @@ mod tests {
         assert!(narrow.len() < left.len() && !narrow.is_empty());
         assert_eq!(narrow[..], left[..narrow.len()]);
         assert_eq!(fit(left, &right, 10.).len(), 1, "the agent always stays");
+    }
+
+    fn session(running: bool, waiting: bool, status_known: bool) -> ui::SessionRow {
+        ui::SessionRow {
+            id: "ses_phase".into(),
+            title: "Phase".into(),
+            directory: None,
+            parent_id: None,
+            origin: None,
+            activity: 0,
+            archived: false,
+            pinned: false,
+            ordinary: true,
+            status_known,
+            running,
+            waiting,
+        }
+    }
+
+    #[test]
+    fn the_footer_phase_is_ready_or_responding_only_from_a_reported_status() {
+        let phase_of = |row: &ui::SessionRow, connected| phase(Some(row), connected);
+        assert_eq!(
+            phase_of(&session(false, false, true), true),
+            Some(Phase::Ready)
+        );
+        assert_eq!(
+            phase_of(&session(true, false, true), true),
+            Some(Phase::Responding)
+        );
+        assert_eq!(
+            phase_of(&session(true, true, true), true),
+            None,
+            "a pending gate"
+        );
+        assert_eq!(
+            phase_of(&session(true, false, false), true),
+            None,
+            "unreported"
+        );
+        assert_eq!(
+            phase_of(&session(false, false, true), false),
+            None,
+            "offline"
+        );
+        assert_eq!(phase(None, true), None, "no Session");
+    }
+
+    #[test]
+    fn the_phase_and_shortcuts_leave_the_ordered_items_untouched() {
+        let (left, right) = items(&Facts::default());
+        assert_eq!(texts(&right), ["Usage", "Commands"]);
+        assert!(left.iter().all(|item| item.id != "footer-shortcuts"));
+        assert_eq!(Phase::Ready.label(), "Ready");
+        assert_eq!(Phase::Responding.label(), "Responding");
     }
 }

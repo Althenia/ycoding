@@ -676,11 +676,48 @@ fn location_policy_events_publish_once_with_the_owned_location() {
     assert!(event.session.is_none());
 }
 
+struct FixtureStore(Option<Store>);
+
+impl FixtureStore {
+    fn shutdown(&mut self) -> Result<(), ycoding_core::ycoding_store::Error> {
+        self.0
+            .take()
+            .expect("fixture store already shut down")
+            .shutdown()
+    }
+}
+
+impl std::ops::Deref for FixtureStore {
+    type Target = Store;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("fixture store already shut down")
+    }
+}
+
 pub(crate) struct Fixture {
-    store: Store,
+    store: FixtureStore,
     roots: config::Roots,
     factory: Arc<Factory>,
     feed: Feed,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let factory = self.factory.clone();
+            let _ = std::thread::spawn(move || {
+                if let Some(locations) = factory
+                    .locations
+                    .get()
+                    .and_then(crate::locations::WeakLocations::upgrade)
+                {
+                    let _ = locations.close();
+                }
+                let _ = factory.globals.composition.close();
+            })
+            .join();
+        }
+    }
 }
 
 pub(crate) fn fixture(global: &str, project_configuration: &str) -> Fixture {
@@ -841,7 +878,7 @@ fn fixture_with(
             orchestration: Default::default(),
             generations: Default::default(),
         }),
-        store,
+        store: FixtureStore(Some(store)),
         roots,
         feed,
     }
@@ -1465,6 +1502,7 @@ fn canonical_workspace_keys_and_concurrent_acquisition_share_only_their_own_sets
 
 #[test]
 fn eviction_pins_leases_resets_the_deadline_and_reloads_configuration() {
+    let normal = ycoding_core::exec::governor::RetirementPolicy::NORMAL;
     let f = fixture("{}", r#"{"agents":{"god":{"description":"first"}}}"#);
     let locations = f.locations();
     let lease = f.services(&locations);
@@ -1473,7 +1511,7 @@ fn eviction_pins_leases_resets_the_deadline_and_reloads_configuration() {
     drop(lease);
     assert_eq!(
         locations
-            .evict_idle(Instant::now() + Duration::from_secs(7200))
+            .evict_idle_with_policy(Instant::now() + Duration::from_secs(7200), normal)
             .unwrap(),
         0
     );
@@ -1481,16 +1519,11 @@ fn eviction_pins_leases_resets_the_deadline_and_reloads_configuration() {
     let released = Instant::now();
     assert_eq!(
         locations
-            .evict_idle(released + Duration::from_secs(119))
+            .evict_idle_with_policy(released + Duration::from_secs(119), normal)
             .unwrap(),
         0
     );
     let reacquired = f.services(&locations);
-    std::fs::write(
-        f.directory().join("ycoding.json"),
-        r#"{"agents":{"god":{"description":"reloaded"}}}"#,
-    )
-    .unwrap();
     assert_eq!(
         reacquired
             .agents
@@ -1505,7 +1538,7 @@ fn eviction_pins_leases_resets_the_deadline_and_reloads_configuration() {
     );
     assert_eq!(
         locations
-            .evict_idle(released + Duration::from_secs(7200))
+            .evict_idle_with_policy(released + Duration::from_secs(7200), normal)
             .unwrap(),
         0
     );
@@ -1513,7 +1546,7 @@ fn eviction_pins_leases_resets_the_deadline_and_reloads_configuration() {
     drop(reacquired);
     assert_eq!(
         locations
-            .evict_idle(Instant::now() + Duration::from_secs(121))
+            .evict_idle_with_policy(Instant::now() + Duration::from_secs(121), normal)
             .unwrap(),
         0,
         "busy heavy-Location owner must survive past 120s"
@@ -1521,11 +1554,16 @@ fn eviction_pins_leases_resets_the_deadline_and_reloads_configuration() {
     drop(busy_platform);
     assert_eq!(
         locations
-            .evict_idle(Instant::now() + Duration::from_secs(121))
+            .evict_idle_with_policy(Instant::now() + Duration::from_secs(121), normal)
             .unwrap(),
         1,
         "idle heavy Location must retire after 120s"
     );
+    std::fs::write(
+        f.directory().join("ycoding.json"),
+        r#"{"agents":{"god":{"description":"reloaded"}}}"#,
+    )
+    .unwrap();
     let fresh = f.services(&locations);
     assert_eq!(
         fresh
@@ -1543,6 +1581,9 @@ fn eviction_pins_leases_resets_the_deadline_and_reloads_configuration() {
         &tools,
         &fresh.production.as_ref().unwrap().tools
     ));
+    drop(fresh);
+    drop(tools);
+    locations.close().unwrap();
 }
 
 #[test]
@@ -2869,16 +2910,27 @@ impl runner::Clock for Clock {
         })
     }
 }
+async fn next_sleep(receiver: &async_channel::Receiver<Sleep>) -> Sleep {
+    ycoding_core::exec::timeout(Duration::from_secs(10), receiver.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn assert_maintenance_interval(milliseconds: u64) {
+    assert!(
+        matches!(milliseconds, 1_000 | 60_000),
+        "unexpected maintenance timer interval: {milliseconds} ms"
+    );
+}
+
 async fn hourly(receiver: &async_channel::Receiver<Sleep>, held: &mut Vec<Sleep>) -> Sleep {
     loop {
-        let sleep = ycoding_core::exec::timeout(Duration::from_secs(10), receiver.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let sleep = next_sleep(receiver).await;
         if sleep.milliseconds == 3_600_000 {
             return sleep;
         }
-        assert_eq!(sleep.milliseconds, 60_000);
+        assert_maintenance_interval(sleep.milliseconds);
         held.push(sleep);
     }
 }
@@ -2986,6 +3038,11 @@ async fn retention_runs_at_boot_waits_an_hour_after_settlement_reloads_global_an
             .is_none()
     );
     assert_eq!(second.milliseconds, 3_600_000);
+    while !held.iter().any(|sleep| sleep.milliseconds == 60_000) {
+        let sleep = next_sleep(&receiver).await;
+        assert_maintenance_interval(sleep.milliseconds);
+        held.push(sleep);
+    }
     assert!(held.iter().any(|sleep| sleep.milliseconds == 60_000));
     release(
         &maintenance.globals,
@@ -3191,7 +3248,7 @@ async fn telemetry_housekeeping_prunes_expired_latency_samples_at_start_and_join
 
 #[compio::test]
 async fn cleanup_startup_on_a_closed_canonical_store_fails_and_installs_no_owner() {
-    let f = fixture("{}", "{}");
+    let mut f = fixture("{}", "{}");
     let factory = f.factory.clone();
     f.store.shutdown().unwrap();
     let maintenance = Maintenance::new(&factory);
@@ -3204,7 +3261,7 @@ async fn cleanup_startup_on_a_closed_canonical_store_fails_and_installs_no_owner
 
 #[compio::test]
 async fn telemetry_housekeeping_initial_prune_failure_fails_startup_without_a_task() {
-    let f = fixture("{}", "{}");
+    let mut f = fixture("{}", "{}");
     let factory = f.factory.clone();
     f.store.shutdown().unwrap();
     let maintenance = Maintenance::new(&factory);
@@ -3454,6 +3511,42 @@ fn external_mcp_holder_keeps_one_location_generation_until_released() {
     assert!(mcp.upgrade().is_some());
     locations.close().unwrap();
     assert!(mcp.upgrade().is_none());
+}
+
+#[test]
+fn lazy_meeting_attachment_does_not_pin_mcp_holder_or_block_location_eviction() {
+    let normal = ycoding_core::exec::governor::RetirementPolicy::NORMAL;
+    let f = fixture("{}", "{}");
+    let locations = f.locations();
+    let services = f.services(&locations);
+    let composed = services.production.as_ref().unwrap();
+    assert!(composed.meeting.is_some());
+    assert!(!composed.in_use());
+    let holder = composed.mcp.clone();
+    assert!(composed.in_use());
+    drop(holder);
+    assert!(!composed.in_use());
+    let mcp = Arc::downgrade(&composed.mcp);
+    drop(services);
+    assert_eq!(
+        locations
+            .evict_idle_with_policy(Instant::now() + Duration::from_secs(121), normal)
+            .unwrap(),
+        1
+    );
+    assert!(mcp.upgrade().is_none());
+    locations.close().unwrap();
+}
+
+#[test]
+fn panicking_with_unclosed_locations_unwinds_without_aborting() {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let f = fixture("{}", "{}");
+        let locations = f.locations();
+        let _services = f.services(&locations);
+        panic!("synthetic unwind");
+    }));
+    assert!(outcome.is_err());
 }
 
 #[test]

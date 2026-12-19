@@ -6,6 +6,7 @@ import { createDebouncer, createThrottler } from "@tanstack/solid-pacer"
 import { useRemote } from "../context"
 import { dotSteerDisplay, hasCompactionCheckpoint, toolTone, type RemoteMessageView } from "../projection"
 import type { GuardrailDecisionView } from "../decision-grades"
+import { previewBlocked } from "../artifact"
 import { ArtifactPreview, type PreviewTarget } from "./artifact-preview"
 import { MessageRow } from "./conversation"
 import { GuardrailDecisionRows } from "./decision-grades"
@@ -37,7 +38,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     if (!target) return
     const state = remote.state()
     if (props.active === false || state.activeDeviceID !== target.deviceID || state.activeSessionID !== target.sessionID ||
-      state.generation !== target.generation || state.transport.kind !== "open" || state.connection.kind === "offline") setPreview(undefined)
+      state.generation !== target.generation || previewBlocked(state)) setPreview(undefined)
   })
   const [intent, setIntent] = createSignal<"following" | "leaving" | "reading">("following")
   const following = () => intent() === "following"
@@ -47,10 +48,27 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   const [visible, setVisible] = createSignal<ReadonlySet<string>>(new Set())
   const [jumpSlot, setJumpSlot] = createSignal<HTMLElement>()
   const [clearance, setClearance] = createSignal(0)
+  const [heldActivityHeight, setHeldActivityHeight] = createSignal<number>()
   const targets = () => navigationTargets(scrollTop(), !away())
+  const placed = createMemo(() => props.position)
   const activeSession = createMemo(() => remote.state().activeSessionID)
   const status = createMemo(() => remote.state().view?.status)
   const messages = createMemo(() => props.messages())
+  const turnKey = createMemo(() => {
+    const current = messages()
+    let prompt = ""
+    for (let index = current.length - 1; index >= 0; index -= 1) {
+      if (current[index]!.kind === "user") { prompt = current[index]!.id; break }
+    }
+    return `${activeSession() ?? ""}\0${prompt}`
+  })
+  let lastTurnKey: string | undefined
+  createEffect(() => {
+    const key = turnKey()
+    if (key === lastTurnKey) return
+    lastTurnKey = key
+    setHeldActivityHeight(undefined)
+  })
   const decisions = createMemo(() => props.decisions)
   const rows = createMemo<readonly TranscriptRow[]>((previous) => transcriptRows(messages(), decisions() ?? [], previous), [])
   const visibleDocument = createDocumentVisibility()
@@ -72,6 +90,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     })
   }, previous), [])
   let wrapper: HTMLDivElement | undefined
+  let activitySlot: HTMLDivElement | undefined
   let list: HTMLOListElement | undefined
   let scrollRoot: HTMLElement | undefined
   let jumping = false
@@ -92,7 +111,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   let enteredSession: string | undefined
   let arrivals = new Set<string>()
   let settling: number | undefined
-  const active = () => props.active !== false
+  const active = createMemo(() => props.active !== false)
 
   const distance = () => scrollRoot ? Math.max(0, scrollRoot.scrollHeight - scrollRoot.clientHeight - scrollRoot.scrollTop) : 0
   const showPromptsInView = () => {
@@ -127,9 +146,10 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   const hasActiveSelection = () => {
     if (!wrapper || typeof window === "undefined") return false
     const selection = window.getSelection()
-    if (!selection || selection.isCollapsed) return false
-    return (selection.anchorNode !== null && wrapper.contains(selection.anchorNode))
+    if (!selection) return false
+    const inside = (selection.anchorNode !== null && wrapper.contains(selection.anchorNode))
       || (selection.focusNode !== null && wrapper.contains(selection.focusNode))
+    return inside && !selection.isCollapsed
   }
   const selectionLocked = () => draggingSelection || hasActiveSelection()
   const stopDragScroll = () => {
@@ -179,11 +199,11 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     scrollEndThreshold: 48,
     layout: historyHeader,
     compensate: () => !following(),
-    retainWindow: () => !active() || props.position !== undefined,
+    retainWindow: () => !active() || placed() !== undefined,
     onChange: () => { if (mounted && following() && !jumping && !jumpingTop) pin() },
   })
   const restorePosition = () => {
-    const position = props.position
+    const position = placed()
     if (!position || !mounted || !active() || !scrollRoot) return
     if (position.key && !virtual.indexByKey().has(position.key)) {
       setFollowing(true)
@@ -206,7 +226,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     const settle = (frames: number) => {
       settling = requestAnimationFrame(() => {
         settling = undefined
-        if (props.position !== position || !mounted) return
+        if (placed() !== position || !mounted) return
         if (Math.abs(drift()) > 1) virtual.write(root, root.scrollTop + drift())
         if (frames > 1) settle(frames - 1)
         else props.onPositioned?.()
@@ -215,7 +235,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     settle(6)
   }
   createEffect(() => {
-    props.position
+    placed()
     virtual.rendered()
     queueMicrotask(restorePosition)
   })
@@ -329,9 +349,27 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     if (!root || !container || !wrapper) return
     const content = wrapper
     setJumpSlot(container.querySelector<HTMLElement>(".conversation-jump-slot") ?? undefined)
-    const observer = new ResizeObserver(() => {
+    let contentHeight = 0
+    const observer = new ResizeObserver((entries) => {
       if (!active()) return
-      if (following() && !jumping) pin()
+      let shouldPin = false
+      for (const entry of entries) {
+        if (activitySlot && entry.target === activitySlot) {
+          if (activitySlot.querySelector(".transcript-activity__live")) {
+            const height = entry.contentRect.height
+            setHeldActivityHeight((previous) => (height > (previous ?? 0) ? height : previous))
+          }
+          continue
+        }
+        if (entry.target === content) {
+          const height = entry.contentRect.height
+          if (height > contentHeight) shouldPin = true
+          contentHeight = height
+        } else {
+          shouldPin = true
+        }
+      }
+      if (shouldPin && following() && !jumping) pin()
       visibility.maybeExecute()
     })
     const layout = new MutationObserver((changes) => {
@@ -419,6 +457,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       layout.observe(root, { childList: true })
       if (list) layout.observe(list, { childList: true })
       observer.observe(content)
+      if (activitySlot) observer.observe(activitySlot)
       observer.observe(root)
       observer.observe(container)
       root.addEventListener("scroll", onScroll, { passive: true, capture: true })
@@ -434,11 +473,12 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       document.addEventListener("copy", onCopy)
       root.addEventListener("keydown", onUserScroll)
       window.addEventListener("ycoding:composer-reserve", onReserve)
-      setFollowing(props.position === undefined)
+      setFollowing(placed() === undefined)
       jumping = false
       jumpingTop = false
       setScrollTop(root.scrollTop)
-      if (props.position) virtual.write(root, props.position.top)
+      const anchor = placed()
+      if (anchor) virtual.write(root, anchor.top)
       else pin()
       restorePosition()
       visibility.maybeExecute()
@@ -468,7 +508,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     const current = activeSession()
     if (current !== sessionID) {
       sessionID = current
-      setFollowing(props.position === undefined)
+      setFollowing(placed() === undefined)
       jumping = false
       jumpingTop = false
     }
@@ -531,7 +571,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       }}</For>
     </ol>
     <Show when={preview()} keyed>{target => <ArtifactPreview target={target} close={() => setPreview(undefined)} />}</Show>
-    <TranscriptActivityRow />
+    <div class="transcript-navigation__activity" ref={activitySlot} style={{ "--activity-reserve": heldActivityHeight() !== undefined ? `${heldActivityHeight()}px` : undefined }}><TranscriptActivityRow /></div>
     <Show when={jumpSlot()}>{(slot) => <Portal mount={slot()}><JumpControls hidden={!active()} clearance={clearance()} onTop={targets().top ? jumpToTop : undefined} onBottom={targets().bottom ? jumpToBottom : undefined} /></Portal>}</Show>
   </div>
 }

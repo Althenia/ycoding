@@ -65,6 +65,8 @@ test("Voice & audio matches the reference geometry and fits every viewport in bo
       expect(panel.y).toBeGreaterThanOrEqual(0)
       expect(panel.y + panel.height).toBeLessThanOrEqual(height)
       expect(await page.evaluate(`getComputedStyle(document.querySelector('dialog.voice-lab')).borderTopLeftRadius`)).toBe(width <= 610 ? "16px" : "22px")
+      expect(await page.evaluate(`getComputedStyle(document.querySelector('dialog.voice-lab')).fontFamily`)).toContain("Geist Pixel Square")
+      expect(await page.evaluate(`getComputedStyle(document.querySelector('.voice-lab__choice[aria-pressed="true"] .voice-lab__disc')).backgroundColor`)).toBe(theme === "dark" ? "rgb(115, 227, 189)" : "rgb(6, 106, 82)")
       const hero = await rect(page, ".voice-lab__hero")
       expect(hero.height).toBeGreaterThanOrEqual(width <= 610 ? 105 : 120)
       expect(hero.y).toBeGreaterThanOrEqual((await rect(page, ".voice-lab__head")).y + (await rect(page, ".voice-lab__head")).height - 1)

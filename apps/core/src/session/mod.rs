@@ -81,6 +81,7 @@ pub mod review;
 pub mod review_fold;
 pub mod run_coordinator;
 pub mod runner;
+pub mod scenario;
 pub mod shared_context;
 mod shell;
 pub mod skill;

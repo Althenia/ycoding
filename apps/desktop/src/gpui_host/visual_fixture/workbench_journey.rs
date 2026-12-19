@@ -454,6 +454,171 @@ fn arrange_steps(journal: Rc<RefCell<Journal>>) -> Vec<Step> {
     steps
 }
 
+fn parking_steps(journal: Rc<RefCell<Journal>>) -> Vec<Step> {
+    use super::super::evidence::Action as Evidence;
+    use crate::atelier::View;
+    const KEY: &str = "shell:msg_candidate:call_after";
+    const ZOOM: u8 = 115;
+    #[derive(Clone, Copy)]
+    struct Parked {
+        collapsed: f32,
+        expanded: f32,
+        timeline: f32,
+        initial: gpui::Point<gpui::Pixels>,
+        offset: gpui::Point<gpui::Pixels>,
+    }
+    let parked = Rc::new(std::cell::Cell::new(Parked {
+        collapsed: 0.,
+        expanded: 0.,
+        timeline: 0.,
+        initial: point(0., 0.),
+        offset: point(0., 0.),
+    }));
+    let mut steps: Vec<Step> = Vec::new();
+    let record = parked.clone();
+    steps.push(Box::new(move |desktop, window, cx| {
+        if desktop.atelier_view != View::Canvas {
+            return Err("the parking journey must start on the Board".into());
+        }
+        let initial = desktop.atelier_scroll.offset();
+        if desktop.atelier_scroll.max_offset().y <= px(0.) || initial.y >= px(0.) {
+            return Err(format!(
+                "the Board has no scroll range to park: offset {initial:?}"
+            ));
+        }
+        record.set(Parked {
+            initial,
+            ..record.get()
+        });
+        desktop.handle(Action::AtelierZoom(ZOOM), window, cx);
+        queue(PlatformInput::Scroll(gpui::ScrollEvent {
+            position: {
+                let (x, y) = middle(probe("atelier-desk")?);
+                point(x, y)
+            },
+            delta: gpui::ScrollDelta::Pixels(point(0., 64.)),
+            ..Default::default()
+        }));
+        Ok(())
+    }));
+    let record = parked.clone();
+    steps.push(Box::new(move |desktop, window, cx| {
+        if desktop.atelier_board_anchor.borrow().is_some() {
+            return Err("a wheel scroll did not release the Board's newest-prompt anchor".into());
+        }
+        let offset = desktop.atelier_scroll.offset();
+        let initial = record.get().initial;
+        if offset.y >= px(0.) || offset.y <= initial.y {
+            return Err(format!(
+                "the wheel did not move the Board off its pinned offset: {initial:?} to {offset:?}"
+            ));
+        }
+        record.set(Parked {
+            offset,
+            ..record.get()
+        });
+        desktop.handle(Action::Evidence(Evidence::Inspect(KEY.into())), window, cx);
+        if desktop.atelier_view != View::Focus {
+            return Err("Inspect did not open the attempt in Focus".into());
+        }
+        Ok(())
+    }));
+    let record = parked.clone();
+    steps.push(Box::new(move |desktop, window, cx| {
+        let collapsed = probe("evidence-panel")?[3];
+        if desktop.evidence.expanded {
+            return Err("Focus opened the evidence panel expanded".into());
+        }
+        record.set(Parked {
+            collapsed,
+            ..record.get()
+        });
+        desktop.handle(Action::Evidence(Evidence::Expand), window, cx);
+        Ok(())
+    }));
+    let record = parked.clone();
+    steps.push(Box::new(move |desktop, window, cx| {
+        let expanded = probe("evidence-panel")?[3];
+        let collapsed = record.get().collapsed;
+        if !desktop.evidence.expanded || expanded <= collapsed {
+            return Err(format!(
+                "Expand did not grow the Focus panel: {collapsed} to {expanded}"
+            ));
+        }
+        record.set(Parked {
+            expanded,
+            ..record.get()
+        });
+        desktop.handle(Action::AtelierView(View::Timeline), window, cx);
+        Ok(())
+    }));
+    let record = parked.clone();
+    steps.push(Box::new(move |desktop, window, cx| {
+        let timeline = probe("evidence-panel")?[3];
+        if desktop.evidence.expanded || (timeline - record.get().expanded).abs() <= 1. {
+            return Err(format!(
+                "the Timeline inherited the Focus panel: {timeline} vs {}",
+                record.get().expanded
+            ));
+        }
+        record.set(Parked {
+            timeline,
+            ..record.get()
+        });
+        desktop.handle(Action::AtelierView(View::Canvas), window, cx);
+        Ok(())
+    }));
+    let record = parked.clone();
+    steps.push(Box::new(move |desktop, window, cx| {
+        absent("evidence-panel")?;
+        if desktop.atelier_zoom != ZOOM {
+            return Err(format!("the Board lost its zoom: {}", desktop.atelier_zoom));
+        }
+        if desktop.atelier_board_anchor.borrow().is_some() {
+            return Err("the Board re-armed its newest-prompt anchor".into());
+        }
+        let offset = record.get().offset;
+        if desktop.atelier_scroll.offset() != offset {
+            return Err(format!(
+                "the Board lost its scroll anchor: {:?} vs {offset:?}",
+                desktop.atelier_scroll.offset()
+            ));
+        }
+        desktop.handle(Action::AtelierView(View::Focus), window, cx);
+        Ok(())
+    }));
+    steps.push(Box::new(move |desktop, _, _| {
+        let Parked {
+            collapsed,
+            expanded,
+            timeline,
+            initial,
+            offset,
+        } = parked.get();
+        let panel = probe("evidence-panel")?[3];
+        if !desktop.evidence.expanded || (panel - expanded).abs() > 1. {
+            return Err(format!(
+                "Focus lost its expanded panel: {panel} vs {expanded}"
+            ));
+        }
+        let mut journal = journal.borrow_mut();
+        journal.pass(
+            "parking",
+            json!({"collapsed": collapsed, "expanded": expanded, "zoom": ZOOM}),
+        );
+        journal.pass(
+            "parking_board",
+            json!({"initial": f32::from(initial.y), "scrolled": f32::from(offset.y)}),
+        );
+        journal.pass(
+            "parking_views",
+            json!({"timeline": timeline, "board_panel": "absent"}),
+        );
+        Ok(())
+    }));
+    steps
+}
+
 fn relaunch_steps(journal: Rc<RefCell<Journal>>, fixture: Rc<Fixture>) -> Vec<Step> {
     let mut steps: Vec<Step> = Vec::new();
     let j = journal;
@@ -571,18 +736,26 @@ fn parse_size(value: &str) -> Result<(f32, f32), String> {
 
 pub fn workbench_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), String> {
     let viewport = viewport.unwrap_or("1360x860");
+    let parking = viewport.ends_with("-parking");
+    let viewport = viewport.trim_end_matches("-parking");
     let light = viewport.ends_with("-daylight");
     let (width, height) = parse_size(viewport.trim_end_matches("-daylight"))?;
     fs::create_dir_all(&output).map_err(|error| error.to_string())?;
     let relaunch = output.join("arranged.json").exists();
-    let fixture = Rc::new(Fixture::new(Scene::Streaming.state()));
+    let fixture = Rc::new(Fixture::new(if parking {
+        super::evidence::recorded()
+    } else {
+        Scene::Streaming.state()
+    }));
     let journal = Rc::new(RefCell::new(Journal {
         output: output.clone(),
         results: serde_json::Map::new(),
         marks: BTreeMap::new(),
         layout: None,
     }));
-    let mut steps = if relaunch {
+    let mut steps = if parking {
+        parking_steps(journal.clone())
+    } else if relaunch {
         relaunch_steps(journal.clone(), fixture.clone())
     } else {
         arrange_steps(journal.clone())
@@ -615,7 +788,11 @@ pub fn workbench_journey(output: PathBuf, viewport: Option<&str>) -> Result<(), 
                         desktop.appearance.animations = false;
                         desktop.appearance.theme = if light { "light" } else { "dark" };
                         desktop.apply_theme(cx);
-                        desktop.atelier_view = crate::atelier::View::Focus;
+                        desktop.atelier_view = if parking {
+                            crate::atelier::View::Canvas
+                        } else {
+                            crate::atelier::View::Focus
+                        };
                         Root(Some(desktop))
                     }
                     Err(error) => {

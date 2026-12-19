@@ -968,7 +968,7 @@ fn focus_prompts_use_body_lines_and_show_delivery_and_step_metadata(cx: &mut Tes
         session,
         ..Default::default()
     });
-    for (id, height) in [("transcript-4-short-0", 24.), ("transcript-4-multi-0", 48.)] {
+    for (id, height) in [("transcript-4-short-0", 22.), ("transcript-4-multi-0", 44.)] {
         assert_eq!(cx.debug_bounds(id).unwrap().size.height, gpui::px(height));
     }
     assert!(cx.debug_bounds("focus-stats-short").is_some());
@@ -1066,9 +1066,15 @@ fn focus_groups_sent_images_in_attachment_order(cx: &mut TestAppContext) {
     );
 }
 
+const D34_BUBBLE_MAX: f32 = 672.;
+const D34_PADDING_X: f32 = 18.;
+const D34_BORDER: f32 = 1.;
+const D34_LINE: f32 = 22.;
+
 #[gpui::test]
 fn desktop_atelier_focus_prose_and_lists_span_the_code_width(cx: &mut TestAppContext) {
     let prompt = "Review the changes in the paging controls and check how the table responds to a narrow window. ".repeat(6);
+    let text = prompt.clone();
     let session = vec![
         message("question", true, &prompt),
         message(
@@ -1098,10 +1104,46 @@ fn desktop_atelier_focus_prose_and_lists_span_the_code_width(cx: &mut TestAppCon
             "prose fills the code track"
         );
         assert!(list.right() >= code.right(), "lists fill the code track");
-        assert!(
-            prompt.size.height <= gpui::px(if width > 1000. { 150. } else { 240. }),
-            "long prompt is not a display headline: {prompt:?}"
-        );
+        if width > 1000. {
+            let wrap = D34_BUBBLE_MAX - 2. * (D34_PADDING_X + D34_BORDER);
+            let text = gpui::SharedString::from(text.trim().to_owned());
+            let wrapped = cx.update(|window, _| {
+                let run = window.text_style().to_run(text.len());
+                window
+                    .text_system()
+                    .shape_text(
+                        text.clone(),
+                        gpui::px(14.),
+                        &[run],
+                        Some(gpui::px(wrap)),
+                        None,
+                    )
+                    .expect("shape the full prompt")
+            });
+            let lines: usize = wrapped
+                .iter()
+                .map(|line| line.wrap_boundaries.len() + 1)
+                .sum();
+            assert!(lines > 1, "the fixture must wrap to prove the geometry");
+            assert_eq!(
+                wrapped.iter().map(|line| line.text.len()).sum::<usize>(),
+                text.len(),
+                "the measured text is the whole prompt"
+            );
+            assert!(
+                (f32::from(prompt.size.width) - wrap).abs() < 0.01,
+                "prompt text spans the D34 track: {prompt:?} vs {wrap}"
+            );
+            assert!(
+                (f32::from(prompt.size.height) - lines as f32 * D34_LINE).abs() < 0.01,
+                "prompt height is every wrapped 14/22 line: {prompt:?} vs {lines} lines"
+            );
+        } else {
+            assert!(
+                prompt.size.height <= gpui::px(240.),
+                "long prompt is not a display headline: {prompt:?}"
+            );
+        }
         assert!(reply.left() < prompt.left() && reply.right() > prompt.right());
         assert!(reply.size.width > gpui::px(width - 100.));
     }

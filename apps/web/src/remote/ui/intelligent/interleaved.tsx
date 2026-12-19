@@ -25,7 +25,7 @@ function pieces(compiled: AtelierStream.Compiled): readonly Piece[] {
   })
 }
 
-function answer(compiled: AtelierStream.Compiled, block: AtelierStream.Block): Answer {
+export function answer(compiled: AtelierStream.Compiled, block: AtelierStream.Block): Answer {
   const issue = block.issue === undefined ? undefined : compiled.issues[block.issue]
   return {
     id: block.id, revision: block.revision, spec: block.spec,

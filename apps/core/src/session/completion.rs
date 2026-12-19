@@ -7,7 +7,7 @@ use ycoding_schema::{
     session, session_message,
 };
 use ycoding_store::{
-    Error, IndexEntry, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
+    Client, Error, IndexEntry, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
     session::{
         self as tables, Append, Event, EventTable, NewEvent, NotificationTable, PendingTable,
         SessionTable, TaskTable,
@@ -518,6 +518,70 @@ fn unfinished(
                     .and_then(|metadata| metadata.get("sessionID")?.as_str())
                     .is_some_and(members)
         }))
+}
+
+pub fn shell_waiter(
+    client: Client,
+    jobs: job::Jobs,
+) -> Arc<dyn Fn(&session::Id) -> bool + Send + Sync> {
+    Arc::new(move |id| {
+        match client
+            .snapshot()
+            .and_then(|snapshot| waiting_on_shells(&snapshot, &jobs, id))
+        {
+            Ok(waiting) => waiting,
+            Err(error) => {
+                tracing::warn!(error = %error, "Failed to read the Session's shell wait state");
+                false
+            }
+        }
+    })
+}
+
+pub(crate) fn waiting_on_shells(
+    snapshot: &Snapshot,
+    jobs: &job::Jobs,
+    session_id: &session::Id,
+) -> Result<bool, Error> {
+    let outstanding = jobs.outstanding_sessions();
+    let mut reader = Reader::Snapshot(snapshot);
+    for owner in &outstanding {
+        let mut current = owner.as_lossless().clone();
+        let mut seen = BTreeSet::new();
+        while seen.insert(current.clone()) {
+            if &current == session_id.as_lossless() {
+                return Ok(true);
+            }
+            let Some(task) = reader.get::<TaskTable>(&key(&current))? else {
+                break;
+            };
+            if !wakes_parent(&mut reader, &task)? {
+                break;
+            }
+            current = task.parent_id;
+        }
+    }
+    Ok(false)
+}
+
+fn wakes_parent(reader: &mut Reader<'_, '_>, task: &tables::Task) -> Result<bool, Error> {
+    let state = task.state.as_str().unwrap_or_default();
+    if ACTIVE_TASKS.contains(&state) {
+        return Ok(true);
+    }
+    if state != "completed" {
+        return Ok(false);
+    }
+    if task.background != 0 {
+        return Ok(true);
+    }
+    let prefix = tuple_key(&[
+        KeyPart::String(&task.session_id),
+        KeyPart::String(&"question".into()),
+    ]);
+    Ok(!reader
+        .range::<NotificationTable>("session_task_notification_transition_idx", &prefix, 1)?
+        .is_empty())
 }
 
 fn family(

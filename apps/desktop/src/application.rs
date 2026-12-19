@@ -682,6 +682,8 @@ struct ManagedJobOutcome {
 
 #[derive(Default)]
 struct View {
+    meshes: Arc<crate::mesh_artifact::Hub>,
+    scenario_epoch: Arc<std::sync::atomic::AtomicU64>,
     selected: Option<String>,
     dot_thread: Option<String>,
     dot_thread_request: u64,
@@ -868,13 +870,17 @@ enum Job {
         declared: (String, u64),
         outcome: Result<crate::client::AttachmentAsset, WorkspaceError>,
     },
-    Refresh(u64),
+    Refresh(u64, Option<String>),
     UsageClear(u64, Result<(), WorkspaceError>),
     MoreTeam {
         revision: u64,
         master_id: String,
         cursor: String,
         outcome: Result<ui::Team, WorkspaceError>,
+    },
+    TeamControlled {
+        command: crate::team_control::Command,
+        outcome: crate::team_control::Outcome,
     },
     MoreTranscript {
         revision: u64,
@@ -891,6 +897,16 @@ enum Job {
     Mutation {
         revision: u64,
         outcome: Result<(), WorkspaceError>,
+    },
+    Scenario {
+        revision: u64,
+        epoch: u64,
+        session: String,
+        outcome: Result<(), WorkspaceError>,
+    },
+    Mesh {
+        revision: u64,
+        session: String,
     },
     ChildAnswer(ui::ChildAnswerResult),
     ReviewAnswer(ui::ChildAnswerResult),
@@ -1309,6 +1325,7 @@ async fn window_loop(
                             | Intent::SelectSession { .. }
                             | Intent::OpenDotThread(_)
                             | Intent::OpenTeamChild { .. }
+                            | Intent::TeamControl { .. }
                     ) || matches!(&intent, Intent::NewChat if !visible || !state.meeting.current(workspace.revision()) || !state.meeting.room.as_ref().is_some_and(crate::meeting::Room::terminal))
                         || matches!(&intent, Intent::Send(draft) if !visible || !meeting_draft_current(&state, workspace.revision(), draft))
                     {
@@ -1950,6 +1967,65 @@ async fn window_loop(
                                 cursor,
                                 outcome,
                             }
+                        });
+                    }
+                    Intent::TeamControl {
+                        revision,
+                        master_id,
+                        target,
+                    } => {
+                        if workspace.revision() != Some(revision) {
+                            continue;
+                        }
+                        let mut requested = None;
+                        update(&snapshot, |state| {
+                            if state.page != ui::Page::Team {
+                                return;
+                            }
+                            if let Some(team) = crate::view::visible(&state.team, Some(revision))
+                                .filter(|team| team.session_id == master_id)
+                            {
+                                requested = state.team_controls.request(team, revision, target);
+                            }
+                        });
+                        let Some(command) = requested else {
+                            continue;
+                        };
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let (revision, master_id, change) = match &command {
+                                crate::team_control::Command::CancelSubagent {
+                                    revision,
+                                    master_id,
+                                    child_id,
+                                    ..
+                                } => (
+                                    *revision,
+                                    master_id.clone(),
+                                    SessionChange::CancelSubagent(child_id.clone()),
+                                ),
+                                crate::team_control::Command::KillShell {
+                                    revision,
+                                    master_id,
+                                    shell_id,
+                                    directory,
+                                    ..
+                                } => (
+                                    *revision,
+                                    master_id.clone(),
+                                    SessionChange::KillShell {
+                                        shell: shell_id.clone(),
+                                        directory: directory.clone(),
+                                        workspace: None,
+                                    },
+                                ),
+                            };
+                            let result =
+                                workspace.manage_session(revision, &master_id, change).await;
+                            let outcome = crate::team_control::Outcome::from_result(
+                                result.as_ref().map(|_| ()),
+                            );
+                            Job::TeamControlled { command, outcome }
                         });
                     }
                     Intent::OpenTeamChild {
@@ -2969,6 +3045,95 @@ async fn window_loop(
                             }
                         });
                     }
+                    Intent::LoadScenarios {
+                        connection,
+                        epoch,
+                        session,
+                    } => {
+                        let fence = crate::scenario_sync::Fence::new(&view.scenario_epoch, epoch);
+                        if !fence.holds()
+                            || view.selected.as_deref() != Some(session.as_str())
+                            || workspace.revision() != Some(connection)
+                        {
+                            continue;
+                        }
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace
+                                .load_scenarios(connection, &session, None, &fence)
+                                .await;
+                            Job::Scenario {
+                                revision: connection,
+                                epoch,
+                                session,
+                                outcome,
+                            }
+                        });
+                    }
+                    Intent::LoadMeshes {
+                        connection,
+                        session,
+                        artifacts,
+                    } => {
+                        let hub = view.meshes.clone();
+                        if workspace.revision() != Some(connection) {
+                            hub.reset();
+                            update(&snapshot, clear_meshes);
+                            continue;
+                        }
+                        let artifacts = if view.selected.as_deref() == Some(session.as_str()) {
+                            artifacts
+                        } else {
+                            Default::default()
+                        };
+                        let tickets = hub.wanted(connection, &session, &artifacts);
+                        update(&snapshot, |state| {
+                            state.meshes = hub.snapshot(connection, &session);
+                            state.meshes_session = session.clone();
+                            state.meshes_connection = connection;
+                        });
+                        for ticket in tickets {
+                            let source = WorkspaceMeshes {
+                                workspace: workspace.clone(),
+                                revision: connection,
+                            };
+                            let hub = hub.clone();
+                            let session = session.clone();
+                            jobs.spawn(async move {
+                                hub.complete(&source, &ticket).await;
+                                Job::Mesh {
+                                    revision: connection,
+                                    session,
+                                }
+                            });
+                        }
+                    }
+                    Intent::Scenario(change) => {
+                        let fence =
+                            crate::scenario_sync::Fence::new(&view.scenario_epoch, change.epoch);
+                        if !fence.holds()
+                            || view.selected.as_deref() != Some(change.session.as_str())
+                            || workspace.revision() != Some(change.connection)
+                        {
+                            update(&snapshot, |state| {
+                                state.notice = Some(
+                                    "The scenario was not saved because the Session or connection changed."
+                                        .into(),
+                                )
+                            });
+                            continue;
+                        }
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace.apply_scenario(&change, &fence).await.map(drop);
+                            Job::Scenario {
+                                revision: change.connection,
+                                epoch: change.epoch,
+                                session: change.session,
+                                outcome,
+                            }
+                        });
+                    }
                     Intent::Answer(answer) => {
                         let review = matches!(answer.decision, ui::Decision::Review(_));
                         view.child_answer_attempt = view.child_answer_attempt.wrapping_add(1);
@@ -3444,7 +3609,9 @@ async fn window_loop(
                         }
                         cursor = None;
                         pending_reads = Reads::default();
+                        view.meshes.reset();
                         update(&snapshot, |state| {
+                            clear_meshes(state);
                             state.attention_events.clear();
                             state.session_tool = None;
                             state.inspector = None;
@@ -3456,6 +3623,8 @@ async fn window_loop(
                             } else {
                                 attempts = Default::default();
                                 view.selected = None;
+                                view.scenario_epoch
+                                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                                 view.outbox.clear();
                                 update(&snapshot, |current| current.meeting = Default::default());
                             }
@@ -3598,6 +3767,9 @@ async fn window_loop(
                                     .companion
                                     .as_ref()
                                     .is_some_and(|data| data.owner.session == *session_id);
+                                if selected_matches {
+                                    reload_scenarios(&workspace, &mut jobs, &view);
+                                }
                                 if selected_matches || companion_matches {
                                     let page = lock(&snapshot).page;
                                     pending_reads.union(Reads {
@@ -3644,6 +3816,7 @@ async fn window_loop(
                                     }
                                     connection::Event::Resync => {
                                         lock(&view.live_overlay).clear_all();
+                                        reload_scenarios(&workspace, &mut jobs, &view);
                                         None
                                     }
                                     connection::Event::IndexResync
@@ -3688,6 +3861,21 @@ async fn window_loop(
                                     }
                                     lock(&view.live_overlay)
                                         .observe_event(event_value, view.selected.as_deref());
+                                    if workspace.scenarios.observe(event_value)
+                                        && let Some(id) = view.selected.clone()
+                                    {
+                                        let blocks = workspace.scenarios.session(&id);
+                                        let epoch = view
+                                            .scenario_epoch
+                                            .load(std::sync::atomic::Ordering::Acquire);
+                                        update(&snapshot, |state| {
+                                            if state.scenarios_session == id
+                                                && state.scenarios_epoch == epoch
+                                            {
+                                                state.scenarios = blocks;
+                                            }
+                                        });
+                                    }
                                 }
                                 if let Some(flow) = &mut view.interaction
                                     && flow.view.owner.revision == revision
@@ -4033,10 +4221,16 @@ async fn window_loop(
                         pending_reads.page = true;
                     }
                 }
-                Some(Ok(Job::Refresh(id))) if id == read_id => {
+                Some(Ok(Job::Refresh(id, removed))) if id == read_id => {
                     view.refresh = None;
                     view.active_reads = Reads::default();
                     reconcile_outbox(&mut view, &snapshot);
+                    if let Some(removed) = retire_removed_selection(&mut view, removed) {
+                        lock(&view.live_overlay).clear_session(&removed);
+                        view.scenario_epoch
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        pending_reads.page = true;
+                    }
                 }
                 Some(Ok(Job::Models {
                     token,
@@ -4635,6 +4829,18 @@ async fn window_loop(
                         });
                     }
                 }
+                Some(Ok(Job::TeamControlled { command, outcome })) => {
+                    let revision = match &command {
+                        crate::team_control::Command::CancelSubagent { revision, .. }
+                        | crate::team_control::Command::KillShell { revision, .. } => *revision,
+                    };
+                    publish(&workspace, &snapshot, revision, |state| {
+                        state.team_controls.settle(&command, outcome);
+                    });
+                    if workspace.revision() == Some(revision) {
+                        pending_reads.page = true;
+                    }
+                }
                 Some(Ok(Job::MoreTeam {
                     revision,
                     master_id,
@@ -4657,6 +4863,7 @@ async fn window_loop(
                                     team.value.paging = ui::Read::Failed(error.to_string())
                                 }
                             }
+                            state.team_controls.observe(&team.value, revision);
                         }
                     });
                 }
@@ -4717,6 +4924,40 @@ async fn window_loop(
                             rail: true,
                             chat: true,
                             ..Reads::default()
+                        });
+                    }
+                }
+                Some(Ok(Job::Scenario {
+                    revision,
+                    epoch,
+                    session,
+                    outcome,
+                })) => {
+                    let fence = crate::scenario_sync::Fence::new(&view.scenario_epoch, epoch);
+                    if workspace.revision() == Some(revision)
+                        && fence.holds()
+                        && view.selected.as_deref() == Some(session.as_str())
+                    {
+                        let blocks = workspace.scenarios.session(&session);
+                        update(&snapshot, |state| {
+                            if let Err(error) = &outcome {
+                                state.notice = Some(error.to_string());
+                            }
+                            state.scenarios = blocks;
+                            state.scenarios_session = session;
+                            state.scenarios_epoch = epoch;
+                        });
+                    }
+                }
+                Some(Ok(Job::Mesh { revision, session })) => {
+                    if workspace.revision() == Some(revision)
+                        && view.selected.as_deref() == Some(session.as_str())
+                    {
+                        let meshes = view.meshes.snapshot(revision, &session);
+                        update(&snapshot, |state| {
+                            state.meshes = meshes;
+                            state.meshes_session = session;
+                            state.meshes_connection = revision;
                         });
                     }
                 }
@@ -5030,8 +5271,15 @@ async fn window_loop(
                                     && matches!(draft.target, ui::DraftTarget::New { .. })
                                 {
                                     view.selected = Some(admission.value);
+                                    let epoch = view
+                                        .scenario_epoch
+                                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                                        + 1;
                                     update(&snapshot, |state| {
-                                        state.chat.selected_session = view.selected.clone()
+                                        state.chat.selected_session = view.selected.clone();
+                                        state.scenarios.clear();
+                                        state.scenarios_session.clear();
+                                        state.scenarios_epoch = epoch;
                                     });
                                 }
                                 pending_reads.union(Reads {
@@ -5240,7 +5488,7 @@ async fn window_loop(
             let recent_models_path = recent_models_path.clone();
             let live_overlay = view.live_overlay.clone();
             view.refresh = Some(jobs.spawn(async move {
-                refresh_with_overlay(
+                let removed = refresh_with_overlay(
                     workspace,
                     snapshot,
                     request,
@@ -5249,11 +5497,16 @@ async fn window_loop(
                     live_overlay,
                 )
                 .await;
-                Job::Refresh(id)
+                Job::Refresh(id, removed)
             }));
         }
     }
     jobs.shutdown().await;
+}
+
+fn retire_removed_selection(view: &mut View, removed: Option<String>) -> Option<String> {
+    let removed = removed?;
+    (view.selected.as_deref() == Some(removed.as_str())).then(|| view.selected.take())?
 }
 
 fn desired_live_sessions(view: &View, state: &ui::State) -> Vec<String> {
@@ -5728,6 +5981,57 @@ fn open_session(view: &mut View, snapshot: &Snapshot, pending: &mut Reads, sessi
     open_session_with_project(view, snapshot, pending, session_id, None);
 }
 
+fn reload_scenarios(workspace: &Workspace, jobs: &mut JoinSet<Job>, view: &View) {
+    let (Some(connection), Some(session)) = (workspace.revision(), view.selected.clone()) else {
+        return;
+    };
+    let epoch = view
+        .scenario_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    let fence = crate::scenario_sync::Fence::new(&view.scenario_epoch, epoch);
+    let workspace = workspace.clone();
+    jobs.spawn(async move {
+        let outcome = workspace
+            .load_scenarios(connection, &session, None, &fence)
+            .await;
+        Job::Scenario {
+            revision: connection,
+            epoch,
+            session,
+            outcome,
+        }
+    });
+}
+
+fn clear_meshes(state: &mut ui::State) {
+    state.meshes.clear();
+    state.meshes_session.clear();
+    state.meshes_connection = 0;
+}
+
+struct WorkspaceMeshes {
+    workspace: Workspace,
+    revision: u64,
+}
+
+impl crate::mesh_artifact::Source for WorkspaceMeshes {
+    async fn resolve(
+        &self,
+        request: &crate::artifact::ResolveRequest,
+    ) -> Result<crate::artifact::ResolvedArtifact, crate::artifact::ArtifactError> {
+        self.workspace
+            .artifact_resolve(self.revision, request)
+            .await
+    }
+
+    async fn read(
+        &self,
+        request: &crate::artifact::ReadRequest,
+    ) -> Result<crate::artifact::ReadResult, crate::artifact::ArtifactError> {
+        self.workspace.artifact_read(self.revision, request).await
+    }
+}
+
 fn open_session_with_project(
     view: &mut View,
     snapshot: &Snapshot,
@@ -5751,10 +6055,17 @@ fn open_session_with_project(
         lock(&view.live_overlay).clear_session(previous);
     }
     view.selected = Some(session_id);
+    let epoch = view
+        .scenario_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        + 1;
     view.dot_thread = None;
     view.dot_thread_request = view.dot_thread_request.wrapping_add(1);
     update(snapshot, |state| {
         clear_chat(state);
+        state.scenarios.clear();
+        state.scenarios_session.clear();
+        state.scenarios_epoch = epoch;
         state.project_home.conversation = project;
         state.dot_thread = None;
         state.chat.selected_session = view.selected.clone();
@@ -8196,8 +8507,8 @@ struct Refresh {
 }
 
 #[cfg(test)]
-async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) {
-    refresh_with_usage(workspace, snapshot, request, false, None).await;
+async fn refresh(workspace: Workspace, snapshot: Snapshot, request: Refresh) -> Option<String> {
+    refresh_with_usage(workspace, snapshot, request, false, None).await
 }
 
 fn usage_clear_admission(
@@ -8240,7 +8551,7 @@ async fn refresh_with_usage(
     request: Refresh,
     usage_force_refresh: bool,
     recent_models_path: Option<&std::path::Path>,
-) {
+) -> Option<String> {
     refresh_with_overlay(
         workspace,
         snapshot,
@@ -8249,7 +8560,7 @@ async fn refresh_with_usage(
         recent_models_path,
         Arc::default(),
     )
-    .await;
+    .await
 }
 
 async fn refresh_with_overlay(
@@ -8259,7 +8570,8 @@ async fn refresh_with_overlay(
     usage_force_refresh: bool,
     recent_models_path: Option<&std::path::Path>,
     live_overlay: Arc<Mutex<crate::live_overlay::TranscriptOverlay>>,
-) {
+) -> Option<String> {
+    let removed = std::sync::Mutex::new(None::<String>);
     let session_coverage = request.selected.as_deref().and_then(|id| {
         let lease = workspace.lease(Some(request.revision), false).ok()?;
         Some((lease.client.session_coverage(id)?, lease.client))
@@ -8502,6 +8814,17 @@ async fn refresh_with_overlay(
                     .as_ref()
                     .is_some_and(|session| session.id != id)
             {
+                return;
+            }
+            if matches!(&transcript, Err(WorkspaceError::SessionRemoved)) {
+                lock(&live_overlay).clear_session(id);
+                clear_chat(state);
+                clear_session_action(state);
+                state.page = ui::Page::Sessions;
+                state.notice = Some(WorkspaceError::SessionRemoved.to_string());
+                if let Ok(mut slot) = removed.lock() {
+                    *slot = Some(id.to_owned());
+                }
                 return;
             }
             let matched = transcript
@@ -8906,6 +9229,9 @@ async fn refresh_with_overlay(
             let result = read_team(&workspace, request.revision, master, None).await;
             publish(&workspace, &snapshot, request.revision, |state| {
                 if state.page == ui::Page::Team {
+                    if let Ok(team) = &result {
+                        state.team_controls.observe(team, request.revision);
+                    }
                     state.team = match result {
                         Ok(team) => ui::Read::Ready(ui::AtRevision {
                             revision: request.revision,
@@ -8958,6 +9284,7 @@ async fn refresh_with_overlay(
                                         | crate::usage::Freshness::Loading
                                 );
                             if !updating {
+                                prior.value.retain_sample();
                                 prior.value.freshness = crate::usage::Freshness::Stale;
                             }
                             prior.value.preparing = updating;
@@ -8965,13 +9292,14 @@ async fn refresh_with_overlay(
                             prior.value.guidance_clear = None;
                             state.usage_clear_confirm = None;
                         }
-                        (ui::Read::Ready(prior), Err(_)) if prior.revision == request.revision => {
+                        (ui::Read::Ready(prior), Err(error))
+                            if prior.revision == request.revision =>
+                        {
+                            prior.value.retain_sample();
                             prior.value.freshness = crate::usage::Freshness::Stale;
                             prior.value.preparing = false;
-                            prior.value.status = Some(
-                                "Could not refresh this report. The last saved report stays visible. Use Refresh to try again."
-                                    .into(),
-                            );
+                            prior.value.status =
+                                Some(prior.value.refresh_failure(&error.to_string()));
                             prior.value.guidance_clear = None;
                             state.usage_clear_confirm = None;
                         }
@@ -9008,6 +9336,7 @@ async fn refresh_with_overlay(
         captured_origins,
         cost
     );
+    removed.into_inner().ok().flatten()
 }
 
 fn claim_transcript_page(
@@ -17075,6 +17404,199 @@ mod workspace_page_tests {
                 payload,
             })),
         }
+    }
+
+    fn removed_session(request: ycoding_protocol::v5::Request) -> ycoding_protocol::v5::Result {
+        use ycoding_protocol::{domain_json, v5};
+        let op = workspace_support::operation(&request);
+        let type_name = "ycoding.v5.SessionNotFoundError".to_string();
+        let payload = domain_json::encode(
+            &type_name,
+            &workspace_support::json_domain(json!({
+                "_tag":"SessionNotFoundError", "sessionID":"ses_example", "message":"Session not found"
+            })),
+            1024,
+        )
+        .unwrap();
+        v5::Result {
+            request_id: request.request_id,
+            operation_id: op.operation_id,
+            settlement: op.settlement,
+            outcome: Some(v5::result::Outcome::Error(v5::TypedPayload {
+                type_name,
+                payload,
+            })),
+        }
+    }
+
+    #[compio::test]
+    async fn a_session_removed_elsewhere_is_retired_after_reconnect_and_a_late_read_cannot_reopen_it()
+     {
+        use workspace_support::{operation, success};
+        let removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gone = removed.clone();
+        let client = workspace_support::Script::new(move |request| {
+            let gone = gone.clone();
+            Box::pin(async move {
+                let response = transcript_snapshot(
+                    json!([{"id":"msg_one","type":"user","text":"hello","time":{"created":1}}]),
+                    None,
+                );
+                let removed = gone.load(std::sync::atomic::Ordering::SeqCst);
+                match operation(&request).diagnostic_name.as_str() {
+                    "session.get" if removed => Ok(removed_session(request)),
+                    "session.snapshot" if removed => Ok(removed_session(request)),
+                    "session.get" => Ok(success(
+                        request,
+                        json!({"data":response["data"]["session"]}),
+                    )),
+                    "session.snapshot" => Ok(success(request, response)),
+                    other => panic!("unexpected operation {other}"),
+                }
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client).unwrap();
+        let snapshot = Snapshot::default();
+        let mut view = View {
+            selected: Some("ses_example".into()),
+            ..View::default()
+        };
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
+        let read = || Refresh {
+            revision: 2,
+            reads: Reads {
+                transcript: true,
+                ..Reads::default()
+            },
+            selected: view.selected.clone(),
+            search: String::new(),
+            cursor: None,
+            page: ui::Page::Chat,
+        };
+        assert_eq!(
+            refresh(workspace.clone(), snapshot.clone(), read()).await,
+            None
+        );
+        assert!(
+            matches!(&lock(&snapshot).chat.transcript, ui::Read::Ready(rows) if rows.value[0].text == "hello")
+        );
+
+        removed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let affected = refresh(workspace.clone(), snapshot.clone(), read()).await;
+        assert_eq!(affected.as_deref(), Some("ses_example"));
+        {
+            let state = lock(&snapshot);
+            assert!(state.chat.selected_session.is_none());
+            assert!(matches!(state.chat.transcript, ui::Read::Unavailable));
+            assert_eq!(state.page, ui::Page::Sessions);
+        }
+        assert_eq!(
+            refresh(workspace.clone(), snapshot.clone(), read()).await,
+            None
+        );
+        {
+            let state = lock(&snapshot);
+            assert!(state.chat.selected_session.is_none());
+            assert!(!matches!(state.chat.transcript, ui::Read::Ready(_)));
+        }
+
+        let late = json!({
+            "type": "session.text.delta",
+            "data": {"sessionID": "ses_example", "assistantMessageID": "msg_late", "ordinal": 0, "delta": "late"}
+        });
+        let mut overlay = crate::live_overlay::TranscriptOverlay::default();
+        assert!(overlay.observe_event(&late, view.selected.as_deref()));
+        assert_eq!(
+            retire_removed_selection(&mut view, affected).as_deref(),
+            Some("ses_example")
+        );
+        assert!(view.selected.is_none());
+        overlay.clear_session("ses_example");
+        assert!(!overlay.observe_event(&late, view.selected.as_deref()));
+        assert!(!overlay.has_live_messages("ses_example"));
+        assert!(desired_live_sessions(&view, &lock(&snapshot)).is_empty());
+        assert_eq!(
+            retire_removed_selection(&mut view, Some("ses_example".into())),
+            None
+        );
+    }
+
+    #[test]
+    fn only_the_exact_removed_id_retires_the_current_selection() {
+        let mut view = View {
+            selected: Some("ses_example".into()),
+            ..View::default()
+        };
+        assert_eq!(retire_removed_selection(&mut view, None), None);
+        assert_eq!(
+            retire_removed_selection(&mut view, Some("ses_other".into())),
+            None
+        );
+        assert_eq!(view.selected.as_deref(), Some("ses_example"));
+        assert_eq!(
+            retire_removed_selection(&mut view, Some("ses_example".into())).as_deref(),
+            Some("ses_example")
+        );
+        assert!(view.selected.is_none());
+    }
+
+    #[compio::test]
+    async fn a_transient_unavailable_read_does_not_retire_the_selected_session() {
+        let client = workspace_support::Script::new(move |request| {
+            Box::pin(async move {
+                match workspace_support::operation(&request)
+                    .diagnostic_name
+                    .as_str()
+                {
+                    "session.get" | "session.snapshot" => Ok(unavailable_snapshot(request)),
+                    other => panic!("unexpected operation {other}"),
+                }
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client).unwrap();
+        let snapshot = Snapshot::default();
+        let mut view = View {
+            selected: Some("ses_example".into()),
+            ..View::default()
+        };
+        connection_ready(
+            &mut view,
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
+        let affected = refresh(
+            workspace,
+            snapshot.clone(),
+            Refresh {
+                revision: 2,
+                reads: Reads {
+                    transcript: true,
+                    ..Reads::default()
+                },
+                selected: view.selected.clone(),
+                search: String::new(),
+                cursor: None,
+                page: ui::Page::Chat,
+            },
+        )
+        .await;
+        assert_eq!(affected, None);
+        assert_eq!(retire_removed_selection(&mut view, affected), None);
+        assert_eq!(view.selected.as_deref(), Some("ses_example"));
     }
 
     #[compio::test]

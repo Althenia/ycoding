@@ -562,6 +562,30 @@ pub fn desktop_shortcut(
         .map(|entry| entry.action)
 }
 
+pub fn plain_shortcut(event: &KeyInput, focus: Focus, available: bool) -> Option<&'static str> {
+    if !available
+        || focus.editable
+        || focus.modal
+        || focus.palette
+        || event.default_prevented
+        || event.repeat
+        || event.composing
+        || event.ctrl
+        || event.meta
+        || event.alt
+        || event.shift
+    {
+        return None;
+    }
+    match event.key.as_str() {
+        "1" => Some("canvas"),
+        "2" => Some("focus-sheet"),
+        "3" => Some("timeline"),
+        "/" => Some("focus-composer"),
+        _ => None,
+    }
+}
+
 pub fn shortcut_label(binding: &Binding, mac: bool) -> String {
     let primary = match binding.modifier {
         Modifier::Control => "Ctrl",

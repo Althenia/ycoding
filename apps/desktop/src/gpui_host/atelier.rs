@@ -10,7 +10,7 @@ use crate::{
 
 pub(super) mod board;
 pub(super) mod living;
-mod timeline;
+pub(super) mod timeline;
 
 type Geometry = Rc<RefCell<HashMap<String, Bounds<Pixels>>>>;
 type BoardPulse = Rc<Cell<f32>>;
@@ -35,6 +35,9 @@ impl Desktop {
     ) -> AnyElement {
         gpui_view::intelligent::store(&self.transcript_ui)
             .enter(state.chat.selected_session.as_deref().unwrap_or("session"));
+        gpui_view::intelligent::sync_scenarios(&self.transcript_ui, state, &submit);
+        gpui_view::intelligent::sync_meshes(&self.transcript_ui, state, &submit);
+        gpui_view::intelligent::BlockView::clear_focus_stage_reveal(window, cx);
         let frames = self.shown_frames(window);
         let viewport = f32::from(window.viewport_size().width) - self.meeting_width(window);
         let companion = frames[1]
@@ -177,54 +180,78 @@ impl Desktop {
         .then(|| self.live_row(confirmed.map_or(&[], Vec::as_slice), units.last(), palette));
         let floating_board = self.atelier_view == View::Canvas;
         let focus = self.atelier_view == View::Focus;
-        let footer =
-            move |composer: AnyElement, spool: AnyElement, live: Option<AnyElement>, limit: f32| {
-                let measured = measured.clone();
-                div()
-                    .flex_none()
-                    .relative()
-                    .w_full()
-                    .when(floating_board, |footer| {
-                        footer.absolute().left_0().right_0().bottom_0().child(
-                            drawing(
-                                move |bounds, _, _| measured.set(f32::from(bounds.size.height)),
-                                |_, (), _, _| {},
-                            )
-                            .absolute()
-                            .inset_0(),
+        let window_height = f32::from(window.viewport_size().height);
+        let short = window_height <= 830.;
+        let compact = window_height <= 725.;
+        let footer = move |composer: AnyElement,
+                           spool: Option<AnyElement>,
+                           live: Option<AnyElement>,
+                           limit: f32| {
+            let measured = measured.clone();
+            div()
+                .flex_none()
+                .relative()
+                .w_full()
+                .when(floating_board, |footer| {
+                    footer.absolute().left_0().right_0().bottom_0().child(
+                        drawing(
+                            move |bounds, _, _| measured.set(f32::from(bounds.size.height)),
+                            |_, (), _, _| {},
                         )
-                    })
-                    .child(
-                        column()
-                            .relative()
-                            .w_full()
-                            .px_3()
-                            .when(focus, |column| column.px(px(gpui_view::FOCUS_INSET)))
-                            .pt_2()
-                            .pb_4()
-                            .child(
-                                column()
-                                    .w_full()
-                                    .max_w(px(limit))
-                                    .mx_auto()
-                                    .gap_2()
-                                    .child(spool)
-                                    .children(live)
-                                    .child(composer),
-                            ),
+                        .absolute()
+                        .inset_0(),
                     )
+                })
+                .child(
+                    column()
+                        .relative()
+                        .w_full()
+                        .px_3()
+                        .when(focus, |column| column.px(px(gpui_view::FOCUS_INSET)))
+                        .pt(px(if short { 3. } else { 8. }))
+                        .pb(px(if short { 10. } else { 16. }))
+                        .child(
+                            column()
+                                .w_full()
+                                .max_w(px(limit))
+                                .mx_auto()
+                                .gap_2()
+                                .children(spool)
+                                .children(live)
+                                .child(composer),
+                        ),
+                )
+        };
+        let has_pending_inputs = state.chat.session.is_some()
+            && match &state.chat.pending_inputs {
+                Read::Unavailable => false,
+                Read::Loading | Read::Failed(_) => true,
+                Read::Ready(_) => {
+                    view::displayable_at(&state.chat.pending_inputs, &state.connection)
+                        .is_some_and(|(items, _)| !items.is_empty())
+                }
             };
-        let spool = gpui_view::pending_inputs(state, palette, submit.clone(), &self.transcript_ui)
-            .into_any_element();
         let pending = state
             .chat
             .pending_prompts(confirmed.map_or(&[], Vec::as_slice));
         let has_history = !units.is_empty() || pending.clone().next().is_some();
-        let spool =
-            if self.atelier_view != View::Focus && has_history && !state.chat.outbox.is_empty() {
+        let has_sending =
+            self.atelier_view != View::Focus && has_history && !state.chat.outbox.is_empty();
+        let spool = if has_sending {
+            Some(
                 column()
                     .gap_1()
-                    .child(spool)
+                    .when(has_pending_inputs, |column| {
+                        column.child(
+                            gpui_view::pending_inputs(
+                                state,
+                                palette,
+                                submit.clone(),
+                                &self.transcript_ui,
+                            )
+                            .into_any_element(),
+                        )
+                    })
                     .child(
                         column()
                             .id("atelier-sending")
@@ -255,12 +282,23 @@ impl Desktop {
                                     ))
                             })),
                     )
-                    .into_any_element()
-            } else {
-                spool
-            };
+                    .into_any_element(),
+            )
+        } else if has_pending_inputs {
+            Some(
+                gpui_view::pending_inputs(state, palette, submit.clone(), &self.transcript_ui)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
         let line = (self.atelier_view == View::Timeline && has_history).then(|| {
-            let line = crate::timeline::history(&atelier::board(&input).groups);
+            let groups = atelier::board(&input).groups;
+            gpui_view::intelligent::prepare_answers(
+                &self.transcript_ui,
+                groups.iter().filter_map(|group| group.unit.as_ref()),
+            );
+            let line = crate::timeline::history(&groups);
             if self.evidence.reveal
                 && let Some(key) = &self.evidence.selected
                 && let Some(row) = line.rows.iter().find(|row| &row.key == key)
@@ -289,12 +327,13 @@ impl Desktop {
                 0.
             };
         let evidence_width = (width - timeline_inset).max(1.);
+        let track = gpui_view::focus_width(f32::from(window.viewport_size().width));
         let mut desk = column()
             .relative()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .gap_2()
+            .gap(px(if focus && compact { 0. } else { 8. }))
             .when(timeline_inset > 0., |desk| desk.pr(px(timeline_inset)));
         let animate = gpui_view::frame_motion();
         let (from, to, transition) = self.tab_slide;
@@ -308,13 +347,14 @@ impl Desktop {
                 return surface.into_any_element();
             }
             let session = state.chat.selected_session.as_deref().unwrap_or_default();
-            motion::slide_in(
+            motion::view_in(
                 surface,
                 gpui::ElementId::NamedInteger(
                     format!("reading-{session}").into(),
                     transition as u64,
                 ),
                 (travel, 0.),
+                units.iter().any(|unit| !unit.blocks.is_empty()),
             )
         };
         if use_canvas {
@@ -397,8 +437,12 @@ impl Desktop {
             let stage_width = ((width - 2. * gutter).max(1.)) * scale;
             let last = board.groups.len().saturating_sub(1);
             let mut dock = dock;
+            let prompt_scope = self.board_prompt(&units).is_some();
             let mut groups = Vec::with_capacity(board.groups.len());
             for (position, group) in board.groups.iter().enumerate() {
+                if prompt_scope {
+                    break;
+                }
                 let Some(unit) = group.unit.as_ref() else {
                     continue;
                 };
@@ -439,7 +483,7 @@ impl Desktop {
                 self.atelier_board_newest = false;
             }
             let anchored = self.atelier_board_anchor.borrow().clone();
-            if let Some(index) = anchored.and_then(|anchor| {
+            if let Some(index) = anchored.filter(|_| !prompt_scope).and_then(|anchor| {
                 board
                     .groups
                     .iter()
@@ -474,7 +518,7 @@ impl Desktop {
                                 format!("{total} resident prompts")
                             }),
                     )
-                    .child(self.board_controls(palette))
+                    .child(self.board_controls(palette, prompt_scope))
                     .children(jump),
             );
             if let Some(error) = older.and_then(|history| history.error.as_ref()) {
@@ -484,6 +528,29 @@ impl Desktop {
                         .role(Role::Alert)
                         .px(px(gutter))
                         .child(view::safe_text(error)),
+                );
+            }
+            if let Some(unit) = self.board_prompt(&units) {
+                let chips = self.board_chips(&units, &unit.id, palette);
+                let lanes =
+                    gpui_view::intelligent::prompt_lanes(&self.transcript_ui, unit, palette, chips);
+                return wrap(
+                    desk.child(reveal(
+                        div()
+                            .id("atelier-desk")
+                            .scene_probe("atelier-desk")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.atelier_scroll)
+                            .px(px(gutter))
+                            .pt_2()
+                            .pb(px(floating + 24.))
+                            .child(lanes)
+                            .children(dock.take()),
+                    ))
+                    .child(footer(composer, spool, live, 640.))
+                    .into_any_element(),
                 );
             }
             let wires = wide.then(|| {
@@ -565,7 +632,7 @@ impl Desktop {
         {
             let label = from.label();
             desk = desk.child(
-                div().w_full().max_w(px(1024.)).mx_auto().child(
+                div().w_full().max_w(px(track)).mx_auto().child(
                     self.button(
                         "atelier-back",
                         format!("← {label}"),
@@ -577,10 +644,19 @@ impl Desktop {
                 ),
             );
         }
+        if self.atelier_view != View::Timeline {
+            self.atelier_fit.set([0.; 2]);
+        } else if self.evidence.selected.is_some() && self.atelier_fit.get()[0] <= 0. {
+            window.request_animation_frame();
+        }
         if let Some(panel) = self.evidence_panel(
             state,
             evidence_width,
             f32::from(window.viewport_size().height),
+            crate::presentation::shell_header_height(
+                f32::from(window.viewport_size().width),
+                f32::from(window.viewport_size().height),
+            ),
             palette,
         ) {
             desk = desk.child(panel);
@@ -590,7 +666,7 @@ impl Desktop {
                         composer,
                         spool,
                         live,
-                        if focus { gpui_view::FOCUS_WIDTH } else { 768. },
+                        if focus { track } else { 768. },
                     ))
                     .into_any_element(),
                 );
@@ -649,6 +725,18 @@ impl Desktop {
                         .id("atelier-timeline-stack")
                         .scene_probe("atelier-timeline-stack")
                         .relative()
+                        .child({
+                            let fit = self.atelier_fit.clone();
+                            drawing(
+                                move |bounds, _, _| {
+                                    let [_, panel] = fit.get();
+                                    fit.set([f32::from(bounds.size.height), panel]);
+                                },
+                                |_, (), _, _| {},
+                            )
+                            .absolute()
+                            .inset_0()
+                        })
                         .flex_1()
                         .min_h(px(if self.evidence.compare.is_some() {
                             64.
@@ -687,6 +775,29 @@ impl Desktop {
                 .into_any_element(),
             );
         }
+        let session = state
+            .chat
+            .selected_session
+            .as_deref()
+            .unwrap_or("session")
+            .to_owned();
+        if let Some(key) = units.last().and_then(|unit| {
+            let block = unit.blocks.iter().min_by_key(|block| block.part)?;
+            Some(gpui_view::intelligent::store(&self.transcript_ui).key_for(
+                &block.message,
+                block.part,
+                &block.block,
+            ))
+        }) {
+            gpui_view::intelligent::BlockView::set_focus_stage_reveal(
+                window,
+                cx,
+                self.scroll.clone(),
+                session,
+                key,
+                self.focus_jump.is_none(),
+            );
+        }
         let dock = self.decision_dock(palette, window, cx);
         let tx = self.sender.clone();
         let save = Rc::new(move |revision, session, message, digest| {
@@ -701,9 +812,9 @@ impl Desktop {
                     .w_full()
                     .flex_1()
                     .min_h_0()
-                    .max_w(px(gpui_view::FOCUS_WIDTH + 2. * gpui_view::FOCUS_INSET))
+                    .max_w(px(track + 2. * gpui_view::FOCUS_INSET))
                     .mx_auto()
-                    .pt_2()
+                    .pt(px(if compact { 0. } else { 8. }))
                     .child({
                         self.transcript_ui.inset_next_bottom(0.);
                         gpui_view::focus_sheet(
@@ -720,7 +831,7 @@ impl Desktop {
                         )
                     }),
             ))
-            .child(footer(composer, spool, live, gpui_view::FOCUS_WIDTH))
+            .child(footer(composer, spool, live, track))
             .into_any_element(),
         )
     }
@@ -1969,24 +2080,44 @@ fn sheet_body(
     }
 }
 
+pub(super) const DESK_PITCH: f32 = 22.;
+pub(super) const DESK_DOT: f32 = 1.3;
+
+fn desk_axis(extent: f32) -> impl Iterator<Item = f32> {
+    (0..)
+        .map(|index| DESK_PITCH / 2. + index as f32 * DESK_PITCH)
+        .take_while(move |centre| *centre < extent)
+}
+
+#[cfg(any(test, feature = "visual-fixture"))]
+pub(super) fn desk_cell(coordinate: f32) -> f32 {
+    (coordinate / DESK_PITCH).floor() * DESK_PITCH + DESK_PITCH / 2.
+}
+
 pub(super) fn dotted_desk(palette: ShellPalette) -> impl IntoElement {
     drawing(
         |_, _, _| (),
         move |bounds, (), window, _| {
-            let width = f32::from(bounds.size.width).max(0.) as usize;
-            let height = f32::from(bounds.size.height).max(0.) as usize;
-            for x in (12..width).step_by(24) {
-                for y in (12..height).step_by(24) {
-                    let u = x as f32 / width as f32 - 0.5;
-                    let v = y as f32 / height as f32 - 0.4;
+            let width = f32::from(bounds.size.width).max(0.);
+            let height = f32::from(bounds.size.height).max(0.);
+            for x in desk_axis(width) {
+                for y in desk_axis(height) {
+                    let u = x / width - 0.5;
+                    let v = y / height - 0.4;
                     let opacity = (1. - 1.3 * (u * u + v * v)).clamp(0.3, 1.);
+                    let origin =
+                        bounds.origin + point(px(x - DESK_DOT / 2.), px(y - DESK_DOT / 2.));
                     window.paint_quad(gpui::fill(
-                        Bounds::new(
-                            bounds.origin + point(px(x as f32), px(y as f32)),
-                            size(px(1.), px(1.)),
-                        ),
+                        Bounds::new(origin, size(px(DESK_DOT), px(DESK_DOT))),
                         shell::alpha(palette.dot, opacity),
                     ));
+                    let violet = (1. - 3.2 * (u * u + (v + 0.3) * (v + 0.3))).max(0.);
+                    if violet > 0. {
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(origin, size(px(DESK_DOT), px(DESK_DOT))),
+                            shell::alpha(palette.accent_graphic, 0.22 * violet),
+                        ));
+                    }
                 }
             }
         },
@@ -2596,6 +2727,21 @@ fn flowing_wires(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_desk_dots_follow_the_reference_22pt_grid_of_1_3pt_dots() {
+        assert_eq!((DESK_PITCH, DESK_DOT), (22., 1.3));
+        assert_eq!(desk_axis(50.).collect::<Vec<_>>(), [11., 33.]);
+        assert_eq!(desk_axis(11.).count(), 0);
+    }
+
+    #[test]
+    fn a_sampled_coordinate_snaps_to_the_centre_of_its_desk_cell() {
+        assert_eq!(desk_cell(0.), 11.);
+        assert_eq!(desk_cell(21.9), 11.);
+        assert_eq!(desk_cell(22.), 33.);
+        assert_eq!(desk_cell(100.), 99.);
+    }
 
     #[test]
     fn pending_wires_keep_their_loop_only_when_motion_is_allowed() {

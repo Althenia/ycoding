@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { declarationsWhere, readStylesheet } from "../../styles/css-rules"
 import { createSessionView, type PendingRequestView, type SessionAutonomyView, type SessionView } from "../projection"
-import { footerIdentity, footerStatus, processingGlowActive, sessionActivity, sessionCostText } from "./status-footer-model"
+import { footerIdentity, footerReadiness, footerStatus, processingGlowActive, sessionActivity, sessionCostText } from "./status-footer-model"
 import type { TeamPanelData, TeamShell, TeamSubagent } from "./team-model"
 
 const model = { id: "model-a", providerID: "provider-a" }
@@ -149,5 +149,37 @@ describe("status footer stylesheet (root DESIGN.md R16, R23)", () => {
     for (const key of ["subagents", "shells", "defer", "goal", "approval", "execution", "cache", "usage"]) expect(dropped).toContain(`[data-key="${key}"]`)
     for (const key of ["team", "commands", "context", "agent", "model"]) expect(dropped).not.toContain(`[data-key="${key}"],`)
     expect(dropped).not.toMatch(/\.status-footer__item:is\([^)]*\[data-key="team"\]/)
+  })
+})
+
+describe("footer readiness (V9)", () => {
+  test("Ready while idle, Responding while the Session runs, and the failure word when it stopped abnormally", () => {
+    expect(footerReadiness(session())).toEqual({ key: "readiness", text: "Ready", tone: "success" })
+    expect(footerReadiness(session({ status: "running" }))).toEqual({ key: "readiness", text: "Responding", tone: "accent" })
+    expect(footerReadiness(session({ status: "running", requests: [permission] }))).toEqual({ key: "readiness", text: "Waiting", tone: "danger" })
+    expect(footerReadiness(session({ status: "failed" }))).toEqual({ key: "readiness", text: "Failed", tone: "danger" })
+    expect(footerReadiness(session({ status: "interrupted" }))).toEqual({ key: "readiness", text: "Interrupted", tone: "warning" })
+    expect(footerReadiness(undefined)).toBeUndefined()
+  })
+
+  test("the readiness word collapses to its dot at the compact fit tier so Commands stays on a 320px row", async () => {
+    const sheet = await readStylesheet("../remote/ui/status-footer.css")
+    const collapsed = declarationsWhere(sheet, (rule) => rule.header === ':is(.status-footer, .composer-toolbar__items)[data-fit~="compact"] .status-footer__item[data-key="readiness"]')
+    expect(collapsed).toMatchObject({ "font-size": "0", gap: "0" })
+  })
+})
+
+describe("Shortcuts entry accessible name (WCAG 2.5.3)", () => {
+  test("the visible Shortcuts word leads the accessible name, and the command palette name, tooltip and keys stay on the same button", async () => {
+    const source = await Bun.file(new URL("./status-footer.tsx", import.meta.url)).text()
+    const button = source.match(/<button[^>]*data-key="commands"[\s\S]*?<\/button>/)?.[0] ?? ""
+    expect(button).toContain('aria-label="Open command palette"')
+    expect(button).toContain('data-tooltip="Command palette (Ctrl+K)"')
+    expect(button).toContain('aria-keyshortcuts="Control+K Meta+K Control+P"')
+    expect(button).toContain('aria-haspopup="dialog"')
+    expect(button).toMatch(/id=\{commandsID\}/)
+    expect(button).toMatch(/aria-labelledby=\{`\$\{commandsID\}-label \$\{commandsID\}`\}/)
+    expect(button).toMatch(/<span id=\{`\$\{commandsID\}-label`\}>Shortcuts<\/span>/)
+    expect(source.match(/<button[^>]*data-key="commands"/g)?.length).toBe(1)
   })
 })

@@ -360,13 +360,13 @@ export function createChromeKernel(api, { compose = composeFrame, runScript = ex
       }, 2500)
     },
     verify,
-    async observe(target, fence) {
+    async observe(target, fence, check) {
       if (!matchesDocument(await mainFrame(target, fence), target) || target.documentChanged || target.nativeDetached)
         throw new ChromeFault("target_lost")
-      const result = await run(target, fence, { operation: "observe" })
+      const result = await run(target, fence, check ? { operation: "observe", check } : { operation: "observe" })
       if (!Array.isArray(result.elements)) throw new ChromeFault(result.refusal ?? "target_lost")
       if (!await verify(target, fence)) throw new ChromeFault("target_lost")
-      return { elements: result.elements, pathname: target.pathname, postcondition: result.postcondition }
+      return { elements: result.elements, pathname: target.pathname, postcondition: result.postcondition, ...(result.check ? { check: result.check } : {}) }
     },
     async perform(target, action, fence, dispatched) {
       const url = action.type === "navigate" ? pageURL(action.url) : undefined

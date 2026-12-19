@@ -106,3 +106,35 @@ test("until the machine reports voice readiness a cloud source shows the check a
   expect(html).toContain('aria-disabled="true"')
   expect(html).not.toContain("Not set")
 })
+
+test("the footer names the machine, provider, profile and possible charge for a cloud voice and never for a device voice", async () => {
+  const module = await import("./voice-audio-settings")
+  const preference = await import("../voice-preference")
+  preference.setVoiceConnection({ key: "device_1", machine: "Studio Mac" })
+  const cloud = renderToString(() => module.VoiceAudioPanel({ initial: preference.defaultVoicePreferences, readiness: { ready: true, enabled: true, configured: true, provider: "google", choice: "geminiLive", profile: "studio" }, onClose: () => undefined, onSaved: () => undefined }))
+  preference.setVoiceConnection(undefined)
+  expect(cloud).toContain("Studio Mac")
+  expect(cloud).toContain("Gemini Live")
+  expect(cloud).toContain("studio")
+  expect(cloud).toContain("may charge")
+  const device = renderToString(() => module.VoiceAudioPanel({ initial: { ...preference.defaultVoicePreferences, source: "device" }, onClose: () => undefined, onSaved: () => undefined }))
+  expect(device).not.toContain("may charge")
+  expect(device).not.toContain("Studio Mac")
+})
+
+test("the preview card keeps its sample line, 96 bars, a status region and a close control that says it does not save", async () => {
+  const module = await import("./voice-audio-settings")
+  const html = renderToString(() => module.VoiceAudioPanel({ onClose: () => undefined, onSaved: () => undefined }))
+  expect(html).toContain('aria-label="Voice preview"')
+  expect(html).toContain('role="status"')
+  expect(html).toContain("Open Build Settings and set Parallel jobs to eight.")
+  expect(html).toContain('title="Close without saving"')
+})
+
+test("the panel takes its face and accent from the app tokens, not a private font or purple", async () => {
+  const css = await Bun.file(new URL("./voice-audio-settings.css", import.meta.url)).text()
+  expect(css).not.toContain("Inter")
+  expect(css).toContain("var(--yc-font-app")
+  expect(css).toContain("var(--yc-accent-graphic")
+  expect(css).toContain("accent-color: var(--lab-accent)")
+})

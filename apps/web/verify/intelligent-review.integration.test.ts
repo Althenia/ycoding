@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import { decodeNumber, decodeString, launchBrowser, type Page } from "./cdp"
+import { decodeArray, decodeNumber, decodeString, launchBrowser, type Page } from "./cdp"
 
 const chrome = process.env.YCODING_WEB_CHROME
 if (!chrome) throw new Error("Set YCODING_WEB_CHROME")
@@ -67,12 +67,12 @@ test("saved results stay frozen with their units and source revision after a for
     await setNumber(page, numberInput("cooler", "fan"), 75)
     await until(page, `${output("cooler", "temp")} === '65.8 °C'`, "80 W at 75 %")
     await action(page, `${block("cooler")} .scenario__actions`, "Save scenario")
-    await until(page, `!!${el(`${block("cooler")} [data-saved="cooler#1"]`)}`, "saved entry")
+    await until(page, `!!${el(`${block("cooler")} .scenario__history li:nth-child(1) [data-saved]`)}`, "saved entry")
 
     await show(page, "msg_frozen", `${cooler}\n${fence(await ambient(30))}\n`)
     await until(page, `${el(block("cooler"))}?.dataset.revision === '2'`, "revision 2")
     await until(page, `${output("cooler", "temp")} === '71.8 °C'`, "live under revision 2")
-    const saved = `${block("cooler")} [data-saved="cooler#1"]`
+    const saved = `${block("cooler")} .scenario__history li:nth-child(1) [data-saved]`
     expect(await page.evaluate(text(saved), decodeString)).toBe("Scenario 1 · CPU temperature 65.8 °C · revision 1")
 
     await page.evaluate(`${el(saved)}.click()`)
@@ -91,55 +91,98 @@ test("saved results stay frozen with their units and source revision after a for
     await tab(page, "timeline")
     const trail = `[data-answer-trail="cooler"]`
     await until(page, `!!${el(trail)}`, "timeline trail")
-    expect(await page.evaluate(text(`${trail} [data-trail-saved="cooler#1"] span`), decodeString)).toBe("Scenario 1 · CPU temperature 65.8 °C · revision 1")
+    expect(await page.evaluate(text(`${trail} [data-trail-saved]:nth-child(1) span`), decodeString)).toBe("Scenario 1 · CPU temperature 65.8 °C · revision 1")
     expect(await page.evaluate(text(trail), decodeString)).not.toContain("Same inputs")
-    await page.evaluate(`${el(`${trail} [data-trail-saved="cooler#1"] [data-action="compare"]`)}.click()`)
+    await page.evaluate(`${el(`${trail} [data-trail-saved]:nth-child(1) [data-action="compare"]`)}.click()`)
     await until(page, `${text(`${trail} [data-trail-compare]`)} === 'Scenario 1 · revision 1: CPU temperature 65.8 °C · same inputs under revision 2: 71.8 °C (+6.0 °C · +9%)'`, "timeline comparison")
   } finally { await page.close() }
 }, 60_000)
 
-test("saved scenarios keep a per-block count and byte budget, appear only after the write lands, report a storage failure and survive a reopen", async () => {
+const saveRequests = (page: Page) => page.evaluate(`window.requestLog.filter(entry => entry.operation === 'session.scenario.save').length`, decodeNumber)
+const savedTexts = (page: Page) => page.evaluate(`[...document.querySelectorAll('${block("cooler")} [data-saved]')].map(item => item.textContent)`, decodeArray(decodeString))
+
+test("Session-held saved scenarios: a refused, unconfirmed or over-count save keeps every earlier snapshot and sends one request per click, and the list survives a reopen", async () => {
   const page = await open()
   try {
     const cooler = await corpus("cooler")
     await show(page, "msg_budget", cooler)
     await until(page, `!!${el(numberInput("cooler", "power"))}`, "cooler controls")
-    const entries = `document.querySelectorAll('${block("cooler")} [data-saved]').length`
     const actions = `${block("cooler")} .scenario__actions`
-    const note = `${block("cooler")} .scenario__actions .scenario__note`
     const failure = `${block("cooler")} [data-save-error]`
+    const entries = `document.querySelectorAll('${block("cooler")} [data-saved]').length`
+    const save = async (message: string) => {
+      const before = await saveRequests(page)
+      await action(page, actions, "Save scenario")
+      await until(page, `${text(failure)} === ${JSON.stringify(message)}`, "refusal shown")
+      expect(await saveRequests(page)).toBe(before + 1)
+    }
 
-    await page.evaluate(`(() => { window.__setItem = Storage.prototype.setItem; Storage.prototype.setItem = function (key, value) { if (key === 'ycoding.remote.answer-state.v1') throw new DOMException('quota', 'QuotaExceededError'); return window.__setItem.call(this, key, value) } })()`)
+    await setNumber(page, numberInput("cooler", "power"), 31)
     await action(page, actions, "Save scenario")
-    await until(page, `!!${el(failure)}`, "visible storage failure")
-    expect(await page.evaluate(text(failure), decodeString)).toBe("Scenario 1 was not saved: this browser refused to store it.")
-    expect(await page.evaluate(`${el(failure)}.getAttribute('role')`, decodeString)).toBe("alert")
-    expect(await page.evaluate(entries, decodeNumber)).toBe(0)
-    expect(await page.evaluate(text(note), decodeString)).not.toContain("Saved")
-    await page.evaluate(`Storage.prototype.setItem = window.__setItem`)
+    await until(page, `${entries} === 1`, "first saved")
+    const first = await savedTexts(page)
 
-    for (let index = 1; index <= 24; index++) {
-      await setNumber(page, numberInput("cooler", "power"), 10 + index)
+    await page.evaluate(`window.remoteScenarioFault('failed')`)
+    await save("Scenario 2 was not saved: the Session refused it.")
+    expect(await page.evaluate(`${el(failure)}.getAttribute('role')`, decodeString)).toBe("alert")
+    expect(await savedTexts(page)).toEqual(first)
+
+    await page.evaluate(`window.remoteScenarioFault('unknown')`)
+    const unconfirmed = await saveRequests(page)
+    await action(page, actions, "Save scenario")
+    await until(page, `${text(failure)}.includes('did not confirm')`, "unconfirmed save")
+    expect(await saveRequests(page)).toBe(unconfirmed + 1)
+    expect(await savedTexts(page)).toEqual(first)
+
+    for (let index = 2; index <= 24; index++) {
+      await setNumber(page, numberInput("cooler", "power"), 30 + index)
       await action(page, actions, "Save scenario")
       await until(page, `${entries} === ${index}`, `save ${index}`)
-      expect(await page.evaluate(`JSON.parse(localStorage.getItem('ycoding.remote.answer-state.v1'))[Object.keys(JSON.parse(localStorage.getItem('ycoding.remote.answer-state.v1'))).find(key => key.includes('/msg_budget/'))].saved.length`, decodeNumber)).toBe(index)
     }
-    expect(await page.evaluate(text(note), decodeString)).toBe("Saved Scenario 24 from revision 1")
-    await action(page, actions, "Save scenario")
-    await until(page, `!!${el(failure)}`, "count budget")
-    expect(await page.evaluate(text(failure), decodeString)).toBe("Scenario 25 was not saved: this answer already keeps 24 saved scenarios. Remove one first.")
-    expect(await page.evaluate(entries, decodeNumber)).toBe(24)
-    await page.evaluate(`${el(`${block("cooler")} [data-saved="cooler#3"]`)}.closest('li').querySelector('[data-action="remove"]').click()`)
-    await until(page, `${entries} === 23`, "removed one")
-    await action(page, actions, "Save scenario")
-    await until(page, `${entries} === 24 && !${el(failure)}`, "saved after removal")
+    expect(await page.evaluate(text(`${block("cooler")} .scenario__actions .scenario__note`), decodeString)).toBe("Saved Scenario 24 from revision 1")
+    const full = await savedTexts(page)
+    expect(full).toHaveLength(24)
+    expect(full[0]).toBe(first[0]!)
+    await save("Scenario 25 was not saved: this answer already keeps the most saved scenarios the Session allows.")
+    expect(await savedTexts(page)).toEqual(full)
 
     await page.navigate(`${url}?scenario=connected-evidence-1440&sessionView=focus&theme=light`)
     await until(page, `!!${editor}`, "reopened")
     await show(page, "msg_budget", cooler)
-    await until(page, `${entries} === 24`, "entries after reopen")
-    expect(await page.evaluate(`!!${el(`${block("cooler")} [data-saved="cooler#25"]`)} && !${el(`${block("cooler")} [data-saved="cooler#3"]`)}`)).toBe(true)
-    expect(await page.evaluate(text(`${block("cooler")} [data-saved="cooler#1"]`), decodeString)).toBe("Scenario 1 · CPU temperature 30.7 °C · revision 1")
+    await until(page, `${entries} === 24`, "snapshots after reopen")
+    expect(await savedTexts(page)).toEqual(full)
+  } finally { await page.close() }
+}, 90_000)
+
+test("Session-held saved scenarios: a save past the byte budget is refused with the Session's reason and leaves the held snapshots unchanged", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.setViewport(1440, 900)
+    await page.setReducedMotion(true)
+    await page.injectOnNewDocument(`(() => {
+      const pad = (id, size) => {
+        let filler = 0
+        const build = () => ({ id, action: 'save', label: 'Held ' + id, revision: 1, created: 1, content: JSON.stringify({ values: { power: 40 }, inputs: [], filler: 'x'.repeat(filler) }) })
+        filler = 1000 - JSON.stringify(build()).length + 1
+        while (JSON.stringify(build()).length !== size) filler += size - JSON.stringify(build()).length
+        return build()
+      }
+      const held = Array.from({ length: 16 }, (_, index) => pad('scn_held' + String(index + 10), 1000))
+      localStorage.setItem('fixture.runtime.scenarios', JSON.stringify({ 'msg_bytes/0/cooler': { messageID: 'msg_bytes', part: 0, blockID: 'cooler', head: 16, current: held.at(-1).id, entries: held } }))
+    })()`)
+    await page.navigate(`${url}?scenario=connected-evidence-1440&sessionView=focus&theme=light`)
+    await until(page, `!!${editor}`, "composer")
+    await show(page, "msg_bytes", await corpus("cooler"))
+    const entries = `document.querySelectorAll('${block("cooler")} [data-saved]').length`
+    await until(page, `${entries} === 16`, "held snapshots listed")
+    const held = await savedTexts(page)
+    const before = await saveRequests(page)
+    await action(page, `${block("cooler")} .scenario__actions`, "Save scenario")
+    await until(page, `!!${el(`${block("cooler")} [data-save-error]`)}`, "byte budget refusal")
+    expect(await page.evaluate(text(`${block("cooler")} [data-save-error]`), decodeString)).toBe("Scenario 17 was not saved: it does not fit the storage budget for this answer's saved scenarios.")
+    expect(await saveRequests(page)).toBe(before + 1)
+    expect(await savedTexts(page)).toEqual(held)
+    expect(await page.evaluate(entries, decodeNumber)).toBe(16)
   } finally { await page.close() }
 }, 90_000)
 

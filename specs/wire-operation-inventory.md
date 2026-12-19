@@ -107,7 +107,7 @@ The local TUI resolves the user's `/sandbox members full_access` or `/sandbox me
 
 | `coordination.proto` | 4 | `coordination.attach`; `coordination.detach`; `coordination.board`; `coordination.continuity` |
 | `guardrail.ts` | 2 | `session.guardrail.request.cancel`; `session.guardrail.request.retry` |
-| `session.ts` | 5 | `session.pending.remove`; `session.pending.steer`; `session.deleteMessage`; `session.message.rate`; `session.regenerate` |
+| `session.ts` | 7 | `session.pending.remove`; `session.pending.steer`; `session.deleteMessage`; `session.message.rate`; `session.regenerate`; `session.scenario.save`; `session.scenario.list` |
 | `interaction.ts` | 7 | `session.interaction.status`; `session.interaction.request`; `session.interaction.preview`; `session.interaction.stop`; `session.interaction.resume`; `session.interaction.control`; `session.interaction.capabilities` |
 | `meeting.proto` | 9 | `meeting.capabilities`; `meeting.start`; `meeting.join`; `meeting.snapshot`; `meeting.control`; `meeting.prompt`; `meeting.speak`; `meeting.leave`; `meeting.intelligence` |
 
@@ -135,7 +135,7 @@ The local TUI resolves the user's `/sandbox members full_access` or `/sandbox me
 
 The backend-owned configuration and enrollment operations retain IDs 2060, 2061, 2062 and 3053. Remote MCP control IDs 3054–3055, relay raw MCP ID 5044 and Session Dots control IDs 4090–4101 remain retired. Machine Dots controls use 2068–2069; the usage dashboard uses 2070. Typed ordinary MCP providers remain available.
 
-`session.log.read` (ID 4126) reads selected durable log views of one Session through cursor paging. The Session operation range is 4000–4130; IDs 4116–4125 belong to the native MCP and index groups, and 4127–4128 belong to the live-control group: `session.interaction.control` (ID 4127) steers, pauses or stops the current live-control task of an exact generation, and `session.interaction.capabilities` (ID 4128) reads the machine's live-control capability report, component destinations and machine name ([Session Interaction](./interaction.md)). `session.message.rate` (ID 4129) records or clears the thumbs rating of one assistant reply. `session.regenerate` (ID 4130) reruns the latest settled assistant reply from its prompt through the revert and admission path ([reply reactions](./session.md#reply-reactions)).
+`session.log.read` (ID 4126) reads selected durable log views of one Session through cursor paging. The Session operation range is 4000–4132; IDs 4116–4125 belong to the native MCP and index groups, and 4127–4128 belong to the live-control group: `session.interaction.control` (ID 4127) steers, pauses or stops the current live-control task of an exact generation, and `session.interaction.capabilities` (ID 4128) reads the machine's live-control capability report, component destinations and machine name ([Session Interaction](./interaction.md)). `session.message.rate` (ID 4129) records or clears the thumbs rating of one assistant reply. `session.regenerate` (ID 4130) reruns the latest settled assistant reply from its prompt through the revert and admission path ([reply reactions](./session.md#reply-reactions)). `session.scenario.save` (ID 4131) appends one saved, forked or restored scenario to an assistant reply block and `session.scenario.list` (ID 4132) reads a Session's saved scenarios ([saved scenarios](./session.md#saved-scenarios)).
 
 `session.file.read` resolves the Session on the selected runtime and returns at most 4 MiB of file bytes. Inside that Session's directory it rejects symlink components and non-regular files. An absolute path outside the directory resolves through symlinks and passes the Session's own `external_directory` permission check on both the requested and the symlink-resolved parent directory: the Session's permission mode settles an ask (Auto approves, Manual waits for the decision) and a configured deny refuses it. The request does not accept a caller-selected Location. The read is unavailable on non-Unix hosts.
 
@@ -276,6 +276,8 @@ Each mutation has a `request_id`. `meeting.start` creates a fresh private engine
 | `session.message.delete` | 1 | RPC: canonical `session.deleteMessage`. |
 | `session.message.rate` | 1 | RPC: canonical `session.message.rate`. |
 | `session.regenerate` | 1 | RPC: canonical `session.regenerate`. |
+| `session.scenario.save` | 1 | RPC: canonical `session.scenario.save`. |
+| `session.scenario.list` | 1 | RPC: canonical `session.scenario.list`. |
 | `session.guardrail.cancel` | 1 | RPC: canonical `session.guardrail.request.cancel`. |
 | `session.guardrail.retry` | 1 | RPC: canonical `session.guardrail.request.retry`. |
 | `session.interaction.status` | 1 | RPC: canonical `session.interaction.status`. |
@@ -419,6 +421,8 @@ Each mutation has a `request_id`. `meeting.start` creates a fresh private engine
 | session.message.delete | session.deleteMessage | 4112 | A | S | MUTATION |
 | session.message.rate | session.message.rate | 4129 | A | S | MUTATION |
 | session.regenerate | session.regenerate | 4130 | A | S | MUTATION |
+| session.scenario.save | session.scenario.save | 4131 | A | S | MUTATION |
+| session.scenario.list | session.scenario.list | 4132 | A | S | READ |
 | session.guardrail.cancel | session.guardrail.request.cancel | 4103 | B-reuse | S | MUTATION |
 | session.guardrail.retry | session.guardrail.request.retry | 4104 | B-reuse | S | MUTATION |
 | session.interaction.status | session.interaction.status | 4107 | A | S | READ |
@@ -456,3 +460,7 @@ The durable `session.autonomy.updated.1` event (PublicEvent tag 154, SessionLogI
 ### Reply ratings
 
 The durable `session.message.rated.1` event (PublicEvent tag 156, SessionLogItem tag 87) carries the session envelope, the assistant `messageID` and an optional `rating` of `up` or `down`; an absent rating clears it. The projector stores the rating on the assistant message, so `session.snapshot`, `session.message` and `session.messages` return it after reconnect or restart. Model input never includes it.
+
+### Saved scenarios
+
+The durable `session.scenario.saved.1` event (PublicEvent tag 157, SessionLogItem tag 88) carries the session envelope, `messageID`, `part`, `blockID`, the appended entry, the block `head` and `current`. The projector stores the block under `session-scenario:` in the key-value table, ignores an entry ID it already holds, and removes every block of a Session with `session.deleted.2`.

@@ -35,9 +35,9 @@ pub(crate) fn bind(bindings: Bindings) -> GoalDecisions {
             locations: bindings.locations.clone(),
             sessions: store::Service::new(bindings.client.clone()),
         }),
-        client: bindings.client,
+        client: bindings.client.clone(),
         autonomy: bindings.autonomy,
-        locate: locate(bindings.locations, bindings.execution),
+        locate: locate(bindings.locations, bindings.execution, bindings.client),
         execution: Arc::new(LocalExecution(bindings.execution)),
         orchestration: bindings.orchestration,
         settings: bindings.settings,
@@ -138,10 +138,11 @@ impl AuthorityProof for StoreProof {
     }
 }
 
-fn locate(locations: WeakLocations, execution: &'static Execution) -> Locate {
+fn locate(locations: WeakLocations, execution: &'static Execution, client: Client) -> Locate {
     Arc::new(
         move |id: session::Id| -> BoxFuture<'static, Option<Located>> {
             let locations = locations.clone();
+            let client = client.clone();
             Box::pin(async move {
                 let current = locations.upgrade()?;
                 let (_, held) = current.session(&id).ok()?;
@@ -156,9 +157,9 @@ fn locate(locations: WeakLocations, execution: &'static Execution) -> Locate {
                     guardrails: Some(held.guardrails.clone()),
                     forms: Some(held.forms.clone()),
                     questions: Some(held.questions.clone()),
-                    shell_active: Some(Arc::new(move |id| {
-                        jobs.outstanding_sessions().contains(id)
-                    })),
+                    shell_active: Some(ycoding_core::session::completion::shell_waiter(
+                        client, jobs,
+                    )),
                     lease: held,
                     is_current: Arc::new(move || {
                         weak.upgrade()

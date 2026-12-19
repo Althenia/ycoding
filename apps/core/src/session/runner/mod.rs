@@ -4236,7 +4236,8 @@ impl Local {
                 && inputs.is_empty()
                 && step_input != react::StepInput::Work
                 && ((!continuation && step_input == react::StepInput::Observations)
-                    || (continuation && local.waiting_for_work(&session.id).await?));
+                    || ((continuation || step_input == react::StepInput::Completions)
+                        && local.waiting_for_work(&session.id).await?));
             let verdict = react::evaluate(
                 &react::Observation {
                     finish: observed_finish,

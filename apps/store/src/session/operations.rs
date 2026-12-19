@@ -1,10 +1,10 @@
 use super::codec::{digest as valid_digest, key};
 use super::{
-    AttachmentRetirement, AttachmentRetirementTable, ContextStateTable, Event, EventTable,
-    ExclusionTable, FileChangeTable, InstructionEntryTable, InstructionStateTable, JobTable,
-    ManifestTable, Message, MessageTable, Notification, NotificationTable, Pending, PendingTable,
-    RevisionTable, Sequence, SequenceTable, SessionTable, Task, TaskTable, TodoStateTable,
-    TodoTable,
+    AttachmentRetirement, AttachmentRetirementTable, ContextStateTable, Document, Event,
+    EventTable, ExclusionTable, FileChangeTable, InstructionEntryTable, InstructionStateTable,
+    JobTable, ManifestTable, Message, MessageTable, Notification, NotificationTable, Pending,
+    PendingTable, RevisionTable, Sequence, SequenceTable, SessionTable, Task, TaskTable,
+    TodoStateTable, TodoTable,
 };
 use crate::project::remove_children;
 use crate::{
@@ -104,6 +104,13 @@ pub fn append(
             return Ok(Append::Ignored);
         }
     }
+    if deleted(tx, &event.aggregate_id)? {
+        return Err(reject(
+            tx,
+            "aggregate_deleted",
+            "aggregate was deleted and accepts no new events",
+        ));
+    }
     let next = latest
         .checked_add(1)
         .ok_or_else(|| reject(tx, "sequence_overflow", "aggregate sequence exhausted"))?;
@@ -142,8 +149,33 @@ pub fn append(
         },
     )?;
     EventTable::insert(tx, &stored)?;
+    if event.type_.as_str() == Some("session.deleted.2")
+        && tx.registered::<crate::resources::KvTable>()
+    {
+        crate::resources::set_kv(
+            tx,
+            &deleted_key(&event.aggregate_id),
+            &Document::new(JsonValue::Bool(true))?,
+            event.created,
+        )?;
+    }
     tx.record_event(stored.clone());
     Ok(Append::Appended(stored))
+}
+
+pub fn deleted(tx: &mut Write<'_>, aggregate: &LosslessString) -> Result<bool, Error> {
+    Ok(tx.registered::<crate::resources::KvTable>()
+        && tx
+            .get::<crate::resources::KvTable>(&key(&deleted_key(aggregate)))?
+            .is_some())
+}
+
+fn deleted_key(session: &LosslessString) -> LosslessString {
+    format!(
+        "session-deleted:{}",
+        ycoding_schema::stringify_json(&JsonValue::String(session.clone()))
+    )
+    .into()
 }
 
 pub fn reserve_sequence(

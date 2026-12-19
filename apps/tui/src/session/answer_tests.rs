@@ -4,6 +4,7 @@ use crate::sheet::View;
 const BICYCLE: &str = include_str!("../../../schema/tests/fixtures/ui-v2/bicycle.md");
 const COOLER: &str = include_str!("../../../schema/tests/fixtures/ui-v2/cooler.md");
 const QUEUE: &str = include_str!("../../../schema/tests/fixtures/ui-v2/queue.md");
+const LENS: &str = include_str!("../../../schema/tests/fixtures/ui-v2/lens.md");
 const PAINT: &str = include_str!("../../../schema/tests/fixtures/ui-v2/new-subject.md");
 const SIZE: (usize, usize) = (120, 160);
 
@@ -113,6 +114,15 @@ fn v2_blocks_render_between_their_paragraphs_with_computed_values_and_no_raw_pay
         line(&queue, "Queue depth (bounded fluid estimate)").contains("0 items"),
         "{queue}"
     );
+}
+
+#[test]
+fn a_blur_view_renders_its_illustration_label_and_level_without_raw_payload() {
+    let shown = screen(&answer(LENS));
+    raw_free(&shown);
+    assert!(shown.contains("Background blur · illustration"), "{shown}");
+    assert!(shown.contains("62%"), "{shown}");
+    assert!(shown.contains("Illustration, not a photograph"), "{shown}");
 }
 
 #[test]
@@ -230,9 +240,10 @@ fn presets_blend_the_cooler_inputs_and_the_time_input_scrubs_the_curve() {
 fn queue_workers_and_paint_tables_respond_to_keys() {
     let mut app = answer(QUEUE);
     explore(&mut app);
-    let mut keys = vec![Key::Down, Key::Down, Key::Down, Key::Down];
+    let mut keys = vec![Key::Down; 4];
     keys.extend(typed("6"));
     let shown = press(&mut app, &keys);
+    assert!(line(&shown, "Workers").contains('6'), "{shown}");
     assert!(line(&shown, "Capacity").contains("120 items/s"), "{shown}");
     assert!(line(&shown, "Peak backlog").contains("0 items"), "{shown}");
     assert!(

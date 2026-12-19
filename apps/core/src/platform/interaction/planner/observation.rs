@@ -60,6 +60,7 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub captured_ms: u64,
+    pub epoch: u64,
 }
 
 fn text(value: &Value) -> Option<String> {

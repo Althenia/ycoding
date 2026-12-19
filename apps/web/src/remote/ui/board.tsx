@@ -1,6 +1,6 @@
 import { For, Index, Show, createComputed, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js"
 import { createStore, reconcile } from "solid-js/store"
-import { Icon } from "../../ui/icon"
+import { Icon, type IconName } from "../../ui/icon"
 import { useRemote } from "../context"
 import { parseUnifiedPatch } from "../file-change-diff"
 import { formatPartDuration } from "../projection"
@@ -17,9 +17,12 @@ import type { PromptUnit, UnitStatus } from "./prompt-units"
 import { ATELIER_PANEL_ID, ATELIER_VIEWS, atelierTabID, atelierTabTarget, type AtelierView } from "./atelier-view"
 import "./board.css"
 import { answerProse } from "./intelligent/answer"
-import { AnswerBoard } from "./intelligent/continuity"
+import { AnswerBoard, AnswerLive } from "./intelligent/continuity"
+import { GroupWorkspace, closeWorkingGroup, hasTypedAnswer, openWorkingGroup, workingGroup } from "./intelligent/answer-workspace"
 
 const statusWord: Readonly<Record<UnitStatus, string>> = { running: "Running", done: "Done", failed: "Failed", interrupted: "Interrupted" }
+
+const viewIcon: Readonly<Record<AtelierView, IconName>> = { board: "columns", focus: "scan", timeline: "history" }
 
 /** The Session view tabs: automatic activation, so arrow keys move focus and show the view at once. The indicator slides to the selected tab. */
 export function AtelierViewTabs(props: { readonly value: AtelierView; readonly onChange: (view: AtelierView) => void }): JSX.Element {
@@ -51,7 +54,8 @@ export function AtelierViewTabs(props: { readonly value: AtelierView; readonly o
           props.onChange(target)
           document.getElementById(atelierTabID(target))?.focus()
         }}>
-        {option.label}
+        <Icon name={viewIcon[option.id]} size={16} class="atelier-tabs__icon" />
+        <span class="atelier-tabs__label">{option.label}</span>
       </button>
     }</For>
   </div>
@@ -139,7 +143,7 @@ function SheetBody(props: { readonly sheet: CanvasSheet; readonly handlers: Shee
     const unit = sheet.unit
     return <>
       <header class="board-sheet__head"><p class="board-sheet__kicker board-sheet__kicker--agent"><span class="board-sheet__pulse" aria-hidden="true" />{unit.agent ?? "Agent"}<Show when={unit.model}>{(model) => <span class="board-sheet__more"> · {model()}</span>}</Show></p><StatusMark status={unit.status} label={statusWord[unit.status]} /></header>
-      <Show when={unit.status === "running"} fallback={<><p class="board-sheet__summary">{unit.final ? answerProse(unit.final.text) : unit.error ? unit.error : "No answer reported"}</p><Show when={unit.final}>{final => <AnswerBoard messageID={final().messageID} ordinal={final().ordinal} text={final().text} />}</Show></>}>
+      <Show when={unit.status === "running"} fallback={<><p class="board-sheet__summary">{unit.final ? answerProse(unit.final.text) : unit.error ? unit.error : "No answer reported"}</p><Show when={unit.final}>{final => <AnswerBoard unit={unit.id} messageID={final().messageID} ordinal={final().ordinal} text={final().text} />}</Show></>}>
         <p class="board-sheet__summary board-sheet__live" role="status">{liveStatusLine(unit, props.handlers.now())}</p>
       </Show>
       <Show when={unit.recent.length > 0}>
@@ -404,6 +408,13 @@ export function CanvasView(props: {
   })
   const sheetAt = (target: EventTarget | null) => target instanceof Element ? target.closest<HTMLElement>("[data-sheet-id]")?.dataset.sheetId : undefined
   createEffect(on(explore.scope, () => { setInspection(undefined); setHover(undefined); setFocus(undefined) }, { defer: true }))
+  const work = createMemo(() => {
+    const unit = workingGroup()
+    const final = board.value.groups.find(group => group.unit.id === unit)?.unit
+    return unit !== undefined && final?.final && hasTypedAnswer(final.final.text) ? { unitID: unit, prompt: final.prompt, messageID: final.final.messageID, ordinal: final.final.ordinal, text: final.final.text } : undefined
+  })
+  const typed = createMemo(() => board.value.groups.findLast(group => hasTypedAnswer(group.unit.final?.text))?.unit.id)
+  createEffect(on(explore.scope, closeWorkingGroup, { defer: true }))
   const [entering, setEntering] = createSignal(true)
   const zoom = () => props.zoom
   const detail = createMemo(() => boardDetail(zoom()))
@@ -646,8 +657,9 @@ export function CanvasView(props: {
     const desk = (event.clientY - box.top + mapOffset()) / scale()
     target.scrollTop += plane.getBoundingClientRect().top + desk * zoom() - viewportTop() - view().height * zoom() / 2
   }
-  return <div ref={root} class="canvas" data-detail={detail()} data-live={live() ? "" : undefined} data-visible={visible() ? "" : undefined} data-entering={entering() ? "" : undefined} onAnimationEnd={(event) => { if (event.animationName === "sheet-rise") setEntering(false) }}>
+  return <div ref={root} class="canvas" data-work={work() ? "" : undefined} data-detail={detail()} data-live={live() ? "" : undefined} data-visible={visible() ? "" : undefined} data-entering={entering() ? "" : undefined} onAnimationEnd={(event) => { if (event.animationName === "sheet-rise") setEntering(false) }}>
     <div class="canvas__bar" role="group" aria-label="Board">
+      <Show when={!work() && typed()}>{unit => <button type="button" class="button button--ghost button--small canvas__prompt-view" data-action="prompt-view" onClick={() => openWorkingGroup(unit())}><Icon name="target" size={16} />Prompt view</button>}</Show>
       <Show when={!view().newest && filtered().groups.length > 1}><button type="button" class="button button--ghost button--small canvas__newest" onClick={() => { pinned = !query(); revealGroup(newestID()); track() }}><Icon name="arrow-down" size={16} />{explore.query().trim() ? "Last shown prompt" : "Newest prompt"}</button></Show>
       <Show when={pending() !== undefined && !reach.clear() ? pending() : undefined}>{(sheet) => <NeedsYou gate={sheet().gate} count={gateCount()} onJump={revealGate} />}</Show>
     </div>
@@ -691,6 +703,7 @@ export function CanvasView(props: {
         </div>
       </div>
     </div>
+    <Show when={work()}>{current => <GroupWorkspace answer={current()} onBack={closeWorkingGroup} />}</Show>
     <Show when={inspection()}>{current => <BoardInspection keys={current().keys} trigger={current().trigger} sheets={sheets()} board={board.value} handlers={props.handlers} onClose={() => setInspection(undefined)} />}</Show>
     <Show when={filtered().groups.length > 0}>
       <div class="canvas__dock">
@@ -836,6 +849,12 @@ export function TimelineView(props: {
   const openEvent = (node: TimelineNode) => props.onInspect ? props.onInspect(historyKey(node))
     : props.onHistory && (props.inspection || props.history?.current()?.expanded) ? props.onHistory(node)
       : props.handlers.onOpen(node.unitID, `event:${node.id}`, node.messageID)
+  const liveAnswer = createMemo(() => {
+    const selected = props.selectedKey ? graph.nodes.find(node => historyKey(node) === props.selectedKey) : undefined
+    const inUnit = selected ? graph.nodes.findLast(node => node.unitID === selected.unitID && node.messageID && node.answer && hasTypedAnswer(node.answer.text)) : undefined
+    const node = inUnit ?? graph.nodes.findLast(entry => entry.messageID && entry.answer && hasTypedAnswer(entry.answer.text))
+    return node?.messageID && node.answer ? { messageID: node.messageID, ordinal: node.answer.ordinal, text: node.answer.text } : undefined
+  })
   return <div ref={root} class="timeline-view" data-live={live() ? "" : undefined} data-entering={entering() ? "" : undefined} onAnimationEnd={(event) => { if (event.animationName === "sheet-rise") setEntering(false) }}>
     <div class="canvas__bar" role="group" aria-label="Timeline controls">
       <Show when={!following()}><button type="button" class="button button--ghost button--small canvas__newest" onClick={newest}><Icon name="arrow-down" size={16} />Newest prompt</button></Show>
@@ -845,7 +864,10 @@ export function TimelineView(props: {
     <Show when={props.title}><header class="timeline-view__head"><h2>{props.title}</h2><button type="button" class="button button--ghost" onClick={newest}><Icon name="arrow-down" size={14} />Follow latest</button></header></Show>
     <Show when={props.history}>{history => <TimelineHistory lanes={graph} inspection={props.inspection} selectedKey={props.selectedKey} history={history()} onSelect={node => props.onHistory?.(node)} onLive={newest} />}</Show>
     <Show when={graph.nodes.length > 0} fallback={<p class="timeline-view__empty">Nothing here yet. Send a prompt to begin.</p>}>
-      <SwimlaneGraph selectedKey={props.selectedKey} lanes={graph} onOpen={openEvent} renderGate={props.handlers.renderGate} renderAttachments={attachments => <PromptAttachments attachments={attachments} />} />
+      <div class="timeline-view__body" classList={{ "timeline-view__body--split": !!liveAnswer() }}>
+        <SwimlaneGraph selectedKey={props.selectedKey} lanes={graph} onOpen={openEvent} renderGate={props.handlers.renderGate} renderAttachments={attachments => <PromptAttachments attachments={attachments} />} />
+        <Show when={liveAnswer()}>{live => <section class="timeline-view__live" data-timeline-live aria-label="Live interactive view"><AnswerLive messageID={live().messageID} ordinal={live().ordinal} text={live().text} /></section>}</Show>
+      </div>
     </Show>
   </div>
 }

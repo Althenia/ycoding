@@ -6,6 +6,8 @@ const THEME_PREFERENCES = ["light", "dark", "system"] as const
 
 export type ThemePreference = (typeof THEME_PREFERENCES)[number]
 export type ResolvedTheme = "light" | "dark"
+export type AnimationsPreference = "on" | "off"
+export const ANIMATIONS_STORAGE_KEY = "ycoding.animations"
 
 function isThemePreference(value: unknown): value is ThemePreference {
   return typeof value === "string" && (THEME_PREFERENCES as readonly string[]).includes(value)
@@ -43,6 +45,18 @@ export function writeThemePreference(
   return writeStored(storage, THEME_STORAGE_KEY, preference)
 }
 
+export function normalizeAnimationsPreference(value: unknown): AnimationsPreference {
+  return value === "off" ? "off" : "on"
+}
+
+export function readAnimationsPreference(storage: StorageLike | null | undefined = browserStorage()): AnimationsPreference {
+  return normalizeAnimationsPreference(readStored(storage, ANIMATIONS_STORAGE_KEY, normalizeAnimationsPreference))
+}
+
+export function writeAnimationsPreference(storage: StorageLike | null | undefined, preference: AnimationsPreference): boolean {
+  return writeStored(storage, ANIMATIONS_STORAGE_KEY, preference)
+}
+
 export function normalizeSchemePreference(value: unknown): SchemeID {
   return isSchemeID(value) ? value : DEFAULT_SCHEME
 }
@@ -57,6 +71,8 @@ export function writeSchemePreference(storage: StorageLike | null | undefined, s
 
 export const DEFAULT_CANVAS = { light: "#fbf9f4", dark: "#0b0e15" } as const
 
-export function themeColor(scheme: SchemeID, resolved: ResolvedTheme): string {
-  return schemeBackground(scheme, resolved) ?? DEFAULT_CANVAS[resolved]
+export const WORKBENCH_CANVAS = { light: "#f3f3f9", dark: "#0d0e13" } as const
+
+export function themeColor(scheme: SchemeID, resolved: ResolvedTheme, workbench = false): string {
+  return schemeBackground(scheme, resolved) ?? (workbench ? WORKBENCH_CANVAS : DEFAULT_CANVAS)[resolved]
 }

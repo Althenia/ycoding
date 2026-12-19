@@ -255,7 +255,6 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
     private var placedHeight: CGFloat?
     private let actions: Actions
     private var menuActions: [MenuAction] = []
-    private var anchor: PillAnchor?
     private var home: String?
     private var drag: (pointer: NSPoint, origin: NSPoint, moved: Bool)?
     private var linger: Timer?
@@ -282,7 +281,6 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
                          backing: .buffered, defer: false)
         glow = GlowPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init()
-        anchor = placements.anchor()
         Presence.float(glow)
         glow.ignoresMouseEvents = true
         glow.title = "YCoding Live Control glow"
@@ -410,6 +408,14 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
     var radius: CGFloat { Self.radius(body.frame.height) }
     var edge: PillEdge { shownEdge }
 
+    var statusLabel: String? { status.accessibilityLabel() }
+
+    var statusLines: Int {
+        guard let cell = status.cell, status.frame.height > 0 else { return 0 }
+        let one = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: 100_000, height: 10_000)).height
+        return one > 0 ? Int((status.frame.height / one).rounded()) : 0
+    }
+
     var texts: [String] {
         let typed = field.stringValue.isEmpty ? model.placeholder : field.stringValue
         return model.open ? [status.stringValue, typed] : [typed]
@@ -440,7 +446,7 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
         let bounds = bodyView.bounds
         let radius = Self.radius(bounds.height)
         let open = (bounds.height - PillGeometry.compact.height) / (PillGeometry.expanded.height - PillGeometry.compact.height)
-        let inset = 1 + 0.85 * min(max(open, 0), 1)
+        let inset = PillGeometry.rim(open: open)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         rim.frame = bounds
@@ -496,16 +502,24 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
         waveHost.frame = NSRect(x: 0, y: (lane.height - 22) / 2, width: 23, height: 22)
         let line = max(0, lane.width - 27 - 77)
         status.preferredMaxLayoutWidth = line
-        let lines = min(lane.height - 2, ceil(status.fittingSize.height))
+        let lines = min(lane.height - 2, statusHeight(width: line))
         status.frame = NSRect(x: 27, y: (lane.height - lines) / 2, width: line, height: lines)
         stopButton.layer?.cornerRadius = 15.5
         pauseButton.layer?.cornerRadius = 15.5
     }
 
+    private func statusHeight(width: CGFloat) -> CGFloat {
+        guard !status.stringValue.isEmpty, let cell = status.cell else { return 0 }
+        let natural = ceil(cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 10_000)).height)
+        guard textScale() <= 1 else { return natural }
+        let one = ceil(cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: 100_000, height: 10_000)).height)
+        return min(natural, one * 2)
+    }
+
     private func rows(width: CGFloat) -> (command: CGFloat, lane: CGFloat) {
         let field = ceil(self.field.cell?.cellSize.height ?? 19)
         let line = max(1, width - 34 - 27 - 77)
-        let text = status.stringValue.isEmpty ? 0 : ceil(status.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: line, height: 10_000)).height ?? 0)
+        let text = statusHeight(width: line)
         return (max(PillGeometry.compact.height, field + 27), max(50, text + 16))
     }
 
@@ -521,7 +535,10 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
     }
 
     private func screen() -> (NSScreen, PillAnchor?)? {
-        if let anchor, let screen = NSScreen.screens.first(where: { Presence.display($0) == anchor.display }) { return (screen, anchor) }
+        let shown = NSScreen.screens.compactMap { screen in Presence.display(screen).map { (screen, $0) } }
+        if let anchor = placements.anchor(among: shown.map(\.1)), let screen = shown.first(where: { $0.1 == anchor.display })?.0 {
+            return (screen, anchor)
+        }
         if let home, let screen = NSScreen.screens.first(where: { Presence.display($0) == home }) { return (screen, nil) }
         guard let screen = Presence.activeScreen() else { return nil }
         home = Presence.display(screen)
@@ -572,12 +589,14 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
         model.settle()
         let open = model.open
         let scale = textScale()
+        status.maximumNumberOfLines = scale <= 1 ? 2 : 0
         status.font = .systemFont(ofSize: 14 * scale, weight: .semibold)
         if status.stringValue != model.line {
             status.stringValue = model.line
             apply(frame: body.frame)
         }
         status.setAccessibilityLabel(model.line)
+        status.toolTip = scale <= 1 ? model.line : nil
         let placeholderColor = open ? Presence.color(0xC0B9CA) : Presence.color(0xFFEDF5, 0.94)
         let font: NSFont = .systemFont(ofSize: (open ? 14 : 15) * scale, weight: .regular)
         field.font = font
@@ -875,7 +894,6 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
 
     func resetPosition() {
         placements.reset()
-        anchor = nil
         if let current = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: body.frame.midX, y: body.frame.maxY - 1)) }) {
             home = Presence.display(current)
         }
@@ -916,7 +934,6 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(top) }) ?? NSScreen.screens.first(where: { $0.frame.intersects(body.frame) }),
               let display = Presence.display(screen) else { return true }
         let saved = PillGeometry.anchor(body.frame, display: display, visible: screen.visibleFrame)
-        anchor = saved
         home = display
         placements.save(saved)
         return true
@@ -1005,7 +1022,7 @@ final class LivePill: NSObject, NSTextFieldDelegate, DragHost {
         }
     }
 
-    private func entries() -> [(String, String, Bool, () -> Void)] {
+    func entries() -> [(String, String, Bool, () -> Void)] {
         let granted = model.grant != nil
         return [
             ("Stop control", "\u{1B}", granted, { [weak self] in self?.actions.stop() }),

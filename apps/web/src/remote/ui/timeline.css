@@ -60,7 +60,7 @@
 .timeline-view[data-live] .swimlanes__lane[data-lane="child"][data-state="running"] .swimlanes__glow { animation:wire-breathe var(--yc-dur-breathe) ease-in-out infinite; }
 .timeline-view[data-live] .swimlanes__gate { animation:timeline-breathe var(--yc-dur-breathe) ease-in-out infinite; }
 .timeline-view[data-entering] .swimlanes__graph,
-.timeline-view[data-entering] .swimlanes__row { animation:sheet-rise var(--yc-motion-effect-dur) var(--yc-ease-entrance) backwards; }
+.timeline-view[data-entering] .swimlanes__row { animation:sheet-rise 330ms var(--yc-ease-reference, cubic-bezier(.2, .82, .26, 1)) backwards; }
 :root[data-animations="off"] :is(.swimlanes__tip, .swimlanes__glow, .swimlanes__gate, .swimlanes__card, .swimlanes__row) { animation:none !important; }
 
 @media (max-width: 767px) {
@@ -77,8 +77,18 @@
 .swimlanes__card[data-kind="prompt"] .swimlanes__kind, .swimlanes__card[data-state="running"] .swimlanes__kind { color:var(--yc-accent-ink); }
 .swimlanes__card[data-kind="prompt"] .swimlanes__title { white-space:normal; overflow-wrap:anywhere; }
 .swimlanes__card[data-kind="tool"] { background:var(--yc-plane-recess); }
+.swimlanes__row > .answer-trail { grid-column:3; min-inline-size:0; }
 .swimlanes__attachments { grid-column:3; min-inline-size:0; padding-block:var(--yc-space-2); }
 .swimlanes__attachments .board-sheet__images { grid-template-columns:repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); max-inline-size:32rem; }
+.app--conversation.app--selected .workspace__scroll > .remote-conversation-view > .conversation-pane[data-session-view="timeline"]:has([data-timeline-live]) { inline-size:min(100%, 78rem); }
+.timeline-view__body { min-inline-size:0; }
+.timeline-view__body--split { display:grid; grid-template-columns:minmax(18.5rem, 21.5rem) minmax(0, 1fr); gap:var(--yc-space-5); align-items:start; min-inline-size:0; padding-block:var(--yc-space-3) var(--yc-space-8); }
+.timeline-view__body--split > .swimlanes { --swim-time:2.75rem; inline-size:100%; margin-inline:0; padding:0; }
+.timeline-view__live { min-inline-size:0; }
+@media (max-width: 959px) {
+  .timeline-view__body--split { grid-template-columns:minmax(0, 1fr); gap:var(--yc-space-4); padding-block:var(--yc-space-2) var(--yc-space-6); }
+  .timeline-view__live { order:-1; }
+}
 @media (max-width: 479px) {
   .swimlanes { padding-inline:var(--yc-space-2); }
   .swimlanes__time { padding-inline-end:0; }

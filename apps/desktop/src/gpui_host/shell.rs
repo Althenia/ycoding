@@ -12,8 +12,10 @@ use crate::{
     view::PageLabel,
 };
 
-const TAB_WIDTHS: [f32; 3] = [56., 56., 76.];
-const TAB_GAP: f32 = 14.;
+const NAV_GAP: f32 = 2.;
+const NAV_PAD: f32 = 4.;
+const NAV_BORDER: f32 = 1.;
+const TAB_WIDTH_MS: u64 = 280;
 const SWITCHER_WIDTH: f32 = 380.;
 const RECENT: usize = 3;
 const STARTERS: [(&str, &str, &str); 4] = [
@@ -349,19 +351,17 @@ pub(super) fn status_dot(tone: Tone, palette: ShellPalette, animate: bool, id: &
     }
 }
 
-/// The canonical branch Y of `assets/brand/ycoding-wordmark.svg` in its 256 viewBox: the
-/// Trace left arm, the Frost right arm and stem, and the Attention junction.
+/// The canonical branch Y of `assets/brand/ycoding-wordmark.svg` in its 256 viewBox: the left
+/// arm, the right arm, the stem and the junction.
 const BRAND_ARMS: [[(f32, f32); 4]; 3] = [
     [(40., 40.), (80., 40.), (128., 104.), (104., 136.)],
     [(176., 40.), (216., 40.), (152., 136.), (128., 104.)],
     [(104., 112.), (152., 112.), (152., 216.), (104., 216.)],
 ];
-const BRAND_TRACE: u32 = 0x67D7A4;
-const BRAND_ATTENTION: u32 = 0xF0BE62;
 const WORDMARK: &str = "YCoding";
 
-/// The brand mark at `size` points. Frost becomes the theme ink so the mark keeps its contrast
-/// in daylight.
+/// The brand mark at `size` points: the three limbs in the theme's green `accent-graphic` and
+/// the junction in `accent-solid-hover`, so the mark keeps its contrast in both themes.
 pub(crate) fn brand_mark(size: f32, palette: ShellPalette) -> impl IntoElement {
     gpui::canvas(
         |_, _, _| (),
@@ -381,9 +381,9 @@ pub(crate) fn brand_mark(size: f32, palette: ShellPalette) -> impl IntoElement {
                     window.paint_path(path, rgb(color));
                 }
             };
-            fill(&BRAND_ARMS[0], BRAND_TRACE, window);
-            fill(&BRAND_ARMS[1], palette.ink, window);
-            fill(&BRAND_ARMS[2], palette.ink, window);
+            for arm in &BRAND_ARMS {
+                fill(arm, palette.accent_graphic, window);
+            }
             let reach = 12. * std::f32::consts::SQRT_2;
             fill(
                 &[
@@ -392,7 +392,7 @@ pub(crate) fn brand_mark(size: f32, palette: ShellPalette) -> impl IntoElement {
                     (128., 116. + reach),
                     (128. - reach, 116.),
                 ],
-                BRAND_ATTENTION,
+                palette.accent_solid_hover,
                 window,
             );
         },
@@ -417,7 +417,7 @@ fn brand_lockup(palette: ShellPalette) -> Stateful<Div> {
         .text_size(px(16.))
         .font_family("Geist Pixel")
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(palette.ink))
+        .text_color(rgb(palette.accent_graphic))
         .aria_label(WORDMARK)
         .child(brand_mark(20., palette))
 }
@@ -429,6 +429,115 @@ pub(super) fn status_dot_colored(color: u32, breathe: bool) -> AnyElement {
     } else {
         dot.bg(rgb(color)).into_any_element()
     }
+}
+
+#[derive(Clone, Copy)]
+struct NavMetrics {
+    widths: [f32; 3],
+    text: f32,
+    icons: bool,
+    tab: f32,
+}
+
+fn nav_metrics(width: f32) -> NavMetrics {
+    if width >= 1100. {
+        NavMetrics {
+            widths: [107.; 3],
+            text: 14.,
+            icons: true,
+            tab: 32.,
+        }
+    } else if width > 590. {
+        NavMetrics {
+            widths: [87.; 3],
+            text: 13.,
+            icons: true,
+            tab: 32.,
+        }
+    } else {
+        NavMetrics {
+            widths: [64., 64., 84.],
+            text: 13.,
+            icons: false,
+            tab: 30.,
+        }
+    }
+}
+
+impl NavMetrics {
+    fn starts(&self) -> [f32; 3] {
+        let second = self.widths[0] + NAV_GAP;
+        [0., second, second + self.widths[1] + NAV_GAP]
+    }
+
+    fn size(&self) -> (f32, f32) {
+        let frame = 2. * (NAV_PAD + NAV_BORDER);
+        (
+            self.widths.iter().sum::<f32>() + 2. * NAV_GAP + frame,
+            self.tab + frame,
+        )
+    }
+
+    fn place(&self, position: f32) -> (f32, f32) {
+        let starts = self.starts();
+        let low = (position.floor() as usize).min(2);
+        let high = (low + 1).min(2);
+        let part = position - low as f32;
+        (
+            NAV_BORDER + NAV_PAD + starts[low] + (starts[high] - starts[low]) * part,
+            self.widths[low] + (self.widths[high] - self.widths[low]) * part,
+        )
+    }
+}
+
+fn view_glyph(index: usize, color: u32) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let origin = bounds.origin;
+            let p = |x: f32, y: f32| origin + point(px(x), px(y));
+            let mut path = gpui::PathBuilder::stroke(px(1.4));
+            match index {
+                0 => {
+                    path.move_to(p(2., 3.));
+                    path.line_to(p(14., 3.));
+                    path.line_to(p(14., 13.));
+                    path.line_to(p(2., 13.));
+                    path.close();
+                    path.move_to(p(6., 3.));
+                    path.line_to(p(6., 13.));
+                    path.move_to(p(10., 3.));
+                    path.line_to(p(10., 13.));
+                }
+                1 => {
+                    for (x, y, dx, dy) in [
+                        (2., 5.5, 1., 1.),
+                        (14., 5.5, -1., 1.),
+                        (2., 10.5, 1., -1.),
+                        (14., 10.5, -1., -1.),
+                    ] {
+                        path.move_to(p(x, y));
+                        path.line_to(p(x, y - dy * 3.));
+                        path.line_to(p(x + dx * 3.5, y - dy * 3.));
+                    }
+                }
+                _ => {
+                    let radii = point(px(5.5), px(5.5));
+                    path.move_to(p(13.5, 8.));
+                    path.arc_to(radii, px(0.), true, true, p(2.5, 8.));
+                    path.arc_to(radii, px(0.), true, true, p(13.5, 8.));
+                    path.move_to(p(8., 5.));
+                    path.line_to(p(8., 8.));
+                    path.line_to(p(10., 9.5));
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(color));
+            }
+        },
+    )
+    .size(px(16.))
+    .flex_none()
 }
 
 pub(super) fn tab_target(key: &str, focused: usize, last: usize) -> Option<usize> {
@@ -500,6 +609,7 @@ impl Desktop {
         let (from, to) = (index(self.atelier_view), index(view));
         if from != to {
             self.transcript_ui.dismiss_workspace();
+            self.evidence.show(view);
             self.tab_slide = (from, to, self.tab_slide.2 + 1);
         }
         self.atelier_view = view;
@@ -550,78 +660,77 @@ impl Desktop {
         .focus_visible(move |style| style.shadow(glow(palette)))
     }
 
-    fn view_tabs(&self, palette: ShellPalette) -> Stateful<Div> {
-        let mut starts = [0.; 3];
-        let mut cursor = 0.;
-        for (index, width) in TAB_WIDTHS.iter().enumerate() {
-            starts[index] = cursor;
-            cursor += width + TAB_GAP;
-        }
-        let total = cursor - TAB_GAP;
+    fn view_tabs(&self, palette: ShellPalette, width: f32) -> Stateful<Div> {
+        let nav = nav_metrics(width);
+        let (outer_width, outer_height) = nav.size();
         let current = crate::atelier::View::ALL
             .iter()
             .position(|view| *view == self.atelier_view)
             .unwrap_or_default();
-        let place = move |position: f32| {
-            let low = (position.floor() as usize).min(2);
-            let high = (low + 1).min(2);
-            let part = position - low as f32;
-            (
-                starts[low] + (starts[high] - starts[low]) * part,
-                TAB_WIDTHS[low] + (TAB_WIDTHS[high] - TAB_WIDTHS[low]) * part,
-            )
-        };
-        let indicator = div()
-            .shadow(vec![
-                BoxShadow::new(px(0.), px(0.), alpha(palette.accent_graphic, 0.32))
-                    .blur_radius(px(6.)),
-            ])
+        let filled = div()
             .absolute()
-            .bottom_0()
-            .h(px(2.))
-            .rounded_full()
-            .bg(rgb(palette.accent_graphic));
-        let indicator = self.tab_glide.toward(current as f32).apply(
-            indicator.debug_selector(|| "atelier-tab-indicator".into()),
+            .top(px(NAV_BORDER + NAV_PAD))
+            .h(px(nav.tab))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(alpha(palette.accent_line, 0.45))
+            .bg(rgb(palette.sheet))
+            .shadow({
+                let mut shadow = lit_edge(palette);
+                shadow.push(
+                    BoxShadow::new(px(0.), px(2.), alpha(0x000000, 0.13)).blur_radius(px(4.)),
+                );
+                shadow
+            });
+        let filled = self.tab_glide.toward(current as f32).apply_split(
+            filled.debug_selector(|| "atelier-tab-indicator".into()),
             "atelier-tab-slide",
-            motion::QUICK,
-            move |element, position| {
-                let (left, width) = place(position);
-                element.left(px(left)).w(px(width))
+            (
+                std::time::Duration::from_millis(tokens::TAB_GLIDE_MS),
+                std::time::Duration::from_millis(TAB_WIDTH_MS),
+            ),
+            tokens::REFERENCE_CURVE,
+            move |element, position, resize| {
+                element
+                    .left(px(nav.place(position).0))
+                    .w(px(nav.place(resize).1))
             },
         );
         let handles = self.atelier_tabs.clone();
         let tx = self.sender.clone();
-        let mut tabs = div()
-            .id("atelier-views")
-            .role(Role::TabList)
-            .aria_label("Session view")
-            .relative()
+        let mut buttons = div()
+            .absolute()
+            .top(px(NAV_BORDER + NAV_PAD))
+            .left(px(NAV_BORDER + NAV_PAD))
             .flex()
             .items_center()
-            .gap(px(TAB_GAP))
-            .flex_none()
-            .w(px(total))
-            .h(px(36.))
-            .on_key_down(move |event, window, cx| {
-                let Some(focused) = handles.iter().position(|handle| handle.is_focused(window))
-                else {
-                    return;
-                };
-                let Some(next) = tab_target(&event.keystroke.key, focused, handles.len() - 1)
-                else {
-                    return;
-                };
-                let _ = tx.try_send(Action::AtelierTab(next));
-                cx.stop_propagation();
-            });
+            .gap(px(NAV_GAP));
         for (index, mode) in crate::atelier::View::ALL.into_iter().enumerate() {
             let selected = index == current;
             let tx = self.sender.clone();
-            tabs = tabs.child(
+            let ink = if selected {
+                palette.ink
+            } else {
+                palette.secondary_ink
+            };
+            buttons = buttons.child(
                 gpui_view::action_button_with_body(
                     format!("atelier-view-{}", mode.label()),
-                    div().child(mode.label().to_uppercase()),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(if width >= 1100. { 8. } else { 6. }))
+                        .when(nav.icons, |body| {
+                            body.child(view_glyph(
+                                index,
+                                if selected {
+                                    palette.accent_graphic
+                                } else {
+                                    ink
+                                },
+                            ))
+                        })
+                        .child(mode.label()),
                     mode.label().into(),
                     None,
                     Rc::new(move || {
@@ -636,29 +745,57 @@ impl Desktop {
                 .items_center()
                 .justify_center()
                 .flex_none()
-                .w(px(TAB_WIDTHS[index]))
-                .h(px(36.))
+                .w(px(nav.widths[index]))
+                .h(px(nav.tab))
                 .p_0()
-                .rounded(px(4.))
+                .rounded(px(9.))
                 .font_family("Geist Pixel")
-                .text_size(px(13.))
+                .text_size(px(nav.text))
                 .font_weight(if selected {
                     FontWeight::BOLD
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(rgb(if selected {
-                    palette.current_ink
-                } else {
-                    palette.secondary_ink
-                }))
+                .text_color(rgb(ink))
                 .when(!selected, |tab| {
-                    tab.hover(move |style| style.text_color(rgb(palette.ink)))
+                    tab.hover(move |style| {
+                        style.bg(rgb(palette.hover)).text_color(rgb(palette.ink))
+                    })
                 })
                 .focus_visible(move |style| style.shadow(glow(palette))),
             );
         }
-        tabs.child(indicator)
+        div()
+            .id("atelier-views")
+            .role(Role::TabList)
+            .aria_label("Session view")
+            .relative()
+            .flex_none()
+            .w(px(outer_width))
+            .h(px(outer_height))
+            .on_key_down(move |event, window, cx| {
+                let Some(focused) = handles.iter().position(|handle| handle.is_focused(window))
+                else {
+                    return;
+                };
+                let Some(next) = tab_target(&event.keystroke.key, focused, handles.len() - 1)
+                else {
+                    return;
+                };
+                let _ = tx.try_send(Action::AtelierTab(next));
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(13.))
+                    .border_1()
+                    .border_color(rgb(palette.divider))
+                    .bg(rgb(palette.recess)),
+            )
+            .child(filled)
+            .child(buttons)
     }
 
     pub(super) fn top_bar(
@@ -666,6 +803,7 @@ impl Desktop {
         state: &State,
         palette: ShellPalette,
         width: f32,
+        header: f32,
         animate: bool,
     ) -> Stateful<Div> {
         let session = state.chat.session.as_ref().filter(|_| {
@@ -921,7 +1059,7 @@ impl Desktop {
         div()
             .id("main-header")
             .scene_probe("main-header")
-            .h(px(48.))
+            .h(px(header))
             .px(px(tokens::GROUP))
             .flex()
             .flex_none()
@@ -966,7 +1104,7 @@ impl Desktop {
                 tabs_fit
                     && (session.is_some()
                         || (chat && state.dot_thread.is_none() && !state.chat.outbox.is_empty())),
-                |bar| bar.child(self.view_tabs(palette)),
+                |bar| bar.child(self.view_tabs(palette, width)),
             )
             .child(
                 side()
@@ -2332,6 +2470,52 @@ mod tests {
     }
 
     #[test]
+    fn the_view_nav_is_the_preview_segmented_control_at_the_reference_size() {
+        let nav = nav_metrics(1440.);
+        assert_eq!(nav.widths, [107.; 3]);
+        assert_eq!((nav.text, nav.icons, nav.tab), (14., true, 32.));
+        assert_eq!(nav.size(), (335., 42.), "333 by 40 inside its 1pt border");
+        assert_eq!(nav.starts(), [0., 109., 218.]);
+    }
+
+    #[test]
+    fn the_view_nav_narrows_in_two_steps_and_drops_icons_last() {
+        assert_eq!(nav_metrics(1100.).widths, [107.; 3]);
+        let medium = nav_metrics(1099.9);
+        assert_eq!(medium.widths, [87.; 3]);
+        assert_eq!((medium.text, medium.icons, medium.tab), (13., true, 32.));
+        assert_eq!(medium.size(), (275., 42.));
+        assert_eq!(nav_metrics(590.1).widths, [87.; 3]);
+        let compact = nav_metrics(590.);
+        assert_eq!(
+            (compact.text, compact.icons, compact.tab),
+            (13., false, 30.)
+        );
+        assert_eq!(compact.size().1, 40.);
+        assert!(compact.size().0 < medium.size().0);
+        assert_eq!(nav_metrics(f32::NAN).widths, compact.widths);
+    }
+
+    #[test]
+    fn the_filled_tab_sits_under_the_selected_button_and_glides_between_them() {
+        let nav = nav_metrics(1440.);
+        assert_eq!(nav.place(0.), (5., 107.));
+        assert_eq!(nav.place(1.), (114., 107.));
+        assert_eq!(nav.place(2.), (223., 107.));
+        assert_eq!(nav.place(0.5), (59.5, 107.));
+        let compact = nav_metrics(500.);
+        let (left, width) = compact.place(1.5);
+        assert_eq!(left, 5. + (compact.starts()[1] + compact.starts()[2]) / 2.);
+        assert_eq!(width, (compact.widths[1] + compact.widths[2]) / 2.);
+    }
+
+    #[test]
+    fn the_tab_indicator_moves_in_380_ms_and_resizes_in_280_ms_like_the_preview() {
+        assert_eq!(tokens::TAB_GLIDE_MS, 380);
+        assert_eq!(TAB_WIDTH_MS, 280);
+    }
+
+    #[test]
     fn tab_keys_move_between_views_and_stop_at_the_ends() {
         let last = View::ALL.len() - 1;
         assert_eq!(tab_target("left", 0, last), Some(0));
@@ -2473,7 +2657,7 @@ mod brand_tests {
     use super::*;
 
     #[test]
-    fn the_chrome_mark_is_the_canonical_branch_y_with_its_brand_colours() {
+    fn the_chrome_mark_is_the_canonical_branch_y_geometry() {
         let canonical = include_str!("../../../../assets/brand/ycoding-wordmark.svg");
         for path in [
             r##"<path d="M40 40h40l48 64-24 32z" fill="#67D7A4"/>"##,
@@ -2495,7 +2679,6 @@ mod brand_tests {
                 [(104., 112.), (152., 112.), (152., 216.), (104., 216.)],
             ]
         );
-        assert_eq!((BRAND_TRACE, BRAND_ATTENTION), (0x67D7A4, 0xF0BE62));
         assert_eq!(WORDMARK, "YCoding");
     }
 }

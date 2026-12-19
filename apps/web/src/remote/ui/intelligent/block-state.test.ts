@@ -1,5 +1,6 @@
 import { beforeEach, expect, test } from "bun:test"
 
+const KEY = "ycoding.remote.answer-state.v1"
 const stored = new Map<string, string>()
 const refusing = { value: false }
 const writes = { count: 0 }
@@ -13,38 +14,22 @@ Object.assign(globalThis, {
     },
   },
 })
-const state = await import("./block-state")
+const legacy = "acct/dev/ses/msg_old/0/cooler"
+stored.set(KEY, JSON.stringify({ [legacy]: { values: { power: 80 }, selected: "plate", saved: [{ id: "cooler#1", label: "Scenario 1", values: { power: 80 }, revision: 1, inputs: [] }] } }))
+const load = (tag: string): Promise<typeof import("./block-state")> => import(`./block-state.ts?${tag}`)
+const state = await load("block-state-test")
 
-beforeEach(() => {
-  stored.clear()
-  refusing.value = false
-})
+beforeEach(() => { refusing.value = false })
 
-const entry = (index: number, size: number) => ({
-  id: `cooler#${index}`, label: `Scenario ${index}`, values: { power: index }, revision: 1,
-  inputs: [{ id: "note", label: "Note", text: "x".repeat(size) }], result: { id: "temp", label: "CPU temperature", value: `${index}.0 °C`, amount: index },
-})
-
-test("saves past the byte budget are refused and leave the stored list unchanged", () => {
-  const scope = "acct/dev/ses/msg_bytes/0/cooler"
-  const outcomes = Array.from({ length: 12 }, (_, index) => state.saveScenario(scope, entry(index + 1, 2_000)))
-  expect(outcomes).toEqual(["saved", "saved", "saved", "saved", "saved", "saved", "saved", "bytes", "bytes", "bytes", "bytes", "bytes"])
-  const persisted = JSON.parse(stored.get("ycoding.remote.answer-state.v1")!)[scope].saved
-  expect(persisted.map((item: { id: string }) => item.id)).toEqual(["cooler#1", "cooler#2", "cooler#3", "cooler#4", "cooler#5", "cooler#6", "cooler#7"])
-  expect(new TextEncoder().encode(JSON.stringify(persisted)).length).toBeLessThanOrEqual(16_384)
-  expect(state.saveScenario(scope, entry(13, 10))).toBe("saved")
-})
-
-test("the count budget applies before the byte budget and a refused write keeps nothing", () => {
-  const scope = "acct/dev/ses/msg_count/0/cooler"
-  const outcomes = Array.from({ length: 25 }, (_, index) => state.saveScenario(scope, entry(index + 1, 0)))
-  expect(outcomes.filter(outcome => outcome === "saved")).toHaveLength(24)
-  expect(outcomes.at(-1)).toBe("count")
-
-  const other = "acct/dev/ses/msg_refused/0/cooler"
-  refusing.value = true
-  expect(state.saveScenario(other, entry(1, 0))).toBe("storage")
-  expect(state.blockState(other).saved).toEqual([])
+test("a stored legacy saved list stays out of the live state, is kept recoverably in its own entry after edits and is never part of what a view reads", () => {
+  expect(state.blockState(legacy)).toMatchObject({ values: { power: 80 }, selected: "plate" })
+  expect("saved" in state.blockState(legacy)).toBe(false)
+  expect(state.commitBlock(legacy, { values: { power: 81 } })).toBe(true)
+  expect(state.commitBlock("acct/dev/ses/msg_new/0/cooler", { values: { power: 10 } })).toBe(true)
+  expect(Object.keys(JSON.parse(stored.get(KEY)!)[legacy]).sort()).toEqual(["selected", "values"])
+  expect(JSON.parse(stored.get(state.LEGACY_SAVED_KEY)!)[legacy]).toEqual([{ id: "cooler#1", label: "Scenario 1", values: { power: 80 }, revision: 1, inputs: [] }])
+  expect(state.legacySaved(legacy)).toHaveLength(1)
+  expect(state.legacySaved("acct/dev/ses/msg_new/0/cooler")).toEqual([])
 })
 
 test("a 60-tick slider drag stores nothing per tick and writes once after it settles", async () => {
@@ -55,4 +40,26 @@ test("a 60-tick slider drag stores nothing per tick and writes once after it set
   await Bun.sleep(300)
   expect(writes.count).toBe(1)
   expect(JSON.parse(stored.get("ycoding.remote.answer-state.v1")!)[scope].values).toEqual({ power: 59 })
+})
+
+test("a scene view's initial selection is applied once to a block with no stored state, a later clear persists and a reload does not restore it", async () => {
+  const scope = "acct/dev/ses/msg_seed/0/lens"
+  state.seedSelection(scope, "iris")
+  expect(state.blockState(scope).selected).toBe("iris")
+  state.updateBlock(scope, { selected: undefined }, true)
+  state.seedSelection(scope, "iris")
+  expect(state.blockState(scope).selected).toBeUndefined()
+  state.commitBlock(scope, {})
+  const reloaded = await load("block-state-seed-reload")
+  reloaded.seedSelection(scope, "iris")
+  expect(reloaded.blockState(scope).selected).toBeUndefined()
+  reloaded.seedSelection("acct/dev/ses/msg_seed/0/other", "iris")
+  expect(reloaded.blockState("acct/dev/ses/msg_seed/0/other").selected).toBe("iris")
+})
+
+test("a block that already carries values still takes the scene's initial selection once", () => {
+  const scope = "acct/dev/ses/msg_seed/0/carried"
+  state.updateBlock(scope, { values: { stop: 7 } }, true)
+  state.seedSelection(scope, "iris")
+  expect(state.blockState(scope)).toMatchObject({ selected: "iris", values: { stop: 7 } })
 })

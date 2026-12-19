@@ -86,3 +86,10 @@ export function sessionCostText(total: SessionUsageTotal | undefined) {
   if ((total?.cost === undefined) !== (coverage.pricedRequests === 0)) return undefined
   return pricedCostText({ ...coverage, known: total?.cost, ...(coverage.unpricedRequests === 0 ? { total: total?.cost } : {}) })
 }
+
+const READINESS_WORD = { waiting: "Waiting", processing: "Responding", idle: "Ready", interrupted: "Interrupted", failed: "Failed" } as const
+
+export function footerReadiness(view: SessionView | undefined): FooterItem | undefined {
+  const activity = sessionActivity(view)
+  return activity && { key: "readiness", text: READINESS_WORD[activity.word], tone: activity.tone }
+}

@@ -325,6 +325,221 @@ async fn native_device_pcm_and_controls_cross_the_real_client_transport_for_both
     }).await.unwrap();
 }
 
+#[compio::test]
+async fn check_voice_refuses_missing_named_profile_before_capture_and_recovers_for_both_providers()
+{
+    use ycoding_moq::{Incoming, Options, TrackEvent, TrackReceiver};
+    use ycoding_protocol::{
+        OPERATIONS,
+        connection::{Budgets, Config, Connection},
+        decode_strict, limits, v5,
+        v5::voice_packet::Body,
+        voice::{Direction, decode, encode},
+    };
+    use ycoding_schema::voice::VoiceStart;
+
+    async fn packet(track: &mut TrackReceiver) -> v5::VoicePacket {
+        let Some(TrackEvent::Frame { payload, .. }) = track.recv().await else {
+            panic!("expected a voice input packet");
+        };
+        decode(&payload, Direction::In).unwrap()
+    }
+
+    compio::time::timeout(Duration::from_secs(10), async {
+        for (provider, wire_provider, profile, refused_epoch, ok_epoch, start_epoch) in [
+            (
+                Provider::GeminiLive,
+                v5::VoiceProvider::GeminiLive,
+                "studio",
+                "gemini-check-refused",
+                "gemini-check-ok",
+                "gemini-start-ok",
+            ),
+            (
+                Provider::OpenAIRealtime,
+                v5::VoiceProvider::OpenAiRealtime,
+                "work",
+                "openai-check-refused",
+                "openai-check-ok",
+                "openai-start-ok",
+            ),
+        ] {
+            let (local, mut server) =
+                crate::tests::carrier_pair(Options::new(limits::CLIENT_FRAME_BYTES)).await;
+            let mut protocol = Connection::new(
+                Config {
+                    local_role: v5::PeerRole::Server,
+                    peer_role: v5::PeerRole::LocalClient,
+                    source_epoch: "device-test-source".into(),
+                    connection_epoch: "device-test-connection".into(),
+                    budgets: Budgets::default(),
+                    authorized_sessions: Default::default(),
+                    authorized_workspaces: Default::default(),
+                    reservation: None,
+                    event_types: Default::default(),
+                    tracks: true,
+                },
+                OPERATIONS.clone(),
+                0,
+            )
+            .unwrap();
+            let requests = server.take_track_requests().unwrap();
+            let (done, keep_alive) = futures_channel::oneshot::channel();
+            futures_util::join!(
+                async {
+                    let client = Client::from_carrier(
+                        local,
+                        url::Url::parse("http://127.0.0.1/").unwrap(),
+                        "device-test-source".into(),
+                        "device-test".into(),
+                        42,
+                    )
+                    .await
+                    .unwrap();
+                    let request = |epoch: &str| VoiceStart {
+                        session_id: "ses_voice_device".into(),
+                        provider,
+                        client_epoch: epoch.into(),
+                        options: VoiceOptions {
+                            profile: Some(profile.into()),
+                            ..Default::default()
+                        },
+                    };
+                    let mut device = ManualAudio::default();
+                    let mut live = Live::default();
+                    let refused = client.check_voice(request(refused_epoch)).await;
+                    assert!(
+                        matches!(refused, Err(crate::Error::Transport("voice unavailable"))),
+                        "{provider:?} refused with {refused:?}"
+                    );
+                    assert!(device.pending.is_empty() && device.interrupted == 0);
+                    client.check_voice(request(ok_epoch)).await.unwrap();
+                    let link = Transport(client.start_voice(request(start_epoch)).await.unwrap());
+                    device.pcm.push_back([-902; FRAME_SAMPLES]);
+                    live.tick(&mut device, &link).unwrap();
+                    link.send(VoiceCommand::Stop).unwrap();
+                    keep_alive.await.unwrap();
+                },
+                async {
+                    let Incoming::Frame(hello) = server.recv().await else {
+                        panic!("missing Hello")
+                    };
+                    let admission = protocol.admit_incoming(hello.len() as u64).unwrap();
+                    protocol
+                        .accept_incoming(&admission, decode_strict(&hello).unwrap(), 0)
+                        .unwrap();
+                    while let Some(handoff) = protocol.prepare_handoff(0) {
+                        use prost::Message;
+                        let ready = handoff.frame().encode_to_vec();
+                        protocol.handoff(handoff, ready.len() as u64, 0).unwrap();
+                        assert!(server.send(ready));
+                    }
+                    let refused_req = requests.recv().await.unwrap();
+                    assert_eq!(refused_req.track(), format!("voice/v1/{refused_epoch}/out"));
+                    let refused_out = refused_req.accept(1);
+                    let mut refused_in = server
+                        .subscribe_track(format!("voice/v1/{refused_epoch}/in"))
+                        .unwrap();
+                    let check_start = packet(&mut refused_in).await;
+                    assert!(matches!(
+                        check_start.body,
+                        Some(Body::Start(start))
+                            if start.session_id == "ses_voice_device"
+                                && start.provider == wire_provider as i32
+                                && start.check == Some(true)
+                                && start.profile.as_deref() == Some(profile)
+                    ));
+                    assert!(
+                        refused_out.send(
+                            encode(
+                                &v5::VoicePacket {
+                                    client_epoch: refused_epoch.into(),
+                                    sequence: 1,
+                                    conversation_id: String::new(),
+                                    body: Some(Body::Error(v5::VoiceError::Unavailable as i32)),
+                                },
+                                Direction::Out,
+                            )
+                            .unwrap()
+                        )
+                    );
+
+                    let ok_req = requests.recv().await.unwrap();
+                    assert_eq!(ok_req.track(), format!("voice/v1/{ok_epoch}/out"));
+                    let ok_out = ok_req.accept(1);
+                    let mut ok_in = server
+                        .subscribe_track(format!("voice/v1/{ok_epoch}/in"))
+                        .unwrap();
+                    let ok_start = packet(&mut ok_in).await;
+                    assert!(matches!(
+                        ok_start.body,
+                        Some(Body::Start(start))
+                            if start.session_id == "ses_voice_device"
+                                && start.provider == wire_provider as i32
+                                && start.check == Some(true)
+                                && start.profile.as_deref() == Some(profile)
+                    ));
+                    for (sequence, body) in
+                        [(1, Body::Ready(v5::Empty {})), (2, Body::End(v5::Empty {}))]
+                    {
+                        assert!(
+                            ok_out.send(
+                                encode(
+                                    &v5::VoicePacket {
+                                        client_epoch: ok_epoch.into(),
+                                        sequence,
+                                        conversation_id: "check-ok".into(),
+                                        body: Some(body),
+                                    },
+                                    Direction::Out,
+                                )
+                                .unwrap()
+                            )
+                        );
+                    }
+
+                    let start_req = requests.recv().await.unwrap();
+                    assert_eq!(start_req.track(), format!("voice/v1/{start_epoch}/out"));
+                    let start_out = start_req.accept(1);
+                    let mut start_in = server
+                        .subscribe_track(format!("voice/v1/{start_epoch}/in"))
+                        .unwrap();
+                    let live_start = packet(&mut start_in).await;
+                    assert!(matches!(
+                        live_start.body,
+                        Some(Body::Start(start))
+                            if start.session_id == "ses_voice_device"
+                                && start.provider == wire_provider as i32
+                                && start.check.is_none()
+                                && start.profile.as_deref() == Some(profile)
+                    ));
+                    assert!(
+                        start_out.send(
+                            encode(
+                                &v5::VoicePacket {
+                                    client_epoch: start_epoch.into(),
+                                    sequence: 1,
+                                    conversation_id: "conversation".into(),
+                                    body: Some(Body::Ready(v5::Empty {})),
+                                },
+                                Direction::Out,
+                            )
+                            .unwrap()
+                        )
+                    );
+                    let audio = packet(&mut start_in).await;
+                    assert!(matches!(audio.body, Some(Body::Audio(_))));
+                    let stop = packet(&mut start_in).await;
+                    assert!(matches!(stop.body, Some(Body::Stop(_))));
+                    done.send(()).unwrap();
+                }
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
 async fn link_event(link: &mut Transport) -> VoiceEvent {
     link.recv().await.unwrap().unwrap()
 }

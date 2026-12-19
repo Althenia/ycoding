@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack, useContext, type JSX } from "solid-js"
+import { For, Show, createComputed, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, useContext, type JSX } from "solid-js"
 import { Portal } from "solid-js/web"
 import { createDebouncer, createThrottler } from "@tanstack/solid-pacer"
 import { appUpdate } from "../../pwa/update"
@@ -13,7 +13,7 @@ import { contextWindowDisplay, generationSpeedDisplay } from "../projection"
 import { processingGlowActive } from "./status-footer-model"
 import { nextMessagePrediction, acceptNextMessagePrediction, heldModelSwitch, heldSend, recordedPrompt } from "../view-model"
 import type { ModelRefView } from "../projection"
-import { applyMention, autocompleteBound, autocompleteGap, effortLabel, footerModelName, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
+import { applyMention, autocompleteBound, createDraftRevisions, createSelectionSlots, settledCursor, autocompleteGap, effortLabel, footerModelName, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
 import { ComposerPicker } from "./composer-picker"
 import { attachmentCapacitySummary, attachmentIsImage, attachmentLimit, encodeAttachment, type ComposerAttachment } from "./composer-attachment"
 import { ModelControl } from "./model-control"
@@ -26,6 +26,7 @@ import { SharedComposerSurface } from "./shared-workspace"
 import { PendingTray } from "./pending-tray"
 import { EvidenceContext } from "./evidence-context"
 import { EvidenceTray } from "./evidence-desk"
+import { captureReplySources, dropReplySources, holdReplySources } from "./intelligent/reply-source"
 import { AnswerContextTray, answerChips, answerContextBlocked, answerPrompt, clearAnswerChips } from "./intelligent/answer-context"
 import { RemotePathPicker, type PathSelection } from "./path-picker"
 import type { PaletteModelBinding } from "./command-palette-model"
@@ -109,6 +110,23 @@ export function MiniComposer(props: {
   const parts = () => draft()?.parts ?? emptyParts
   const setParts = (value: readonly MentionPart[]) => updateDraft((current) => ({ ...current, parts: value }))
   const [cursor, setCursor] = createSignal(0)
+  const selectionSlots = createSelectionSlots()
+  const openSession = () => props.target && "sessionID" in props.target ? props.target.sessionID : undefined
+  let shownSession = openSession()
+  createComputed(() => {
+    const next = openSession()
+    if (next === shownSession) return
+    const previous = shownSession
+    shownSession = next
+    if (!previous || !next || !input) return
+    selectionSlots.park(previous, input.selectionStart, input.selectionEnd, input.selectionDirection)
+    queueMicrotask(() => {
+      const slot = openSession() === next ? selectionSlots.recall(next, props.text) : undefined
+      if (!slot || !input) return
+      input.setSelectionRange(slot.start, slot.end, slot.direction)
+      setCursor(slot.start)
+    })
+  })
   const [fileResult, setFileResult] = createSignal<readonly FileOption[]>([])
   const [fileError, setFileError] = createSignal<string>()
   const [fileSearching, setFileSearching] = createSignal(false)
@@ -726,7 +744,7 @@ export function MiniComposer(props: {
       }
       if (props.running && !props.interruptPending && props.onInterrupt) {
         event.preventDefault()
-        props.onInterrupt()
+        if (window.dispatchEvent(new CustomEvent("ycoding:collapse-decision-dock", { cancelable: true }))) props.onInterrupt()
       }
       return
     }
@@ -919,6 +937,7 @@ export function Composer(props: { readonly footer?: JSX.Element; readonly glow?:
   const evidence = useContext(EvidenceContext)
   let composerMount: HTMLDivElement | undefined
   const text = () => props.sessionID ? remote.state().drafts[props.sessionID] ?? "" : ""
+  const draftRevisions = createDraftRevisions()
   const toggleKeepAwake = async () => {
     const scope = remote.scope()
     if (!scope) throw new Error("Connect to a machine to keep it awake.")
@@ -931,22 +950,28 @@ export function Composer(props: { readonly footer?: JSX.Element; readonly glow?:
     if (release) onCleanup(release)
   })
   return <div class="mini-composer__mount" ref={composerMount}>
-    <MiniComposer phoneSummary footer={props.footer} glow={props.glow} voiceScope={props.voiceScope} registerPaletteModel={props.registerPaletteModel} metadataMount={props.metadataMount} companionContextOpen={props.companionContextOpen} onOpenContext={props.onOpenContext} target={props.sessionID ? { sessionID: props.sessionID } : undefined} text={text()} onText={(value) => { if (props.sessionID) remote.store.setDraft(props.sessionID, value) }} disabled={!props.canSend || !props.sessionID} sendDisabled={props.sendDisabled} running={props.running} onCycleApproval={() => { const sessionID = props.sessionID; const view = remote.state().view; if (sessionID && view?.autonomy) void approve(nextApprovalMode(view.autonomy.effective ?? view.autonomy), sessionID) }} interruptPending={remote.state().mutations.some((entry) => entry.kind === "interrupt" && entry.sessionID === props.sessionID && entry.state === "sending")} onInterrupt={() => { if (props.sessionID) void remote.store.interrupt(props.sessionID) }} onSubmit={async (value) => {
+    <MiniComposer phoneSummary footer={props.footer} glow={props.glow} voiceScope={props.voiceScope} registerPaletteModel={props.registerPaletteModel} metadataMount={props.metadataMount} companionContextOpen={props.companionContextOpen} onOpenContext={props.onOpenContext} target={props.sessionID ? { sessionID: props.sessionID } : undefined} text={text()} onText={(value) => { if (props.sessionID) { draftRevisions.edit(props.sessionID); remote.store.setDraft(props.sessionID, value) } }} disabled={!props.canSend || !props.sessionID} sendDisabled={props.sendDisabled} running={props.running} onCycleApproval={() => { const sessionID = props.sessionID; const view = remote.state().view; if (sessionID && view?.autonomy) void approve(nextApprovalMode(view.autonomy.effective ?? view.autonomy), sessionID) }} interruptPending={remote.state().mutations.some((entry) => entry.kind === "interrupt" && entry.sessionID === props.sessionID && entry.state === "sending")} onInterrupt={() => { if (props.sessionID) void remote.store.interrupt(props.sessionID) }} onSubmit={async (value) => {
       const sessionID = props.sessionID
       const draft = text()
       if (!sessionID) return false
+      const unchanged = draftRevisions.capture(sessionID)
       if (value.kind === "suggest") {
         const active = document.activeElement
         const returnFocus = active instanceof HTMLElement && active !== document.body ? active : composerMount?.querySelector("textarea") ?? composerMount
         if (!returnFocus) return false
         setSuggestion({ ...(value.input.hint ? { hint: value.input.hint } : {}), returnFocus })
-        if (remote.state().drafts[sessionID] === draft) remote.store.setDraft(sessionID, "")
+        if (unchanged() && remote.state().drafts[sessionID] === draft) remote.store.setDraft(sessionID, "")
         return true
       }
+      const submittedView = remote.state().view
+      const sentChips = value.kind === "prompt" ? answerChips(submittedView) : []
+      const promptID = sentChips.length > 0 ? `msg_${crypto.randomUUID().replaceAll("-", "")}` : undefined
+      const submittedText = value.kind === "prompt" ? answerPrompt(submittedView, value.input.text) : ""
+      if (promptID) holdReplySources(captureReplySources(promptID, submittedView, sentChips))
       const result = value.kind === "command" ? await remote.store.runCommand(value.input)
         : value.kind === "prompt" ? evidence?.attached().length
-          ? await evidence.submit(sessionID, answerPrompt(remote.state().view, value.input.text), (text, evidenceCurrent) => remote.store.sendPrompt({ ...value.input, text, evidenceCurrent }))
-          : await remote.store.sendPrompt({ ...value.input, text: answerPrompt(remote.state().view, value.input.text) })
+          ? await evidence.submit(sessionID, submittedText, (text, evidenceCurrent) => remote.store.sendPrompt({ ...value.input, text, evidenceCurrent, id: promptID }))
+          : await remote.store.sendPrompt({ ...value.input, text: submittedText, id: promptID })
           : value.kind === "compact" ? await remote.store.compactSession()
           : value.kind === "goal" ? await remote.store.setGoal(value.input.goal)
             : value.kind === "skill" ? await remote.store.activateSkill(value.input.skill)
@@ -955,8 +980,9 @@ export function Composer(props: { readonly footer?: JSX.Element; readonly glow?:
                   : value.kind === "sandbox" ? remote.state().view?.autonomy === undefined ? false : await remote.store.setExecution(nextExecutionMode(remote.state().view?.autonomy?.effective?.execution ?? remote.state().view?.autonomy?.execution))
                   : value.kind === "keepAwake" ? await toggleKeepAwake()
                     : false
-      if (result && remote.state().drafts[sessionID] === draft) remote.store.setDraft(sessionID, "")
-      if (result && value.kind === "prompt") clearAnswerChips(remote.state().view)
+      if (result && unchanged() && remote.state().drafts[sessionID] === draft) remote.store.setDraft(sessionID, "")
+      if (value.kind === "prompt" && promptID && !result) dropReplySources(promptID)
+      if (result && value.kind === "prompt") clearAnswerChips(sentChips)
       return result
     }} />
     <Show when={suggestion()} keyed>{(request) => <SuggestDialog returnFocus={request.returnFocus} onClose={() => setSuggestion(undefined)} onConfirm={(memory) => { void remote.store.requestPrediction({ memory, ...(request.hint ? { hint: request.hint } : {}) }) }} />}</Show>

@@ -130,6 +130,16 @@ impl Voice {
         matches!(self.state, Some(VoiceState::Muted))
     }
 
+    pub(super) fn report(&self) -> String {
+        match (&self.state, self.stopping) {
+            (Some(VoiceState::Connecting), false) if self.confirmed.is_some() => self
+                .confirmed
+                .as_ref()
+                .map_or_else(String::new, Destination::disclosure),
+            _ => self.status().to_owned(),
+        }
+    }
+
     pub(super) fn status(&self) -> &str {
         if self.stopping {
             return "Ending voice chat…";
@@ -800,7 +810,7 @@ impl Desktop {
                         } else {
                             palette.secondary_ink
                         }))
-                        .child(saved.unwrap_or(self.voice.status()).to_owned()),
+                        .child(saved.map_or_else(|| self.voice.report(), str::to_owned)),
                 )
                 .when(open && self.voice.can_mute(), |strip| {
                     strip.child(control(

@@ -1,4 +1,5 @@
 .transcript-navigation { position:relative; min-inline-size:0; }
+.transcript-navigation:not(.transcript-navigation--empty) > .transcript-navigation__activity { font-size:var(--yc-size-sm); line-height:1.5714; min-block-size:max(var(--yc-space-8), 1lh, var(--activity-reserve, 0px)); }
 .transcript-navigation--empty { display:none; }
 .transcript-navigation .transcript { position:relative; animation:yc-motion-fade var(--yc-motion-effect-dur) var(--yc-ease-entrance) backwards, view-arrive var(--yc-motion-spatial-dur) var(--yc-ease-quint-out) backwards; }
 @keyframes view-arrive { from { translate:calc(12px * var(--view-shift, 0) * var(--yc-motion-travel)) 0; } }

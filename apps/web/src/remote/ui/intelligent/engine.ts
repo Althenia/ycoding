@@ -80,5 +80,5 @@ export function memoryFor(spec: Spec, scope: string): BlockState {
   if (!stored.schema) return { ...stored, schema }
   const previous = stored.schema
   const keep = (values: Values) => Object.fromEntries(Object.entries(values).filter(entry => previous[entry[0]] === schema[entry[0]]))
-  return { ...stored, schema, values: keep(stored.values), baseline: stored.baseline && keep(stored.baseline), history: stored.history.map(keep), saved: stored.saved.map(entry => ({ ...entry, values: keep(entry.values) })) }
+  return { ...stored, schema, values: keep(stored.values), baseline: stored.baseline && keep(stored.baseline), history: stored.history.map(keep) }
 }

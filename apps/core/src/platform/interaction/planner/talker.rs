@@ -88,6 +88,8 @@ struct Talker {
     task: Option<Task>,
     observation: Option<Observation>,
     frame: Option<Frame>,
+    newest_frame_ms: u64,
+    epoch: u64,
     recent: VecDeque<String>,
     flight: Option<Flight>,
     held: Option<Event>,
@@ -109,6 +111,8 @@ pub async fn talk(
         task: None,
         observation: None,
         frame: None,
+        newest_frame_ms: 0,
+        epoch: 0,
         recent: VecDeque::new(),
         flight: None,
         held: None,
@@ -174,7 +178,11 @@ impl Talker {
                 self.propose().await;
             }
             Signal::Frame(frame) => {
-                if !self.paused {
+                if !self.paused
+                    && frame.epoch == self.epoch
+                    && frame.captured_ms > self.newest_frame_ms
+                {
+                    self.newest_frame_ms = frame.captured_ms;
                     self.frame = Some(frame);
                 }
             }
@@ -193,6 +201,8 @@ impl Talker {
                 self.paused = false;
                 self.observation = None;
                 self.frame = None;
+                self.newest_frame_ms = 0;
+                self.epoch += 1;
                 if let Some(task) = &mut self.task {
                     task.intent = intent;
                     task.planned = None;

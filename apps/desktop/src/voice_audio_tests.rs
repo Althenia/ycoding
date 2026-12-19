@@ -637,6 +637,142 @@ fn an_interrupted_preview_settles_so_the_next_play_starts_on_the_first_click() {
 }
 
 #[test]
+fn a_local_only_source_refuses_voice_chat_and_names_no_provider_for_either_saved_cloud() {
+    for cloud in [Source::GeminiLive, Source::OpenaiRealtime] {
+        let mut prefs = Prefs::default();
+        prefs.set_source(cloud);
+        prefs.set_source(Source::Device);
+        assert_eq!(prefs.chat_selection(), Err(LOCAL_ONLY_CHAT));
+        assert_eq!(
+            prefs.chat_gate("this Mac", Lookup::Ready(&[]), None),
+            Gate::Local
+        );
+        assert!(!LOCAL_ONLY_CHAT.contains("charges"));
+    }
+}
+
+#[test]
+fn voice_chat_names_the_provider_profile_and_possible_charge_before_capture_for_both_clouds() {
+    let mut prefs = Prefs::default();
+    prefs.set_source(Source::OpenaiRealtime);
+    prefs.set_profile(Some("work".into()));
+    assert_eq!(
+        prefs.chat_selection().unwrap().provider,
+        Source::OpenaiRealtime.cloud().unwrap().provider()
+    );
+    let note = prefs.destination("this Mac").disclosure();
+    assert!(
+        note.contains("OpenAI Realtime") && note.contains("work") && note.contains("charges"),
+        "{note}"
+    );
+    prefs.set_source(Source::GeminiLive);
+    let note = prefs.destination("this Mac").disclosure();
+    assert!(
+        note.contains("Gemini Live") && note.contains("active profile") && note.contains("charges"),
+        "{note}"
+    );
+    assert_eq!(
+        prefs.chat_selection().unwrap().provider,
+        Source::GeminiLive.cloud().unwrap().provider()
+    );
+}
+
+#[test]
+fn the_first_click_after_a_natural_end_or_a_failure_plays_the_same_voice_again() {
+    let mut lab = Lab::new(Prefs::default());
+    let Effect::Play {
+        generation: first, ..
+    } = lab.choose_voice("Puck")
+    else {
+        panic!();
+    };
+    assert!(lab.started(first, vec![0.5; BARS], 2.0));
+    assert!(lab.finished(first, None));
+    let Effect::Play {
+        generation: second, ..
+    } = lab.choose_voice("Puck")
+    else {
+        panic!("the first click after a natural end must play");
+    };
+    assert_ne!(first, second);
+    assert!(lab.finished(second, Some("The speaker was unplugged.".into())));
+    assert_eq!(lab.error.as_deref(), Some("The speaker was unplugged."));
+    let Effect::Play {
+        generation: third, ..
+    } = lab.choose_voice("Puck")
+    else {
+        panic!("the first click after a failure must play");
+    };
+    assert_eq!(lab.error, None);
+    assert!(!lab.finished(second, None));
+    assert!(lab.started(third, vec![0.5; BARS], 2.0));
+}
+
+#[test]
+fn closing_the_settings_while_preparing_settles_the_generation_and_rejects_late_callbacks() {
+    let mut lab = Lab::new(Prefs::default());
+    let Effect::Play { generation, .. } = lab.choose_voice("Charon") else {
+        panic!();
+    };
+    assert_eq!(lab.cancel(), Effect::Stop);
+    assert_eq!(lab.playback, Playback::Idle);
+    assert!(!lab.started(generation, vec![1.; BARS], 3.0));
+    assert!(!lab.measured(generation, vec![1.; BARS], 3.0, 1.0));
+    assert!(!lab.advanced(generation, 1.0));
+    assert!(!lab.finished(generation, Some("late".into())));
+    assert_eq!(lab.error, None);
+    assert!(matches!(lab.choose_voice("Charon"), Effect::Play { .. }));
+}
+
+#[test]
+fn a_sample_failure_is_shown_once_for_its_own_generation_and_clears_with_the_next_choice_or_tab() {
+    let mut lab = Lab::new(Prefs::default());
+    let Effect::Play { generation, .. } = lab.choose_voice("Puck") else {
+        panic!();
+    };
+    assert!(lab.finished(
+        generation,
+        Some("Gemini Live could not play this sample.".into())
+    ));
+    assert_eq!(
+        lab.error.as_deref(),
+        Some("Gemini Live could not play this sample.")
+    );
+    assert_eq!(lab.playback, Playback::Idle);
+    assert!(!lab.finished(generation, Some("again".into())));
+    assert_eq!(
+        lab.error.as_deref(),
+        Some("Gemini Live could not play this sample.")
+    );
+    lab.choose_tab(Tab::Persona);
+    assert_eq!(lab.error, None);
+    let Effect::Play { generation, .. } = lab.choose_persona(Persona::Coach) else {
+        panic!();
+    };
+    assert!(lab.finished(generation, Some("Offline".into())));
+    assert!(matches!(lab.choose_voice("Charon"), Effect::Play { .. }));
+    assert_eq!(lab.error, None);
+}
+
+#[test]
+fn the_settings_hint_names_the_chat_provider_and_voice_but_never_one_for_a_local_only_source() {
+    let mut prefs = Prefs::default();
+    prefs.set_source(Source::OpenaiRealtime);
+    let hint = prefs.chat_summary();
+    assert!(
+        hint.contains("OpenAI Realtime") && hint.contains("vesper"),
+        "{hint}"
+    );
+    prefs.set_source(Source::Device);
+    let hint = prefs.chat_summary();
+    assert!(
+        hint.contains("open no cloud route") && hint.contains("is off"),
+        "{hint}"
+    );
+    assert!(!hint.contains("vesper"));
+}
+
+#[test]
 fn source_available_lists_device_and_only_the_configured_cloud_provider() {
     assert_eq!(Source::available(None), vec![Source::Device]);
     assert_eq!(

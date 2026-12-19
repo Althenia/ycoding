@@ -36,6 +36,8 @@ struct Window {
     revision: AtomicU64,
     performed: Mutex<Vec<Value>>,
     frames: bool,
+    sequence: AtomicU64,
+    afters: Mutex<Vec<Option<u64>>>,
 }
 impl Driver for Window {
     fn platform(&self) -> &'static str {
@@ -55,12 +57,19 @@ impl Driver for Window {
     fn frame(&self, input: Value, _: watch::Receiver<bool>) -> Future<'_, Result<Value, Error>> {
         assert_eq!(input["id"], LEASE);
         let frames = self.frames;
+        let after = input["after"].as_u64();
+        self.afters.lock().unwrap().push(after);
+        let sequence = self.sequence.load(Ordering::SeqCst) + 1;
+        let fresh = after.is_none_or(|after| sequence > after);
+        if frames && fresh {
+            self.sequence.store(sequence, Ordering::SeqCst);
+        }
         Box::pin(async move {
-            if !frames {
+            if !frames || !fresh {
                 return Err(Error("unsupported"));
             }
             Ok(
-                json!({"state":"ok","frame":{"sequence":1,"capturedAt":FRAME_NANOS,"capturedAtMs":now_ms(),"width":1,"height":1,"jpeg":PNG},"dropped":0,"pictureRequiredAfter":0}),
+                json!({"state":"ok","frame":{"sequence":sequence,"capturedAt":FRAME_NANOS,"capturedAtMs":now_ms(),"width":1,"height":1,"jpeg":PNG},"dropped":0,"pictureRequiredAfter":0}),
             )
         })
     }
@@ -88,7 +97,10 @@ impl Driver for Window {
                     ]
                 }),
                 Operation::Perform => json!({"outcome":"applied"}),
-                Operation::Resume => json!(true),
+                Operation::Resume => {
+                    self.sequence.store(0, Ordering::SeqCst);
+                    json!(true)
+                }
                 Operation::Run | Operation::Preview | Operation::Detach => Value::Null,
             })
         })
@@ -159,6 +171,8 @@ async fn an_instruction_executes_through_the_authority_a_correction_cancels_and_
         revision: AtomicU64::new(7),
         performed: Mutex::new(vec![]),
         frames: false,
+        sequence: AtomicU64::new(119),
+        afters: Mutex::new(vec![]),
     });
     let native = authority.register("macos", window.clone()).unwrap();
     let generation = attended(&authority, &native).await;
@@ -228,6 +242,8 @@ async fn an_unreachable_planner_pauses_live_control_as_planner_offline_without_i
         revision: AtomicU64::new(7),
         performed: Mutex::new(vec![]),
         frames: false,
+        sequence: AtomicU64::new(119),
+        afters: Mutex::new(vec![]),
     });
     let native = authority.register("macos", window.clone()).unwrap();
     let generation = attended(&authority, &native).await;
@@ -256,6 +272,8 @@ async fn a_tool_perform_in_attended_mode_carries_the_capture_time_of_a_frame_aft
         revision: AtomicU64::new(7),
         performed: Mutex::new(vec![]),
         frames: true,
+        sequence: AtomicU64::new(119),
+        afters: Mutex::new(vec![]),
     });
     let native = authority.register("macos", window.clone()).unwrap();
     let generation = attended(&authority, &native).await;
@@ -296,6 +314,8 @@ async fn the_helper_frame_the_planner_saw_stamps_the_perform_with_its_capture_ti
         revision: AtomicU64::new(7),
         performed: Mutex::new(vec![]),
         frames: true,
+        sequence: AtomicU64::new(119),
+        afters: Mutex::new(vec![]),
     });
     let native = authority.register("macos", window.clone()).unwrap();
     let generation = attended(&authority, &native).await;
@@ -307,5 +327,52 @@ async fn the_helper_frame_the_planner_saw_stamps_the_perform_with_its_capture_ti
         window.performed.lock().unwrap()[0]["capturedAt"],
         FRAME_NANOS
     );
+    authority.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn resuming_on_a_restarted_frame_stream_reads_from_the_start_and_plans_on_the_fresh_picture()
+{
+    let (held_started, held) = async_channel::bounded(1);
+    let (_release, held_open) = async_channel::bounded::<()>(1);
+    let provider = Provider::with(vec![
+        Reply::Frames(drag(7)),
+        Reply::Held(held_started, held_open, drag(8)),
+        Reply::Offline,
+    ]);
+    let settings = Settings {
+        visual: Visual::Planner,
+        ..Settings::default()
+    };
+    let planner = Arc::new(planner(&provider, VISION, settings));
+    let authority = Authority::new(Options {
+        planner: Arc::new(move |_| {
+            let planner = planner.clone();
+            Box::pin(async move { Some(planner) })
+        }),
+        ..Options::default()
+    });
+    let window = Arc::new(Window {
+        revision: AtomicU64::new(7),
+        performed: Mutex::new(vec![]),
+        frames: true,
+        sequence: AtomicU64::new(119),
+        afters: Mutex::new(vec![]),
+    });
+    let native = authority.register("macos", window.clone()).unwrap();
+    let generation = attended(&authority, &native).await;
+    authority
+        .steer(SESSION, &generation, TASK, Source::Typed)
+        .unwrap();
+    held.recv().await.unwrap();
+    assert!(authority.pause(SESSION, &generation, "user_takeover"));
+    let before = window.afters.lock().unwrap().len();
+    assert!(authority.resume(SESSION, &generation).await);
+    eventually(|| provider.bodies().len() == 3).await;
+    let afters = window.afters.lock().unwrap().clone();
+    assert_eq!(afters[before], None, "{afters:?}");
+    let body = ycoding_schema::stringify_json(&provider.bodies()[2]);
+    assert!(body.contains("frame-1"), "{body}");
+    assert!(!body.contains("frame-12"));
     authority.shutdown().await.unwrap();
 }

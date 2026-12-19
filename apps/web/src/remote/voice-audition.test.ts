@@ -155,3 +155,49 @@ test("a device voice that really fails still shows the failure", () => {
     expect(states.at(-1)).toMatchObject({ kind: "error", key: "a" })
   } finally { browser.restore() }
 })
+
+test("the first click after a natural end plays the same row again", () => {
+  const run = fixture()
+  run.audition.play(request("a"))
+  run.started[0]!.events.ended()
+  expect(run.last()).toEqual({ kind: "idle" })
+  run.audition.play(request("a"))
+  expect(run.log).toEqual(["start a", "start a"])
+  expect(run.last()).toEqual({ kind: "loading", key: "a" })
+})
+
+test("the first click after a failure or a refused start plays the same row again", () => {
+  let refuse = true
+  const run = fixture({ start: () => { if (refuse) throw new Error("Permission denied"); return { stop: () => undefined } } })
+  run.audition.play(request("a"))
+  expect(run.last()).toEqual({ kind: "error", key: "a", message: "Permission denied" })
+  refuse = false
+  run.audition.play(request("a"))
+  expect(run.last()).toEqual({ kind: "loading", key: "a" })
+})
+
+test("a stopped preview ignores its late end and failure and a replacement keeps its own state", () => {
+  const run = fixture()
+  run.audition.play(request("a"))
+  const first = run.started[0]!
+  run.audition.stop()
+  expect(first.stopped).toBe(true)
+  first.events.ended()
+  first.events.failed("late")
+  expect(run.last()).toEqual({ kind: "idle" })
+  run.audition.play(request("a"))
+  first.events.ended()
+  expect(run.last()).toEqual({ kind: "loading", key: "a" })
+  run.started[1]!.events.position(0.5, 2)
+  expect(run.last()).toEqual({ kind: "playing", key: "a", progress: 0.5, duration: 2 })
+})
+
+test("a preview that fails after playback began frees its handle so the same row replays at once", () => {
+  const run = fixture()
+  run.audition.play(request("a"))
+  run.started[0]!.events.position(0.2, 3)
+  run.started[0]!.events.failed("device lost")
+  expect(run.started[0]!.stopped).toBe(true)
+  run.audition.play(request("a"))
+  expect(run.log).toEqual(["start a", "stop a", "start a"])
+})

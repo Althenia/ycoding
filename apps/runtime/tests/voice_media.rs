@@ -338,3 +338,122 @@ async fn authenticated_duplex_streams_are_isolated_and_ephemeral() {
             .all(|event| event.type_.as_str() == Some("session.renamed.1"))
     );
 }
+
+#[compio::test]
+async fn route_check_emits_ready_then_one_end_and_refusal_only_error() {
+    use std::sync::Arc;
+    use ycoding_moq::{PublishDoneCode, PublishDoneStatus};
+    use ycoding_protocol::connection::Budgets;
+    use ycoding_runtime::{
+        Boxed, Identity, Services,
+        voice_media::{VoiceContext, VoiceDuplex, VoiceError, VoiceHandler},
+    };
+
+    struct CheckProbe;
+    impl VoiceHandler for CheckProbe {
+        fn run(
+            &self,
+            _context: VoiceContext,
+            start: VoiceStart,
+            _stream: VoiceDuplex,
+        ) -> Boxed<Result<(), VoiceError>> {
+            assert!(start.options.check);
+            let missing = start.options.profile.as_deref() == Some("missing");
+            Box::pin(async move {
+                if missing {
+                    Err(VoiceError::Unavailable)
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    let fresh = support::fresh_world();
+    fresh
+        .core
+        .register_voice_handler(Arc::new(CheckProbe))
+        .unwrap();
+    let server = start(
+        Services {
+            identity: Identity {
+                version: "9.9.9-test".into(),
+                pid: std::process::id() as u64,
+                source_epoch: "source-epoch-test".into(),
+            },
+            auth: LocalAuth::disabled(),
+            cors: Vec::new(),
+            budgets: Budgets::default(),
+            core: Some(fresh.core.clone()),
+        },
+        standard().unwrap(),
+    )
+    .await;
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+
+    for (provider, tag) in [
+        (v5::VoiceProvider::GeminiLive, "gemini"),
+        (v5::VoiceProvider::OpenAiRealtime, "openai"),
+    ] {
+        for (ok, profile, epoch) in [
+            (true, "valid", format!("check_ok_{tag}")),
+            (false, "missing", format!("check_refused_{tag}")),
+        ] {
+            let mut out = client
+                .socket
+                .carrier
+                .subscribe_track(format!("voice/v1/{epoch}/out"))
+                .unwrap();
+            let reverse = timeout(WAIT, client.socket.carrier.accept_track())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reverse.track(), format!("voice/v1/{epoch}/in"));
+            let input = reverse.accept(1);
+            let start_packet = v5::VoicePacket {
+                client_epoch: epoch.clone(),
+                conversation_id: String::new(),
+                sequence: 1,
+                body: Some(Body::Start(v5::VoiceStart {
+                    session_id: "ses_rich".into(),
+                    provider: provider as i32,
+                    profile: Some(profile.into()),
+                    check: Some(true),
+                    ..Default::default()
+                })),
+            };
+            assert!(input.send(voice::encode(&start_packet, Direction::In).unwrap()));
+            if ok {
+                let ready = packet(&mut out).await;
+                assert!(matches!(ready.body, Some(Body::Ready(_))));
+                assert!(!ready.conversation_id.is_empty());
+                let end = packet(&mut out).await;
+                assert!(matches!(end.body, Some(Body::End(_))));
+                assert_eq!(end.conversation_id, ready.conversation_id);
+            } else {
+                let refused = packet(&mut out).await;
+                assert!(matches!(
+                    refused.body,
+                    Some(Body::Error(code)) if code == v5::VoiceError::Unavailable as i32
+                ));
+                assert!(refused.conversation_id.is_empty());
+            }
+            let closed = timeout(WAIT, out.recv())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for TrackEnded for {epoch}"));
+            assert!(
+                matches!(
+                    closed,
+                    Some(TrackEvent::Done {
+                        code: PublishDoneStatus::Known(PublishDoneCode::TrackEnded),
+                        ..
+                    })
+                ),
+                "expected TrackEnded immediately after terminal packet for {epoch}, got {closed:?}"
+            );
+        }
+    }
+
+    drop(client);
+    server.shutdown().await.unwrap();
+}

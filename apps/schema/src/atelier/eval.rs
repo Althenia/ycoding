@@ -17,6 +17,12 @@ pub struct Chart {
     pub series: Vec<Vec<Option<f64>>>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Blur {
+    pub level: Option<f64>,
+    pub alt: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Difference {
     pub absolute: f64,
@@ -332,11 +338,24 @@ pub fn update(
     previous: &Evaluation,
     changed: &[&str],
 ) -> (Evaluation, Vec<String>) {
-    let ids = affected(spec, changed);
+    let missing: Vec<&str> = spec
+        .nodes
+        .iter()
+        .map(|node| node.id.as_str())
+        .filter(|id| !previous.contains_key(*id))
+        .collect();
+    let dirty = affected(spec, &[changed, &missing].concat());
     let indices: Vec<usize> = order(spec)
         .unwrap_or_default()
         .into_iter()
-        .filter(|index| ids.contains(&spec.nodes[*index].id))
+        .filter(|index| {
+            let id = spec.nodes[*index].id.as_str();
+            missing.contains(&id) || dirty.iter().any(|item| item == id)
+        })
+        .collect();
+    let ids: Vec<String> = indices
+        .iter()
+        .map(|index| spec.nodes[*index].id.clone())
         .collect();
     let mut evaluation = previous.clone();
     for id in &ids {
@@ -468,6 +487,25 @@ pub fn text(spec: &Spec, template: &str, state: &State, evaluation: &Evaluation)
     }
     result.push_str(rest);
     result
+}
+
+pub fn blur(spec: &Spec, evaluation: &Evaluation, view: &str) -> Option<Blur> {
+    let ViewBody::Blur { node, label } = &spec.views.iter().find(|item| item.id == view)?.body
+    else {
+        return None;
+    };
+    let level = match evaluation.get(node)? {
+        Ok(Value::Number(value)) if value.is_finite() => Some(value.clamp(0.0, 1.0)),
+        _ => None,
+    };
+    let alt = match level {
+        Some(level) => format!(
+            "{label}: {}% of maximum blur strength. Illustration, not a photograph.",
+            format(level * 100.0, 0)
+        ),
+        None => format!("{label}: unavailable."),
+    };
+    Some(Blur { level, alt })
 }
 
 pub fn checks(spec: &Spec, state: &State, evaluation: &Evaluation) -> Vec<CheckResult> {

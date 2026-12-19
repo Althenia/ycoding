@@ -2,7 +2,7 @@ use super::{
     desk::{self, MONO, Status, Tone},
     *,
 };
-use crate::{presentation::ShellPalette, team, ui::Team, view::safe_text};
+use crate::{presentation::ShellPalette, team, team_control::Target, ui::Team, view::safe_text};
 use gpui::{Entity, FontWeight, px};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -516,12 +516,29 @@ impl RenderOnce for Page {
                 let status = safe_text(&shell.status);
                 roster = roster.child(
                     div()
-                        .font_family(MONO)
-                        .text_size(px(12.))
-                        .text_color(rgb(palette.secondary_ink))
-                        .child(format!(
-                            "{} · {status} · {owner} · {location}",
-                            safe_text(&shell.id)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(rgb(palette.secondary_ink))
+                                .child(format!(
+                                    "{} · {status} · {owner} · {location}",
+                                    safe_text(&shell.id)
+                                )),
+                        )
+                        .children(control(
+                            format!("team-kill-shell-{}", shell.id),
+                            "Kill shell",
+                            Target::Shell(shell.id.clone()),
+                            &data,
+                            actionable_revision,
+                            &self.state,
+                            &self.submit,
+                            palette,
                         )),
                 );
             }
@@ -599,6 +616,16 @@ impl RenderOnce for Page {
                     Rc::new(move || open(key.clone())),
                 )));
             }
+            inspector = inspector.children(control(
+                format!("team-cancel-{}", child.session_id),
+                "Cancel subagent",
+                Target::Subagent(child.session_id.clone()),
+                &data,
+                actionable_revision,
+                &self.state,
+                &self.submit,
+                palette,
+            ));
             inspector = inspector.child(open_child(
                 "team-open-selected",
                 team::OPEN_CHILD,
@@ -745,6 +772,47 @@ fn inspect(
     .bg(gpui::transparent_black())
     .shadow(Vec::new())
     .font_weight(FontWeight::NORMAL)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn control(
+    id: String,
+    text: &str,
+    target: Target,
+    team: &Team,
+    revision: Option<u64>,
+    state: &ui::State,
+    submit: &Rc<dyn Fn(Intent)>,
+    palette: ShellPalette,
+) -> Option<Div> {
+    let note = revision.and_then(|revision| state.team_controls.label(team, revision, &target));
+    let action = revision
+        .filter(|revision| state.team_controls.can_request(team, *revision, &target))
+        .map(|revision| {
+            let submit = submit.clone();
+            let intent = Intent::TeamControl {
+                revision,
+                master_id: team.session_id.clone(),
+                target,
+            };
+            button(id, text, text.to_owned(), None, palette, move |_| {
+                submit(intent.clone())
+            })
+        });
+    (note.is_some() || action.is_some()).then(|| {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .children(action)
+            .children(note.map(|note| {
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.secondary_ink))
+                    .child(safe_text(&note))
+            }))
+    })
 }
 
 fn open_child(

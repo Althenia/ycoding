@@ -1,13 +1,18 @@
 import { describe, expect, test } from "bun:test"
 import {
+  ANIMATIONS_STORAGE_KEY,
   THEME_STORAGE_KEY,
   nextThemePreference,
+  normalizeAnimationsPreference,
   normalizeSchemePreference,
   normalizeThemePreference,
+  readAnimationsPreference,
   readSchemePreference,
   readThemePreference,
   resolveTheme,
+  themeColor,
   themePreferenceLabel,
+  writeAnimationsPreference,
   writeSchemePreference,
   writeThemePreference,
 } from "./theme"
@@ -135,5 +140,40 @@ describe("first-paint theme script", () => {
     const html = await Bun.file(new URL("../../index.html", import.meta.url)).text()
     expect(html).toContain(`localStorage.getItem("${THEME_STORAGE_KEY}")`)
     expect(html).toContain("dataset.theme")
+  })
+})
+
+describe("animations preference", () => {
+  test("defaults to on, accepts only off as a change and round-trips through storage", () => {
+    expect(normalizeAnimationsPreference(undefined)).toBe("on")
+    expect(normalizeAnimationsPreference("slow")).toBe("on")
+    expect(normalizeAnimationsPreference("off")).toBe("off")
+    const store = storage()
+    expect(readAnimationsPreference(store)).toBe("on")
+    expect(writeAnimationsPreference(store, "off")).toBe(true)
+    expect(store.getItem(ANIMATIONS_STORAGE_KEY)).toBe("off")
+    expect(readAnimationsPreference(store)).toBe("off")
+  })
+})
+
+describe("themeColor", () => {
+  test("the workbench paints the default palette's canvas, also for a scheme that has no palette in the active mode", () => {
+    expect(themeColor("default", "light", true)).toBe("#f3f3f9")
+    expect(themeColor("default", "dark", true)).toBe("#0d0e13")
+    expect(themeColor("onedark-pro", "light", true)).toBe("#f3f3f9")
+  })
+
+  test("the public site keeps the paper canvas and an alternate scheme with a palette keeps its own", () => {
+    expect(themeColor("default", "light", false)).toBe("#fbf9f4")
+    expect(themeColor("default", "dark", false)).toBe("#0b0e15")
+    expect(themeColor("onedark-pro", "light", false)).toBe("#fbf9f4")
+    expect(themeColor("onedark", "dark", true)).toBe(themeColor("onedark", "dark", false))
+  })
+
+  test("the workbench canvases equal the palette that workbench.css paints", async () => {
+    const sheet = await Bun.file(new URL("../styles/workbench.css", import.meta.url)).text()
+    const canvas = (selector: string) => sheet.match(new RegExp(`${selector.replace(/[[\]().]/g, "\\$&")} \\{[^}]*--yc-plane-canvas: (#[0-9a-f]{6})`))?.[1]
+    expect(canvas(':root[data-scheme="default"]:has(.app)')).toBe(themeColor("default", "light", true))
+    expect(canvas(':root[data-scheme="default"][data-theme="dark"]:has(.app)')).toBe(themeColor("default", "dark", true))
   })
 })

@@ -58,10 +58,14 @@ impl GoalDecisions {
         let Some(located) = (self.0.locate)(owner.clone()).await else {
             return Ok(true);
         };
-        Ok(located
-            .shell_active
-            .as_ref()
-            .is_none_or(|active| !active(owner)))
+        let Some(active) = located.shell_active.clone() else {
+            return Ok(true);
+        };
+        let owner = owner.clone();
+        let waiting = crate::exec::spawn_read_blocking(move || active(&owner))
+            .await
+            .map_err(|_| ycoding_store::Error::Rejected("goal shell wait check was interrupted"))?;
+        Ok(!waiting)
     }
 
     fn structurally_idle(&self, owner: &session::Id) -> Fallible<bool> {

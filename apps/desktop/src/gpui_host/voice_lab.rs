@@ -5,7 +5,7 @@ use crate::voice_audio::{
     self as model, Audition, Cloud, Cue, CueKind, Effect, Lab, Locale, Persona, Playback, Source,
     Tab,
 };
-use gpui::{FontWeight, Hsla, linear_color_stop, linear_gradient};
+use gpui::{Animation, FontWeight, Hsla, linear_color_stop, linear_gradient, pulsating_between};
 use ycoding_client::voice_device::{Audition as CloudAudition, AuditionEvent};
 
 const WIDTH: f32 = 676.;
@@ -13,6 +13,13 @@ const TICK: Duration = Duration::from_millis(33);
 const CUE_VOLUME: f32 = 0.5;
 const PREPARING: Duration = Duration::from_millis(250);
 const PILL_TEXT: usize = 160;
+const BUSY_NOTICE: &str =
+    "End voice chat or Live control before playing a sample. Changes apply on the next connection.";
+
+fn refuse_while_busy(lab: &mut Lab, disclosure: &mut Option<Cloud>, generation: u64) {
+    *disclosure = None;
+    lab.finished(generation, Some(BUSY_NOTICE.into()));
+}
 
 #[derive(Clone)]
 pub(super) enum Action {
@@ -850,7 +857,7 @@ impl Desktop {
         };
         host.stop();
         if busy {
-            host.lab.finished(generation, Some("End voice chat or Live control before playing a sample. Changes apply on the next connection.".into()));
+            refuse_while_busy(&mut host.lab, &mut host.disclosure, generation);
             return;
         }
         let job = match &audition {
@@ -1150,6 +1157,19 @@ impl Desktop {
                     }),
             );
         }
+        let wave =
+            if matches!(lab.playback, Playback::Preparing { .. }) && gpui_view::frame_motion() {
+                wave.with_animation(
+                    "voice-lab-bars-wait",
+                    Animation::new(Duration::from_millis(900))
+                        .repeat()
+                        .with_easing(pulsating_between(0.45, 1.)),
+                    |bars, level| bars.opacity(level),
+                )
+                .into_any_element()
+            } else {
+                wave.into_any_element()
+            };
         let caption = match lab.current() {
             Some(Audition::Voice { text, .. }) => text.to_owned(),
             Some(Audition::Cue(cue, _)) => format!(
@@ -1680,13 +1700,13 @@ impl Desktop {
                 body = body.child(div().scene_probe("voice-lab-voices").child(list));
                 let note = match lab.draft.source {
                     Source::Device if empty => format!("No {} voice is installed on this Mac. Add one in System Settings › Accessibility › Spoken Content, then reopen Voice & audio.", lab.draft.locale.label()),
-                    Source::Device => "Mac voices speak Live control replies on this device. Session voice chat keeps its cloud provider.".into(),
+                    Source::Device => "Mac voices play samples and speak Live control replies on this device without opening a cloud route. Session voice chat keeps its configured cloud provider.".into(),
                     Source::GeminiLive | Source::OpenaiRealtime if !voice_ready => {
                         voice_issue.clone()
                     }
                     Source::GeminiLive | Source::OpenaiRealtime => format!(
-                        "Session voice chat uses {}. Voices follow the provider’s documented list for {}.",
-                        lab.draft.source.label(),
+                        "{} Voices follow the provider’s documented list for {}.",
+                        lab.draft.destination("the connected machine").disclosure(),
                         ycoding_schema::voice::route(lab.draft.chat.provider()).model
                     ),
                 };
@@ -2168,7 +2188,9 @@ impl Desktop {
             Playback::Idle => match lab.draft.source {
                 Source::Device if lab.draft.device_voice.is_none() => "No voice".into(),
                 Source::Device => "On this Mac".into(),
-                Source::GeminiLive | Source::OpenaiRealtime => "Cloud voice".into(),
+                Source::GeminiLive | Source::OpenaiRealtime => {
+                    format!("{} · may bill", lab.draft.source.label())
+                }
             },
         };
         (name, state)

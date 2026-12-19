@@ -116,8 +116,16 @@ pub(super) fn show_attempts(board: &mut atelier::Board, filter: Filter, active: 
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpui_host) enum Scope {
+    Prompt,
+    Project,
+}
+
 #[derive(Default)]
 pub(in crate::gpui_host) struct State {
+    pub(super) scope: Option<Scope>,
+    pub(super) group: Option<String>,
     pub(super) filter: Filter,
     pub(super) inspected: Option<String>,
     pub(super) hover: Rc<RefCell<Option<String>>>,
@@ -126,6 +134,8 @@ pub(in crate::gpui_host) struct State {
 
 #[derive(Clone)]
 pub(in crate::gpui_host) enum Action {
+    Scope(Scope),
+    Group(String),
     Filter(Filter),
     Inspect(String),
 }
@@ -178,6 +188,11 @@ impl Desktop {
             return;
         }
         match action {
+            Action::Scope(scope) => self.board.scope = Some(scope),
+            Action::Group(id) => {
+                self.board.group = Some(id);
+                self.board.scope = Some(Scope::Prompt);
+            }
             Action::Filter(filter) if filter != self.board.filter => {
                 self.board.hover.borrow_mut().take();
                 let mut anchor = self.atelier_board_anchor.borrow_mut();
@@ -202,7 +217,55 @@ impl Desktop {
         }
     }
 
-    pub(super) fn board_controls(&self, palette: ShellPalette) -> Div {
+    pub(super) fn board_prompt<'a>(&self, units: &'a [atelier::Unit]) -> Option<&'a atelier::Unit> {
+        let interactive = |unit: &&atelier::Unit| !unit.blocks.is_empty();
+        let chosen = self
+            .board
+            .group
+            .as_deref()
+            .and_then(|id| units.iter().find(|unit| unit.id == id));
+        match self.board.scope {
+            Some(Scope::Project) => None,
+            Some(Scope::Prompt) => chosen.or_else(|| units.iter().rev().find(interactive)),
+            None => chosen.or_else(|| units.last().filter(interactive)),
+        }
+    }
+
+    pub(super) fn board_chips(
+        &self,
+        units: &[atelier::Unit],
+        shown: &str,
+        palette: ShellPalette,
+    ) -> Option<AnyElement> {
+        let choices = units
+            .iter()
+            .filter(|unit| !unit.blocks.is_empty())
+            .collect::<Vec<_>>();
+        (choices.len() > 1).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .scene_probe("board-prompt-picker")
+                .children(choices.into_iter().map(|unit| {
+                    let title =
+                        crate::timeline::first_line(unit.prompt.as_deref().unwrap_or("Prompt"), 36);
+                    shell::text_action(
+                        self.button(
+                            format!("board-group-{}", unit.id),
+                            title.clone(),
+                            Some(unit.id == shown),
+                            HostAction::Board(Action::Group(unit.id.clone())),
+                        )
+                        .aria_label(format!("Show prompt: {title}")),
+                        palette,
+                    )
+                }))
+                .into_any_element()
+        })
+    }
+
+    pub(super) fn board_controls(&self, palette: ShellPalette, prompt_shown: bool) -> Div {
         let mut controls = div()
             .flex()
             .items_center()
@@ -211,6 +274,23 @@ impl Desktop {
             .flex_1()
             .min_w_0()
             .scene_probe("board-filters");
+        for (id, label, scope) in [
+            ("board-scope-prompt", "Prompt", Scope::Prompt),
+            ("board-scope-project", "Project", Scope::Project),
+        ] {
+            let active = (scope == Scope::Prompt) == prompt_shown;
+            controls = controls.child(shell::text_action(
+                self.button(
+                    id,
+                    label,
+                    Some(active),
+                    HostAction::Board(Action::Scope(scope)),
+                )
+                .aria_label(format!("Board scope: {label}"))
+                .when(active, |button| button.scene_probe("board-scope-active")),
+                palette,
+            ));
+        }
         for (id, label, filter) in [
             ("board-all", "All", Filter::All),
             ("board-failed", "Failed", Filter::Failed),

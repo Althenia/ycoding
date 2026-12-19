@@ -7,8 +7,8 @@ import { TeamConversation } from "./team-conversation"
 import { TeamChildren } from "./team-children"
 import { SwarmHierarchy } from "./swarm-board"
 import { SwarmPane } from "./swarm-pane"
-import { appendTeamShellOutput, canAnswerSubagent, canCancelSubagent, canContinueRecovery, formatElapsed, isActiveSubagent, pinAction, isDeferredQuestion, shellOwnerLabel, taskStateLabel, teamActivityLabel, teamSwarmMembers, emptySwarmExecution, teamShellCommand, shellRows, taskRows, usageSlots, runningExecution, type SwarmExecutionView, type TeamActionOutcome, type TeamPanelData, type TeamShellOutput, type TeamSubagent } from "./team-model"
 import type { ReviewItemView } from "../projection"
+import { appendTeamShellOutput, canAnswerSubagent, canCancelSubagent, canContinueRecovery, formatElapsed, isActiveSubagent, pinAction, isDeferredQuestion, shellOwnerLabel, taskStateLabel, teamActivityLabel, teamSwarmMembers, emptySwarmExecution, teamShellCommand, shellRows, taskRows, usageSlots, runningExecution, type SwarmExecutionView, type TeamActionOutcome, type TeamPanelData, type TeamShell, type TeamShellOutput, type TeamSubagent } from "./team-model"
 import "./team-view.css"
 
 type Tab = "subagents" | "review" | "shell" | "side-chats" | "swarm"
@@ -29,6 +29,12 @@ function StateMark(props: { readonly state: TeamSubagent["state"] }): JSX.Elemen
 }
 
 const shellMark: Readonly<Record<TeamPanelData["shells"][number]["status"], TeamSubagent["state"]>> = { running: "running", exited: "completed", timeout: "failed", "memory-limit": "failed", killed: "cancelled" }
+export const shellStatusLabel = (shell: TeamShell, killRequested: boolean) =>
+  killRequested && shell.status === "running" ? "kill requested · exit not confirmed" : shell.status
+
+export const recordKillOutcome = (requested: Readonly<Record<string, true>>, shellID: string, outcome: TeamActionOutcome): Readonly<Record<string, true>> =>
+  outcome.status === "ok" ? { ...requested, [shellID]: true } : requested
+
 const usageKeys = ["tokens", "cost", "context", "cache"] as const
 
 function TaskUsage(props: { readonly task: () => TeamSubagent; readonly loading: () => boolean; readonly accountingUnsupported: () => boolean }): JSX.Element {
@@ -124,6 +130,7 @@ export function TeamView(props: {
   }
   const [confirm, setConfirm] = createSignal<{ readonly kind: "cancel" | "kill"; readonly id: string; readonly label: string; readonly trigger: HTMLButtonElement }>()
   const [working, setWorking] = createSignal<string>()
+  const [requestedKills, setRequestedKills] = createSignal<Readonly<Record<string, true>>>({})
   const [error, setError] = createSignal<string>()
   const [answerID, setAnswerID] = createSignal<string>()
   const [continuing, setContinuing] = createSignal<string>()
@@ -139,6 +146,7 @@ export function TeamView(props: {
     setTab("subagents")
     setConfirm(undefined)
     setWorking(undefined)
+    setRequestedKills({})
     setAnswerID(undefined)
     setOutput(undefined)
     setError(undefined)
@@ -178,7 +186,11 @@ export function TeamView(props: {
     const family = familyKey()
     setWorking(item.id)
     setError(undefined)
-    void action().then((result) => { if (family === familyKey() && result.status !== "ok") setError(result.message) },
+    void action().then((result) => {
+      if (family !== familyKey()) return
+      if (result.status !== "ok") setError(result.message)
+      else if (item.kind === "kill") setRequestedKills((current) => recordKillOutcome(current, item.id, result))
+    },
       (cause: unknown) => { if (family === familyKey()) setError(cause instanceof Error ? cause.message : "The action could not be completed.") }).finally(() => {
       if (family !== familyKey()) return
       setWorking(undefined)
@@ -290,10 +302,10 @@ export function TeamView(props: {
           <ul class="team-view__list"><For each={shells()}>{(id) => id.startsWith("owner:")
             ? <li class="team-view__owner"><h3>{ownerLabel(id.slice(6))}</h3></li>
             : <li class="team-view__shell" data-shell-id={id}>
-            <div class="team-view__row"><span class="team-view__state"><StateMark state={shellMark[shell(id).status]} /><span>{working() === id ? "killing…" : shell(id).status}</span></span><strong class="team-view__title team-view__title--code" data-tooltip={shell(id).command}>{shell(id).command}</strong></div>
+            <div class="team-view__row"><span class="team-view__state"><StateMark state={shellMark[shell(id).status]} /><span>{working() === id ? "killing…" : shellStatusLabel(shell(id), requestedKills()[id] === true)}</span></span><strong class="team-view__title team-view__title--code" data-tooltip={shell(id).command}>{shell(id).command}</strong></div>
             <p class="team-view__meta">{formatElapsed(shell(id).startedAt, shell(id).completedAt ?? props.now())}</p>
             <div class="team-view__actions"><button type="button" class="team-view__button" data-action="output" onClick={() => readOutput(shell(id).ownerID, id)}>View output</button>
-              <Show when={shell(id).status === "running"}><button type="button" class="team-view__button team-view__button--danger" data-action="kill" disabled={working() !== undefined} onClick={(event) => setConfirm({ kind: "kill", id, label: shell(id).command, trigger: event.currentTarget })}>Kill</button></Show></div>
+              <Show when={shell(id).status === "running" && requestedKills()[id] === undefined}><button type="button" class="team-view__button team-view__button--danger" data-action="kill" disabled={working() !== undefined} onClick={(event) => setConfirm({ kind: "kill", id, label: shell(id).command, trigger: event.currentTarget })}>Kill</button></Show></div>
           </li>}</For></ul>
           <Show when={props.data().shellTruncated}><p role="status">Showing a limited family shell list. More shells are available on this machine.</p></Show>
           <Show when={output()}>{(current) => <section class="team-view__output" aria-label="Shell output"><h3>Output</h3><p class="team-view__command"><span>Command</span><code>{teamShellCommand({ command: props.data().shells.find((entry) => entry.id === current().shellID)?.command ?? "" }, current().page)}</code></p><Show when={current().page?.text} fallback={current().loading ? <LoadingPlaceholder kind="output" label="Loading output…" /> : <pre tabindex="0">No output reported.</pre>}>{(text) => <pre tabindex="0">{text()}</pre>}</Show>

@@ -25,6 +25,7 @@ pub const MAX_PATH_POINTS: usize = 64;
 pub const MAX_MESH_REFERENCES: usize = 8;
 pub const MAX_SLIDER_STEPS: f64 = 100_000.0;
 pub const MAX_COORDINATE: f64 = 100_000.0;
+pub const BLUR_LABEL: &str = "Background blur · illustration";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IssueCode {
@@ -276,6 +277,7 @@ pub enum ViewBody {
     Scene {
         yaw: f64,
         pitch: f64,
+        selected: Option<String>,
     },
     Chart {
         x: String,
@@ -298,6 +300,10 @@ pub enum ViewBody {
     },
     Steps {
         steps: Vec<Step>,
+    },
+    Blur {
+        node: String,
+        label: String,
     },
 }
 
@@ -1144,22 +1150,25 @@ fn view(value: &JsonValue, path: &str) -> Result<View, Fault> {
             ("table", 4),
             ("diagram", 5),
             ("steps", 6),
+            ("blur", 7),
         ],
     )?;
     let extra: &[&str] = match kind {
-        0 => &["yaw", "pitch"],
+        0 => &["yaw", "pitch", "selected"],
         1 => &["x", "points", "series"],
         2 => &["items"],
         3 => &["template"],
         4 => &["columns", "rows"],
         5 => &["nodes", "edges"],
-        _ => &["steps"],
+        6 => &["steps"],
+        _ => &["node", "label"],
     };
     let fields = obj(value, path, &[&["id", "type", "title"][..], extra].concat())?;
     let body = match kind {
         0 => ViewBody::Scene {
             yaw: fields.optional_number("yaw")?.unwrap_or(30.0),
             pitch: fields.optional_number("pitch")?.unwrap_or(20.0),
+            selected: fields.optional_id("selected")?,
         },
         1 => ViewBody::Chart {
             x: fields.id("x")?,
@@ -1229,7 +1238,7 @@ fn view(value: &JsonValue, path: &str) -> Result<View, Fault> {
                 },
             )?,
         },
-        _ => ViewBody::Steps {
+        6 => ViewBody::Steps {
             steps: each(
                 fields.list("steps", 1, 32)?,
                 &fields.at("steps"),
@@ -1243,6 +1252,12 @@ fn view(value: &JsonValue, path: &str) -> Result<View, Fault> {
                     })
                 },
             )?,
+        },
+        _ => ViewBody::Blur {
+            node: fields.id("node")?,
+            label: fields
+                .optional_text("label", 80)?
+                .unwrap_or_else(|| BLUR_LABEL.to_owned()),
         },
     };
     Ok(View {
@@ -1914,7 +1929,12 @@ fn views(spec: &Spec, types: &Types) -> Result<(), Fault> {
         let missing = || fault(IssueCode::Reference, view.id.clone());
         match &view.body {
             ViewBody::Scene { .. } if spec.scene.is_none() => return Err(missing()),
-            ViewBody::Scene { .. } | ViewBody::Table { .. } => (),
+            ViewBody::Scene { selected, .. } => {
+                if let Some(selected) = selected {
+                    part(selected, view)?;
+                }
+            }
+            ViewBody::Table { .. } => (),
             ViewBody::Chart { x, points, series } => {
                 let slider = spec
                     .inputs
@@ -1972,6 +1992,14 @@ fn views(spec: &Spec, types: &Types) -> Result<(), Fault> {
                     for id in &step.parts {
                         part(id, view)?;
                     }
+                }
+            }
+            ViewBody::Blur { node, .. } => {
+                if !spec.nodes.iter().any(|item| &item.id == node) {
+                    return Err(missing());
+                }
+                if !matches!(types.get(node.as_str()), Some((Type::Number, _))) {
+                    return Err(fault(IssueCode::Type, view.id.clone()));
                 }
             }
         }

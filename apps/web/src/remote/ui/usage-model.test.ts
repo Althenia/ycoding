@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { breakdownRowNote, compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, dayCostText, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, tokenFigure, providerLimitStatus, usageBounds, usageCoverage, settleUsageSection, usageReportInputs, usageStatsInputs, usageScopeLabel, visibleProviders, type UsageProvider } from "./usage-model"
+import { usageOfflineStatus, usageReadFailure, usageStatus, breakdownRowNote, compactUsageTotal, reportNeedsNewerConnector, unsupportedReportMessage, dailySpend, dayCostText, donutGeometry, matchingQuotaForecast, modelIdentity, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, reportKey, reportCostText, reportIdentity, reportLabel, spendCostText, spendMetrics, tooltipPosition, tokenFigure, providerLimitStatus, usageBounds, usageCoverage, settleUsageSection, usageReportInputs, usageStatsInputs, usageScopeLabel, visibleProviders, type UsageProvider } from "./usage-model"
 
 const tokens = { input: 900, output: 100, reasoning: 20, cache: { read: 300, write: 40 } }
 const row = (label: string, cost?: number, costProvenance?: "recorded" | "current_catalog") => ({
@@ -381,4 +381,35 @@ test("Stats requests UTC week activity, top model by tokens and distinct Session
   expect(input.daily).toMatchObject({ group: "day", sort: "key", order: "asc" })
   expect(input.monthly).toMatchObject({ group: "model", sort: "tokens", order: "desc", limit: 1 })
   expect(input.breakdown).toMatchObject({ group: "session", limit: 1 })
+})
+
+test("a failed usage read names its cause, the saved sample time and the next action", () => {
+  expect(usageReadFailure({ retained: true, time: "07:09 GMT+7", message: "Machine did not answer in 10 s", unsupported: false }))
+    .toBe("Latest read failed: Machine did not answer in 10 s · showing usage from 07:09 GMT+7 · Retry to refresh")
+  expect(usageReadFailure({ retained: false, message: "Usage is not available for this scope", unsupported: false }))
+    .toBe("Could not read usage: Usage is not available for this scope · Check the machine connection, then Retry")
+  expect(usageReadFailure({ retained: false, unsupported: false })).toBe("Could not read usage · Check the machine connection, then Retry")
+  expect(usageReadFailure({ retained: true, time: "07:09 GMT+7", unsupported: true })).toBe("Usage needs a newer machine · showing usage from 07:09 GMT+7 · Update YCoding on this machine")
+})
+
+test("offline usage names the saved sample time and never claims one it does not have", () => {
+  expect(usageOfflineStatus({ retained: true, time: "07:09 GMT+7" })).toBe("Offline · showing usage from 07:09 GMT+7")
+  expect(usageOfflineStatus({ retained: true })).toBe("Offline · showing the last saved usage")
+  expect(usageOfflineStatus({ retained: false, time: "07:09 GMT+7" })).toBe("Offline · connect this machine to read usage")
+})
+
+test("a section failure is named before unrelated stale limits and a preparing report keeps its real sample time", () => {
+  const base = { connected: true, retained: true, time: "07:09 GMT+7", staleLimits: false, backfilling: false }
+  const ready = ["ready", "ready", "ready", "ready", "ready"] as const
+  expect(usageStatus({ ...base, phases: ["ready", "ready", "error", "ready", "ready"], failure: { message: "Daily report failed", unsupported: false }, staleLimits: true }))
+    .toBe("Latest read failed: Daily report failed · showing usage from 07:09 GMT+7 · Retry to refresh")
+  expect(usageStatus({ ...base, phases: ready, staleLimits: true })).toBe("Some limits are stale")
+  expect(usageStatus({ ...base, phases: ["ready", "ready", "preparing", "ready", "ready"] }))
+    .toBe("Reports are still being prepared on this machine · showing usage from 07:09 GMT+7 · Refresh to read them again")
+  expect(usageStatus({ ...base, retained: false, time: undefined, phases: ["preparing", "preparing", "preparing", "preparing", "preparing"] }))
+    .toBe("Reports are still being prepared on this machine. Refresh to read them again.")
+  expect(usageStatus({ ...base, phases: ["loading", "ready", "ready", "ready", "ready"] })).toBe("Updating")
+  expect(usageStatus({ ...base, connected: false, phases: ready })).toBe("Offline · showing usage from 07:09 GMT+7")
+  expect(usageStatus({ ...base, phases: ready })).toBe("Updated 07:09 GMT+7")
+  expect(usageStatus({ ...base, retained: false, time: undefined, phases: ready })).toBe("No usage report is available yet. Refresh to read it again.")
 })

@@ -195,10 +195,20 @@ async fn serve(
             .end(PublishDoneCode::TooFarBehind, "voice delivery failed");
         return;
     }
-    let _ = exec::timeout(Duration::from_secs(1), output.publisher.closed()).await;
-    output
-        .publisher
-        .end(PublishDoneCode::TrackEnded, "voice ended");
+    let Output {
+        publisher, lease, ..
+    } = output;
+    publisher
+        .end_after_queued(PublishDoneCode::TrackEnded, "voice ended")
+        .await;
+    drop(lease);
+    let _ = exec::timeout(Duration::from_secs(1), async {
+        futures_util::select_biased! {
+            _ = stop.wait_for(|value| *value).fuse() => {},
+            _ = async { while input.recv().await.is_some() {} }.fuse() => {},
+        }
+    })
+    .await;
 }
 
 fn wire_error(error: VoiceError) -> v5::VoiceError {
@@ -268,6 +278,7 @@ async fn admit(
         profile: params.profile,
         live_generation: params.live_generation,
         live_intent: params.live_intent,
+        check: params.check.unwrap_or(false),
     };
     options.check(provider)?;
     let id = session::Id::new(params.session_id.as_str()).map_err(|_| VoiceError::Invalid)?;
@@ -339,7 +350,26 @@ async fn conversation(
         .clone();
     let (commands, receive_commands) = async_channel::bounded(QUEUE);
     let (send_events, events) = async_channel::bounded(QUEUE);
-    output.conversation = admission.context.conversation_id.clone();
+    let conversation_id = admission.context.conversation_id.clone();
+    if admission.start.options.check {
+        exec::timeout(
+            START_TIMEOUT,
+            handler.run(
+                admission.context,
+                admission.start,
+                VoiceDuplex {
+                    commands: receive_commands,
+                    events: send_events,
+                },
+            ),
+        )
+        .await
+        .map_err(|_| VoiceError::Unavailable)??;
+        output.conversation = conversation_id;
+        output.send(Body::Ready(v5::Empty {}))?;
+        return Ok(());
+    }
+    output.conversation = conversation_id;
     output.send(Body::Ready(v5::Empty {}))?;
     let mut run = handler
         .run(

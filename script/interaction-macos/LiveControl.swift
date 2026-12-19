@@ -444,12 +444,13 @@ enum PillGeometry {
     static let expanded = CGSize(width: 444, height: 110)
     static let compactRadius: CGFloat = 24
     static let expandedRadius: CGFloat = 31
-    static let top: CGFloat = 16
     static let side: CGFloat = 16
-    static let edge: CGFloat = 8
+    static let margins = (horizontal: CGFloat(12), top: CGFloat(7), bottom: CGFloat(9))
     static let dragThreshold: CGFloat = 4
     static let duration = 0.43
     static let glow: CGFloat = 30
+
+    static func rim(open: CGFloat) -> CGFloat { 1 + 0.85 * min(max(open, 0), 1) }
 
     static func ease(_ time: Double) -> Double {
         let (x1, y1, x2, y2) = (0.22, 0.85, 0.25, 1.0)
@@ -464,6 +465,8 @@ enum PillGeometry {
         return curve((low + high) / 2, y1, y2)
     }
 
+    static func topOffset(in visible: CGRect) -> CGFloat { min(16, visible.height * 0.04) }
+
     static func size(open: Bool, visible: CGRect) -> CGSize {
         let size = open ? expanded : compact
         return CGSize(width: max(1, min(size.width, visible.width - side * 2)), height: size.height)
@@ -472,12 +475,16 @@ enum PillGeometry {
     static func frame(anchor: PillAnchor?, open: Bool, visible: CGRect) -> CGRect {
         let size = size(open: open, visible: visible)
         let center = anchor.map { visible.minX + CGFloat($0.x) * visible.width } ?? visible.midX
-        let top = anchor.map { visible.maxY - CGFloat($0.y) * visible.height } ?? visible.maxY - Self.top
+        let top = anchor.map { visible.maxY - CGFloat($0.y) * visible.height } ?? visible.maxY - topOffset(in: visible)
         return fit(CGRect(x: center - size.width / 2, y: top - size.height, width: size.width, height: size.height), into: visible)
     }
 
     static func fit(_ frame: CGRect, into visible: CGRect) -> CGRect {
-        let area = visible.insetBy(dx: min(edge, max(0, (visible.width - frame.width) / 2)), dy: min(edge, max(0, (visible.height - frame.height) / 2)))
+        let dx = min(margins.horizontal, max(0, (visible.width - frame.width) / 2))
+        let spare = max(0, visible.height - frame.height)
+        let top = min(margins.top, spare * margins.top / (margins.top + margins.bottom))
+        let bottom = min(margins.bottom, spare * margins.bottom / (margins.top + margins.bottom))
+        let area = CGRect(x: visible.minX + dx, y: visible.minY + bottom, width: visible.width - 2 * dx, height: visible.height - top - bottom)
         return CGRect(x: min(max(frame.minX, area.minX), area.maxX - frame.width),
                       y: min(max(frame.minY, area.minY), area.maxY - frame.height), width: frame.width, height: frame.height)
     }
@@ -490,21 +497,55 @@ enum PillGeometry {
 
 struct PillPlacements {
     private static let key = "livePill.anchor.v1"
-    let defaults: UserDefaults
+    private static let displaysKey = "livePill.anchors.v2"
+    private let load: (String) -> Any?
+    private let store: (String, Any) -> Void
+    private let remove: (String) -> Void
 
-    init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
+    init(load: @escaping (String) -> Any?, store: @escaping (String, Any) -> Void, remove: @escaping (String) -> Void) {
+        self.load = load
+        self.store = store
+        self.remove = remove
     }
 
-    func anchor() -> PillAnchor? {
-        guard let data = defaults.data(forKey: Self.key), let anchor = try? JSONDecoder().decode(PillAnchor.self, from: data), anchor.valid else { return nil }
+    init(defaults: UserDefaults = .standard) {
+        self.init(load: { defaults.object(forKey: $0) }, store: { defaults.set($1, forKey: $0) }, remove: { defaults.removeObject(forKey: $0) })
+    }
+
+    private func decoded(_ data: Data?) -> PillAnchor? {
+        guard let data, let anchor = try? JSONDecoder().decode(PillAnchor.self, from: data), anchor.valid else { return nil }
         return anchor
+    }
+
+    private func perDisplay() -> [String: Data] {
+        var spots = load(Self.displaysKey) as? [String: Data] ?? [:]
+        if spots.isEmpty, let last = decoded(load(Self.key) as? Data), let data = try? JSONEncoder().encode(last) {
+            spots[last.display] = data
+        }
+        return spots
+    }
+
+    func anchor() -> PillAnchor? { decoded(load(Self.key) as? Data) }
+
+    func anchor(among displays: [String]) -> PillAnchor? {
+        if let last = anchor(), displays.contains(last.display) { return last }
+        let spots = perDisplay()
+        for display in displays {
+            if let spot = decoded(spots[display]), spot.display == display { return spot }
+        }
+        return nil
     }
 
     func save(_ anchor: PillAnchor) {
         guard anchor.valid, let data = try? JSONEncoder().encode(anchor) else { return }
-        defaults.set(data, forKey: Self.key)
+        var spots = perDisplay()
+        spots[anchor.display] = data
+        store(Self.displaysKey, spots)
+        store(Self.key, data)
     }
 
-    func reset() { defaults.removeObject(forKey: Self.key) }
+    func reset() {
+        remove(Self.key)
+        remove(Self.displaysKey)
+    }
 }

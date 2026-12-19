@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
 import { spawn } from "bun"
+import { REMOTE_ROOT } from "../src/routes"
 import { launchBrowser, decodeArray, decodeBoolean, decodeRecord, decodeString } from "./cdp"
 
 const chrome = process.env.YCODING_WEB_CHROME
@@ -55,7 +56,7 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const)
         window.__invalidInvite = sessionStorage.getItem('invite-invalid') === '1';
         const send = window.fetch.bind(window);
         window.fetch = (input, init) => {
-          if (input === '/api/me') return Promise.resolve(Response.json({ error: { code: 'unauthorized' } }, { status: 401 }));
+          if (input === '/api/me?relay=5') return Promise.resolve(Response.json({ error: { code: 'unauthorized' } }, { status: 401 }));
           if (input === '/api/auth/invite') {
             window.__inviteCalls.push({ url: input, body: JSON.parse(init.body) });
             return Promise.resolve(Response.json(window.__invalidInvite ? { error: { code: 'not_found' } } :
@@ -84,7 +85,7 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const)
       await page.evaluate(`setTimeout(() => ([...document.querySelectorAll('button')].find(button => button.textContent === 'Continue'))?.click(), 0)`)
       let continued = false
       for (let attempt = 0; attempt < 50 && !continued; attempt += 1) {
-        try { continued = await page.evaluate(`location.pathname`) === "/remote/" } catch {}
+        try { continued = await page.evaluate(`location.pathname`) === REMOTE_ROOT } catch {}
         if (!continued) await Bun.sleep(50)
       }
       expect(continued).toBe(true)
@@ -111,13 +112,13 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const)
       expect(form).toEqual({ google: true, autocomplete: "off", spellcheck: false, autocapitalize: "characters" })
       await page.evaluate(`(() => { const input = document.querySelector('#remote-access-key'); input.value = 'bad'; input.dispatchEvent(new InputEvent('input', { bubbles: true })); input.form.requestSubmit(); })()`)
       expect(await page.evaluate(`(async () => {
-        for (let i = 0; i < 50 && !document.querySelector('.field__error'); i++) await new Promise(resolve => setTimeout(resolve, 50));
-        return document.querySelector('.field__error')?.textContent;
+        for (let i = 0; i < 50 && !document.querySelector('.sign-in__error[role="alert"]'); i++) await new Promise(resolve => setTimeout(resolve, 50));
+        return document.querySelector('.sign-in__error[role="alert"]')?.textContent;
       })()`)).toBe("That access key isn't valid.")
       await page.evaluate(`(() => { window.__keyStatus = 429; document.querySelector('#remote-access-key').form.requestSubmit(); })()`)
       expect(await page.evaluate(`(async () => {
-        for (let i = 0; i < 50 && !document.querySelector('.field__error')?.textContent?.includes('Too many'); i++) await new Promise(resolve => setTimeout(resolve, 50));
-        return document.querySelector('.field__error')?.textContent;
+        for (let i = 0; i < 50 && !document.querySelector('.sign-in__error[role="alert"]')?.textContent?.includes('Too many'); i++) await new Promise(resolve => setTimeout(resolve, 50));
+        return document.querySelector('.sign-in__error[role="alert"]')?.textContent;
       })()`)).toBe("Too many attempts. Try again later.")
     } finally { await page.close() }
   }, 30_000)

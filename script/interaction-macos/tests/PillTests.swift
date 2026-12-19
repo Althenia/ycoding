@@ -106,6 +106,14 @@ final class Backdrop {
     func close() { window.orderOut(nil) }
 }
 
+final class Memory {
+    var values: [String: Any] = [:]
+
+    var placements: PillPlacements {
+        PillPlacements(load: { [self] in values[$0] }, store: { [self] in values[$0] = $1 }, remove: { [self] in values[$0] = nil })
+    }
+}
+
 @main
 struct PillTests {
     @MainActor
@@ -118,12 +126,11 @@ struct PillTests {
         }
         _ = NSApplication.shared.setActivationPolicy(.accessory)
         signal(SIGTERM) { _ in _exit(143) }
-        let suite = "app.ycoding.pill-tests.\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suite), let screen = Presence.activeScreen(), let display = Presence.display(screen) else {
+        let memory = Memory()
+        guard let screen = Presence.activeScreen(), let display = Presence.display(screen) else {
             print("FAIL: no display to present on")
             exit(1)
         }
-        defer { defaults.removePersistentDomain(forName: suite) }
         let renders = ProcessInfo.processInfo.environment["PILL_RENDER_DIR"]
         let report = Report()
         settle(0.3)
@@ -138,8 +145,8 @@ struct PillTests {
             var voice: [Bool] = []
         }
         func fresh() -> PillPlacements {
-            defaults.removePersistentDomain(forName: suite)
-            return PillPlacements(defaults: defaults)
+            memory.values.removeAll()
+            return memory.placements
         }
         func make(_ placements: PillPlacements, reduceMotion: Bool? = nil, textScale: CGFloat = 1, calls: Calls = Calls()) -> LivePill {
             let reduceMotion = reduceMotion ?? !animated
@@ -196,7 +203,7 @@ struct PillTests {
 
         await report.run("idle: legacy orb coordinates are ignored on first pill launch") { scenario in
             let placements = fresh()
-            defaults.set([12.0, 34.0], forKey: "livePresence.\(display)")
+            memory.values["livePresence.\(display)"] = [12.0, 34.0]
             let pill = make(placements)
             _ = await present(pill)
             scenario.expect(pill.frame == home, "legacy offset moved the pill: \(pill.frame)")
@@ -388,7 +395,12 @@ struct PillTests {
                 let wraps = field.cell?.wraps ?? false
                 let size = shown.boundingRect(with: CGSize(width: wraps ? field.bounds.width - 4 : .greatestFiniteMagnitude, height: .greatestFiniteMagnitude),
                                               options: [.usesLineFragmentOrigin, .usesFontLeading]).size
-                let fits = ceil(size.height) <= field.bounds.height + 0.5 && (wraps || ceil(size.width) <= field.bounds.width - 4 + 0.5)
+                let clamped = wraps && field.maximumNumberOfLines > 0 && field.cell?.truncatesLastVisibleLine == true
+                let one = clamped
+                    ? field.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: 100_000, height: 10_000)).height ?? size.height
+                    : size.height
+                let neededHeight = clamped ? min(size.height, one * CGFloat(field.maximumNumberOfLines)) : size.height
+                let fits = ceil(neededHeight) <= field.bounds.height + 0.5 && (wraps || ceil(size.width) <= field.bounds.width - 4 + 0.5)
                 let inside = field.convert(field.bounds, to: nil).insetBy(dx: 0.5, dy: 0.5)
                 let body = field.window?.contentView?.bounds ?? .zero
                 return fits && body.contains(inside) ? nil : "\(shown.string.prefix(40)) needs \(size) in \(field.bounds.size)"
@@ -429,7 +441,7 @@ struct PillTests {
             pill.close()
         }
 
-        await report.run("readability: a long failure wraps in full and the pill grows down from its top, keeping Pause and Stop reachable") { scenario in
+        await report.run("readability: a long failure shows two lines at the normal text size, keeps its full text and leaves the 444×110 shell and Pause and Stop alone") { scenario in
             let pill = make(fresh(), reduceMotion: true)
             _ = await present(pill)
             pill.bind(.attended)
@@ -439,8 +451,11 @@ struct PillTests {
             pill.apply(PillStatus(phase: .failed, text: long, level: nil))
             settle(0.05)
             scenario.expect(pill.texts.contains(long), "texts \(pill.texts)")
-            scenario.expect(near(pill.frame.maxY, home.maxY) && near(pill.frame.midX, home.midX) && near(pill.frame.width, 444) && pill.frame.height > 110,
-                            "long failure frame \(pill.frame)")
+            scenario.expect(near(pill.frame.maxY, home.maxY) && near(pill.frame.midX, home.midX) && near(pill.frame.width, 444) && near(pill.frame.height, 110)
+                            && pill.statusLines == 2 && pill.statusLabel == long, "long failure frame \(pill.frame), \(pill.statusLines) lines, label \(String(describing: pill.statusLabel))")
+            let failureField = fields(pill).first { $0.accessibilityRole() == .staticText }
+            scenario.expect(failureField?.maximumNumberOfLines == 2 && failureField?.cell?.truncatesLastVisibleLine == true && failureField?.toolTip == long,
+                            "long failure clamping maxLines=\(String(describing: failureField?.maximumNumberOfLines)) truncates=\(String(describing: failureField?.cell?.truncatesLastVisibleLine)) toolTip=\(String(describing: failureField?.toolTip))")
             scenario.expect(clipped(pill).isEmpty, "clipped \(clipped(pill))")
             reachable(scenario, pill, ["Pause", "Stop control"])
             await render(pill, "long-failure")
@@ -448,6 +463,52 @@ struct PillTests {
             settle(0.05)
             steady(scenario, pill.frame, top: home.maxY, midX: home.midX, size: NSSize(width: 444, height: 110))
             pill.close()
+        }
+
+        await report.run("status lines: compact keeps one line, expanded fits two lines in 110 pt and a third stays two at the normal size and grows at an enlarged size, full text kept") { scenario in
+            let pill = make(fresh(), reduceMotion: true)
+            _ = await present(pill)
+            let typed = String(repeating: "a long instruction that must stay on one line ", count: 4)
+            pill.type(typed)
+            settle(0.05)
+            scenario.expect(near(pill.frame.height, 46) && near(pill.frame.width, 302), "compact grew with a long draft: \(pill.frame)")
+            pill.type("")
+            pill.bind(.attended)
+            settle(0.05)
+            let one = "Setting Parallel jobs"
+            let two = "Setting Parallel jobs to 8 in Build Settings, then checking the value after the change"
+            let three = two + " and saving it to the project file"
+            pill.apply(PillStatus(phase: .acting, text: one, level: nil))
+            settle(0.05)
+            scenario.expect(pill.statusLines == 1 && near(pill.frame.height, 110), "one line: \(pill.statusLines) lines, frame \(pill.frame)")
+            pill.apply(PillStatus(phase: .acting, text: two, level: nil))
+            settle(0.05)
+            scenario.expect(pill.statusLines == 2 && near(pill.frame.height, 110) && clipped(pill).isEmpty, "two lines: \(pill.statusLines) lines, frame \(pill.frame), clipped \(clipped(pill))")
+            pill.apply(PillStatus(phase: .acting, text: three, level: nil))
+            settle(0.05)
+            scenario.expect(pill.statusLines == 2 && near(pill.frame.height, 110) && near(pill.frame.maxY, home.maxY) && clipped(pill).isEmpty,
+                            "three lines at the normal size: \(pill.statusLines) lines, frame \(pill.frame), clipped \(clipped(pill))")
+            scenario.expect(pill.texts.contains(three) && pill.statusLabel == three, "full text lost: \(pill.texts) label \(String(describing: pill.statusLabel))")
+            let normalField = fields(pill).first { $0.accessibilityRole() == .staticText }
+            scenario.expect(normalField?.maximumNumberOfLines == 2 && normalField?.cell?.truncatesLastVisibleLine == true && normalField?.toolTip == three,
+                            "normal status clamping maxLines=\(String(describing: normalField?.maximumNumberOfLines)) truncates=\(String(describing: normalField?.cell?.truncatesLastVisibleLine)) toolTip=\(String(describing: normalField?.toolTip))")
+            pill.close()
+            let scaled = make(fresh(), reduceMotion: true, textScale: 1.5)
+            _ = await present(scaled)
+            scaled.bind(.attended)
+            scaled.apply(PillStatus(phase: .acting, text: two, level: nil))
+            settle(0.05)
+            let scaledField = fields(scaled).first { $0.accessibilityRole() == .staticText }
+            scenario.expect(scaledField?.maximumNumberOfLines == 0 && scaledField?.toolTip == nil,
+                            "enlarged status clamping maxLines=\(String(describing: scaledField?.maximumNumberOfLines)) toolTip=\(String(describing: scaledField?.toolTip))")
+            scenario.expect(scaled.statusLines >= 3 && scaled.frame.height > 110 && scaled.texts.contains(two) && scaled.statusLabel == two && clipped(scaled).isEmpty,
+                            "scaled: \(scaled.statusLines) lines, frame \(scaled.frame), clipped \(clipped(scaled))")
+            scenario.expect(scaled.statusLines >= 3, "enlarged text kept the clamp")
+            scaled.apply(PillStatus(phase: .acting, text: three, level: nil))
+            settle(0.05)
+            scenario.expect(scaled.statusLines >= 4 && scaled.texts.contains(three) && scaled.statusLabel == three && clipped(scaled).isEmpty,
+                            "enlarged long status: \(scaled.statusLines) lines, clipped \(clipped(scaled))")
+            scaled.close()
         }
 
         await report.run("enlarged text: a 1.5× text size scales the type, keeps every label readable and every control reachable") { scenario in

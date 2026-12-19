@@ -579,6 +579,7 @@ fn fold_decoded(
             &object.field("messageID").map_err(record_error)?,
             object.optional("rating").map_err(record_error)?,
         )?,
+        Some("session.scenario.saved.1") => super::scenario::apply(tx, event)?,
         Some("session.task.updated.1") => super::orchestration::apply(tx, event, &decoded.0)?,
         Some("session.deleted.2") => {
             let id = ycoding_schema::session::Id::new(event.aggregate_id.clone())
@@ -588,6 +589,7 @@ fn fold_decoded(
                 &super::question_settlement::pending_key(&id),
             ))?;
             super::draft::retire_session(tx, &event.aggregate_id)?;
+            super::scenario::retire_session(tx, &event.aggregate_id)?;
             super::recall::replay::remove(tx, &event.aggregate_id, |_| true)?;
             super::skill::remove_automatic(tx, &id)?;
             super::orchestration::delete_session(tx, &event.aggregate_id)?

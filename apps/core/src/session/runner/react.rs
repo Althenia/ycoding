@@ -19,50 +19,55 @@ use ycoding_store::{
     tuple_key,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum StepInput {
     None,
     Observations,
+    Completions,
     Work,
 }
 
 impl StepInput {
     pub(super) fn promote(&mut self, input: &Pending) {
-        if *self != Self::Work {
-            *self = if input.type_.as_str() == Some("synthetic") && is_observation(&input.data) {
-                Self::Observations
-            } else {
-                Self::Work
-            };
-        }
+        *self = (*self).max(Self::of(input));
     }
-}
 
-fn is_observation(data: &JsonValue) -> bool {
-    let metadata = field(data, "metadata");
-    match metadata.and_then(|value| field(value, "source")) {
-        Some(JsonValue::String(source)) if source.as_str() == Some("subagent_notification") => {
-            matches!(metadata.and_then(|value| field(value, "type")), Some(JsonValue::String(kind))
-                if matches!(kind.as_str(), Some("handback" | "progress")))
+    fn of(input: &Pending) -> Self {
+        if input.type_.as_str() != Some("synthetic") {
+            return Self::Work;
         }
-        None => matches!(field(data, "description"), Some(JsonValue::String(description))
-            if description.as_str() == Some("TeamView update")),
-        _ => false,
+        let metadata = field(&input.data, "metadata");
+        match metadata.and_then(|value| field(value, "source")) {
+            Some(JsonValue::String(source)) if source.as_str() == Some("subagent_notification") => {
+                match metadata.and_then(|value| field(value, "type")) {
+                    Some(JsonValue::String(kind)) => match kind.as_str() {
+                        Some("handback" | "progress") => Self::Observations,
+                        Some("completed") => Self::Completions,
+                        _ => Self::Work,
+                    },
+                    _ => Self::Work,
+                }
+            }
+            None if matches!(field(&input.data, "description"), Some(JsonValue::String(description))
+                if description.as_str() == Some("TeamView update")) =>
+            {
+                Self::Observations
+            }
+            _ => Self::Work,
+        }
     }
 }
 
 impl super::Local {
     pub(super) async fn waiting_for_work(&self, id: &session::Id) -> Result<bool, super::Error> {
-        if self
-            .0
-            .shell_jobs
-            .as_ref()
-            .is_some_and(|jobs| jobs.outstanding_sessions().contains(id))
-        {
-            return Ok(true);
-        }
-        self.read_session(id, |store, id| {
+        let jobs = self.0.shell_jobs.clone();
+        self.read_session(id, move |store, id| {
             let snapshot = store.client.snapshot()?;
+            if let Some(jobs) = &jobs
+                && crate::session::completion::waiting_on_shells(&snapshot, jobs, id)?
+            {
+                return Ok(true);
+            }
             for state in crate::session::completion::ACTIVE_TASKS {
                 let prefix = tuple_key(&[
                     KeyPart::String(id.as_lossless()),

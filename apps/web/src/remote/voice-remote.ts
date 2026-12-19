@@ -32,6 +32,24 @@ export function remoteVoiceError(cause: unknown) {
   return cause instanceof VoiceStartError ? errors[cause.code] : undefined
 }
 
+const unconfirmed = "The machine did not confirm the voice route. Update it, check the connection and try again."
+
+export async function checkRemoteVoice(start: (input: VoiceOptions) => Promise<VoiceStream>, input: VoiceOptions, timeoutMs = 5_000) {
+  const stream = await start({ ...input, check: true }).catch((cause: unknown) => remoteVoiceError(cause) ?? unconfirmed)
+  if (typeof stream === "string") return stream
+  const iterator = stream[Symbol.asyncIterator]()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const first = await Promise.race([
+    iterator.next().catch(() => undefined),
+    new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), timeoutMs) }),
+  ])
+  clearTimeout(timer)
+  stream.stop()
+  if (first?.done === false && first.value.type === "end") return undefined
+  if (first?.done === false && first.value.type === "error") return errors[first.value.error]
+  return unconfirmed
+}
+
 export async function openRemoteVoice(start: (input: VoiceOptions) => Promise<VoiceStream>, input: VoiceOptions, receive: (event: VoiceSessionEvent) => void, signal: AbortSignal) {
   const stream = await start({ ...input, signal })
   return {

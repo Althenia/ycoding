@@ -215,6 +215,32 @@ impl Service {
         Ok(())
     }
 
+    pub async fn deliver_notice_with(
+        &self,
+        session_id: &session::Id,
+        message_id: &session_message::Id,
+        admit: impl std::future::Future<Output = std::io::Result<()>>,
+        resume: bool,
+    ) -> std::io::Result<()> {
+        let _guard = self.lock(session_id.as_lossless()).await;
+        admit.await?;
+        if !resume {
+            return Ok(());
+        }
+        self.resume_for_notice(session_id, message_id)
+            .await
+            .map_err(|error| {
+                std::io::Error::new(
+                    if matches!(error, Error::SessionNotFound(_) | Error::TaskNotFound(_)) {
+                        std::io::ErrorKind::NotFound
+                    } else {
+                        std::io::ErrorKind::Other
+                    },
+                    error.to_string(),
+                )
+            })
+    }
+
     async fn resume_for_notice(
         &self,
         parent_id: &session::Id,

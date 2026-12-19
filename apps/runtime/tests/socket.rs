@@ -983,6 +983,8 @@ async fn every_local_operation_answers_with_a_declared_typed_outcome() {
                 "session.instructions.entry.list",
                 "session.instructions.entry.put",
                 "session.instructions.entry.remove",
+                "session.interaction.capabilities",
+                "session.interaction.control",
                 "session.interaction.preview",
                 "session.interaction.request",
                 "session.interaction.resume",
@@ -1022,6 +1024,8 @@ async fn every_local_operation_answers_with_a_declared_typed_outcome() {
                 "session.revert.stage",
                 "session.review.decide",
                 "session.review.list",
+                "session.scenario.list",
+                "session.scenario.save",
                 "session.shell",
                 "session.side-chat.create",
                 "session.side-chat.list",
@@ -1651,24 +1655,21 @@ async fn a_late_mutation_completion_after_connection_replacement_reaches_nobody(
         let finished_tx = Arc::new(Mutex::new(Some(finished_tx)));
         let (a_started, a_gate) = (started_a.clone(), gate_a.clone());
         dispatcher
-            .handle(
-                "session.interrupt",
-                move |_, _: v5::SessionInterruptRequest| {
-                    let (started, gate) = (a_started.clone(), a_gate.clone());
-                    let finished = finished_tx.lock().unwrap().take();
-                    async move {
-                        started.wake();
-                        let _ = gate.wait().await;
-                        if let Some(finished) = finished {
-                            let _ = finished.send(());
-                        }
-                        Ok(v5::SessionInterruptResult { data: v5::Empty {} })
+            .handle("session.rename", move |_, _: v5::SessionRenameRequest| {
+                let (started, gate) = (a_started.clone(), a_gate.clone());
+                let finished = finished_tx.lock().unwrap().take();
+                async move {
+                    started.wake();
+                    let _ = gate.wait().await;
+                    if let Some(finished) = finished {
+                        let _ = finished.send(());
                     }
-                },
-            )
+                    Ok(v5::SessionRenameResult { data: v5::Empty {} })
+                }
+            })
             .unwrap();
         dispatcher
-            .authorize("session.interrupt", |_, _| Ok(()))
+            .authorize("session.rename", |_, _| Ok(()))
             .unwrap();
         let started_b = Arc::new(WaitQueue::new());
         let gate_b = Arc::new(WaitQueue::new());
@@ -1692,12 +1693,14 @@ async fn a_late_mutation_completion_after_connection_replacement_reaches_nobody(
         let mut first = Client::open(server.address(), &[]).await.unwrap();
         let first_id = first
             .send(
-                "session.interrupt",
+                "session.rename",
                 session_scope("ses_interrupt"),
-                v5::SessionInterruptRequest {
-                    params: v5::SessionInterruptRequestParams {
-                        signal_only: None,
+                v5::SessionRenameRequest {
+                    params: v5::SessionRenameRequestParams {
                         session_id: text("ses_interrupt"),
+                    },
+                    payload: v5::SessionRenameRequestPayload {
+                        title: text("renamed"),
                     },
                 }
                 .encode_to_vec(),
@@ -1890,8 +1893,8 @@ async fn mutations_run_in_arrival_order_per_session_and_concurrently_across_sess
             (log.clone(), gate.clone(), first_started.clone());
         dispatcher
             .handle(
-                "session.interrupt",
-                move |invocation, _: v5::SessionInterruptRequest| {
+                "session.rename",
+                move |invocation, _: v5::SessionRenameRequest| {
                     let (log, gate, started) = (
                         handler_log.clone(),
                         handler_gate.clone(),
@@ -1915,28 +1918,30 @@ async fn mutations_run_in_arrival_order_per_session_and_concurrently_across_sess
                             let _ = gate.wait().await;
                         }
                         log.lock().unwrap().push(format!("{session}:done"));
-                        Ok(v5::SessionInterruptResult { data: v5::Empty {} })
+                        Ok(v5::SessionRenameResult { data: v5::Empty {} })
                     }
                 },
             )
             .unwrap();
         dispatcher
-            .authorize("session.interrupt", |_, _| Ok(()))
+            .authorize("session.rename", |_, _| Ok(()))
             .unwrap();
         let server = start(services(LocalAuth::disabled(), false), dispatcher).await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
         let request = |session: &str| {
-            v5::SessionInterruptRequest {
-                params: v5::SessionInterruptRequestParams {
-                    signal_only: None,
+            v5::SessionRenameRequest {
+                params: v5::SessionRenameRequestParams {
                     session_id: text(session),
+                },
+                payload: v5::SessionRenameRequestPayload {
+                    title: text("renamed"),
                 },
             }
             .encode_to_vec()
         };
         let a1 = client
             .send(
-                "session.interrupt",
+                "session.rename",
                 session_scope("ses_interrupt"),
                 request("ses_interrupt"),
             )
@@ -1944,27 +1949,27 @@ async fn mutations_run_in_arrival_order_per_session_and_concurrently_across_sess
         let _ = first_started.wait().await;
         let a2 = client
             .send(
-                "session.interrupt",
+                "session.rename",
                 session_scope("ses_interrupt"),
                 request("ses_interrupt"),
             )
             .await;
         let b1 = client
             .send(
-                "session.interrupt",
+                "session.rename",
                 session_scope("ses_other"),
                 request("ses_other"),
             )
             .await;
-        let _: v5::SessionInterruptResult = success(client.settle(&b1).await);
+        let _: v5::SessionRenameResult = success(client.settle(&b1).await);
         assert_eq!(
             *log.lock().unwrap(),
             ["ses_interrupt:start", "ses_other:start", "ses_other:done"],
             "the second same-Session mutation waits while another Session proceeds"
         );
         gate.wake();
-        let _: v5::SessionInterruptResult = success(client.settle(&a1).await);
-        let _: v5::SessionInterruptResult = success(client.settle(&a2).await);
+        let _: v5::SessionRenameResult = success(client.settle(&a1).await);
+        let _: v5::SessionRenameResult = success(client.settle(&a2).await);
         assert_eq!(
             *log.lock().unwrap(),
             [

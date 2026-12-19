@@ -17,12 +17,17 @@ beforeAll(async () => {
   for (let attempt = 0; attempt < 60; attempt += 1) {
     if (await fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((response) => response.ok, () => false)) {
       browser = await launchBrowser(executable, 1440, 900)
+      const warm = await browser.openPage()
+      try {
+        await warm.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&presentation=conversation&team=two`)
+        await warm.evaluate(`new Promise((resolve) => { const done = () => document.querySelector('[aria-label="Open Team"]') !== null && (observer.disconnect(), resolve(true)); const observer = new MutationObserver(done); observer.observe(document, { childList: true, subtree: true }); done() })`)
+      } finally { await warm.close() }
       return
     }
     await Bun.sleep(100)
   }
   throw new Error("Team fixture did not start")
-})
+}, 30_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
 test("Session companion Activity exposes Team sections as tabs", async () => {
@@ -78,7 +83,7 @@ test("companion Team tabs navigate by keyboard on phone and desktop", async () =
   }
 }, 30_000)
 
-test("a running Team shell disappears once killing succeeds", async () => {
+test("an accepted Team shell kill stays pending until the shell reports an exit", async () => {
   if (!browser) throw new Error("Browser not started")
   const page = await browser.openPage()
   try {
@@ -90,8 +95,10 @@ test("a running Team shell disappears once killing succeeds", async () => {
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view__shell')?.textContent.includes('running') ?? false`); attempt += 1) await Bun.sleep(25)
     expect(await page.evaluate(`document.querySelector('.team-view__shell')?.textContent.includes('running') ?? false`)).toBe(true)
     await page.evaluate(`document.querySelector('.team-view__shell [data-action="kill"]').click(); document.querySelector('dialog[aria-label="Kill shell"] [data-action="confirm"]').click()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view__shell') === null`); attempt += 1) await Bun.sleep(25)
-    expect(await page.evaluate(`document.querySelector('.team-view__shell') === null`)).toBe(true)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view__shell')?.textContent.includes('kill requested') ?? false`); attempt += 1) await Bun.sleep(25)
+    expect(await page.evaluate(`({ text: document.querySelector('.team-view__shell')?.textContent ?? '', kill: document.querySelector('.team-view__shell [data-action="kill"]') !== null })`, decodeRecord)).toMatchObject({ kill: false })
+    expect(await page.evaluate(`document.querySelector('.team-view__shell').textContent`, decodeString)).toMatch(/kill requested · exit not confirmed/)
+    expect(await page.evaluate(`document.querySelector('.team-view__shell').textContent.includes('exited') || document.querySelector('.team-view__shell').textContent.includes('killed')`)).toBe(false)
     expect(await page.evaluate(`window.remoteMutationReport().filter((item) => item.operation === 'session.team.shell.kill').length`)).toBe(1)
   } finally { await page.close() }
 }, 15_000)
@@ -250,8 +257,13 @@ test("real remote Team cancels, kills, creates and opens a BTW side chat; manage
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view__shell [data-action="kill"]') !== null`); attempt += 1) await Bun.sleep(25)
     expect(await page.evaluate(`document.querySelector('.team-view__shell [data-action="kill"]').getClientRects().length > 0`)).toBe(true)
     await page.evaluate(`document.querySelector('.team-view__shell [data-action="kill"]').click(); document.querySelector('dialog[aria-label="Kill shell"] [data-action="confirm"]').click()`)
-    for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view__shell') === null`); attempt += 1) await Bun.sleep(25)
-    expect(await page.evaluate(`document.querySelector('.team-view__shell') === null`)).toBe(true)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view__shell')?.textContent.includes('kill requested') ?? false`); attempt += 1) await Bun.sleep(25)
+    expect(await page.evaluate(`document.querySelector('.team-view__shell')?.textContent.includes('kill requested') ?? false`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.team-view__shell')?.textContent.includes('killed') ?? false`)).toBe(false)
+    await page.evaluate(`window.remoteTeamControl.shellKilled()`)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view__shell [data-action="kill"]') === null && !(document.querySelector('.team-view__shell')?.textContent.includes('kill requested') ?? false)`); attempt += 1) await Bun.sleep(25)
+    expect(await page.evaluate(`document.querySelector('.team-view__shell [data-action="kill"]') === null`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.team-view__shell')?.textContent.includes('kill requested') ?? false`)).toBe(false)
     await page.evaluate(`document.querySelector('.team-view [data-tab="side-chats"]').click()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.team-view [data-action="new-side-chat"]') !== null`); attempt += 1) await Bun.sleep(25)
     expect(await page.evaluate(`document.querySelector('.team-view [data-action="new-side-chat"]').getClientRects().length > 0`)).toBe(true)

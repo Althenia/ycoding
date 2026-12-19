@@ -27,6 +27,11 @@ beforeAll(async () => {
   }] })
   await server.listen()
   origin = server.resolvedUrls!.local[0]!
+  for (const page of ["/", "/remote"]) {
+    const html = await fetch(new URL(page, origin), { headers: { "sec-fetch-dest": "document" } }).then((response) => response.text())
+    for (const match of html.matchAll(/<script[^>]*\ssrc="([^"]+)"/g)) await server.warmupRequest(new URL(match[1]!, new URL(page, origin)).pathname)
+  }
+  await server.waitForRequestsIdle()
   browser = await launchBrowser(chrome, 1024, 800)
 }, 30_000)
 

@@ -6,7 +6,7 @@ fn main() -> Result<(), String> {
         args.next();
     }
     let scene = args.next().and_then(|arg| arg.into_string().ok()).ok_or(
-        "usage: visual_scene focus-<activity|review|running|changes|context>[-expanded|-loading|-empty|-unavailable|-error] or focus-context-stale, focus-activity-waiting, focus-review-waiting, focus-review-input, focus-journey <output-directory> [320xHEIGHT|440xHEIGHT]; visual_scene <reading-focus|reading-project|reading-both|reading-sessions|reading-changes|reading-outcomes|reading-menu|reading-timeline|reading-inspector|streaming|settings|new-chat|context-meter|context-breakdown|atelier-default|atelier-canvas|atelier-sending|atelier-model|atelier-slash-board|atelier-slash-timeline|atelier-daylight|atelier-focus|atelier-processing|atelier-companion-window|atelier-timeline|atelier-timeline-v2|atelier-recovery|atelier-home|atelier-tools|atelier-home-v2|atelier-switcher|atelier-settings|atelier-usage|atelier-projects|atelier-workspaces|atelier-team|atelier-sessions|atelier-dots|atelier-gates|atelier-palette|atelier-palette-calm|atelier-palette-empty|atelier-offline|atelier-slash|atelier-slash-home> <output-directory> [WIDTHxHEIGHT] (append -daylight to an atelier-* scene for the light theme), --paging-journey|--scroll-journey|--voice-journey|--live-journey|--workbench-journey <output-directory> [WIDTHxHEIGHT[-daylight]], or --editor-focus|--plugins-recovery|--usage-journey|--view-keys|--needs-you|--floating|--first-send|--model-apply|--composer-paste|--reading-journey|--timeline-click|--landing-click|--landing-slash [WIDTHxHEIGHT]",
+        "usage: visual_scene focus-<activity|review|running|changes|context>[-expanded|-loading|-empty|-unavailable|-error] or focus-context-stale, focus-activity-waiting, focus-review-waiting, focus-review-input, focus-journey <output-directory> [320xHEIGHT|440xHEIGHT]; visual_scene <reading-focus|reading-project|reading-both|reading-sessions|reading-changes|reading-outcomes|reading-menu|reading-timeline|reading-inspector|streaming|settings|new-chat|context-meter|context-breakdown|atelier-default|atelier-canvas|atelier-sending|atelier-model|atelier-slash-board|atelier-slash-timeline|atelier-daylight|atelier-focus|atelier-processing|atelier-companion-window|atelier-timeline|atelier-timeline-v2|atelier-recovery|atelier-home|atelier-tools|atelier-home-v2|atelier-switcher|atelier-settings|atelier-usage|atelier-projects|atelier-workspaces|atelier-team|atelier-sessions|atelier-dots|atelier-gates|atelier-palette|atelier-palette-calm|atelier-palette-empty|atelier-offline|atelier-slash|atelier-slash-home> <output-directory> [WIDTHxHEIGHT] (append -daylight to an atelier-* scene for the light theme), --paging-journey|--scroll-journey|--voice-journey|--live-journey|--workbench-journey <output-directory> [WIDTHxHEIGHT[-daylight|-parking]], or --editor-focus|--plugins-recovery|--usage-journey|--view-keys|--needs-you|--floating|--first-send|--model-apply|--composer-paste|--reading-journey|--timeline-click|--landing-click|--landing-slash [WIDTHxHEIGHT]",
     )?;
     if foreground
         && !matches!(
@@ -42,6 +42,9 @@ fn main() -> Result<(), String> {
             | "--history-journey"
             | "--activity-journey"
             | "--intelligent-journey"
+            | "--lens-journey"
+            | "--bicycle-journey"
+            | "--workers-journey"
     ) {
         let viewport = args.next().and_then(|value| value.into_string().ok());
         let output = args.next().map(Into::into);
@@ -50,6 +53,23 @@ fn main() -> Result<(), String> {
         }
         if scene == "--activity-journey" {
             return ycoding_desktop::gpui_host::visual_fixture::activity_journey(
+                viewport.as_deref(),
+                output,
+            );
+        }
+        if scene == "--lens-journey" {
+            return ycoding_desktop::gpui_host::visual_fixture::lens_journey(
+                viewport.as_deref(),
+                output,
+            );
+        }
+        if let Some(probe) = scene
+            .strip_suffix("-journey")
+            .and_then(|name| name.strip_prefix("--"))
+            .filter(|name| matches!(*name, "bicycle" | "workers"))
+        {
+            return ycoding_desktop::gpui_host::visual_fixture::probe_journey(
+                probe,
                 viewport.as_deref(),
                 output,
             );

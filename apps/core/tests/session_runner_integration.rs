@@ -4338,7 +4338,12 @@ async fn quiet_tool_follow_up_waits_only_for_owned_active_work() {
         job,
         tools::builtin::shell::{Job, JobShells, Jobs},
     };
-    for (state, expected) in [("running", 2), ("shell", 2), ("completed", 3)] {
+    for (state, background, expected) in [
+        ("running", 1, 2),
+        ("shell", 1, 2),
+        ("completed", 1, 2),
+        ("completed", 0, 3),
+    ] {
         let store = support::store();
         let service = Service::new(store.client());
         let id = session::Id::new("ses_one").unwrap();
@@ -4356,10 +4361,10 @@ async fn quiet_tool_follow_up_waits_only_for_owned_active_work() {
             command: "echo done".into(),
         });
         if state != "shell" {
+            let mut task = child_task(state, 1);
+            task.background = background;
             store
-                .submit(move |tx| {
-                    ycoding_store::session::TaskTable::insert(tx, &child_task(state, 1))
-                })
+                .submit(move |tx| ycoding_store::session::TaskTable::insert(tx, &task))
                 .unwrap()
                 .await
                 .unwrap();
@@ -4371,7 +4376,7 @@ async fn quiet_tool_follow_up_waits_only_for_owned_active_work() {
             local(&store, &endpoint, tools).with_shell_jobs(jobs),
         ));
         coordinator.run(&id).await.unwrap();
-        assert_eq!(requests.len(), expected, "{state}");
+        assert_eq!(requests.len(), expected, "{state} background {background}");
         assert_eq!(
             event_types(&store)
                 .iter()
@@ -4382,6 +4387,147 @@ async fn quiet_tool_follow_up_waits_only_for_owned_active_work() {
         assert!(last_assistant(&service).error.is_none());
         coordinator.shutdown().await.unwrap();
     }
+}
+
+async fn admit_completion(service: &Service, name: &str) {
+    service
+        .admit(ycoding_core::session::pending::Request {
+            id: session_message::Id::new(format!("msg_{name}")).unwrap(),
+            session_id: session::Id::new("ses_one").unwrap(),
+            input: session_pending::Message::decode(
+                &parse_json(
+                    r#"{"type":"synthetic","data":{"text":"Subagent finished","description":"Subagent notification","metadata":{"source":"subagent_notification","type":"completed","childID":"ses_two","revision":2,"agent":"build"}},"delivery":"steer"}"#,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            event_id: ycoding_schema::event::Id::new(format!("evt_{name}")).unwrap(),
+            created: 2,
+        })
+        .await
+        .unwrap();
+}
+
+fn answers(service: &Service) -> usize {
+    assistants(service)
+        .iter()
+        .filter(|assistant| {
+            assistant.content.iter().any(|part| {
+                matches!(part, ycoding_schema::session_message::AssistantContent::Text(part) if part.text.as_str() == Some("Answer"))
+            })
+        })
+        .count()
+}
+
+#[compio::test]
+async fn completed_child_with_an_outstanding_shell_waits_quietly_and_its_final_settlement_answers_once()
+ {
+    use ycoding_core::{
+        job,
+        tools::builtin::shell::{Job, JobShells, Jobs},
+    };
+    let store = support::store();
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    let jobs = job::Jobs::new();
+    let shells = JobShells::new(jobs.clone(), Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    let lease = shells.background(&Job {
+        session_id: session::Id::new("ses_two").unwrap(),
+        shell_id: "shl_child".into(),
+        call_id: "call_child".into(),
+        command: "sleep 1".into(),
+    });
+    store
+        .submit(|tx| ycoding_store::session::TaskTable::insert(tx, &child_task("completed", 1)))
+        .unwrap()
+        .await
+        .unwrap();
+    admit(&service).await;
+    let (tools, _registration) = admitting_echo(&store, Vec::new());
+    let (endpoint, requests, server) = server(vec![TOOL, REASONING_STOP, TEXT]).await;
+    let waiting = Coordinator::new(Arc::new(
+        local(&store, &endpoint, tools).with_shell_jobs(jobs.clone()),
+    ));
+    waiting.run(&id).await.unwrap();
+    assert_eq!(
+        requests.len(),
+        2,
+        "the child's shell keeps the parent quiet"
+    );
+    assert_eq!(answers(&service), 0);
+    assert!(last_assistant(&service).error.is_none());
+    waiting.shutdown().await.unwrap();
+    drop(lease);
+    drop(shells);
+    admit_completion(&service, "final").await;
+    let settled = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    settled.run(&id).await.unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(answers(&service), 1);
+    assert!(last_assistant(&service).error.is_none());
+    server.await.unwrap();
+    settled.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn completion_only_wake_is_quiet_while_siblings_run_and_the_last_completion_gets_the_answer()
+{
+    let store = support::store();
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    admit(&service).await;
+    let (endpoint, requests, server) = server(vec![TEXT, REASONING_STOP, TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    coordinator.run(&id).await.unwrap();
+    assert_eq!(answers(&service), 1);
+    store
+        .submit(|tx| ycoding_store::session::TaskTable::insert(tx, &child_task("running", 1)))
+        .unwrap()
+        .await
+        .unwrap();
+    admit_completion(&service, "first").await;
+    coordinator.run(&id).await.unwrap();
+    assert_eq!(requests.len(), 2, "a sibling is still running");
+    assert_eq!(assistants(&service).len(), 2);
+    assert!(last_assistant(&service).error.is_none());
+    store
+        .submit(|tx| ycoding_store::session::TaskTable::put(tx, &child_task("completed", 2)))
+        .unwrap()
+        .await
+        .unwrap();
+    admit_completion(&service, "last").await;
+    coordinator.run(&id).await.unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(assistants(&service).len(), 3);
+    assert_eq!(answers(&service), 2);
+    assert!(last_assistant(&service).error.is_none());
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn completion_cannot_hide_a_co_promoted_user_input_even_with_active_work() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    admit(&service).await;
+    let (endpoint, requests, server) = server(vec![TEXT, REASONING_STOP, REASONING_STOP]).await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    coordinator.run(&id).await.unwrap();
+    store
+        .submit(|tx| ycoding_store::session::TaskTable::insert(tx, &child_task("running", 1)))
+        .unwrap()
+        .await
+        .unwrap();
+    admit_input(&service, "real", "Observation A", "steer").await;
+    admit_completion(&service, "first").await;
+    coordinator.run(&id).await.unwrap();
+    assert_eq!(requests.len(), 3);
+    let history = assistants(&service);
+    assert_eq!(history.len(), 3);
+    assert_recovery_failure(&history[2], NO_ANSWER_AFTER_RECOVERY);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
 }
 
 #[compio::test]

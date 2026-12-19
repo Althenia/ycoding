@@ -62,6 +62,44 @@ describe("machine settings row", () => {
     }
   }, 30_000)
 
+  test("a Session link opened while the machine is still listed offline opens the Session once the machine is listed online", async () => {
+    if (!browser) throw new Error("Chrome was not initialized")
+    const page = await browser.openPage()
+    try {
+      await page.setViewport(1280, 800)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&staleDevices=2`)
+      const offline = "The machine for this Session is offline. Reconnect that machine to open its Session."
+      for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.querySelector('[role="alert"]')?.textContent?.trim() === ${JSON.stringify(offline)}`); attempt += 1) await Bun.sleep(50)
+      expect(await page.evaluate(`document.querySelector('[role="alert"]')?.textContent?.trim() ?? ''`, decodeString)).toBe(offline)
+      for (let attempt = 0; attempt < 160 && !await page.evaluate(`document.querySelector('[role="alert"]') === null && document.querySelector('.composer__input') !== null`); attempt += 1) await Bun.sleep(100)
+      expect(await page.evaluate(`document.querySelector('[role="alert"]')?.textContent?.trim() ?? ''`, decodeString)).toBe("")
+      expect(await page.evaluate(`document.querySelector('.composer__input') !== null`, decodeBoolean)).toBe(true)
+    } finally { await page.close() }
+  }, 30_000)
+
+  test("leaving a Session link that is listed offline stops its re-reads and returning restarts them from the first delay", async () => {
+    if (!browser) throw new Error("Chrome was not initialized")
+    const page = await browser.openPage()
+    try {
+      await page.setViewport(1280, 800)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&staleDevices=2`)
+      const alertText = `document.querySelector('[role="alert"]')?.textContent?.trim() ?? ''`
+      for (let attempt = 0; attempt < 100 && !(await page.evaluate(alertText, decodeString)).includes("is offline"); attempt += 1) await Bun.sleep(50)
+      await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet[open] .destinations') !== null`); attempt += 1) await Bun.sleep(50)
+      await page.evaluate(`[...document.querySelectorAll('.overlay--sessions-sheet .destinations a, .overlay--sessions-sheet .destinations button')].find(item => item.textContent.trim().startsWith('Settings')).click()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`location.pathname !== '/remote/session'`); attempt += 1) await Bun.sleep(50)
+      expect(await page.evaluate(`location.pathname`, decodeString)).not.toBe("/remote/session")
+      await Bun.sleep(7_000)
+      await page.evaluate(`history.back()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`location.pathname === '/remote/session'`); attempt += 1) await Bun.sleep(50)
+      for (let attempt = 0; attempt < 100 && !(await page.evaluate(alertText, decodeString)).includes("is offline"); attempt += 1) await Bun.sleep(20)
+      expect(await page.evaluate(alertText, decodeString)).toContain("is offline")
+      for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('[role="alert"]') === null && document.querySelector('.composer__input') !== null`); attempt += 1) await Bun.sleep(100)
+      expect(await page.evaluate(`document.querySelector('.composer__input') !== null`, decodeBoolean)).toBe(true)
+    } finally { await page.close() }
+  }, 40_000)
+
   test("keeps offline and revoked machine notes beside the Settings row", async () => {
     if (!browser) throw new Error("Chrome was not initialized")
     for (const width of [1440, 390] as const) {

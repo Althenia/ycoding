@@ -3,6 +3,7 @@ use gpui::{Context, TestAppContext, Window, div, prelude::*, px};
 use std::{cell::RefCell, rc::Rc};
 use ycoding_desktop::{
     gpui_view,
+    team_control::{Outcome, Target},
     ui::{self, Intent},
 };
 
@@ -922,4 +923,189 @@ fn team_shows_the_master_above_indented_children_in_aligned_single_line_columns(
             );
         }
     }
+}
+
+fn reveal_and_click(cx: &mut gpui::VisualTestContext, selector: &'static str, height: f32) {
+    for _ in 0..24 {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is offered"));
+        let (top, bottom) = (f32::from(bounds.top()), f32::from(bounds.bottom()));
+        if top >= 0. && bottom <= height {
+            return cx.simulate_click(bounds.center(), Default::default());
+        }
+        cx.simulate_event(gpui::ScrollEvent {
+            position: gpui::point(gpui::px(310.), gpui::px(height / 2.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(
+                gpui::px(0.),
+                gpui::px(height / 2. - (top + bottom) / 2.),
+            )),
+            ..Default::default()
+        });
+    }
+    panic!("{selector} cannot be scrolled into the {height}px viewport");
+}
+
+#[gpui::test]
+fn team_kill_shell_distinguishes_requested_accepted_failed_and_exited(cx: &mut TestAppContext) {
+    let mut state = ui::State {
+        page: ui::Page::Team,
+        ..Default::default()
+    };
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 5,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.chat.session = Some(ui::SessionRow {
+        id: "ses_master".into(),
+        title: "Master".into(),
+        directory: None,
+        parent_id: None,
+        origin: None,
+        activity: 0,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: false,
+        waiting: false,
+    });
+    let team = |shell_status: &str| ui::Team {
+        session_id: "ses_master".into(),
+        total: 1,
+        active: 1,
+        children: vec![ui::TeamChild {
+            session_id: "ses_first".into(),
+            title: "Own first work".into(),
+            agent: Some("first".into()),
+            status: "running".into(),
+            ..Default::default()
+        }],
+        shells: vec![ui::TeamShell {
+            id: "sh_one".into(),
+            owner_session_id: "ses_master".into(),
+            status: shell_status.into(),
+            directory: "/work/project".into(),
+            pid: Some(42),
+        }],
+        ..Default::default()
+    };
+    state.team = ui::Read::Ready(ui::AtRevision {
+        revision: 5,
+        value: team("running"),
+    });
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let (view, cx) = cx.add_window_view(move |_, _| Workspace {
+        state,
+        actions: output,
+    });
+    cx.simulate_resize(gpui::size(gpui::px(620.), gpui::px(600.)));
+    let shell = Target::Shell("sh_one".into());
+    let kill = "team-kill-shell-sh_one";
+    let label = |cx: &mut gpui::VisualTestContext| {
+        view.read_with(cx, |view, _| match &view.state.team {
+            ui::Read::Ready(team) => view.state.team_controls.label(&team.value, 5, &shell),
+            _ => None,
+        })
+    };
+    let step = |cx: &mut gpui::VisualTestContext,
+                change: &dyn Fn(
+        &mut ui::State,
+    ) -> Option<ycoding_desktop::team_control::Command>| {
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let command = change(&mut view.state);
+                cx.notify();
+                command
+            })
+        })
+    };
+
+    assert!(label(cx).is_none());
+    reveal_and_click(cx, kill, 600.);
+    assert_eq!(
+        actions.borrow()[..],
+        [Intent::TeamControl {
+            revision: 5,
+            master_id: "ses_master".into(),
+            target: shell.clone(),
+        }]
+    );
+    reveal_and_click(cx, "team-cancel-ses_first", 600.);
+    assert!(matches!(
+        actions.borrow().last(),
+        Some(Intent::TeamControl { revision: 5, master_id, target: Target::Subagent(child) }) if master_id == "ses_master" && child == "ses_first"
+    ));
+
+    let requested = |state: &mut ui::State| match &state.team {
+        ui::Read::Ready(team) => {
+            state
+                .team_controls
+                .request(&team.value, 5, Target::Shell("sh_one".into()))
+        }
+        _ => None,
+    };
+    let command = step(cx, &requested).expect("the application accepts the first request");
+    assert_eq!(
+        label(cx).as_deref(),
+        Some("Kill requested. Waiting for the backend.")
+    );
+    assert!(
+        cx.debug_bounds(kill).is_none(),
+        "a pending kill cannot be sent again"
+    );
+    assert!(step(cx, &requested).is_none());
+
+    step(cx, &|state| {
+        assert!(state.team_controls.settle(&command, Outcome::Confirmed));
+        None
+    });
+    assert_eq!(
+        label(cx).as_deref(),
+        Some("Kill accepted by the backend. Waiting for the reported state to change.")
+    );
+    assert!(
+        cx.debug_bounds(kill).is_none(),
+        "an accepted kill is not the shell exiting"
+    );
+
+    step(cx, &|state| {
+        state.team = ui::Read::Ready(ui::AtRevision {
+            revision: 5,
+            value: team("exited"),
+        });
+        if let ui::Read::Ready(team) = &state.team {
+            state.team_controls.observe(&team.value, 5);
+        }
+        None
+    });
+    assert!(label(cx).is_none(), "the exited shell retires the request");
+    assert!(
+        cx.debug_bounds(kill).is_none(),
+        "an exited shell offers no kill"
+    );
+
+    step(cx, &|state| {
+        state.team = ui::Read::Ready(ui::AtRevision {
+            revision: 5,
+            value: team("running"),
+        });
+        None
+    });
+    let retry = step(cx, &requested).expect("a shell that is running again can be requested");
+    step(cx, &|state| {
+        assert!(
+            state
+                .team_controls
+                .settle(&retry, Outcome::Failed("Not sent: no connection.".into()))
+        );
+        None
+    });
+    assert_eq!(label(cx).as_deref(), Some("Not sent: no connection."));
+    assert!(
+        cx.debug_bounds(kill).is_some(),
+        "a failed kill can be retried"
+    );
 }

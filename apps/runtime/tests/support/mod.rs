@@ -140,7 +140,7 @@ impl ActiveChildren {
 }
 
 pub struct World {
-    _reports: report_support::Reports,
+    _reports: Option<report_support::Reports>,
     pub core: Core,
     pub global_config: PathBuf,
     pub store: ycoding_core::ycoding_store::Client,
@@ -149,139 +149,156 @@ pub struct World {
 
 pub fn world() -> &'static World {
     static WORLD: OnceLock<World> = OnceLock::new();
-    WORLD.get_or_init(|| {
-        let directory = (0u32..)
-            .map(|suffix| std::env::temp_dir().join(format!("ycoding-runtime-{}-{suffix}", std::process::id())))
-            .find(|path| match std::fs::create_dir(path) {
-                Ok(()) => true,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
-                Err(error) => panic!("cannot create synthetic runtime directory: {error}"),
-            })
-            .unwrap();
-        let state = directory.join("state");
-        std::fs::create_dir_all(&state).unwrap();
-        let path = directory.join("runtime.redb");
-        let store =
-            Store::initialize(&path, Options::core(), CATALOG, Metadata::new([7; 16], 1)).unwrap();
-        store
-            .submit(|tx| {
-                project::ProjectTable::insert(
+    WORLD.get_or_init(|| build_world(None, true))
+}
+
+pub fn fresh_world() -> World {
+    build_world(Some(world().core.execution), false)
+}
+
+fn build_world(execution: Option<&'static Execution>, with_reports: bool) -> World {
+    let directory = (0u32..)
+        .map(|suffix| {
+            std::env::temp_dir().join(format!("ycoding-runtime-{}-{suffix}", std::process::id()))
+        })
+        .find(|path| match std::fs::create_dir(path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(error) => panic!("cannot create synthetic runtime directory: {error}"),
+        })
+        .unwrap();
+    let state = directory.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let path = directory.join("runtime.redb");
+    let store =
+        Store::initialize(&path, Options::core(), CATALOG, Metadata::new([7; 16], 1)).unwrap();
+    store
+        .submit(|tx| {
+            project::ProjectTable::insert(
+                tx,
+                &project::Project {
+                    id: "prj_one".into(),
+                    worktree: "/project".into(),
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                    sandboxes: vec![],
+                    commands: None,
+                },
+            )?;
+            for id in SESSIONS {
+                let mut row = record(id);
+                if *id == "ses_predict_child" {
+                    row.parent_id = Some("ses_rich".into());
+                }
+                if *id == "ses_team" || *id == "ses_team_two" {
+                    row.directory = "/project/team".into();
+                }
+                if *id == "ses_predict_unwired" || *id == "ses_prompt_unwired" {
+                    row.directory = UNWIRED.into();
+                }
+                session::SessionTable::insert(tx, &row)?;
+            }
+            for message in rich_messages() {
+                session::MessageTable::insert(tx, &message)?;
+            }
+            for id in PREDICTABLE {
+                session::MessageTable::insert(
                     tx,
-                    &project::Project {
-                        id: "prj_one".into(),
-                        worktree: "/project".into(),
-                        vcs: None,
-                        name: None,
-                        icon_url: None,
-                        icon_url_override: None,
-                        icon_color: None,
-                        time_created: 1,
-                        time_updated: 1,
-                        time_initialized: None,
-                        sandboxes: vec![],
-                        commands: None,
-                    },
+                    &message(
+                        id,
+                        &format!("msg_{id}_user"),
+                        "user",
+                        1,
+                        r#"{"text":"Fix the failing build","time":{"created":1,"consumed":1}}"#,
+                    ),
                 )?;
-                for id in SESSIONS {
-                    let mut row = record(id);
-                    if *id == "ses_predict_child" {
-                        row.parent_id = Some("ses_rich".into());
-                    }
-                    if *id == "ses_team" || *id == "ses_team_two" {
-                        row.directory = "/project/team".into();
-                    }
-                    if *id == "ses_predict_unwired" || *id == "ses_prompt_unwired" {
-                        row.directory = UNWIRED.into();
-                    }
-                    session::SessionTable::insert(tx, &row)?;
-                }
-                for message in rich_messages() {
-                    session::MessageTable::insert(tx, &message)?;
-                }
-                for id in PREDICTABLE {
-                    session::MessageTable::insert(
-                        tx,
-                        &message(
-                            id,
-                            &format!("msg_{id}_user"),
-                            "user",
-                            1,
-                            r#"{"text":"Fix the failing build","time":{"created":1,"consumed":1}}"#,
+                session::MessageTable::insert(
+                    tx,
+                    &message(
+                        id,
+                        &format!("msg_{id}_assistant"),
+                        "assistant",
+                        2,
+                        r#"{"agent":"build","model":{"providerID":"openai","id":"gpt-reasoning"},"content":[{"type":"text","text":"The build is fixed."}],"time":{"created":2,"completed":2}}"#,
+                    ),
+                )?;
+                session::reserve_sequence(tx, &(*id).into(), 2)?;
+            }
+            for index in 0..205 {
+                session::MessageTable::insert(
+                    tx,
+                    &message(
+                        "ses_history",
+                        &format!("msg_h_{index:03}"),
+                        "synthetic",
+                        index * 2,
+                        &format!(
+                            r#"{{"text":"{index:03}-{}","time":{{"created":{index}}}}}"#,
+                            "x".repeat(1000)
                         ),
-                    )?;
-                    session::MessageTable::insert(
-                        tx,
-                        &message(
-                            id,
-                            &format!("msg_{id}_assistant"),
-                            "assistant",
-                            2,
-                            r#"{"agent":"build","model":{"providerID":"openai","id":"gpt-reasoning"},"content":[{"type":"text","text":"The build is fixed."}],"time":{"created":2,"completed":2}}"#,
-                        ),
-                    )?;
-                    session::reserve_sequence(tx, &(*id).into(), 2)?;
-                }
-                for index in 0..205 {
-                    session::MessageTable::insert(
-                        tx,
-                        &message(
-                            "ses_history",
-                            &format!("msg_h_{index:03}"),
-                            "synthetic",
-                            index * 2,
-                            &format!(
-                                r#"{{"text":"{index:03}-{}","time":{{"created":{index}}}}}"#,
-                                "x".repeat(1000)
-                            ),
-                        ),
-                    )?;
-                }
-                session::reserve_sequence(tx, &"ses_history".into(), 500)?;
-                Ok(())
-            })
-            .unwrap()
-            .wait()
-            .unwrap();
-        let client = store.client();
-        let reports = report_support::start(client.clone());
-        std::mem::forget(store);
-        let active_children = Arc::new(ActiveChildren(see::sync::channel(BTreeSet::new()).0));
-        let execution = Execution::install(
+                    ),
+                )?;
+            }
+            session::reserve_sequence(tx, &"ses_history".into(), 500)?;
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let client = store.client();
+    let reports = with_reports.then(|| report_support::start(client.clone()));
+    std::mem::forget(store);
+    let active_children = Arc::new(ActiveChildren(see::sync::channel(BTreeSet::new()).0));
+    let execution = execution.unwrap_or_else(|| {
+        Execution::install(
             SessionStore::new(client.clone()),
             Arc::new(TestLocations(active_children.clone())),
             ycoding_core::job::Jobs::new(),
             None,
         )
-        .unwrap();
-        let clock: Arc<dyn ycoding_core::session::runner::Clock> = Arc::new(ycoding_core::session::runner::WallClock);
-        let generation = ycoding_core::generation_activity::Service::new(clock.now(), clock.nanos());
-        let roots = ycoding_core::resources::config::Roots::development(&directory).unwrap();
-        roots.initialize().unwrap();
-        let mut core = Core::new(client.clone(), execution, configuration(), generation, state);
-        core.global_configuration = Some(Arc::new(
-            ycoding_core::resources::config::Configuration::load(
-                ycoding_core::resources::config::LoadOptions {
-                    directory: roots.config.clone(),
-                    roots: roots.clone(),
-                    project: false,
-                    file: None,
-                    content: None,
-                    env: Default::default(),
-                },
-            )
-            .unwrap()
-            .with_mutation_policy(ycoding_core::resources::config::MutationPolicy(Arc::new(
-                |_| true,
-            ))),
-        ));
-        World {
-            _reports: reports,
-            core,
-            global_config: roots.config.clone(),
-            store: client,
-            active_children,
-        }
-    })
+        .unwrap()
+    });
+    let clock: Arc<dyn ycoding_core::session::runner::Clock> =
+        Arc::new(ycoding_core::session::runner::WallClock);
+    let generation = ycoding_core::generation_activity::Service::new(clock.now(), clock.nanos());
+    let roots = ycoding_core::resources::config::Roots::development(&directory).unwrap();
+    roots.initialize().unwrap();
+    let mut core = Core::new(
+        client.clone(),
+        execution,
+        configuration(),
+        generation,
+        state,
+    );
+    core.global_configuration = Some(Arc::new(
+        ycoding_core::resources::config::Configuration::load(
+            ycoding_core::resources::config::LoadOptions {
+                directory: roots.config.clone(),
+                roots: roots.clone(),
+                project: false,
+                file: None,
+                content: None,
+                env: Default::default(),
+            },
+        )
+        .unwrap()
+        .with_mutation_policy(ycoding_core::resources::config::MutationPolicy(Arc::new(
+            |_| true,
+        ))),
+    ));
+    World {
+        _reports: reports,
+        core,
+        global_config: roots.config.clone(),
+        store: client,
+        active_children,
+    }
 }
 
 pub fn message(session: &str, id: &str, kind: &str, seq: i64, data: &str) -> session::Message {

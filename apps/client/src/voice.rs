@@ -12,7 +12,9 @@ use std::{
     sync::{Arc, Mutex, PoisonError, Weak},
     time::Duration,
 };
-use ycoding_moq::{Carrier, TrackEvent, TrackPublisher, TrackReceiver, TrackRequest};
+use ycoding_moq::{
+    Carrier, PublishDoneCode, TrackEvent, TrackPublisher, TrackReceiver, TrackRequest,
+};
 use ycoding_protocol::{
     limits,
     v5::{self, voice_packet::Body},
@@ -87,7 +89,10 @@ impl Client {
         }
         let client_epoch = start.client_epoch;
         let options = start.options;
-        let selected = options != VoiceOptions::default();
+        let selected = VoiceOptions {
+            check: false,
+            ..options.clone()
+        } != VoiceOptions::default();
         let provider = match start.provider {
             VoiceProvider::GeminiLive => v5::VoiceProvider::GeminiLive,
             VoiceProvider::OpenAIRealtime => v5::VoiceProvider::OpenAiRealtime,
@@ -114,6 +119,7 @@ impl Client {
                     profile: options.profile,
                     live_generation: options.live_generation,
                     live_intent: options.live_intent,
+                    check: options.check.then_some(true),
                 })),
             },
             In,
@@ -135,6 +141,23 @@ impl Client {
             ready,
             output,
         })
+    }
+}
+
+impl Client {
+    pub async fn check_voice(&self, mut start: VoiceStart) -> Result<(), Error> {
+        start.options.check = true;
+        let stream = self.start_voice(start).await?;
+        let verdict = stream.recv().await;
+        let _ = stream.stop();
+        match verdict {
+            Some(VoiceEvent::End) => {
+                while stream.recv().await.is_some() {}
+                Ok(())
+            }
+            Some(VoiceEvent::Error(error)) => Err(Error::Transport(refusal(error, false))),
+            _ => Err(Error::Domain("voice route not confirmed")),
+        }
     }
 }
 
@@ -355,13 +378,16 @@ impl Open {
         let mut sequence = 1;
         loop {
             let packet = select_biased! {
-                _ = output.closed().fuse() => return,
-                packet = receive(&mut receiver).fuse() => packet,
-                _ = input.closed().fuse() => Err(Error::StreamInterrupted),
+                _ = output.closed().fuse() => None,
+                packet = receive(&mut receiver).fuse() => Some(packet),
+                _ = input.closed().fuse() => Some(Err(Error::StreamInterrupted)),
                 request = requests.recv().fuse() => {
                     if request.is_err() { return; }
                     continue;
                 },
+            };
+            let Some(packet) = packet else {
+                return release(input).await;
             };
             let event = match packet {
                 Ok(packet)
@@ -434,25 +460,10 @@ async fn negotiate(
         return match packet.body {
             Some(Body::Ready(_)) => Ok((input, packet.conversation_id)),
             Some(Body::Error(code)) if packet.conversation_id.is_empty() => {
-                Err(Error::Transport(match v5::VoiceError::try_from(code) {
-                    Ok(v5::VoiceError::Denied) => "voice denied",
-                    Ok(v5::VoiceError::Unsupported) => {
-                        "the selected voice settings are not supported by this provider route"
-                    }
-                    Ok(v5::VoiceError::Invalid) if selected => {
-                        "the voice service rejected the selected voice settings; it may predate voice selection"
-                    }
-                    Ok(v5::VoiceError::Invalid) => "invalid voice request",
-                    Ok(v5::VoiceError::Overloaded) => "voice overloaded",
-                    Ok(v5::VoiceError::Provider) => "voice provider failed",
-                    Ok(v5::VoiceError::ProfileRequired) => {
-                        "Voice requires an API-key profile. Add one in Integrations, then set voice.openai.profile or voice.google.profile in ycoding.json."
-                    }
-                    Ok(v5::VoiceError::Disabled) => {
-                        "Voice is off. Set voice.enable to true and voice.<provider>.profile to an API-key profile in ycoding.json."
-                    }
-                    _ => "voice unavailable",
-                }))
+                Err(Error::Transport(refusal(
+                    voice_error(code).unwrap_or(VoiceError::Unavailable),
+                    selected,
+                )))
             }
             _ => Err(Error::Domain("expected voice ready")),
         };
@@ -478,6 +489,49 @@ async fn receive(receiver: &mut TrackReceiver) -> Result<v5::VoicePacket, Error>
     }
 }
 
+async fn release(input: Arc<TrackPublisher>) {
+    if let Ok(input) = Arc::try_unwrap(input) {
+        input
+            .end_after_queued(PublishDoneCode::TrackEnded, "")
+            .await;
+    }
+}
+
+fn refusal(error: VoiceError, selected: bool) -> &'static str {
+    match error {
+        VoiceError::Denied => "voice denied",
+        VoiceError::Unsupported => {
+            "the selected voice settings are not supported by this provider route"
+        }
+        VoiceError::Invalid if selected => {
+            "the voice service rejected the selected voice settings; it may predate voice selection"
+        }
+        VoiceError::Invalid => "invalid voice request",
+        VoiceError::Overloaded => "voice overloaded",
+        VoiceError::Provider => "voice provider failed",
+        VoiceError::ProfileRequired => {
+            "Voice requires an API-key profile. Add one in Integrations, then set voice.openai.profile or voice.google.profile in ycoding.json."
+        }
+        VoiceError::Disabled => {
+            "Voice is off. Set voice.enable to true and voice.<provider>.profile to an API-key profile in ycoding.json."
+        }
+        VoiceError::Unavailable => "voice unavailable",
+    }
+}
+
+fn voice_error(code: i32) -> Option<VoiceError> {
+    Some(match v5::VoiceError::try_from(code).ok()? {
+        v5::VoiceError::Unavailable => VoiceError::Unavailable,
+        v5::VoiceError::Denied => VoiceError::Denied,
+        v5::VoiceError::Invalid => VoiceError::Invalid,
+        v5::VoiceError::Overloaded => VoiceError::Overloaded,
+        v5::VoiceError::Provider => VoiceError::Provider,
+        v5::VoiceError::Unsupported => VoiceError::Unsupported,
+        v5::VoiceError::ProfileRequired => VoiceError::ProfileRequired,
+        v5::VoiceError::Disabled => VoiceError::Disabled,
+    })
+}
+
 fn event(body: Option<Body>) -> Option<VoiceEvent> {
     Some(match body? {
         Body::Audio(audio) => VoiceEvent::Audio {
@@ -490,16 +544,7 @@ fn event(body: Option<Body>) -> Option<VoiceEvent> {
             v5::VoiceStatus::Thinking => VoiceStatus::Thinking,
             v5::VoiceStatus::Interrupted => VoiceStatus::Interrupted,
         }),
-        Body::Error(code) => VoiceEvent::Error(match v5::VoiceError::try_from(code).ok()? {
-            v5::VoiceError::Unavailable => VoiceError::Unavailable,
-            v5::VoiceError::Denied => VoiceError::Denied,
-            v5::VoiceError::Invalid => VoiceError::Invalid,
-            v5::VoiceError::Overloaded => VoiceError::Overloaded,
-            v5::VoiceError::Provider => VoiceError::Provider,
-            v5::VoiceError::Unsupported => VoiceError::Unsupported,
-            v5::VoiceError::ProfileRequired => VoiceError::ProfileRequired,
-            v5::VoiceError::Disabled => VoiceError::Disabled,
-        }),
+        Body::Error(code) => VoiceEvent::Error(voice_error(code)?),
         Body::End(_) => VoiceEvent::End,
         _ => return None,
     })

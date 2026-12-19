@@ -26,6 +26,15 @@ test("selected Session prose fills the same track as tools while user bubbles st
 
 const rulesFor = (sheet: ReturnType<typeof parseStylesheet>, header: string) => declarationsWhere(sheet, (rule) => rule.header === header && rule.conditions.length === 0)
 
+test("the key marker on the filled Allow control takes the control's own foreground, not the neutral marker ink", async () => {
+  const remote = parseStylesheet("remote.css", await Bun.file(new URL("../../styles/remote.css", import.meta.url)).text())
+  const markers = remote.rules.filter((rule) => rule.conditions.length === 0 && /^\.request \[data-decision-key(="y")?\]::before$/.test(rule.header))
+  expect(markers.map((rule) => rule.header)).toEqual(['.request [data-decision-key]::before', '.request [data-decision-key="y"]::before'])
+  expect(markers.at(-1)?.declarations.color).toBe("inherit")
+  expect(rulesFor(remote, '.request [data-decision-key="y"]').color).toBe("var(--yc-on-accent)")
+  expect(declarationsWhere(remote, (rule) => rule.header === '.request [data-decision-key="y"]:not(:disabled):hover').color).toBe("var(--yc-on-accent)")
+})
+
 test("Atelier transcript keeps plain tool state and a contained code and table recess", async () => {
   const sheet = parseStylesheet("transcript.css", await Bun.file(new URL("./transcript.css", import.meta.url)).text())
   expect(rulesFor(sheet, ".transcript-tool--success .transcript-tool__status").color).toBe("var(--yc-success-ink)")
@@ -35,13 +44,13 @@ test("Atelier transcript keeps plain tool state and a contained code and table r
   }
 })
 
-test("a user prompt is a borderless mint capsule that stays right aligned and keeps its attachments", async () => {
+test("a user prompt is a neutral 14px bubble that stays right aligned and keeps its attachments", async () => {
   const sheet = parseStylesheet("transcript.css", await Bun.file(new URL("./transcript.css", import.meta.url)).text())
   const bubble = rulesFor(sheet, ".transcript-message__bubble")
-  expect(bubble.border).toBe("0")
+  expect(bubble.border).toBe("var(--yc-border-width) solid var(--yc-line-divider)")
   expect(bubble["border-inline-end"]).toBeUndefined()
-  expect(bubble["border-radius"]).toBe("var(--yc-radius-composer) var(--yc-radius-composer) var(--yc-radius-control) var(--yc-radius-composer)")
-  expect(bubble.background).toBe("var(--yc-accent-tonal)")
+  expect(bubble["border-radius"]).toBe("calc(var(--yc-radius-card) + var(--yc-radius-control))")
+  expect(bubble.background).toBe("var(--yc-plane-recess)")
   expect(bubble.color).toBe("var(--yc-ink)")
   expect(bubble.padding).toBe("var(--yc-space-3) var(--yc-space-4)")
   expect(rulesFor(sheet, ".transcript-file")).toMatchObject({ "border-radius": "var(--yc-radius-control)", font: "var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono)" })

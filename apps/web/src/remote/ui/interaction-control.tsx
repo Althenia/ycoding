@@ -1,6 +1,8 @@
-import { createComputed, createSignal, onCleanup, Show } from "solid-js"
+import { createComputed, createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { createSteerField, interactionControlVisible, interactionMachineLabel, interactionTaskLabel, interactionViewLabel, resumableGeneration, steerLimit, stoppableGeneration, type InteractionPlatform, type InteractionView } from "../interaction-control"
+import { anchorAt, browserPillStorage, nudgePill, pillStorageKey, placePill, readAnchor, writeAnchor, type Anchor } from "./interaction-control-pill"
+import { beginStroke, emptyInk, endStroke, extendStroke, framePoint, penScope, strokePath, undoStroke } from "./interaction-control-pen"
 import { voiceGate, voiceReadiness, type VoiceReadiness } from "../voice-preference"
 import "./interaction-control.css"
 
@@ -151,16 +153,87 @@ export function InteractionControl(props: {
   const voiceIssue = () => voiceGate(currentVoice())
   const state = () => typeof props.view.status === "string" ? props.view.status : props.view.status.state
   const busy = () => props.view.busy !== undefined
-  const interruptBlocked = () => busy() && props.view.busy !== "steer"
   const stopping = () => props.view.busy === "stop"
+  const priorityLocked = (kind: "pause" | "stop_action") => stopping() || props.view.busy === kind
   const resumeBusy = () => props.view.busy === "resume" || stopping()
   const generation = () => stoppableGeneration(props.view.status)
   const resumeGeneration = () => resumableGeneration(props.view.status)
   const pip = interactionPictureInPicture(() => props.view)
+  createEffect(() => {
+    if (generation() === undefined) return
+    document.documentElement.dataset.liveControl = ""
+    onCleanup(() => { delete document.documentElement.dataset.liveControl })
+  })
   const steerable = () => {
     const status = props.view.status
     return typeof status !== "string" && (status.state === "active" || status.state === "paused") && status.control !== undefined ? status.generation : undefined
   }
+  const platform = () => typeof props.view.status === "string" || !("platform" in props.view.status) ? undefined : props.view.status.platform
+  const floating = () => platform() === "chrome" && (state() === "pending" || state() === "active" || state() === "paused")
+  const open = () => state() === "active" || state() === "paused"
+  const storage = browserPillStorage()
+  const storageKey = pillStorageKey(typeof window === "object" ? window.screen : { width: 0, height: 0 })
+  const [anchor, setAnchor] = createSignal(readAnchor(storage, storageKey))
+  const [viewport, setViewport] = createSignal(typeof window === "object" ? { width: window.innerWidth, height: window.innerHeight } : { width: 1280, height: 800 })
+  const [moving, setMoving] = createSignal(false)
+  const [remembered, setRemembered] = createSignal(true)
+  const position = createMemo(() => placePill(anchor(), viewport(), open()))
+  type Drag = { readonly id: number; readonly x: number; readonly y: number; readonly left: number; readonly top: number; readonly prior: Anchor | undefined; moved: boolean }
+  let drag: Drag | undefined
+  const interactive = (target: EventTarget | null) => target instanceof Element && target.closest("button, input, textarea, select, a") !== null
+  const resize = () => setViewport({ width: window.innerWidth, height: window.innerHeight })
+  const cancelDrag = (event: KeyboardEvent) => {
+    const current = drag
+    if (event.key !== "Escape" || !current) return
+    drag = undefined
+    setMoving(false)
+    setAnchor(current.prior)
+    event.stopPropagation()
+  }
+  onMount(() => {
+    window.addEventListener("resize", resize)
+    window.addEventListener("keydown", cancelDrag, true)
+    onCleanup(() => {
+      window.removeEventListener("resize", resize)
+      window.removeEventListener("keydown", cancelDrag, true)
+    })
+  })
+  const pointerDown = (event: PointerEvent & { currentTarget: HTMLElement }) => {
+    if (!floating() || event.button !== 0 || !event.isPrimary || interactive(event.target)) return
+    const at = position()
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, left: at.left, top: at.top, prior: anchor(), moved: false }
+    event.currentTarget.setPointerCapture(event.pointerId)
+    event.preventDefault()
+  }
+  const pointerMove = (event: PointerEvent) => {
+    const current = drag
+    if (!current || current.id !== event.pointerId) return
+    const dx = event.clientX - current.x
+    const dy = event.clientY - current.y
+    if (!current.moved && Math.hypot(dx, dy) < 4) return
+    current.moved = true
+    setMoving(true)
+    setAnchor(anchorAt(current.left + dx, current.top + dy, viewport()))
+  }
+  const pointerEnd = (event: PointerEvent & { currentTarget: HTMLElement }) => {
+    const current = drag
+    if (!current || current.id !== event.pointerId) return
+    drag = undefined
+    setMoving(false)
+    if (event.currentTarget.hasPointerCapture(current.id)) event.currentTarget.releasePointerCapture(current.id)
+    if (event.type === "pointercancel") setAnchor(current.prior)
+    else if (current.moved) setRemembered(writeAnchor(storage, storageKey, anchor()))
+  }
+  const keyDown = (event: KeyboardEvent) => {
+    if (!floating()) return
+    const field = event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement
+    if (!event.altKey || !event.shiftKey || field || !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home"].includes(event.key)) return
+    event.preventDefault()
+    const next = nudgePill(anchor(), event.key, viewport(), open())
+    setAnchor(next)
+    setRemembered(writeAnchor(storage, storageKey, next))
+  }
+  const secondary = () => [floating() ? interactionMachineLabel(props.view.status, props.machine) : undefined, interactionTaskLabel(props.view.status)].filter((part): part is string => part !== undefined).join(" · ")
   const [correction, setCorrection] = createSignal("")
   const field = createSteerField({
     current: () => {
@@ -174,17 +247,25 @@ export function InteractionControl(props: {
     event.preventDefault()
     if (!busy() || props.view.busy === "steer") void field.submit()
   }
-  return <Show when={interactionControlVisible(props.view)}><section class="interaction-control" aria-label="Interaction control">
+  return <Show when={interactionControlVisible(props.view)}><section class="interaction-control" classList={{ "interaction-control--floating": floating(), "interaction-control--docked": !floating() }} aria-label="Interaction control" aria-describedby={floating() ? "interaction-pill-hint" : undefined}
+    data-open={floating() ? String(open()) : undefined} data-paused={floating() ? String(state() === "paused") : undefined} data-moving={floating() ? String(moving()) : undefined}
+    style={floating() ? { "--pill-left": `${String(position().left)}px`, "--pill-top": `${String(position().top)}px` } : undefined}
+    onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerEnd} onPointerCancel={pointerEnd} onKeyDown={keyDown}>
+    <Show when={floating()}>
+      <span class="interaction-pill__radiance" aria-hidden="true" /><span class="interaction-pill__rim" aria-hidden="true" /><span class="interaction-pill__skin" aria-hidden="true" />
+      <span id="interaction-pill-hint" class="visually-hidden">Drag the pill to move it. With a control focused, Alt+Shift+Arrow keys move it by 16 pixels and Alt+Shift+Home returns it to the top centre. Escape cancels a drag.</span>
+    </Show>
+    <div class="interaction-pill__body">
     <div class="interaction-control__bar">
       <span class="interaction-control__label" role="status" data-state={state()}>
         <Icon name="monitor" size={16} />
-        <span>{props.view.busy === "request" && !generation() ? "Requesting platform approval…" : interactionViewLabel(props.view.status)}</span>
-        <Show when={interactionMachineLabel(props.view.status, props.machine)}>{(machine) => <span class="interaction-control__machine">{machine()}</span>}</Show>
+        <span class="interaction-control__status">{props.view.busy === "request" && !generation() ? "Requesting platform approval…" : interactionViewLabel(props.view.status)}</span>
+        <Show when={!floating() ? interactionMachineLabel(props.view.status, props.machine) : undefined}>{(machine) => <span class="interaction-control__machine">{machine()}</span>}</Show>
       </span>
       <Show when={state() === "active"}>
-        <button type="button" class="interaction-control__button" aria-label={props.view.revealed ? "Hide interaction preview" : "Show interaction preview"} aria-expanded={props.view.revealed} aria-disabled={busy()} aria-busy={busy()} onClick={() => { if (!busy()) props.onReveal(!props.view.revealed) }}>{props.view.revealed ? "Hide preview" : "Show preview"}<Icon name={props.view.revealed ? "chevron-up" : "chevron-down"} size={14} /></button>
+        <button type="button" class="interaction-control__button interaction-control__reveal" aria-label={props.view.revealed ? "Hide interaction preview" : "Show interaction preview"} aria-expanded={props.view.revealed} aria-disabled={busy()} aria-busy={busy()} onClick={() => { if (!busy()) props.onReveal(!props.view.revealed) }}><span class="interaction-control__text">{props.view.revealed ? "Hide preview" : "Show preview"}</span><Icon name={props.view.revealed ? "chevron-up" : "chevron-down"} size={14} /></button>
         <Show when={pip.supported}>
-          <button type="button" class="interaction-control__button" aria-label={pip.phase() === "denied" ? "Picture-in-picture unavailable" : "Open picture-in-picture"} disabled={pip.disabled()} onClick={(event) => void pip.open(event.currentTarget)}>
+          <button type="button" class="interaction-control__button interaction-control__pip" aria-label={pip.phase() === "denied" ? "Picture-in-picture unavailable" : "Open picture-in-picture"} disabled={pip.disabled()} onClick={(event) => void pip.open(event.currentTarget)}>
             <span class="interaction-control__pip-label" data-denied={pip.phase() === "denied"}>
               <span>Picture-in-picture</span><span>Blocked by the browser</span>
             </span><Icon name="external" size={14} />
@@ -199,13 +280,13 @@ export function InteractionControl(props: {
         <button type="button" class="interaction-control__button" aria-label="Voice disabled" aria-disabled="true" data-tooltip={issue()}><Icon name="microphone-off" size={14} /> Voice disabled</button>
       }</Show>
       <Show when={state() === "active" ? steerable() : undefined} keyed>{(current) =>
-        <button type="button" class="interaction-control__button" aria-label="Pause control" aria-disabled={interruptBlocked()} aria-busy={props.view.busy === "pause"} onClick={() => { if (!interruptBlocked()) props.onPause?.(current) }}>{props.view.busy === "pause" ? "Pausing…" : "Pause"}</button>
+        <button type="button" class="interaction-control__button interaction-control__pause" aria-label="Pause control" aria-disabled={priorityLocked("pause")} aria-busy={props.view.busy === "pause"} onClick={() => { if (!priorityLocked("pause")) props.onPause?.(current) }}>{props.view.busy === "pause" ? "Pausing…" : "Pause"}</button>
       }</Show>
       <Show when={steerable()} keyed>{(current) =>
-        <button type="button" class="interaction-control__button" aria-label="Stop action" aria-disabled={interruptBlocked()} aria-busy={props.view.busy === "stop_action"} onClick={() => { if (!interruptBlocked()) props.onStopAction?.(current) }}>{props.view.busy === "stop_action" ? "Stopping action…" : "Stop action"}</button>
+        <button type="button" class="interaction-control__button interaction-control__stop-action" aria-label="Stop action" aria-disabled={priorityLocked("stop_action")} aria-busy={props.view.busy === "stop_action"} onClick={() => { if (!priorityLocked("stop_action")) props.onStopAction?.(current) }}>{props.view.busy === "stop_action" ? "Stopping action…" : "Stop action"}</button>
       }</Show>
       <Show when={generation()} keyed>{(current) =>
-        <button type="button" class="interaction-control__button interaction-control__stop" aria-label="Stop control" aria-disabled={stopping()} aria-busy={stopping()} onClick={() => props.onStop(current)}><Icon name="stop" size={14} /> {stopping() ? "Stopping…" : "Stop control"}</button>
+        <button type="button" class="interaction-control__button interaction-control__stop" aria-label="Stop control" aria-disabled={stopping()} aria-busy={stopping()} onClick={() => props.onStop(current)}><Icon name="stop" size={14} /><span class="interaction-control__text">{stopping() ? "Stopping…" : "Stop control"}</span></button>
       }</Show>
       <Show when={props.onRequest && (state() === "unavailable" || state() === "stopped") && props.view.busy === undefined}>
         <button type="button" class="interaction-control__button" onClick={() => props.onRequest?.("chrome")}>Request Chrome control</button>
@@ -213,21 +294,70 @@ export function InteractionControl(props: {
       </Show>
       <Show when={state() === "error"}><button type="button" class="interaction-control__button" onClick={props.onRefresh}>Refresh interaction status</button></Show>
     </div>
-    <Show when={interactionTaskLabel(props.view.status)}>{(task) => <p class="interaction-control__task">{task()}</p>}</Show>
+    <Show when={secondary() !== "" ? secondary() : undefined}>{(task) => <p class="interaction-control__task">{task()}</p>}</Show>
     <Show when={props.onSteer && steerable()}>
       <form class="interaction-control__steer" onSubmit={submitCorrection}>
         <input class="interaction-control__field" type="text" aria-label="Correction" placeholder="Type a correction" autocomplete="off" maxLength={steerLimit} value={correction()} onInput={(event) => field.input(event.currentTarget.value)} />
-        <button type="submit" class="interaction-control__button" aria-label="Send correction" aria-disabled={busy()} aria-busy={props.view.busy === "steer"}>{props.view.busy === "steer" ? "Sending…" : "Send"}</button>
+        <button type="submit" class="interaction-control__button interaction-control__send" aria-label="Send correction" aria-disabled={busy()} aria-busy={props.view.busy === "steer"}>{props.view.busy === "steer" ? "Sending…" : "Send"}</button>
       </form>
     </Show>
-    <Show when={props.view.notice}>{(notice) => <p class="interaction-control__notice" role="status">{notice()}</p>}</Show>
-    <Show when={props.inlinePreview && props.view.revealed && state() === "active"}><InteractionPreview view={props.view} /></Show>
+    </div>
+    <div class="interaction-pill__dock">
+      <Show when={props.view.notice}>{(notice) => <p class="interaction-control__notice" role="status">{notice()}</p>}</Show>
+      <Show when={floating() && !remembered()}><p class="interaction-control__notice" role="status">Storage is off. This position lasts until you reload.</p></Show>
+      <Show when={props.inlinePreview && props.view.revealed && state() === "active"}><InteractionPreview view={props.view} /></Show>
+    </div>
   </section></Show>
 }
 
 export function InteractionPreview(props: { readonly view: InteractionView }) {
+  const scope = () => penScope(props.view.status, props.view.frame)
+  const [ink, setInk] = createSignal(emptyInk)
+  const [pen, setPen] = createSignal(false)
+  createEffect(on(scope, (next, previous) => {
+    if (next === previous) return
+    setInk(emptyInk)
+    if (next === undefined) setPen(false)
+  }, { defer: true }))
+  createEffect(() => {
+    if (!pen()) return
+    const putAway = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return
+      event.stopPropagation()
+      setInk(endStroke)
+      setPen(false)
+    }
+    window.addEventListener("keydown", putAway, true)
+    onCleanup(() => window.removeEventListener("keydown", putAway, true))
+  })
+  const point = (event: PointerEvent & { currentTarget: SVGSVGElement }) => framePoint(event.clientX, event.clientY, event.currentTarget.getBoundingClientRect())
+  const down = (event: PointerEvent & { currentTarget: SVGSVGElement }) => {
+    const start = point(event)
+    if (!pen() || event.button !== 0 || !event.isPrimary || !start) return
+    event.currentTarget.setPointerCapture(event.pointerId)
+    event.preventDefault()
+    setInk((current) => beginStroke(current, start))
+  }
+  const move = (event: PointerEvent & { currentTarget: SVGSVGElement }) => {
+    const next = ink().drawing ? point(event) : undefined
+    if (next) setInk((current) => extendStroke(current, next))
+  }
+  const up = (event: PointerEvent & { currentTarget: SVGSVGElement }) => {
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
+    setInk(endStroke)
+  }
   return <figure class="interaction-preview" aria-label="Interaction preview">
-    <figcaption>Interaction preview</figcaption>
+    <figcaption>
+      <span>Interaction preview</span>
+      <Show when={scope() !== undefined}>
+        <span class="interaction-preview__tools">
+          <button type="button" class="interaction-control__button" aria-label="Draw on preview" aria-pressed={pen()} onClick={() => { setInk(endStroke); setPen(!pen()) }}>Pen</button>
+          <button type="button" class="interaction-control__button" aria-label="Undo last stroke" aria-disabled={ink().strokes.length === 0} onClick={() => { if (ink().strokes.length > 0) setInk(undoStroke) }}>Undo</button>
+          <button type="button" class="interaction-control__button" aria-label="Clear drawing" aria-disabled={ink().strokes.length === 0 && !pen()} onClick={() => { if (ink().strokes.length === 0 && !pen()) return; setInk(emptyInk); setPen(false) }}>Clear</button>
+        </span>
+        <span class="visually-hidden" role="status">{pen() ? "Pen on. Drag on the preview to draw. Press Escape to put the pen away." : ""}</span>
+      </Show>
+    </figcaption>
     <div class="interaction-preview__frame">
       <Show when={props.view.frame} keyed fallback={<p role="status">{props.view.readingFrame ? "Reading preview…" : "Preview withheld"}</p>}>
         {(frame) => {
@@ -236,7 +366,14 @@ export function InteractionPreview(props: { readonly view: InteractionView }) {
           const release = () => URL.revokeObjectURL(source)
           onCleanup(release)
           return <Show when={!failed()} fallback={<p role="status">Preview withheld</p>}>
-            <img src={source} width={frame.width} height={frame.height} alt="Current authorized target" draggable={false} onError={() => { release(); setFailed(true) }} onContextMenu={(event) => event.preventDefault()} />
+            <div class="interaction-preview__canvas">
+              <img src={source} width={frame.width} height={frame.height} alt="Current authorized target" draggable={false} onError={() => { release(); setFailed(true) }} onContextMenu={(event) => event.preventDefault()} />
+              <Show when={scope() !== undefined}>
+                <svg class="interaction-preview__ink" data-pen={String(pen())} viewBox="0 0 1 1" preserveAspectRatio="none" aria-hidden="true" onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up} onLostPointerCapture={up}>
+                  <For each={ink().strokes}>{(stroke) => <path d={strokePath(stroke)} />}</For>
+                </svg>
+              </Show>
+            </div>
           </Show>
         }}
       </Show>

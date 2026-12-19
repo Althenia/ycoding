@@ -358,7 +358,7 @@ Before and After name `visual_scene` scenes. Capture each in both themes (append
 | `component:breathe` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion | tokens | `atelier-processing` | `atelier-processing` | `motion::tests` |
 | `component:enter` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion | tokens | `atelier-processing` | `atelier-processing` | `motion::tests` |
 | `component:rise` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion | tokens | `atelier-processing` | `atelier-processing` | `motion::tests` |
-| `component:slide_in` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion (D109) | tokens | `atelier-focus` | `atelier-focus` | `motion::tests` |
+| `component:view_in` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion, viewer curve (D109) | tokens | `atelier-focus` | `atelier-focus` | `motion::tests` |
 | `component:place_in` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion (D109) | tokens | `reading-both` | `reading-both` | `motion::tests` |
 | `component:row_in` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion (D109) | tokens | `atelier-team` | `atelier-team` | `motion::tests` |
 | `component:draw_in` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion | tokens | `atelier-processing` | `atelier-processing` | `motion::tests` |

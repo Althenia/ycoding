@@ -81,6 +81,16 @@ function expectation(value, action) {
   return Object.keys(verify).length ? verify : undefined
 }
 
+function observationCheck(value) {
+  if (!value || typeof value !== "object" || !uuid.test(value.anchor ?? "")) return undefined
+  const keys = Object.keys(value)
+  if (keys.length !== 2) return undefined
+  if (value.absent === true && keys.includes("absent")) return { anchor: value.anchor, absent: true }
+  if (typeof value.value === "string" && value.value.length <= 256 && !/[\u0000-\u001f\u007f]/u.test(value.value) && keys.includes("value"))
+    return { anchor: value.anchor, value: value.value }
+  return undefined
+}
+
 export function chromeAction(value) {
   if (!value || value.platform !== "chrome" || (value.destructive !== undefined && value.destructive !== true)) return undefined
   const keys = value.type === "click" ? ["elementID"] : value.type === "fill" ? ["elementID", "text"] :
@@ -406,7 +416,9 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
     },
 
     observe: (input) => withLease(input, async (lease, fence) => {
-      const observation = await platform.observe(lease.target, fence)
+      const check = observationCheck(input.check)
+      if (input.check !== undefined && !check) throw new ChromeFault("invalid")
+      const observation = await platform.observe(lease.target, fence, check)
       fence()
       if (observation.pathname !== lease.publicTarget.pathname) {
         void close(lease, "target_lost").catch(() => {})
@@ -419,7 +431,7 @@ export function createChromeController(platform, { now = Date.now, revoked, paus
       const settled = verification && observation.postcondition?.callID === verification
         ? { postcondition: observation.postcondition.outcome === "verified" ? "verified" : "unverified" }
         : verification ? { postcondition: "unverified" } : {}
-      return { elements: observation.elements, pathname: observation.pathname, ...settled, revision: ++lease.revision }
+      return { elements: observation.elements, pathname: observation.pathname, ...settled, ...(observation.check ? { check: observation.check } : {}), revision: ++lease.revision }
     }),
 
     perform: async (input) => {

@@ -80,7 +80,7 @@ test("composer is one radius-composer card whose draft field has no inner outlin
     await wait(page, `document.querySelector('.mini-composer__mount .mini-composer__input-wrap') !== null`)
     const read = () => page.evaluate(`(() => { const mount=document.querySelector('.mini-composer__mount'), row=getComputedStyle(mount.querySelector('.composer__body')), wrap=getComputedStyle(mount.querySelector('.mini-composer__input-wrap')), disclosure=mount.querySelector('.composer__attachment-disclosure').getBoundingClientRect(); return { card:row.borderTopLeftRadius, field:wrap.borderTopLeftRadius, fieldBorder:wrap.borderTopWidth, border:row.borderTopColor, visibleDisclosure:disclosure.width>1 && disclosure.height>1 } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, card: (decodeString)(record["card"]), field: (decodeString)(record["field"]), fieldBorder: (decodeString)(record["fieldBorder"]), border: (decodeString)(record["border"]), visibleDisclosure: (decodeBoolean)(record["visibleDisclosure"]) } })
     const rest = await read()
-    expect(rest).toMatchObject({ card: "12px", field: "0px", fieldBorder: "0px", visibleDisclosure: false })
+    expect(rest).toMatchObject({ card: "20px", field: "0px", fieldBorder: "0px", visibleDisclosure: false })
     await page.evaluate(`document.querySelector('.mini-composer__mount .composer__input').focus()`)
     await wait(page, `getComputedStyle(document.querySelector('.mini-composer__mount .composer__body')).borderTopColor !== ${JSON.stringify(rest.border)}`)
     const focused = await read()

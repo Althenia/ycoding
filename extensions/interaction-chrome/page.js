@@ -157,13 +157,27 @@ export function pageOperation(input) {
     if (boxes.length > 1024) return { refusal: "sensitive" }
     return { boxes, width: innerWidth, height: innerHeight, title: document.title }
   }
+  const anchorSettled = (check) => {
+    const known = state.anchors?.get(check.anchor)
+    if (!known || protectedField(known.element)) return false
+    if (check.absent === true) {
+      if (known.element.isConnected) return false
+      const candidates = document.querySelectorAll(selector)
+      return candidates.length <= 4096 && ![...candidates].some((candidate) => label(candidate) === known.name && roleOf(candidate) === known.role)
+    }
+    return known.element.isConnected && typeof check.value === "string" &&
+      typeof known.element.value === "string" && known.element.value === check.value
+  }
   if (input.operation === "observe") {
+    const verified = input.check ? anchorSettled(input.check) : undefined
     state.refs.clear()
     const verification = state.verification
     state.verification = undefined
     const settled = (observation) => verification
       ? { ...observation, postcondition: { callID: verification.callID, outcome: settle(verification) } }
       : observation
+    state.anchors = new Map()
+    const marks = (state.marks ??= new WeakMap())
     const elements = []
     if (hasCaptcha) return settled({ elements })
     const maxObservationBytes = 240 * 1024
@@ -176,13 +190,18 @@ export function pageOperation(input) {
       if (!name || sensitive.test(name) || captcha.test(name)) continue
       const id = randomID()
       const role = roleOf(element)
-      const row = { id, role, label: name, editable: editable(element) }
+      const anchor = protectedField(element) ? undefined : marks.get(element) ?? randomID()
+      const row = { id, ...(anchor ? { anchor } : {}), role, label: name, editable: editable(element) }
       encodedBytes += encoder.encode(JSON.stringify(row)).byteLength + Number(elements.length > 0)
       if (encodedBytes > maxObservationBytes) break
       state.refs.set(id, { element, name, role })
+      if (anchor) {
+        marks.set(element, anchor)
+        state.anchors.set(anchor, { element, name, role })
+      }
       elements.push(row)
     }
-    return settled({ elements })
+    return settled(verified === undefined ? { elements } : { elements, check: { verified } })
   }
   if (input.operation === "watch") {
     const notify = globalThis[input.binding]

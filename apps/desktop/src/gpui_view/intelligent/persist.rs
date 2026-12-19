@@ -6,7 +6,7 @@ use ycoding_client::atelier::{
     spec::{Spec, Value},
 };
 
-use super::state::{Live, SAVED_LIMIT, Saved};
+use super::state::{Live, Origin, SAVED_LIMIT, Saved, fresh_id};
 
 const VERSION: u32 = 1;
 const SCHEMA: u32 = 2;
@@ -29,14 +29,29 @@ struct Record {
     stamp: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Scenario {
+    #[serde(default)]
+    id: String,
     number: usize,
     revision: u32,
     values: BTreeMap<String, Stored>,
     #[serde(default)]
     summary: String,
     selected: Option<String>,
+    #[serde(default)]
+    origin: StoredOrigin,
+    #[serde(default)]
+    from: Option<usize>,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum StoredOrigin {
+    #[default]
+    Save,
+    Fork,
+    Restore,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -75,6 +90,7 @@ fn loaded(values: &BTreeMap<String, Stored>) -> State {
 pub(crate) struct Disk {
     path: PathBuf,
     file: File,
+    remote: bool,
 }
 
 impl Disk {
@@ -85,7 +101,15 @@ impl Disk {
             .and_then(|bytes| serde_json::from_slice::<File>(&bytes).ok())
             .filter(|file| file.version == VERSION)
             .unwrap_or_default();
-        Self { path, file }
+        Self {
+            path,
+            file,
+            remote: false,
+        }
+    }
+
+    pub(crate) fn serve_remote(&mut self) {
+        self.remote = true;
     }
 
     pub(crate) fn restore(&self, key: &str, live: &mut Live, spec: &Spec) {
@@ -98,28 +122,40 @@ impl Disk {
             return;
         };
         let skipped = record.saved.len().saturating_sub(SAVED_LIMIT);
-        live.saved = record
-            .saved
-            .iter()
-            .skip(skipped)
-            .map(|scenario| {
-                let values = loaded(&scenario.values);
-                let summary = match scenario.summary.as_str() {
-                    "" if scenario.revision == live.revision => {
-                        crate::atelier::result_summary(spec, &values)
+        if !self.remote {
+            live.saved = record
+                .saved
+                .iter()
+                .skip(skipped)
+                .map(|scenario| {
+                    let values = loaded(&scenario.values);
+                    let summary = match scenario.summary.as_str() {
+                        "" if scenario.revision == live.revision => {
+                            crate::atelier::result_summary(spec, &values)
+                        }
+                        "" => format!("result from revision {} not recorded", scenario.revision),
+                        summary => summary.to_owned(),
+                    };
+                    Saved {
+                        id: match scenario.id.as_str() {
+                            "" => fresh_id(),
+                            id => id.to_owned(),
+                        },
+                        number: scenario.number,
+                        revision: scenario.revision,
+                        values,
+                        summary,
+                        selected: scenario.selected.clone(),
+                        origin: match scenario.origin {
+                            StoredOrigin::Save => Origin::Save,
+                            StoredOrigin::Fork => Origin::Fork,
+                            StoredOrigin::Restore => Origin::Restore,
+                        },
+                        from: scenario.from,
                     }
-                    "" => format!("result from revision {} not recorded", scenario.revision),
-                    summary => summary.to_owned(),
-                };
-                Saved {
-                    number: scenario.number,
-                    revision: scenario.revision,
-                    values,
-                    summary,
-                    selected: scenario.selected.clone(),
-                }
-            })
-            .collect();
+                })
+                .collect();
+        }
         if record.revision != live.revision {
             return;
         }
@@ -137,7 +173,32 @@ impl Disk {
     }
 
     pub(crate) fn record(&mut self, key: &str, live: &Live) {
-        if live.touched.is_empty() && live.saved.is_empty() {
+        let saved: Vec<Scenario> = if self.remote {
+            self.file
+                .records
+                .get(key)
+                .map(|record| record.saved.clone())
+                .unwrap_or_default()
+        } else {
+            live.saved
+                .iter()
+                .map(|saved| Scenario {
+                    id: saved.id.clone(),
+                    number: saved.number,
+                    revision: saved.revision,
+                    values: stored(&saved.values),
+                    summary: saved.summary.clone(),
+                    selected: saved.selected.clone(),
+                    origin: match saved.origin {
+                        Origin::Save => StoredOrigin::Save,
+                        Origin::Fork => StoredOrigin::Fork,
+                        Origin::Restore => StoredOrigin::Restore,
+                    },
+                    from: saved.from,
+                })
+                .collect()
+        };
+        if live.touched.is_empty() && saved.is_empty() {
             self.file.records.remove(key);
             return;
         }
@@ -156,17 +217,7 @@ impl Disk {
                 revision: live.revision,
                 values: stored(&live.values),
                 touched: live.touched.iter().cloned().collect(),
-                saved: live
-                    .saved
-                    .iter()
-                    .map(|saved| Scenario {
-                        number: saved.number,
-                        revision: saved.revision,
-                        values: stored(&saved.values),
-                        summary: saved.summary.clone(),
-                        selected: saved.selected.clone(),
-                    })
-                    .collect(),
+                saved,
                 stamp,
             },
         );

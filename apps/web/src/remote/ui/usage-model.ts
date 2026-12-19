@@ -398,3 +398,40 @@ export function spendCostText(value: Spend) {
 export function dayCostText(entry: SpendDay) {
   return entry.requests > 0 ? spendCostText(entry) : ""
 }
+
+export function usageReadFailure(input: { readonly retained: boolean; readonly time?: string; readonly message?: string; readonly unsupported: boolean }): string {
+  const saved = input.retained && input.time !== undefined ? ` · showing usage from ${input.time}` : ""
+  if (input.unsupported) return `Usage needs a newer machine${saved} · Update YCoding on this machine`
+  const cause = input.message === undefined || input.message === "" ? "" : `: ${input.message}`
+  return input.retained
+    ? `Latest read failed${cause}${saved} · Retry to refresh`
+    : `Could not read usage${cause} · Check the machine connection, then Retry`
+}
+
+export function usageOfflineStatus(input: { readonly retained: boolean; readonly time?: string }): string {
+  if (!input.retained) return "Offline · connect this machine to read usage"
+  return input.time === undefined ? "Offline · showing the last saved usage" : `Offline · showing usage from ${input.time}`
+}
+
+export function usageStatus(input: {
+  readonly connected: boolean
+  readonly machine?: string
+  readonly phases: readonly (UsageSection<unknown>["phase"] | undefined)[]
+  readonly retained: boolean
+  readonly time?: string
+  readonly failure?: { readonly message?: string; readonly unsupported: boolean }
+  readonly staleLimits: boolean
+  readonly backfilling: boolean
+}): string {
+  if (!input.connected) return usageOfflineStatus({ retained: input.retained, time: input.time })
+  if (input.phases.includes("loading")) return input.retained ? "Updating" : `Reading usage from ${input.machine ?? "this machine"}`
+  if (input.failure !== undefined && (input.phases.includes("error") || input.phases.includes("unsupported")))
+    return usageReadFailure({ retained: input.retained, time: input.time, message: input.failure.message, unsupported: input.failure.unsupported })
+  if (input.phases.includes("preparing")) {
+    const preparing = "Reports are still being prepared on this machine"
+    return input.retained && input.time !== undefined ? `${preparing} · showing usage from ${input.time} · Refresh to read them again` : `${preparing}. Refresh to read them again.`
+  }
+  if (input.staleLimits) return "Some limits are stale"
+  if (input.backfilling) return "Importing earlier usage"
+  return input.time === undefined ? "No usage report is available yet. Refresh to read it again." : `Updated ${input.time}`
+}

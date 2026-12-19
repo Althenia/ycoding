@@ -241,16 +241,30 @@ fn default_views_are_prepared_before_any_client_opens_them() {
     let custom = input(
         r#"{"breakdown":{"group":"model","modelID":"m3","from":0,"to":1900000000000,"limit":5}}"#,
     );
+    let domain::Info::Ready(ready) = service.read(domain::Quota::Preparing, &custom) else {
+        panic!("custom report read must return the ready summary at once")
+    };
+    assert!(ready.breakdown.is_none());
+    assert_eq!(
+        queued.load(Ordering::SeqCst),
+        0,
+        "an unrefreshed dashboard read must not queue an optional report"
+    );
+    let custom_refresh = domain::Input {
+        refresh: Some(true),
+        ..custom.clone()
+    };
     for _ in 0..3 {
-        let domain::Info::Ready(ready) = service.read(domain::Quota::Preparing, &custom) else {
-            panic!("custom report read must return the ready summary at once")
+        let domain::Info::Ready(ready) = service.read(domain::Quota::Preparing, &custom_refresh)
+        else {
+            panic!("custom report refresh must return the ready summary at once")
         };
         assert!(ready.breakdown.is_none());
     }
     assert_eq!(
         queued.load(Ordering::SeqCst),
         1,
-        "a custom filter sends one deduplicated preparation"
+        "explicit refresh for a custom filter sends one deduplicated preparation"
     );
     client.analytics().unwrap().prepare_presentations().unwrap();
     let domain::Info::Ready(ready) = service.read(domain::Quota::Preparing, &custom) else {

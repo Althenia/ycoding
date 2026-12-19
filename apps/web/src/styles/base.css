@@ -93,6 +93,22 @@ dialog[inert]::backdrop {
   cursor: var(--yc-cursor-disabled);
 }
 
+.interaction-control--floating {
+  cursor: var(--yc-cursor-pan);
+}
+
+.interaction-control--floating[data-moving="true"] {
+  cursor: var(--yc-cursor-panning);
+}
+
+.interaction-control--floating .interaction-pill__dock {
+  cursor: var(--yc-cursor-surface);
+}
+
+.interaction-preview__ink[data-pen="true"] {
+  cursor: var(--yc-cursor-draw);
+}
+
 :where([data-cursor="zoom-in"]) {
   cursor: var(--yc-cursor-zoom-in);
 }

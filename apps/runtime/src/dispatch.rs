@@ -2381,7 +2381,7 @@ mod read_deadline_tests {
             .for_operation(true, "session.rename")
             .try_send("w0")
             .unwrap();
-        for value in ["i0", "i1"] {
+        for value in ["i0", "i1", "i2", "i3", "i4"] {
             senders
                 .for_operation(true, "session.switchModel")
                 .try_send(value)
@@ -2394,12 +2394,14 @@ mod read_deadline_tests {
                 .unwrap();
         }
         let mut received = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..13 {
             received.push(results.recv().await.unwrap());
         }
         assert_eq!(
             received,
-            ["d0", "d1", "d2", "d3", "r0", "i0", "d4", "i1", "r1", "w0"]
+            [
+                "d0", "d1", "d2", "d3", "d4", "i0", "i1", "i2", "i3", "r0", "i4", "r1", "w0"
+            ]
         );
     }
 

@@ -4,11 +4,12 @@ mod support;
 use see::sync as watch;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use support::*;
 use ycoding_core::platform::{
@@ -26,6 +27,8 @@ const LEASE: &str = "40000000-0000-4000-8000-000000000002";
 const QUESTION: &str = "Where can I change parallel jobs?";
 const SET_EIGHT: &str = "Set parallel jobs to 8";
 const GUIDANCE: &str = "Open the Parallel jobs stepper and raise it to 8.";
+const OLD_PIXELS: &str = "/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAAaADAAQAAAABAAAAAQAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAAQABAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A+Q6KKK/Cz/VQ/9k=";
+const FRESH_PIXELS: &str = "/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAAaADAAQAAAABAAAAAQAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAAQABAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A83ooor8PP4bP/9k=";
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -51,13 +54,27 @@ struct Window {
     presented: Mutex<Vec<Value>>,
     present_works: bool,
     frames: AtomicU64,
+    scripted_frames: Mutex<VecDeque<(u64, &'static str)>>,
+    frame_requests: Mutex<Vec<Option<u64>>>,
+    frame_hold: Mutex<Option<async_channel::Receiver<()>>>,
     observed: AtomicU64,
     fences: Mutex<Vec<(String, Fence)>>,
+    fenced_at: Mutex<Vec<Instant>>,
+    block_receipt: bool,
     gate: (async_channel::Sender<()>, async_channel::Receiver<()>),
 }
 
 impl Window {
     fn new(perform: Perform) -> Arc<Self> {
+        Self::build(perform, false)
+    }
+    fn acknowledging() -> Arc<Self> {
+        Self::build(Perform::Apply, true)
+    }
+    fn holding_with_receipt() -> Arc<Self> {
+        Self::build(Perform::Hold, true)
+    }
+    fn build(perform: Perform, block_receipt: bool) -> Arc<Self> {
         Arc::new(Self {
             revision: AtomicU64::new(7),
             value: Mutex::new("4".into()),
@@ -66,13 +83,26 @@ impl Window {
             presented: Mutex::new(vec![]),
             present_works: true,
             frames: AtomicU64::new(0),
+            scripted_frames: Mutex::new(VecDeque::new()),
+            frame_requests: Mutex::new(vec![]),
+            frame_hold: Mutex::new(None),
             observed: AtomicU64::new(0),
             fences: Mutex::new(vec![]),
+            fenced_at: Mutex::new(vec![]),
+            block_receipt,
             gate: async_channel::unbounded(),
         })
     }
     fn performed(&self) -> usize {
         self.performed.lock().unwrap().len()
+    }
+    fn script_frames(&self, frames: &[(u64, &'static str)]) {
+        self.scripted_frames.lock().unwrap().extend(frames);
+    }
+    fn hold_next_frame(&self) -> async_channel::Sender<()> {
+        let (release, held) = async_channel::bounded(1);
+        *self.frame_hold.lock().unwrap() = Some(held);
+        release
     }
 }
 
@@ -88,7 +118,11 @@ impl Driver for Window {
             ..Capabilities::default()
         }
     }
+    fn needs_block_receipt(&self) -> bool {
+        self.block_receipt
+    }
     fn fence(&self, lease: &str, fence: Fence) {
+        self.fenced_at.lock().unwrap().push(Instant::now());
         self.fences.lock().unwrap().push((lease.into(), fence));
     }
     fn present(&self, input: Value, _: watch::Receiver<bool>) -> Future<'_, Result<Value, Error>> {
@@ -105,10 +139,24 @@ impl Driver for Window {
     }
     fn frame(&self, input: Value, _: watch::Receiver<bool>) -> Future<'_, Result<Value, Error>> {
         assert_eq!(input["id"], LEASE);
-        let sequence = self.frames.fetch_add(1, Ordering::SeqCst) + 1;
+        let call = self.frames.fetch_add(1, Ordering::SeqCst) + 1;
+        self.frame_requests
+            .lock()
+            .unwrap()
+            .push(input["after"].as_u64());
+        let (sequence, jpeg) = self
+            .scripted_frames
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or((call, PNG));
+        let held = self.frame_hold.lock().unwrap().take();
         Box::pin(async move {
+            if let Some(held) = held {
+                let _ = held.recv().await;
+            }
             Ok(
-                json!({"state":"ok","frame":{"sequence":sequence,"capturedAt":1_000 + sequence,"capturedAtMs":now_ms(),"width":1,"height":1,"jpeg":PNG},"dropped":0,"pictureRequiredAfter":0}),
+                json!({"state":"ok","frame":{"sequence":sequence,"capturedAt":1_000 + sequence,"capturedAtMs":now_ms(),"width":1,"height":1,"jpeg":jpeg},"dropped":0,"pictureRequiredAfter":0}),
             )
         })
     }
@@ -167,6 +215,7 @@ struct Fixture {
     native: Native,
     window: Arc<Window>,
     facts: Arc<Mutex<Vec<Value>>>,
+    results: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Fixture {
@@ -182,6 +231,8 @@ impl Fixture {
     ) -> Self {
         let facts = Arc::new(Mutex::new(Vec::new()));
         let recorded = facts.clone();
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let reported = results.clone();
         let authority = Authority::new(Options {
             planner: Arc::new(move |_| {
                 let planner = planner.clone();
@@ -194,6 +245,7 @@ impl Fixture {
                 })
             }),
             record: Arc::new(move |_, fact| recorded.lock().unwrap().push(fact)),
+            command_result: Arc::new(move |_, result| reported.lock().unwrap().push(result)),
             destinations: Arc::new(
                 move |_| json!({"planner":{"kind":"local","name":"fixture"},"visual":{"kind":visual}}),
             ),
@@ -205,6 +257,7 @@ impl Fixture {
             native,
             window,
             facts,
+            results,
         }
     }
 
@@ -233,6 +286,16 @@ impl Fixture {
             .iter()
             .filter(|fact| fact["kind"] == "outcome")
             .filter_map(|fact| fact["outcome"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn facts_of(&self, kind: &str) -> Vec<Value> {
+        self.facts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|fact| fact["kind"] == kind)
+            .cloned()
             .collect()
     }
 
@@ -769,6 +832,515 @@ async fn steering_under_signal_pressure_is_refused_busy_and_still_supersedes_inp
     fixture.authority.shutdown().await.unwrap();
 }
 
+fn blocked(window: &Window) -> bool {
+    window
+        .fences
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, fence)| matches!(fence, Fence::Block))
+}
+
+fn intent_fences(window: &Window) -> usize {
+    window
+        .fences
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, fence)| matches!(fence, Fence::Intent(_)))
+        .count()
+}
+
+async fn held_steer(fixture: &Fixture) -> String {
+    let generation = fixture.grant(Control::Attended).await;
+    reserved(fixture.authority.reserve_steer(
+        SESSION,
+        &generation,
+        FIRST,
+        SET_EIGHT,
+        Source::Typed,
+    ));
+    generation
+}
+
+#[compio::test]
+async fn pause_acts_at_once_while_a_steer_is_held_before_admission_and_its_late_commit_changes_nothing()
+ {
+    let (provider, planner) = planner_with(vec![], TEXT, Visual::Off);
+    let fixture = Fixture::new(Window::new(Perform::Apply), Some(planner), "off");
+    let generation = held_steer(&fixture).await;
+    let fenced = intent_fences(&fixture.window);
+    assert!(
+        fixture
+            .authority
+            .pause(SESSION, &generation, "user_takeover")
+    );
+    assert_eq!(fixture.authority.status(SESSION)["state"], "paused");
+    assert!(intent_fences(&fixture.window) > fenced);
+    assert!(matches!(
+        fixture
+            .authority
+            .commit_steer(SESSION, &generation, FIRST, "msg_late"),
+        Err(Error("stale"))
+    ));
+    compio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fixture.instructions(), 0);
+    assert_eq!(fixture.window.performed(), 0);
+    assert!(provider.bodies().is_empty());
+    fixture.authority.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn stop_action_cancels_a_held_steer_keeps_the_grant_and_the_late_commit_changes_nothing() {
+    let (provider, planner) = planner_with(vec![], TEXT, Visual::Off);
+    let fixture = Fixture::new(Window::new(Perform::Apply), Some(planner), "off");
+    let generation = held_steer(&fixture).await;
+    assert_eq!(
+        fixture.authority.stop_action(SESSION, &generation)["state"],
+        "active"
+    );
+    assert!(matches!(
+        fixture
+            .authority
+            .commit_steer(SESSION, &generation, FIRST, "msg_late"),
+        Err(Error("stale"))
+    ));
+    compio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fixture.authority.status(SESSION)["state"], "active");
+    assert!(!blocked(&fixture.window));
+    assert_eq!(fixture.instructions(), 0);
+    assert_eq!(fixture.window.performed(), 0);
+    assert!(provider.bodies().is_empty());
+    fixture.authority.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn stop_control_blocks_input_while_a_steer_is_held_and_every_late_callback_is_refused() {
+    let (provider, planner) = planner_with(vec![], TEXT, Visual::Off);
+    let fixture = Fixture::new(Window::new(Perform::Apply), Some(planner), "off");
+    let generation = held_steer(&fixture).await;
+    assert!(fixture.authority.stop(SESSION, &generation));
+    assert!(blocked(&fixture.window));
+    assert_eq!(fixture.authority.status(SESSION)["state"], "stopped");
+    assert!(matches!(
+        fixture
+            .authority
+            .commit_steer(SESSION, &generation, FIRST, "msg_late"),
+        Err(Error("stale"))
+    ));
+    assert!(!fixture.authority.release_steer(SESSION, &generation, FIRST));
+    assert_eq!(fixture.instructions(), 0);
+    assert_eq!(fixture.window.performed(), 0);
+    assert!(provider.bodies().is_empty());
+    fixture.authority.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn stop_control_reaches_the_input_barrier_with_a_saturated_steer_queue() {
+    let (_provider, planner) = planner_with(vec![Reply::Revised(set_eight())], TEXT, Visual::Off);
+    let fixture = Fixture::new(Window::new(Perform::Hold), Some(planner), "off");
+    let generation = fixture.grant(Control::Attended).await;
+    let authority = &fixture.authority;
+    authority
+        .steer(SESSION, &generation, SET_EIGHT, Source::Typed)
+        .unwrap();
+    eventually(|| fixture.window.performed() == 1).await;
+    let mut accepted = 0;
+    let refusal = loop {
+        let request = format!("saturate-{accepted}");
+        match authority.reserve_steer(SESSION, &generation, &request, "Keep it", Source::Typed) {
+            Ok(Reservation::Reserved { .. }) => {
+                authority
+                    .commit_steer(SESSION, &generation, &request, "msg_saturate")
+                    .unwrap();
+                accepted += 1;
+                assert!(accepted <= 64, "saturation never refused");
+            }
+            other => break other,
+        }
+    };
+    assert!(matches!(refusal, Err(Error("busy"))));
+    assert!(authority.stop(SESSION, &generation));
+    assert!(blocked(&fixture.window));
+    assert_eq!(authority.status(SESSION)["state"], "stopped");
+    let _ = fixture.window.gate.0.try_send(());
+    authority.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_lost_reply_retried_after_stop_and_a_new_grant_never_repeats_the_effect() {
+    let (provider, planner) = planner_with(
+        vec![Reply::Revised(set_eight()), Reply::Offline],
+        TEXT,
+        Visual::Off,
+    );
+    let fixture = Fixture::new(Window::new(Perform::Apply), Some(planner), "off");
+    let generation = fixture.grant(Control::Attended).await;
+    let authority = &fixture.authority;
+    reserved(authority.reserve_steer(SESSION, &generation, FIRST, SET_EIGHT, Source::Typed));
+    authority
+        .commit_steer(SESSION, &generation, FIRST, "msg_first")
+        .unwrap();
+    eventually(|| fixture.window.performed() == 1).await;
+    eventually(|| provider.exhausted()).await;
+    assert!(authority.stop(SESSION, &generation));
+    eventually(|| authority.status(SESSION)["cleanup"] == "complete").await;
+    let next = fixture.grant(Control::Attended).await;
+    assert_ne!(next, generation);
+    for retry in [&generation, &next] {
+        let outcome = authority.reserve_steer(SESSION, retry, FIRST, SET_EIGHT, Source::Typed);
+        assert!(!matches!(outcome, Ok(Reservation::Committed(_))));
+    }
+    compio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fixture.window.performed(), 1);
+    assert_eq!(provider.bodies().len(), 2);
+    assert_eq!(fixture.instructions(), 1);
+    authority.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn pause_and_stop_action_survive_a_saturated_signal_queue_and_obsolete_the_queued_steers() {
+    let (provider, planner) = planner_with(
+        vec![Reply::Revised(set_eight()), Reply::Offline],
+        TEXT,
+        Visual::Off,
+    );
+    let fixture = Fixture::new(Window::new(Perform::Hold), Some(planner), "off");
+    let generation = fixture.grant(Control::Attended).await;
+    let authority = &fixture.authority;
+    authority
+        .steer(SESSION, &generation, SET_EIGHT, Source::Typed)
+        .unwrap();
+    eventually(|| fixture.window.performed() == 1).await;
+    let mut accepted = 0;
+    let refusal = loop {
+        let request = format!("saturate-{accepted}");
+        match authority.reserve_steer(SESSION, &generation, &request, "Keep it", Source::Typed) {
+            Ok(Reservation::Reserved { .. }) => {
+                authority
+                    .commit_steer(SESSION, &generation, &request, "msg_saturate")
+                    .unwrap();
+                accepted += 1;
+                assert!(accepted <= 64, "saturation never refused");
+            }
+            other => break other,
+        }
+    };
+    assert!(matches!(refusal, Err(Error("busy"))));
+    assert!(authority.pause(SESSION, &generation, "user_takeover"));
+    authority.stop_action(SESSION, &generation);
+    let _ = fixture.window.gate.0.try_send(());
+    compio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(authority.status(SESSION)["state"], "paused");
+    assert_eq!(fixture.window.performed(), 1);
+    assert_eq!(provider.bodies().len(), 1, "no queued steer is planned");
+    authority.shutdown().await.unwrap();
+}
+
+fn percentiles(label: &str, mut micros: Vec<u128>) -> u128 {
+    micros.sort_unstable();
+    let at = |percent: usize| micros[(micros.len() * percent / 100).min(micros.len() - 1)];
+    println!(
+        "{label} n={} p50={}us p95={}us p99={}us max={}us",
+        micros.len(),
+        at(50),
+        at(95),
+        at(99),
+        at(100)
+    );
+    at(100)
+}
+
+fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as u64
+}
+
+#[compio::test]
+async fn stop_and_speech_onset_reach_their_fences_without_stalling_over_one_hundred_cycles() {
+    const CYCLES: usize = 100;
+    const STALL_MICROS: u128 = 2_000_000;
+    let window = Window::acknowledging();
+    let fixture = Fixture::new(window.clone(), None, "off");
+    let (mut stops, mut inhibits) = (Vec::new(), Vec::new());
+    for _ in 0..CYCLES {
+        let generation = fixture.grant(Control::Attended).await;
+        let reset = || {
+            window.fences.lock().unwrap().clear();
+            window.fenced_at.lock().unwrap().clear();
+        };
+        let delivered = || {
+            window
+                .fenced_at
+                .lock()
+                .unwrap()
+                .last()
+                .copied()
+                .expect("fence delivered")
+        };
+
+        reset();
+        let onset = Instant::now();
+        assert!(fixture.authority.inhibit(SESSION, &generation).await);
+        inhibits.push(delivered().duration_since(onset).as_micros());
+        assert_eq!(fixture.authority.status(SESSION)["state"], "active");
+
+        reset();
+        let receipt = Instant::now();
+        let confirm = fixture.authority.stop_confirmed(SESSION, &generation);
+        let acknowledge = async {
+            for _ in 0..500 {
+                if blocked(&window) {
+                    assert!(fixture.native.blocked(LEASE, now_ns(), now_ns()));
+                    return;
+                }
+                compio::time::sleep(Duration::from_micros(100)).await;
+            }
+            panic!("input block fence never delivered");
+        };
+        let (confirmed, ()) = futures_util::join!(confirm, acknowledge);
+        assert!(confirmed);
+        stops.push(delivered().duration_since(receipt).as_micros());
+        assert_eq!(fixture.authority.status(SESSION)["state"], "stopped");
+        assert!(
+            fixture
+                .authority
+                .observe(SESSION, &generation)
+                .await
+                .is_err()
+        );
+        fixture.authority.drain().await.unwrap();
+    }
+    assert_eq!(window.performed(), 0);
+    let stopped = percentiles(
+        "synthetic driver: stop receipt -> input block fence",
+        stops.clone(),
+    );
+    let inhibited = percentiles("synthetic driver: speech onset -> inhibit fence", inhibits);
+    assert!(
+        stopped < STALL_MICROS && inhibited < STALL_MICROS,
+        "a fence stalled past {STALL_MICROS}us"
+    );
+    assert!(p95(&stops) < 50_000, "stop p95 {}us", p95(&stops));
+    fixture.authority.shutdown().await.unwrap();
+}
+
+fn p95(micros: &[u128]) -> u128 {
+    let mut sorted = micros.to_vec();
+    sorted.sort_unstable();
+    sorted[(sorted.len() * 95 / 100).min(sorted.len() - 1)]
+}
+
+async fn acknowledge_block(window: &Window, native: &Native) {
+    for _ in 0..500 {
+        if blocked(window) {
+            assert!(native.blocked(LEASE, now_ns(), now_ns()));
+            return;
+        }
+        compio::time::sleep(Duration::from_micros(100)).await;
+    }
+    panic!("input block fence never delivered");
+}
+
+fn last_fence_at(window: &Window) -> Instant {
+    window
+        .fenced_at
+        .lock()
+        .unwrap()
+        .last()
+        .copied()
+        .expect("fence delivered")
+}
+
+fn forget_fences(window: &Window) {
+    window.fences.lock().unwrap().clear();
+    window.fenced_at.lock().unwrap().clear();
+}
+
+#[compio::test]
+async fn a_proposal_planned_before_speech_onset_never_dispatches_over_one_hundred_held_cycles() {
+    const CYCLES: usize = 100;
+    let (mut inhibits, mut stops, mut confirmations) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..CYCLES {
+        let (started, planning) = async_channel::bounded(1);
+        let (release, released) = async_channel::bounded(1);
+        let (provider, planner) = planner_with(
+            vec![
+                Reply::HeldRevised(started, released, set_eight()),
+                Reply::Offline,
+            ],
+            TEXT,
+            Visual::Off,
+        );
+        let window = Window::acknowledging();
+        let fixture = Fixture::new(window.clone(), Some(planner), "off");
+        let generation = fixture.grant(Control::Attended).await;
+        fixture
+            .authority
+            .steer(SESSION, &generation, SET_EIGHT, Source::Spoken)
+            .unwrap();
+        planning.recv().await.unwrap();
+        compio::time::sleep(Duration::from_millis(5)).await;
+
+        forget_fences(&window);
+        let onset = Instant::now();
+        assert!(fixture.authority.inhibit(SESSION, &generation).await);
+        inhibits.push(last_fence_at(&window).duration_since(onset).as_micros());
+
+        release.send(()).await.unwrap();
+        eventually(|| provider.exhausted()).await;
+        eventually(|| fixture.authority.status(SESSION)["state"] == "paused").await;
+        eventually(|| fixture.facts_of("pause").len() == 1).await;
+        let revisions = provider
+            .bodies()
+            .iter()
+            .map(requested_revision)
+            .collect::<Vec<_>>();
+        assert_eq!(revisions.len(), 2, "one held plan and one re-plan");
+        assert!(
+            revisions[1] > revisions[0],
+            "the re-plan read a fresh observation, not a repeat: {revisions:?}"
+        );
+        assert_eq!(
+            fixture.authority.status(SESSION)["reason"],
+            "planner_offline"
+        );
+        let pauses = fixture.facts_of("pause");
+        assert_eq!(pauses.len(), 1);
+        assert_eq!(pauses[0]["reason"], "planner_offline");
+        let results = fixture.results.lock().unwrap().clone();
+        let outcomes = |kind: &str| results.iter().filter(|r| r["outcome"] == kind).count();
+        assert_eq!(outcomes("executed"), 0, "{results:?}");
+        let skipped = results
+            .iter()
+            .filter(|r| r["outcome"] == "skipped")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            skipped.len(),
+            1,
+            "the held command is settled once: {results:?}"
+        );
+        let held = skipped[0]["commandID"].clone();
+        assert_eq!(skipped[0]["reason"], "user_input", "{results:?}");
+        let cancelled = results
+            .iter()
+            .filter(|r| r["outcome"] == "cancelled")
+            .collect::<Vec<_>>();
+        assert_eq!(cancelled.len(), 1, "{results:?}");
+        assert_ne!(
+            cancelled[0]["commandID"], held,
+            "the re-plan is a distinct command"
+        );
+        assert_eq!(results.len(), outcomes("skipped") + outcomes("cancelled"));
+        assert_eq!(
+            window.performed(),
+            0,
+            "a proposal older than the onset acted"
+        );
+        assert!(fixture.outcomes().is_empty());
+
+        forget_fences(&window);
+        let receipt = Instant::now();
+        let confirm = fixture.authority.stop_confirmed(SESSION, &generation);
+        let (confirmed, ()) =
+            futures_util::join!(confirm, acknowledge_block(&window, &fixture.native));
+        assert!(confirmed);
+        confirmations.push(receipt.elapsed().as_micros());
+        stops.push(last_fence_at(&window).duration_since(receipt).as_micros());
+        assert_eq!(window.performed(), 0);
+        fixture.authority.drain().await.unwrap();
+        fixture.authority.shutdown().await.unwrap();
+    }
+    percentiles(
+        "held planner: speech onset -> runtime inhibit fence",
+        inhibits.clone(),
+    );
+    percentiles("held planner: stop confirmation round trip", confirmations);
+    percentiles("held planner: stop receipt -> block fence", stops.clone());
+    assert!(p95(&inhibits) < 50_000, "inhibit p95 {}us", p95(&inhibits));
+    assert!(p95(&stops) < 50_000, "stop p95 {}us", p95(&stops));
+}
+
+#[compio::test]
+async fn pause_inhibit_stop_action_and_stop_stay_fast_and_never_replay_with_a_saturated_queue_over_one_hundred_cycles()
+ {
+    const CYCLES: usize = 100;
+    let (mut inhibits, mut pauses, mut stop_actions, mut stops, mut confirmations) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..CYCLES {
+        let (provider, planner) =
+            planner_with(vec![Reply::Revised(set_eight())], TEXT, Visual::Off);
+        let window = Window::holding_with_receipt();
+        let fixture = Fixture::new(window.clone(), Some(planner), "off");
+        let generation = fixture.grant(Control::Attended).await;
+        let authority = &fixture.authority;
+        authority
+            .steer(SESSION, &generation, SET_EIGHT, Source::Typed)
+            .unwrap();
+        eventually(|| window.performed() == 1).await;
+        let mut accepted = 0;
+        let refusal = loop {
+            let request = format!("saturate-{accepted}");
+            match authority.reserve_steer(SESSION, &generation, &request, "Keep it", Source::Typed)
+            {
+                Ok(Reservation::Reserved { .. }) => {
+                    authority
+                        .commit_steer(SESSION, &generation, &request, "msg_saturate")
+                        .unwrap();
+                    accepted += 1;
+                    assert!(accepted <= 64, "saturation never refused");
+                }
+                other => break other,
+            }
+        };
+        assert!(matches!(refusal, Err(Error("busy"))));
+
+        forget_fences(&window);
+        let started = Instant::now();
+        assert!(authority.inhibit(SESSION, &generation).await);
+        inhibits.push(last_fence_at(&window).duration_since(started).as_micros());
+
+        forget_fences(&window);
+        let started = Instant::now();
+        assert!(authority.pause(SESSION, &generation, "user_takeover"));
+        pauses.push(last_fence_at(&window).duration_since(started).as_micros());
+        assert_eq!(authority.status(SESSION)["state"], "paused");
+
+        forget_fences(&window);
+        let started = Instant::now();
+        authority.stop_action(SESSION, &generation);
+        stop_actions.push(last_fence_at(&window).duration_since(started).as_micros());
+
+        forget_fences(&window);
+        let receipt = Instant::now();
+        let confirm = authority.stop_confirmed(SESSION, &generation);
+        let (confirmed, ()) =
+            futures_util::join!(confirm, acknowledge_block(&window, &fixture.native));
+        assert!(confirmed);
+        confirmations.push(receipt.elapsed().as_micros());
+        stops.push(last_fence_at(&window).duration_since(receipt).as_micros());
+
+        let _ = window.gate.0.try_send(());
+        compio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            window.performed(),
+            1,
+            "only the dispatch made before inhibition"
+        );
+        assert_eq!(provider.bodies().len(), 1, "no queued steer is planned");
+        authority.drain().await.unwrap();
+        authority.shutdown().await.unwrap();
+    }
+    percentiles("saturated: speech onset -> runtime inhibit fence", inhibits);
+    percentiles("saturated: pause -> intent fence", pauses);
+    percentiles("saturated: stop action -> intent fence", stop_actions);
+    percentiles("saturated: stop confirmation round trip", confirmations);
+    percentiles("saturated: stop receipt -> block fence", stops.clone());
+    assert!(p95(&stops) < 50_000, "stop p95 {}us", p95(&stops));
+}
+
 #[compio::test]
 async fn pause_stop_action_and_stop_interrupt_a_steer_stalled_in_admission_and_late_acks_cannot_undo_them()
  {
@@ -859,4 +1431,385 @@ async fn stop_action_after_commit_fences_the_stalled_dispatch_and_keeps_the_gran
     assert_eq!(authority.status(SESSION)["state"], "active");
     assert_eq!(authority.status(SESSION)["generation"], generation.as_str());
     fixture.authority.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn interruptions_reach_their_fences_while_admission_is_slow_and_no_late_commit_dispatches_over_one_hundred_cycles()
+ {
+    const CYCLES: usize = 100;
+    const STALL_MICROS: u128 = 2_000_000;
+    const SLOW_ADMISSION: Duration = Duration::from_millis(3);
+    let (provider, planner) = planner_with(vec![], TEXT, Visual::Off);
+    let window = Window::acknowledging();
+    let fixture = Fixture::new(window.clone(), Some(planner), "off");
+    let authority = &fixture.authority;
+    let (mut pauses, mut stop_actions, mut stops, mut confirmations) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for cycle in 0..CYCLES {
+        let generation = fixture.grant(Control::Attended).await;
+        let request = format!("slow-admission-{cycle}");
+        reserved(authority.reserve_steer(
+            SESSION,
+            &generation,
+            &request,
+            SET_EIGHT,
+            Source::Spoken,
+        ));
+        compio::time::sleep(SLOW_ADMISSION).await;
+
+        forget_fences(&window);
+        let receipt = Instant::now();
+        assert!(authority.pause(SESSION, &generation, "user_takeover"));
+        pauses.push(last_fence_at(&window).duration_since(receipt).as_micros());
+        assert_eq!(authority.status(SESSION)["state"], "paused");
+        assert!(matches!(
+            authority.commit_steer(SESSION, &generation, &request, "msg_late_pause"),
+            Err(Error("stale"))
+        ));
+
+        forget_fences(&window);
+        let receipt = Instant::now();
+        authority.stop_action(SESSION, &generation);
+        stop_actions.push(last_fence_at(&window).duration_since(receipt).as_micros());
+        assert!(matches!(
+            authority.commit_steer(SESSION, &generation, &request, "msg_late_stop_action"),
+            Err(Error("stale"))
+        ));
+
+        forget_fences(&window);
+        let receipt = Instant::now();
+        let confirm = authority.stop_confirmed(SESSION, &generation);
+        let (confirmed, ()) =
+            futures_util::join!(confirm, acknowledge_block(&window, &fixture.native));
+        assert!(confirmed);
+        confirmations.push(receipt.elapsed().as_micros());
+        stops.push(last_fence_at(&window).duration_since(receipt).as_micros());
+        assert_eq!(authority.status(SESSION)["state"], "stopped");
+        assert!(matches!(
+            authority.commit_steer(SESSION, &generation, &request, "msg_late_stop"),
+            Err(Error("stale"))
+        ));
+        assert!(!authority.release_steer(SESSION, &generation, &request));
+        assert_eq!(window.performed(), 0, "cycle {cycle}");
+        assert_eq!(fixture.instructions(), 0, "cycle {cycle}");
+        authority.drain().await.unwrap();
+    }
+    compio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(window.performed(), 0, "a late commit dispatched");
+    assert_eq!(fixture.instructions(), 0);
+    assert!(provider.bodies().is_empty(), "no held steer was planned");
+    let slowest = [
+        percentiles("slow admission: pause -> intent fence", pauses.clone()),
+        percentiles(
+            "slow admission: stop action -> intent fence",
+            stop_actions.clone(),
+        ),
+        percentiles("slow admission: stop receipt -> block fence", stops.clone()),
+    ];
+    percentiles(
+        "slow admission: stop confirmation round trip",
+        confirmations,
+    );
+    assert!(
+        slowest.iter().all(|max| *max < STALL_MICROS),
+        "a fence stalled past {STALL_MICROS}us"
+    );
+    assert!(p95(&pauses) < 50_000, "pause p95 {}us", p95(&pauses));
+    assert!(
+        p95(&stop_actions) < 50_000,
+        "stop action p95 {}us",
+        p95(&stop_actions)
+    );
+    assert!(p95(&stops) < 50_000, "stop p95 {}us", p95(&stops));
+    authority.shutdown().await.unwrap();
+}
+
+fn frame_input_leaks(provider: &Provider, pixels: &str) -> bool {
+    provider
+        .bodies()
+        .iter()
+        .any(|body| stringify(body).contains(pixels))
+}
+
+fn performed_frames(window: &Window) -> Vec<u64> {
+    window
+        .performed
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|input| input["capturedAt"].as_u64())
+        .collect()
+}
+
+#[compio::test]
+async fn a_frame_read_in_flight_across_pause_and_resume_is_dropped_and_the_delayed_fresh_frame_is_planned_on()
+ {
+    let (provider, planner) = planner_with(
+        vec![
+            Reply::Revised(set_eight()),
+            Reply::Revised(set_eight()),
+            Reply::Offline,
+        ],
+        VISION,
+        Visual::Planner,
+    );
+    let window = Window::new(Perform::Apply);
+    window.script_frames(&[(120, OLD_PIXELS), (1, FRESH_PIXELS), (2, FRESH_PIXELS)]);
+    let stale_read = window.hold_next_frame();
+    let fixture = Fixture::new(window.clone(), Some(planner), "planner");
+    let generation = fixture.grant(Control::Attended).await;
+    fixture
+        .authority
+        .steer(SESSION, &generation, SET_EIGHT, Source::Typed)
+        .unwrap();
+    eventually(|| window.frames.load(Ordering::SeqCst) == 1).await;
+
+    assert!(
+        fixture
+            .authority
+            .pause(SESSION, &generation, "user_takeover")
+    );
+    assert!(fixture.authority.resume(SESSION, &generation).await);
+    let fresh_read = window.hold_next_frame();
+    stale_read.try_send(()).unwrap();
+    eventually(|| window.frames.load(Ordering::SeqCst) >= 2).await;
+    assert_eq!(window.performed(), 0, "a stale frame or plan dispatched");
+    assert!(
+        !frame_input_leaks(&provider, OLD_PIXELS),
+        "the planner was shown the pre-pause frame"
+    );
+
+    fresh_read.try_send(()).unwrap();
+    eventually(|| window.performed() >= 1).await;
+    let captured = performed_frames(&window);
+    assert!(
+        !captured.is_empty() && captured.iter().all(|at| (1_001..=1_003).contains(at)),
+        "dispatch was anchored to a stale frame: {captured:?}"
+    );
+    assert!(frame_input_leaks(&provider, FRESH_PIXELS));
+    assert!(!frame_input_leaks(&provider, OLD_PIXELS));
+    fixture.authority.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn the_first_frame_after_a_resume_is_requested_without_the_old_cursor_and_served_at_sequence_one()
+ {
+    let (started, planning) = async_channel::bounded(1);
+    let (release, released) = async_channel::bounded(1);
+    let (provider, planner) = planner_with(
+        vec![
+            Reply::HeldRevised(started, released, set_eight()),
+            Reply::Revised(set_eight()),
+            Reply::Offline,
+        ],
+        VISION,
+        Visual::Planner,
+    );
+    let window = Window::new(Perform::Apply);
+    window.script_frames(&[(120, OLD_PIXELS), (1, FRESH_PIXELS), (2, FRESH_PIXELS)]);
+    let fixture = Fixture::new(window.clone(), Some(planner), "planner");
+    let generation = fixture.grant(Control::Attended).await;
+    fixture
+        .authority
+        .steer(SESSION, &generation, SET_EIGHT, Source::Typed)
+        .unwrap();
+    compio::time::timeout(Duration::from_secs(5), planning.recv())
+        .await
+        .expect("the first plan started within five seconds")
+        .unwrap();
+    assert!(frame_input_leaks(&provider, OLD_PIXELS));
+
+    assert!(
+        fixture
+            .authority
+            .pause(SESSION, &generation, "user_takeover")
+    );
+    assert!(fixture.authority.resume(SESSION, &generation).await);
+    let _ = release.send(()).await;
+    eventually(|| window.performed() >= 1).await;
+
+    let requests = window.frame_requests.lock().unwrap().clone();
+    assert!(
+        requests.len() >= 2,
+        "no read followed the resume: {requests:?}"
+    );
+    assert_eq!(
+        requests[1], None,
+        "the first read after the resume was requested behind the old cursor: {requests:?}"
+    );
+    assert!(
+        requests.iter().all(|after| *after != Some(120)),
+        "a read was requested behind the old cursor: {requests:?}"
+    );
+    let captured = performed_frames(&window);
+    assert!(
+        !captured.is_empty() && captured.iter().all(|at| (1_001..=1_003).contains(at)),
+        "dispatch was anchored to a stale frame: {captured:?}"
+    );
+    let later = provider.bodies().into_iter().skip(1).collect::<Vec<_>>();
+    assert!(
+        !later
+            .iter()
+            .any(|body| stringify(body).contains(OLD_PIXELS))
+    );
+    assert!(
+        later
+            .iter()
+            .any(|body| stringify(body).contains(FRESH_PIXELS))
+    );
+    fixture.authority.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_frame_read_in_flight_across_a_target_change_is_never_consumed_and_the_new_target_serves_sequence_one()
+ {
+    let window = Window::new(Perform::Apply);
+    window.script_frames(&[(120, OLD_PIXELS), (1, FRESH_PIXELS)]);
+    let stale_read = window.hold_next_frame();
+    let fixture = Fixture::new(window.clone(), None, "planner");
+    let first = fixture.grant(Control::Attended).await;
+    let authority = fixture.authority.clone();
+    let stale = authority.frame(SESSION, &first, None);
+    let change = async {
+        eventually(|| window.frames.load(Ordering::SeqCst) == 1).await;
+        assert!(authority.stop(SESSION, &first));
+        eventually(|| authority.status(SESSION)["cleanup"] == "complete").await;
+        let next = fixture.grant(Control::Attended).await;
+        let fresh_read = window.hold_next_frame();
+        stale_read.try_send(()).unwrap();
+        (next, fresh_read)
+    };
+    let (late, (next, fresh_read)) = futures_util::join!(stale, change);
+    assert_ne!(next, first);
+    assert!(
+        late.is_none(),
+        "a frame from the previous target was consumed: {late:?}"
+    );
+    assert_eq!(window.performed(), 0);
+
+    let fresh = authority.frame(SESSION, &next, None);
+    let delay = async {
+        eventually(|| window.frames.load(Ordering::SeqCst) == 2).await;
+        fresh_read.try_send(()).unwrap();
+    };
+    let (fresh, ()) = futures_util::join!(fresh, delay);
+    let fresh = fresh.expect("the fresh frame was refused behind the old cursor");
+    assert_eq!(fresh["sequence"], 1);
+    assert_eq!(fresh["jpeg"], FRESH_PIXELS);
+    assert_eq!(fresh["capturedAt"], 1_001);
+    assert!(authority.frame(SESSION, &first, None).await.is_none());
+    assert_eq!(window.performed(), 0);
+    authority.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_command_is_settled_once_whichever_way_it_ends_and_an_unknown_one_is_refused() {
+    let window = Window::acknowledging();
+    let fixture = Fixture::new(window.clone(), None, "off");
+    let generation = fixture.grant(Control::Attended).await;
+    let authority = &fixture.authority;
+    let intent = authority.status(SESSION)["task"]["intent"]
+        .as_u64()
+        .unwrap();
+    let begin = |id: &str| json!({"op":"begin","commandID":id,"intent":intent,"capturedAt":now_ms(),"revision":7});
+    let ready = |id: &str| json!({"op":"ready","commandID":id,"intent":intent,"capturedAt":now_ms(),"revision":7,"action":{"platform":"macos","type":"setValue","elementID":SLIDER,"text":"8"}});
+    let id = |n: u8| format!("20000000-0000-4000-8000-{n:012x}");
+    let reports = || fixture.results.lock().unwrap().clone();
+
+    authority.command(SESSION, &generation, begin(&id(1))).await;
+    assert!(authority.inhibit(SESSION, &generation).await);
+    let late = authority.command(SESSION, &generation, ready(&id(1))).await;
+    assert_eq!(late["outcome"], "skipped");
+    let again = authority.command(SESSION, &generation, ready(&id(1))).await;
+    assert_eq!(again["outcome"], "skipped");
+    assert_eq!(
+        reports().len(),
+        1,
+        "drained then late ready: {:?}",
+        reports()
+    );
+    assert_eq!(reports()[0]["reason"], "user_input");
+
+    authority.command(SESSION, &generation, begin(&id(2))).await;
+    let cancelled = json!({"op":"cancelled","commandID":id(2),"intent":0,"capturedAt":now_ms()});
+    authority
+        .command(SESSION, &generation, cancelled.clone())
+        .await;
+    authority.command(SESSION, &generation, cancelled).await;
+    let late = authority.command(SESSION, &generation, ready(&id(2))).await;
+    assert_eq!(late["outcome"], "skipped");
+    assert_eq!(reports().len(), 2, "cancelled once: {:?}", reports());
+    assert_eq!(reports()[1]["outcome"], "cancelled");
+    for settled in [1, 2] {
+        let reopened = authority
+            .command(SESSION, &generation, begin(&id(settled)))
+            .await;
+        assert_eq!(reopened, json!({"outcome":"refused","reason":"stale"}));
+        let late = authority
+            .command(SESSION, &generation, ready(&id(settled)))
+            .await;
+        assert_eq!(late["outcome"], "skipped");
+    }
+    assert_eq!(reports().len(), 2, "a retained id is never reopened");
+    assert!(window.presented.lock().unwrap().is_empty());
+
+    let stranger = authority.command(SESSION, &generation, ready(&id(3))).await;
+    assert_eq!(stranger["reason"], "unknown");
+    authority.command(SESSION, &generation, ready(&id(3))).await;
+    assert_eq!(reports().len(), 3, "an unknown command is refused once");
+    assert_eq!(reports()[2]["reason"], "unknown");
+
+    for n in 10..10 + 70 {
+        authority.command(SESSION, &generation, ready(&id(n))).await;
+    }
+    assert_eq!(
+        reports().len(),
+        73,
+        "every distinct unknown command is refused"
+    );
+    assert_eq!(window.performed(), 0);
+    authority.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn a_dispatched_command_is_never_reopened_or_dispatched_twice() {
+    let window = Window::acknowledging();
+    let fixture = Fixture::new(window.clone(), None, "off");
+    let generation = fixture.grant(Control::Attended).await;
+    let authority = &fixture.authority;
+    let observed = authority.observe(SESSION, &generation).await.unwrap();
+    let revision = observed["revision"].as_u64().unwrap();
+    let intent = authority.status(SESSION)["task"]["intent"]
+        .as_u64()
+        .unwrap();
+    let id = "20000000-0000-4000-8000-0000000000aa";
+    let update = |op: &str| json!({"op":op,"commandID":id,"intent":intent,"capturedAt":now_ms(),"revision":revision,"action":{"platform":"macos","type":"setValue","elementID":SLIDER,"text":"8"}});
+    authority
+        .command(SESSION, &generation, update("begin"))
+        .await;
+    let first = authority
+        .command(SESSION, &generation, update("ready"))
+        .await;
+    assert_eq!(first["outcome"], "executed", "{first}");
+    assert_eq!(window.performed(), 1);
+    let reports = fixture.results.lock().unwrap().len();
+    let presented = window.presented.lock().unwrap().len();
+    let reopened = authority
+        .command(SESSION, &generation, update("begin"))
+        .await;
+    assert_eq!(reopened, json!({"outcome":"refused","reason":"stale"}));
+    for _ in 0..2 {
+        let again = authority
+            .command(SESSION, &generation, update("ready"))
+            .await;
+        assert_eq!(again["outcome"], "skipped");
+    }
+    assert_eq!(window.performed(), 1, "one effect for one command");
+    assert_eq!(fixture.results.lock().unwrap().len(), reports);
+    assert_eq!(
+        window.presented.lock().unwrap().len(),
+        presented,
+        "a refused update presents nothing"
+    );
+    authority.shutdown().await.unwrap();
 }

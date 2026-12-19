@@ -128,7 +128,7 @@ describe("Atelier motion runs only where something is active (R14)", () => {
     const board = (await ui("board.css")).rules
     const entry = base(board, ".canvas[data-entering] .sheet.board-sheet")
     expect(base((await ui("timeline.css")).rules, ".timeline-view[data-entering] .swimlanes__row").animation).toBe(entry.animation)
-    expect(entry.animation).toBe("sheet-rise var(--yc-motion-effect-dur) var(--yc-ease-entrance) backwards")
+    expect(entry.animation).toBe("sheet-rise 330ms var(--yc-ease-reference, cubic-bezier(.2, .82, .26, 1)) backwards")
     const rise = board.find((rule) => rule.header === "from" && rule.conditions.includes("@keyframes sheet-rise"))
     expect(rise?.declarations.translate).toContain("var(--yc-motion-travel)")
     expect(board.filter((rule) => rule.declarations.animation?.startsWith("sheet-rise") && !rule.header.includes("[data-entering]"))).toEqual([])

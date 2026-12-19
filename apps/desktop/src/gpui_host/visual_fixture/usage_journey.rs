@@ -243,7 +243,7 @@ pub fn usage_journey(viewport: Option<&str>) -> Result<(), String> {
                     None
                 });
                 match step {
-                    Ok(Some(checked)) => { *result.borrow_mut() = checked; cx.update(|cx| cx.quit()); return; }
+                    Ok(Some(checked)) => { if checked.is_ok() { println!("AppKit Usage fixture focused and edited native fields, opened the common empty report and scoped details, then confirmed exactly one model-guidance clear at {width}x{height}."); } *result.borrow_mut() = checked; cx.update(|cx| cx.quit()); return; }
                     Ok(None) => {}
                     Err(error) => { *result.borrow_mut() = Err(format!("update AppKit Usage fixture: {error}")); cx.update(|cx| cx.quit()); return; }
                 }
@@ -252,11 +252,5 @@ pub fn usage_journey(viewport: Option<&str>) -> Result<(), String> {
             cx.update(|cx| cx.quit());
         }).detach();
     });
-    let checked = outcome.replace(Ok(()));
-    if checked.is_ok() {
-        println!(
-            "AppKit Usage fixture focused and edited native fields, opened the common empty report and scoped details, then confirmed exactly one model-guidance clear at {width}x{height}."
-        );
-    }
-    checked
+    outcome.replace(Ok(()))
 }

@@ -82,7 +82,7 @@ const INVARIANT_LAYOUT = {
   "--yc-radius-detail": "4px",
   "--yc-radius-control": "6px",
   "--yc-radius-card": "8px",
-  "--yc-radius-composer": "12px",
+  "--yc-radius-composer": "20px",
   "--yc-radius-sheet": "8px",
   "--yc-radius-pill": "999px",
   "--yc-icon-xs": "14px",
@@ -216,17 +216,32 @@ describe("approved token contract", () => {
     expect(dark["--yc-elevation-sheet"]).toBe("0 1px 2px rgba(4, 6, 11, 0.42), 0 10px 24px -6px rgba(4, 6, 11, 0.56), inset 0 1px 0 rgba(224, 226, 237, 0.08)")
   })
 
-  test("paints the Signal desk, sheet and role grammar in both modes", async () => {
+  test("paints the workbench desk, sheet and role grammar by default in both modes", async () => {
     const sheet = await readStylesheet("tokens.css")
     const light = rootDeclarations(sheet)
     const dark = blockDeclarations(sheet, '[data-theme="dark"]')
     expect(pick(light, ["--yc-plane-canvas", "--yc-line-dot", "--yc-plane-sheet", "--yc-plane-recess", "--yc-line-divider", "--yc-ink", "--yc-ink-secondary", "--yc-accent-solid", "--yc-danger-solid", "--yc-success-solid", "--yc-warning-solid"])).toEqual({
-      "--yc-plane-canvas": "#fbf9f4", "--yc-line-dot": "#d0d2da", "--yc-plane-sheet": "#ffffff", "--yc-plane-recess": "#eae8e3", "--yc-line-divider": "#c3c6d7",
-      "--yc-ink": "#1b1c19", "--yc-ink-secondary": "#434655", "--yc-accent-solid": "#004ac6", "--yc-danger-solid": "#943700", "--yc-success-solid": "#245c3e", "--yc-warning-solid": "#92400e",
+      "--yc-plane-canvas": "#f3f3f9", "--yc-line-dot": "#d6d6e6", "--yc-plane-sheet": "#ffffff", "--yc-plane-recess": "#ebebf5", "--yc-line-divider": "#d9d9ea",
+      "--yc-ink": "#191927", "--yc-ink-secondary": "#4d5065", "--yc-accent-solid": "#066a52", "--yc-danger-solid": "#943700", "--yc-success-solid": "#066a52", "--yc-warning-solid": "#92400e",
     })
     expect(pick(dark, ["--yc-plane-canvas", "--yc-line-dot", "--yc-plane-sheet", "--yc-plane-recess", "--yc-line-divider", "--yc-ink", "--yc-ink-secondary", "--yc-accent-solid", "--yc-danger-solid", "--yc-success-solid", "--yc-warning-solid"])).toEqual({
+      "--yc-plane-canvas": "#0d0e13", "--yc-line-dot": "#2a2b36", "--yc-plane-sheet": "#181922", "--yc-plane-recess": "#12131c", "--yc-line-divider": "#2a2b36",
+      "--yc-ink": "#f2f2fa", "--yc-ink-secondary": "#b4b6c7", "--yc-accent-solid": "#73e3bd", "--yc-danger-solid": "#ffb4a1", "--yc-success-solid": "#73e3bd", "--yc-warning-solid": "#f6c36b",
+    })
+    for (const tokens of [light, dark]) expect(tokens["--yc-focus"]).toBe(tokens["--yc-accent-graphic"])
+  })
+
+  test("keeps the Signal desk, sheet and role grammar for pages without the workbench", async () => {
+    const sheet = await readStylesheet("tokens.css")
+    const light = declarationsWhere(sheet, (rule) => rule.header === ':root[data-scheme="default"]:not(:has(.app))')
+    const dark = declarationsWhere(sheet, (rule) => rule.header === ':root[data-scheme="default"][data-theme="dark"]:not(:has(.app))')
+    expect(pick(light, ["--yc-plane-canvas", "--yc-line-dot", "--yc-plane-sheet", "--yc-plane-recess", "--yc-line-divider", "--yc-ink", "--yc-ink-secondary", "--yc-accent-solid", "--yc-success-solid", "--yc-radius-composer"])).toEqual({
+      "--yc-plane-canvas": "#fbf9f4", "--yc-line-dot": "#d0d2da", "--yc-plane-sheet": "#ffffff", "--yc-plane-recess": "#eae8e3", "--yc-line-divider": "#c3c6d7",
+      "--yc-ink": "#1b1c19", "--yc-ink-secondary": "#434655", "--yc-accent-solid": "#004ac6", "--yc-success-solid": "#245c3e", "--yc-radius-composer": "12px",
+    })
+    expect(pick(dark, ["--yc-plane-canvas", "--yc-line-dot", "--yc-plane-sheet", "--yc-plane-recess", "--yc-line-divider", "--yc-ink", "--yc-ink-secondary", "--yc-accent-solid", "--yc-success-solid"])).toEqual({
       "--yc-plane-canvas": "#0b0e15", "--yc-line-dot": "#2e3749", "--yc-plane-sheet": "#1d2027", "--yc-plane-recess": "#10131b", "--yc-line-divider": "#424754",
-      "--yc-ink": "#e0e2ed", "--yc-ink-secondary": "#c2c6d6", "--yc-accent-solid": "#4d8eff", "--yc-danger-solid": "#ffb4a1", "--yc-success-solid": "#62dcad", "--yc-warning-solid": "#f6c36b",
+      "--yc-ink": "#e0e2ed", "--yc-ink-secondary": "#c2c6d6", "--yc-accent-solid": "#4d8eff", "--yc-success-solid": "#62dcad",
     })
     for (const tokens of [light, dark]) expect(tokens["--yc-focus"]).toBe(tokens["--yc-accent-graphic"])
   })

@@ -93,6 +93,7 @@ for (const scene of [{ width: 1440, theme: "dark", provider: "geminiLive" }, { w
       await activateFocusedButton(page)
       await waitFor(page, `${mic}.dataset.voice === 'error' && ${status}.includes('permission was denied')`)
       expect(await page.evaluate(`[syntheticMic.requests, voiceFixture.report().starts.length, ${mic}.getAttribute('aria-label')]`)).toEqual([1, 0, "Start voice chat"])
+      expect(await page.evaluate(`voiceFixture.report().checks.map(check => [check.sessionID, check.provider, 'profile' in check])`)).toEqual([["ses_fixture", scene.provider, false]])
 
       await page.evaluate(`syntheticMic.deny = false`)
       await page.evaluate(`${mic}.focus()`)
@@ -129,6 +130,76 @@ for (const scene of [{ width: 1440, theme: "dark", provider: "geminiLive" }, { w
       await waitFor(page, `${mic}.dataset.voice === 'error'`)
       expect(await page.evaluate(`[syntheticMic.track.readyState, voiceFixture.report().actions.filter(([action]) => action === 'stop').length]`)).toEqual(["ended", 2])
       await page.evaluate(`syntheticMic.context.close()`)
+    } finally { await page.close() }
+  }, 30_000)
+}
+
+test("a microphone that cannot start says why, opens nothing and never reaches the machine", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.setReducedMotion(true)
+    await page.injectOnNewDocument(`(() => {
+      localStorage.setItem('ycoding.remote.composer-collapsed', 'true');
+      window.syntheticMic = { requests: 0 };
+      Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async () => { window.syntheticMic.requests++; throw new DOMException('synthetic denial', 'NotAllowedError') } });
+    })()`)
+    await page.navigate(new URL(`/verify/remote.html?scenario=reading-room-1440&theme=dark&voiceFixture`, origin).href)
+    await waitFor(page, `!!${mic}`)
+    expect(await page.evaluate(`[${mic}.getAttribute('aria-disabled'), ${mic}.getAttribute('aria-description')]`)).toEqual(["true", "Connect to this Session to start voice chat."])
+    await page.evaluate(`${mic}.click()`)
+    await waitFor(page, `${status}.includes('no microphone was opened') && ${status}.includes('nothing was charged')`)
+    expect(await page.evaluate(`[syntheticMic.requests, voiceFixture.report().checks.length, voiceFixture.report().starts.length, ${mic}.dataset.voice]`)).toEqual([0, 0, 0, "idle"])
+  } finally { await page.close() }
+}, 30_000)
+
+for (const route of [{ provider: "geminiLive", serverProvider: "google", profile: "studio", label: "Gemini Live" }, { provider: "openaiRealtime", serverProvider: "openai", profile: "work", label: "OpenAI Realtime" }] as const) {
+  test(`the configured ${route.label} profile the machine no longer has is refused with the typed unavailable message before any microphone or stream, then starts again once restored, ignoring legacy browser profiles`, async () => {
+    const page = await browser.openPage()
+    try {
+      await page.setReducedMotion(true)
+      await page.injectOnNewDocument(`(() => {
+        localStorage.removeItem('ycoding.remote.composer-collapsed');
+        localStorage.setItem('ycoding.voice.v2', JSON.stringify({ version: 2, source: ${JSON.stringify(route.provider)}, chat: ${JSON.stringify(route.provider)}, provider: ${JSON.stringify(route.provider)}, profiles: { ${route.provider}: "stale-browser-profile" } }));
+        window.syntheticMic = { requests: 0 };
+        Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async () => {
+          syntheticMic.requests++;
+          const context = new AudioContext();
+          const destination = context.createMediaStreamDestination();
+          const generator = context.createOscillator();
+          generator.connect(destination); generator.start();
+          await context.resume();
+          syntheticMic.track = destination.stream.getAudioTracks()[0];
+          return destination.stream;
+        }});
+      })()`)
+      const fixture = new URL(`/verify/remote.html?scenario=reading-room-1440&theme=dark&voiceFixture&voiceProvider=${route.serverProvider}`, origin).href
+      await page.navigate(fixture)
+      await waitFor(page, `!!${mic} && ${mic}.getAttribute('aria-disabled') === 'false' && !!document.querySelector('.composer__input:not(:disabled)')`)
+      await page.evaluate(`voiceFixture.runtimeLacks(${JSON.stringify(route.profile)}, true)`)
+      const request = { sessionID: "ses_fixture", provider: route.provider, check: true, hasProfile: false }
+      const checks = () => page.evaluate(`voiceFixture.report().checks.map(check => ({ sessionID: check.sessionID, provider: check.provider, check: check.check, hasProfile: 'profile' in check, hasEpoch: typeof check.clientEpoch === 'string' && check.clientEpoch.length > 0 }))`)
+      const opened = () => page.evaluate(`[syntheticMic.requests, voiceFixture.report().starts.length]`)
+
+      await page.evaluate(`${mic}.click()`)
+      await waitFor(page, `${status}.includes('Press the microphone again to start') && ${status}.includes(${JSON.stringify(`API key profile “${route.profile}”`)})`)
+      await page.evaluate(`${mic}.click()`)
+      await waitFor(page, `${mic}.dataset.voice === 'error' && ${status}.includes('Voice is unavailable on this machine')`)
+      expect(await checks()).toEqual([{ ...request, hasEpoch: true }])
+      expect(await opened()).toEqual([0, 0])
+
+      await page.evaluate(`${mic}.click()`)
+      await waitFor(page, `voiceFixture.report().checks.length === 2 && ${mic}.dataset.voice === 'error'`)
+      expect(await checks()).toEqual([{ ...request, hasEpoch: true }, { ...request, hasEpoch: true }])
+      expect(await opened()).toEqual([0, 0])
+
+      await page.evaluate(`voiceFixture.runtimeLacks(${JSON.stringify(route.profile)}, false)`)
+      await page.evaluate(`${mic}.focus()`)
+      await activateFocusedButton(page)
+      await waitFor(page, `voiceFixture.report().starts.length === 1 && ${status} === 'Listening'`)
+      expect(await checks()).toEqual([{ ...request, hasEpoch: true }, { ...request, hasEpoch: true }, { ...request, hasEpoch: true }])
+      expect(await page.evaluate(`[syntheticMic.requests, voiceFixture.report().starts.map(start => [start.sessionID, start.provider])]`)).toEqual([1, [["ses_fixture", route.provider]]])
+      await page.evaluate(`${mic}.click()`)
+      await waitFor(page, `${mic}.dataset.voice === 'idle'`)
     } finally { await page.close() }
   }, 30_000)
 }
