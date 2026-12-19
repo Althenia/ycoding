@@ -1,9 +1,7 @@
 use crate::{
-    chrome,
     decision::Call,
     keymap::SelectAction,
     session::{App, Modal},
-    style::Color,
     terminal::{self, Editor, Key},
     wire::{self, field},
 };
@@ -198,44 +196,6 @@ impl Capabilities {
                 "meeting.{provider}.profile is not set. Add {} API-key profile in Integrations, then set meeting.{provider}.profile in ycoding.json.",
                 Self::provider_article_name(provider)
             )
-        }
-    }
-
-    pub(crate) fn voice_footer_badge(&self) -> Option<(String, Color)> {
-        if !self.loaded {
-            return None;
-        }
-        if self.voice_ready() {
-            let label = match (
-                self.voice_provider.as_deref(),
-                self.voice_profile.as_deref(),
-            ) {
-                (Some(provider), Some(profile)) => format!("Voice: {provider}/{profile}"),
-                (Some(provider), None) => format!("Voice: {provider}"),
-                _ => "Voice: ready".into(),
-            };
-            Some((label, chrome::SUCCESS))
-        } else {
-            Some(("Voice: disabled".into(), chrome::WARNING))
-        }
-    }
-
-    pub(crate) fn meeting_footer_badge(&self) -> Option<(String, Color)> {
-        if !self.loaded {
-            return None;
-        }
-        if self.meeting_ready() {
-            let label = match (
-                self.meeting_provider.as_deref(),
-                self.meeting_profile.as_deref(),
-            ) {
-                (Some(provider), Some(profile)) => format!("Meeting: {provider}/{profile}"),
-                (Some(provider), None) => format!("Meeting: {provider}"),
-                _ => "Meeting: ready".into(),
-            };
-            Some((label, chrome::SUCCESS))
-        } else {
-            Some(("Meeting: disabled".into(), chrome::WARNING))
         }
     }
 }

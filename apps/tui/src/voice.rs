@@ -704,7 +704,7 @@ mod tests {
                 && rendered.contains("profile in ycoding.json."),
             "{rendered}"
         );
-        assert!(rendered.contains("Voice: disabled"), "{rendered}");
+        assert!(!rendered.contains("Voice: disabled"), "{rendered}");
         assert!(!rendered.contains("Voice: Connecting"), "{rendered}");
         assert!(app.voice.device.is_none());
     }
@@ -731,7 +731,7 @@ mod tests {
             unwrapped.contains(&target),
             "expected full setup_issue in narrow Voice panel:\n{rendered}"
         );
-        assert!(rendered.contains("Voice: disabled"), "{rendered}");
+        assert!(!rendered.contains("Voice: disabled"), "{rendered}");
         assert!(app.voice.device.is_none());
     }
 }

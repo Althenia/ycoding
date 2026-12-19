@@ -425,7 +425,7 @@ fn live_control_missing_profile_renders_full_setup_issue_after_press() {
 }
 
 #[test]
-fn live_control_footer_stays_leading_with_voice_and_meeting_badges() {
+fn live_control_footer_omits_idle_voice_and_meeting_badges() {
     let mut app = session("ses_live");
     app.capabilities = crate::meeting::Capabilities::from_value(json!({
         "enabled": false,
@@ -446,11 +446,7 @@ fn live_control_footer_stays_leading_with_voice_and_meeting_badges() {
         }),
     );
     let row = footer_row(&app, (160, 40));
-    let live_pos = row.find("macOS active").expect(&row);
-    let voice_pos = row.find("Voice: disabled").expect(&row);
-    let meeting_pos = row.find("Meeting: disabled").expect(&row);
-    assert!(
-        live_pos < voice_pos && voice_pos < meeting_pos,
-        "expected interaction leading before voice/meeting: {row}"
-    );
+    assert!(row.contains("macOS active"), "{row}");
+    assert!(!row.contains("Voice: disabled"), "{row}");
+    assert!(!row.contains("Meeting: disabled"), "{row}");
 }

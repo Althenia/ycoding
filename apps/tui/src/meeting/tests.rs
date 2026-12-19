@@ -715,15 +715,15 @@ fn disabled_meeting_renders_setup_issue_and_refuses_start() {
         "{rendered}"
     );
     assert!(rendered.contains("Meeting capture is off."), "{rendered}");
-    assert!(rendered.contains("Voice: disabled"), "{rendered}");
-    assert!(rendered.contains("Meeting: disabled"), "{rendered}");
+    assert!(!rendered.contains("Voice: disabled"), "{rendered}");
+    assert!(!rendered.contains("Meeting: disabled"), "{rendered}");
     app.press(Key::Enter, SIZE);
     assert!(due(&mut app, Instant::now()).is_none());
     assert!(frame(&app).contains("Meeting capture is off."));
 }
 
 #[test]
-fn missing_profile_and_ready_footer_badges_render_accurately() {
+fn missing_profile_and_ready_footer_badges_are_omitted() {
     let mut app = app();
     let issue = "meeting.google.profile is not set. Add a Google API-key profile in Integrations, then set meeting.google.profile in ycoding.json.";
     app.capabilities = Capabilities::from_value(json!({
@@ -739,8 +739,8 @@ fn missing_profile_and_ready_footer_badges_render_accurately() {
     let footer = testing::grid(&view::frame(&app, (110, 50)))
         .rows()
         .join("\n");
-    assert!(footer.contains("Voice: disabled"), "{footer}");
-    assert!(footer.contains("Meeting: disabled"), "{footer}");
+    assert!(!footer.contains("Voice: disabled"), "{footer}");
+    assert!(!footer.contains("Meeting: disabled"), "{footer}");
     open(&mut app);
     let snapshot = take(&mut app, "meeting.snapshot");
     reply(&mut app, snapshot, idle_room());
@@ -763,11 +763,11 @@ fn missing_profile_and_ready_footer_badges_render_accurately() {
         .rows()
         .join("\n");
     assert!(
-        ready_footer.contains("Voice: openai/work-openai"),
+        !ready_footer.contains("Voice: openai/work-openai"),
         "{ready_footer}"
     );
     assert!(
-        ready_footer.contains("Meeting: google/work-google"),
+        !ready_footer.contains("Meeting: google/work-google"),
         "{ready_footer}"
     );
 }

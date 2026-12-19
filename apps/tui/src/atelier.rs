@@ -794,24 +794,18 @@ pub(crate) fn footer(
         items.extend(status_items(app));
         items
     };
-    if app.id.is_some() {
-        let meeting = if app.meeting.active() {
-            Some(("Meeting: live".into(), SUCCESS))
-        } else {
-            app.capabilities.meeting_footer_badge()
-        };
-        if let Some((label, fg)) = meeting {
-            left.insert(
-                0,
-                vec![seg(label, ink(fg), Some(Intent::Run(Command::Meetings)))],
-            );
-        }
+    if app.id.is_some() && app.meeting.active() {
+        left.insert(
+            0,
+            vec![seg(
+                "Meeting: live",
+                ink(SUCCESS),
+                Some(Intent::Run(Command::Meetings)),
+            )],
+        );
     }
     if app.id.is_some()
-        && let Some((label, fg)) = app
-            .voice
-            .footer(&app.capabilities)
-            .or_else(|| app.capabilities.voice_footer_badge())
+        && let Some((label, fg)) = app.voice.footer(&app.capabilities)
     {
         left.insert(
             0,
