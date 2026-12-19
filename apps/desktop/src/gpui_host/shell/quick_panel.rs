@@ -485,7 +485,7 @@ impl Desktop {
                             let tx = self.sender.clone();
                             let archive = gpui_view::action_button_with_body(
                                 format!("quick-session-archive-{}", row.id),
-                                icon(Icon::Close, 16., palette.secondary_ink),
+                                icon(Icon::Trash, 16., palette.secondary_ink),
                                 format!("Archive {title}"),
                                 None,
                                 Rc::new(move || {

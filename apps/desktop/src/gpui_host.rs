@@ -429,6 +429,7 @@ struct Desktop {
     focus_updates_on_settings_entry: bool,
     companion: companion::Panel,
     quick_panel: Option<shell::quick_panel::Kind>,
+    quick_recents: Option<(String, u64)>,
     companion_window: Option<gpui::WindowHandle<companion_window::CompanionWindow>>,
     workbench: workbench::Bench,
     voice: voice::Voice,
@@ -699,6 +700,7 @@ impl Desktop {
                     root.page_find();
                     root.poll_remote();
                     root.poll_meeting();
+                    root.poll_quick_recents();
                     root.service_tick();
                     if root
                         .pairing_identity()
@@ -881,6 +883,7 @@ impl Desktop {
             focus_updates_on_settings_entry: false,
             companion,
             quick_panel: None,
+            quick_recents: None,
             companion_window: None,
             workbench,
             voice: voice::Voice::new(voice_prefs, cx),

@@ -1418,7 +1418,7 @@ async fn window_loop(
                         }
                     }
                     Intent::Meeting(request) => {
-                        if workspace.meeting_window && visible {
+                        if visible && (workspace.meeting_window || request.command.history()) {
                             start_meeting(
                                 &workspace,
                                 &snapshot,
@@ -22723,6 +22723,20 @@ mod workspace_page_tests {
                             json!({"meeting_id":"meet_2","session_id":"ses_bg","phase":phase,"mode":"when-addressed","muted":false,"revision":revision,"speaking":false,"speaking_enabled":false,"dropped_audio_ms":0}),
                         ))
                     }
+                    "meeting.list" => {
+                        assert_eq!(
+                            request.scope.target,
+                            Some(workspace::location_scope("/work"))
+                        );
+                        workspace_support::assert_request_data(
+                            &request,
+                            json!({"query":{"location":{"directory":"/work"}},"limit":50}),
+                        );
+                        Ok(workspace_support::success(
+                            request,
+                            json!([{"meeting_id":"meet_0","session_id":"ses_m","title":"Design handoff","status":"stopped","created_at":"2026-12-19T10:00:00Z","updated_at":"2026-12-19T11:00:00Z"}]),
+                        ))
+                    }
                     "meeting.capabilities" | "meeting.snapshot" | "meeting.intelligence" => {
                         assert_eq!(
                             request.scope.target,
@@ -22950,6 +22964,27 @@ mod workspace_page_tests {
         .unwrap();
         wait_live(vec!["ses_a".into()]).await;
 
+        app.submit(Intent::Meeting(Box::new(crate::meeting::Request {
+            directory: "/work".into(),
+            revision,
+            epoch: app.snapshot().meeting.epoch,
+            id: None,
+            command: crate::meeting::Command::ListRecent(String::new()),
+        })))
+        .unwrap();
+        crate::runtime::timeout(Duration::from_secs(5), async {
+            while app.snapshot().meeting.recents.is_empty() {
+                crate::runtime::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the main window lists meeting history for its Location");
+        assert_eq!(app.snapshot().meeting.recents[0].title, "Design handoff");
+        assert_eq!(
+            app.snapshot().chat.selected_session.as_deref(),
+            Some("ses_a")
+        );
+
         let secondary = app.meeting_window().unwrap();
         let (wake, changes) = async_channel::bounded(1);
         assert!(secondary.watch(wake));
@@ -23015,6 +23050,7 @@ mod workspace_page_tests {
         assert_eq!(
             meeting_calls(),
             [
+                "meeting.list",
                 "meeting.capabilities",
                 "meeting.snapshot",
                 "meeting.intelligence"
@@ -23055,7 +23091,7 @@ mod workspace_page_tests {
         .await
         .unwrap();
         assert_eq!(secondary.snapshot().meeting.session(), Some("ses_bg"));
-        assert_eq!(&meeting_calls()[3..], &["meeting.start", "meeting.join"]);
+        assert_eq!(&meeting_calls()[4..], &["meeting.start", "meeting.join"]);
         secondary.submit(Intent::NewChat).unwrap();
         crate::runtime::timeout(Duration::from_secs(5), async {
             while secondary.snapshot().meeting.room.is_some() {

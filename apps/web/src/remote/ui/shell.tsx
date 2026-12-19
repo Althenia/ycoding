@@ -39,7 +39,7 @@ import {
   subagentQuestionHeader,
   withQueuePosition,
 } from "../decision-dock"
-import type { RemoteStoreState, SessionInfoView } from "../store"
+import { selectedConnectorWorkspace, type RemoteStoreState, type SessionInfoView } from "../store"
 import {
   standalonePlacement,
   accountReadState,
@@ -379,7 +379,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const canCreateSession = () => state().connection.kind === "connected" && state().transport.kind === "open"
   const meeting = createMeetingWorkspace(remote.store.link, () => canCreateSession() ? remote.scope() : undefined)
   const [meetingScreen, setMeetingScreen] = createSignal<MeetingScreen | undefined>()
-  const meetingWorkspaceID = () => state().selectedSessionInfo?.workspaceID ?? state().selectedWorkspaceID ?? newSessionWorkspaceID()
+  const meetingWorkspaceID = () => selectedConnectorWorkspace(state(), newSessionWorkspaceID())
   createEffect(on(remote.select(current => current.activeDeviceID), () => { setMeetingScreen(undefined); meeting.clear() }, { defer: true }))
   const readinessTarget = createMemo(() => {
     const scope = canCreateSession() ? remote.scope() : undefined

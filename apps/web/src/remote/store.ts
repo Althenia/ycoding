@@ -6813,6 +6813,12 @@ export function notificationSessionTitle(state: {
     (state.selectedSessionInfo?.id === sessionID ? state.selectedSessionInfo.title : undefined)
 }
 
+export const selectedConnectorWorkspace = (state: Pick<RemoteStoreState, "selectedSessionInfo" | "selectedWorkspaceID" | "sessionGroups">, fallback?: string): string | undefined => {
+  const session = state.selectedSessionInfo
+  if (session === undefined) return state.selectedWorkspaceID ?? fallback
+  return state.sessionGroups.find((group) => group.projectID === session.projectID && group.directory === session.directory && group.workspaceID === session.workspaceID)?.id
+}
+
 export function readSessionInfo(value: unknown, options: { readonly running?: boolean; readonly attention?: boolean; readonly failed?: boolean; readonly lost?: boolean } = {}): SessionInfoView | undefined {
   if (typeof value !== "object" || value === null) return undefined
   const record = value as Record<string, unknown>

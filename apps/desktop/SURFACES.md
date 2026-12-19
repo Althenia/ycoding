@@ -70,9 +70,9 @@ Before and After name `visual_scene` scenes. Capture each in both themes (append
 | `settings:Models & Providers` | settings | `src/management.rs` | collapsed, expanded, editing, failed | settings_section, segmented, text_action | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
 | `settings:MCP` | settings | `src/management.rs` | collapsed, expanded, editing, failed | settings_section, segmented, text_action | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
 | `settings:settings-machine` | settings | `src/gpui_host/panels.rs` | collapsed, expanded, editing, failed | settings_section, segmented, text_action | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
-| `settings:settings-attention` | settings | `src/gpui_host/panels.rs` | collapsed, expanded, editing, failed | settings_section, segmented, text_action | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
 | `modal:Models` | modal | `src/gpui_host/command_sheet.rs` | closed, open, filtered, selected | overlay, action_button | `atelier-model` | `atelier-model` | `tests/gpui_atelier.rs` |
 | `modal:Commands` | modal | `src/gpui_host/command_sheet.rs` | closed, open, filtered, empty, selected | overlay, text_action | `atelier-palette`, `atelier-palette-empty`, `atelier-slash` | `atelier-palette`, `atelier-palette-empty`, `atelier-slash` | `command_palette_tests` |
+| `modal:Sessions and navigation` | modal | `src/gpui_host/shell.rs` | closed, open, filtered, selected | overlay, action_button | `atelier-default` | `atelier-default` | review-only native capture |
 | `modal:Request Chrome control` | modal | `src/gpui_host/interaction.rs` | requested, approved, denied, failed | overlay, action_button | `atelier-gates` | `atelier-gates` | `tests/gpui_requests.rs` |
 | `modal:Appearance` | modal | `src/gpui_host/panels.rs` | closed, open, light, dark | overlay, segmented | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
 | `modal:session_tools` | modal | `src/gpui_host/session_tools.rs` | closed, open, running, empty | overlay, action_button | `atelier-processing` | `atelier-processing` | `gpui_host::session_tools::tests`, `tests/workspace_controller.rs` |
@@ -318,6 +318,7 @@ Before and After name `visual_scene` scenes. Capture each in both themes (append
 | `icon:ThumbDown` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | `tests/gpui_transcript.rs` |
 | `icon:Copy` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
 | `icon:Undo` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
+| `icon:Trash` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
 | `icon:Edit` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
 | `icon:ArrowUp` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
 | `icon:Stop` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
@@ -359,6 +360,7 @@ Before and After name `visual_scene` scenes. Capture each in both themes (append
 | `component:brand_mark` | component | `src/gpui_host/shell.rs` | rest, hover, focus, connected, waiting, failed | tokens | `atelier-default`, `atelier-offline` | `atelier-default`, `atelier-offline` | `shell::tests`, `tests/gpui_shell.rs` |
 | `component:wordmark` | component | `src/gpui_host/shell.rs` | rest, hover, focus, connected, waiting, failed | tokens | `atelier-default`, `atelier-offline` | `atelier-default`, `atelier-offline` | `shell::tests`, `tests/gpui_shell.rs` |
 | `component:status_dot_colored` | component | `src/gpui_host/shell.rs` | rest, hover, focus, connected, waiting, failed | tokens | `atelier-default`, `atelier-offline` | `atelier-default`, `atelier-offline` | `shell::tests`, `tests/gpui_shell.rs` |
+| `component:header_glyph` | component | `src/gpui_host/shell.rs` | rest, hover, focus, disabled | tokens | `atelier-default` | `atelier-default` | review-only native capture |
 | `component:icon` | component | `src/gpui_host/icons.rs` | rest, hover, focus, disabled | tokens | `atelier-default` | `atelier-default` | `tests/gpui_atelier.rs` |
 | `component:directory` | component | `src/gpui_host/motion.rs` | entering, settled, reduced motion | screen index, search, review strip | `atelier-default` | `atelier-default` → Review all 135 screens | `screen_index::tests`, native directory navigation |
 | `component:view_in` | component | `src/gpui_host/motion.rs` | running, settled, reduced motion, viewer curve (D109) | tokens | `atelier-focus` | `atelier-focus` | `motion::tests` |

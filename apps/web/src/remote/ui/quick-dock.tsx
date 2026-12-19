@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from "solid-js"
 import { isRemoteSessionActionAuthorized } from "../../../../shared/src/remote/session-actions"
 import { Icon, type IconName } from "../../ui/icon"
 import { useRemote } from "../context"
@@ -48,15 +48,22 @@ export function QuickSessions(props: {
   const [error, setError] = createSignal("")
   const [history, setHistory] = createSignal<readonly MeetingRecentItem[]>([])
   const sessions = createMemo(() => remote.state().sessions.filter((row) => !row.archived && !row.parentID && !removed().includes(row.id)))
-  const scope = remote.scope()
-  const workspace = props.workspace
   let active = true
   onCleanup(() => { active = false })
-  onMount(() => {
-    if (!scope || !workspace || !props.connected) return
-    void props.meetings.listRecent(scope, workspace).then(items => { if (active) setHistory(items) })
+  const historyKey = createMemo(() => {
+    const scope = remote.scope()
+    return scope && props.workspace && props.connected ? `${scope.deviceID}\n${scope.generation}\n${props.workspace}` : ""
   })
+  createEffect(on(historyKey, key => {
+    setHistory([])
+    const scope = remote.scope()
+    const workspace = props.workspace
+    if (!key || !scope || !workspace) return
+    void props.meetings.listRecent(scope, workspace).then(items => { if (active && historyKey() === key) setHistory(items) })
+  }))
   const reopen = async (item: MeetingRecentItem) => {
+    const scope = remote.scope()
+    const workspace = props.workspace
     if (!scope || !workspace || !props.connected) return
     const opened = await props.meetings.openRecent(scope, workspace, item)
     if (active && opened) props.recap()

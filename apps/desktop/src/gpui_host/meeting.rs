@@ -553,6 +553,43 @@ impl Desktop {
         ))));
     }
 
+    fn meeting_location(&self) -> Option<String> {
+        self.draft.directory.clone().or_else(|| {
+            self.state.connection.revision().and_then(|rev| {
+                view::visible(&self.state.chat.directories, Some(rev))
+                    .and_then(|rows| rows.first().map(|row| row.path.clone()))
+            })
+        })
+    }
+
+    pub(super) fn poll_quick_recents(&mut self) {
+        if self.quick_panel != Some(super::shell::quick_panel::Kind::Sessions) {
+            self.quick_recents = None;
+            return;
+        }
+        let view = &self.state.meeting;
+        let (Some(revision), Some(directory)) =
+            (self.state.connection.revision(), self.meeting_location())
+        else {
+            return;
+        };
+        if view.reading || view.busy {
+            return;
+        }
+        let key = (directory, revision);
+        if self.quick_recents.as_ref() == Some(&key) {
+            return;
+        }
+        let command = Command::ListRecent(String::new());
+        if self.write(Intent::Meeting(Box::new(request(
+            &self.state,
+            &key.0,
+            command,
+        )))) {
+            self.quick_recents = Some(key);
+        }
+    }
+
     pub(super) fn open_meeting_screen(&mut self, id: usize, _window: &mut Window, _cx: &mut App) {
         let Some(screen) = Screen::from_id(id) else {
             return;
@@ -562,12 +599,7 @@ impl Desktop {
         }
         self.set_atelier_view(crate::atelier::View::Focus);
         self.pane = Pane::Transcript;
-        let directory = self.draft.directory.clone().or_else(|| {
-            self.state.connection.revision().and_then(|rev| {
-                view::visible(&self.state.chat.directories, Some(rev))
-                    .and_then(|rows| rows.first().map(|row| row.path.clone()))
-            })
-        });
+        let directory = self.meeting_location();
         let panel = self.meeting.get_or_insert_with(|| Panel::new(directory));
         panel.screen = screen;
         panel.tab = screen.tab();
@@ -583,6 +615,9 @@ impl Desktop {
             Action::Close => {
                 self.meeting = None;
                 return;
+            }
+            Action::OpenRecent(_) if self.meeting.is_none() => {
+                self.open_meeting_screen(27, window, cx);
             }
             _ => {}
         }

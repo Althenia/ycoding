@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { readSessionInfo } from "./store"
+import { readSessionInfo, selectedConnectorWorkspace } from "./store"
 
 describe("remote Session location metadata", () => {
   test("standalone scope survives Session metadata projection", () => {
@@ -49,5 +49,28 @@ describe("remote Session location metadata", () => {
   test("reads activity separately from list update time", () => {
     expect(readSessionInfo({ id: "ses_api", title: "API", time: { updated: 42, active: 30 } })).toMatchObject({ updatedAt: 42, activeAt: 30 })
     expect(readSessionInfo({ id: "ses_api", title: "API", time: { updated: 42 } })?.activeAt).toBeUndefined()
+  })
+})
+
+describe("the connector workspace that scopes a selected Session's workspace requests", () => {
+  const groups = [
+    { id: "wsp_conn", projectID: "prj_api", directory: "/work/api", workspaceID: "wrk_loc", name: "api" },
+    { id: "wsp_plain", projectID: "prj_api", directory: "/work/plain" },
+    { id: "wsp_other", projectID: "prj_other", directory: "/work/other" },
+  ]
+  const session = (directory: string, workspaceID?: string) => ({ id: "ses_a", title: "A", scope: "bound" as const, projectID: "prj_api", directory, ...(workspaceID ? { workspaceID } : {}), updatedAt: 1, archived: false })
+
+  test("a Session in a Location workspace resolves to the connector workspace that advertises it, never the Location workspace ID", () => {
+    expect(selectedConnectorWorkspace({ sessionGroups: groups, selectedSessionInfo: session("/work/api", "wrk_loc"), selectedWorkspaceID: "wsp_other" })).toBe("wsp_conn")
+    expect(selectedConnectorWorkspace({ sessionGroups: groups, selectedSessionInfo: session("/work/plain"), selectedWorkspaceID: "wsp_other" })).toBe("wsp_plain")
+  })
+
+  test("a Session whose workspace is no longer advertised scopes nothing rather than another workspace", () => {
+    expect(selectedConnectorWorkspace({ sessionGroups: groups, selectedSessionInfo: session("/work/gone", "wrk_gone"), selectedWorkspaceID: "wsp_other" }, "wsp_new")).toBeUndefined()
+  })
+
+  test("without a selected Session the selected workspace, then the new-session workspace, applies", () => {
+    expect(selectedConnectorWorkspace({ sessionGroups: groups, selectedWorkspaceID: "wsp_other" }, "wsp_new")).toBe("wsp_other")
+    expect(selectedConnectorWorkspace({ sessionGroups: groups }, "wsp_new")).toBe("wsp_new")
   })
 })

@@ -517,6 +517,13 @@ pub enum Command {
 }
 
 impl Command {
+    pub fn history(&self) -> bool {
+        matches!(
+            self,
+            Self::ListRecent(_) | Self::OpenRecent(_) | Self::Rename { .. }
+        )
+    }
+
     pub fn writes(&self) -> bool {
         !matches!(
             self,
@@ -611,10 +618,7 @@ impl View {
     }
 
     pub(crate) fn begin(&mut self, r: &Request) -> bool {
-        let history_op = matches!(
-            r.command,
-            Command::ListRecent(_) | Command::OpenRecent(_) | Command::Rename { .. }
-        );
+        let history_op = r.command.history();
         if self.busy
             || r.epoch != self.epoch
             || (!history_op
@@ -1005,10 +1009,7 @@ pub(crate) async fn execute(
         write: request.command.writes(),
         started: matches!(request.command, Command::Start(..)),
         reloaded: matches!(request.command, Command::Reload),
-        history_only: matches!(
-            request.command,
-            Command::ListRecent(_) | Command::OpenRecent(_) | Command::Rename { .. }
-        ),
+        history_only: request.command.history(),
         join: None,
         switched: false,
         agent_error: None,

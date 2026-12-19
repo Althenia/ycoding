@@ -5,7 +5,7 @@ import { catalogKey, type CatalogTarget } from "../catalog"
 import { useRemote } from "../context"
 import type { OfficeSettingsStore } from "../office/storage"
 import type { SkillPair } from "../projection"
-import type { SkillScope } from "../store"
+import { selectedConnectorWorkspace, type SkillScope } from "../store"
 import { agentsSkillsScopeKey, readAgentsSkillsScope, updateAgentsSkillsScope, type AgentsSkillsPrefs } from "./agents-skills-prefs"
 import type { PaletteModelBinding } from "./command-palette-model"
 import { navigateWorkspace } from "./composer-shortcuts"
@@ -414,7 +414,7 @@ function AgentsSkillsSettings(props: SettingsProps & {
   const remote = useRemote()
   const catalog = () => props.target && remote.state().catalogs[catalogKey(props.target)]
   createEffect(() => { if (props.target && !catalog()) void remote.store.loadCatalog(props.target) })
-  const workspaceID = () => remote.state().selectedSessionInfo?.workspaceID ?? remote.state().selectedWorkspaceID ?? (props.target && "workspaceID" in props.target ? props.target.workspaceID : undefined)
+  const workspaceID = () => selectedConnectorWorkspace(remote.state(), props.target && "workspaceID" in props.target ? props.target.workspaceID : undefined)
   const scopeKey = () => agentsSkillsScopeKey(remote.state().activeDeviceID, workspaceID(), remote.state().owner?.id)
   const scopedPrefs = () => readAgentsSkillsScope(scopeKey())
   const recallState = () => remote.state().view?.id === remote.state().activeSessionID ? remote.state().view?.recall : undefined
