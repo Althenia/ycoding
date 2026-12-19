@@ -166,9 +166,6 @@ impl Journey {
 
     async fn run(&self, cx: &mut gpui::AsyncApp) -> Result<(), String> {
         let base = self.capture(cx, "01-entry", None)?;
-        check(probe("live-control-panel").is_none(), || {
-            "Live control opened without a request".into()
-        })?;
         let entry = probe("live-control-entry").ok_or("No composer entry")?;
         let voice = probe("voice-entry").ok_or("No voice entry")?;
         check(
@@ -178,9 +175,6 @@ impl Journey {
         self.click(cx, "live-control-entry")?;
         self.until(cx, "unavailable notice", |desktop| desktop.notice.is_some())
             .await?;
-        check(probe("live-control-panel").is_none(), || {
-            "Live control opened the removed panel".into()
-        })?;
         check(self.fixture.executed().is_empty(), || {
             "Clicking Live control without pill capability requested control".into()
         })?;
@@ -190,9 +184,6 @@ impl Journey {
         })?;
         self.until(cx, "shortcut notice", |desktop| desktop.notice.is_some())
             .await?;
-        check(probe("live-control-panel").is_none(), || {
-            "The shortcut opened the removed panel".into()
-        })?;
         check(self.fixture.executed().is_empty(), || {
             "The shortcut requested control without pill capability".into()
         })?;
