@@ -646,7 +646,6 @@ impl Live {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn voice_error(error: ycoding_schema::voice::VoiceError) -> &'static str {
     use ycoding_schema::voice::VoiceError;
     match error {
