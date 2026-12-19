@@ -50,8 +50,6 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub const ALL: [Self; 3] = [Self::WorkWithMe, Self::Background, Self::ShowMe];
-
     pub fn label(self) -> &'static str {
         match self {
             Self::WorkWithMe => "Work with me",
@@ -74,24 +72,6 @@ impl Mode {
             Some("attended") => Some(Self::WorkWithMe),
             Some("show_me") => Some(Self::ShowMe),
             Some(_) => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Target {
-    #[default]
-    MacWindow,
-    ChromeTab,
-}
-
-impl Target {
-    pub const ALL: [Self; 2] = [Self::MacWindow, Self::ChromeTab];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::MacWindow => "Mac window",
-            Self::ChromeTab => "Chrome tab",
         }
     }
 }
@@ -138,7 +118,6 @@ pub struct Task {
     pub outcome: Option<Phase>,
     pub summary: Option<String>,
     pub anchor: Option<String>,
-    pub agent: Option<String>,
     pub decisions: u64,
     pub voice: Option<bool>,
 }
@@ -146,9 +125,7 @@ pub struct Task {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Live {
     pub mode: Mode,
-    pub machine: Option<String>,
     pub task: Option<Task>,
-    pub unsupported: bool,
 }
 
 pub fn live(status: &Value) -> Option<Live> {
@@ -166,15 +143,12 @@ pub fn live(status: &Value) -> Option<Live> {
     let task = &status["task"];
     Some(Live {
         mode: Mode::parse(status["control"].as_str())?,
-        machine: text(&status["machine"], 128),
-        unsupported: status["reason"] == "unsupported",
         task: task.is_object().then(|| Task {
             intent: task["intent"].as_u64().unwrap_or(0),
             step: text(&task["step"], 128),
             outcome: Phase::parse(&task["outcome"]),
             summary: text(&task["summary"], 256),
             anchor: text(&task["anchor"]["messageID"], 128),
-            agent: text(&task["anchor"]["agent"], 64),
             decisions: task["pendingDecisions"].as_u64().unwrap_or(0),
             voice: match task["voice"].as_str() {
                 Some("requested") => Some(true),
@@ -579,10 +553,9 @@ pub enum Access {
     Unknown,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Report {
     pub capabilities: serde_json::Map<String, Value>,
-    pub destinations: serde_json::Map<String, Value>,
     pub machine: Option<String>,
     pub speech: Option<serde_json::Map<String, Value>>,
     pub pill: bool,
@@ -592,10 +565,6 @@ impl Report {
     pub fn parse(value: &Value) -> Self {
         Self {
             capabilities: value["capabilities"]
-                .as_object()
-                .cloned()
-                .unwrap_or_default(),
-            destinations: value["destinations"]
                 .as_object()
                 .cloned()
                 .unwrap_or_default(),
@@ -697,108 +666,6 @@ impl Report {
             _ => Access::Unknown,
         }
     }
-
-    pub fn routes(&self, voice: Option<&str>) -> Vec<String> {
-        let place = |destination: Option<&Value>| match destination
-            .and_then(|value| value["kind"].as_str())
-        {
-            Some("local") => "on this Mac".to_owned(),
-            Some("remote") => format!(
-                "sent to {}",
-                destination
-                    .and_then(|value| value["name"].as_str())
-                    .map(|name| bounded(&crate::view::safe_text(name), 64))
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or_else(|| "a remote service".into())
-            ),
-            Some("off") => "off".to_owned(),
-            _ => "not reported".to_owned(),
-        };
-        let mut routes = vec![
-            format!("Planner · {}", place(self.destinations.get("planner"))),
-            format!("Visual · {}", place(self.destinations.get("visual"))),
-        ];
-        routes.push(format!("Voice · {}", voice.unwrap_or("off")));
-        routes
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Needs {
-    pub target: Target,
-    pub mode: Mode,
-    pub voice: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Gap {
-    pub capability: Capability,
-    pub blocks_control: bool,
-    pub message: String,
-}
-
-pub fn gaps(report: &Report, microphone: Access, needs: Needs) -> Vec<Gap> {
-    let mut required = match needs.target {
-        Target::MacWindow if needs.mode == Mode::Background => vec![Capability::Accessibility],
-        Target::MacWindow => vec![Capability::Helper, Capability::Accessibility],
-        Target::ChromeTab if needs.mode == Mode::Background => vec![],
-        Target::ChromeTab => vec![Capability::ChromeExtension],
-    };
-    if needs.voice {
-        required.push(Capability::Microphone);
-    }
-    required
-        .into_iter()
-        .filter_map(|capability| {
-            let access = if capability == Capability::Microphone {
-                microphone
-            } else {
-                report.access(capability)
-            };
-            (access != Access::Granted).then(|| Gap {
-                capability,
-                blocks_control: capability != Capability::Microphone,
-                message: gap_message(capability, access),
-            })
-        })
-        .collect()
-}
-
-fn gap_message(capability: Capability, access: Access) -> String {
-    let (name, effect, remedy) = match capability {
-        Capability::Accessibility => (
-            "Accessibility permission",
-            "YCoding cannot observe or operate the Mac window",
-            "Allow YCoding Interaction in System Settings › Privacy & Security › Accessibility",
-        ),
-        Capability::ScreenRecording => (
-            "Screen Recording permission",
-            "visual context stays off; semantic control still works",
-            "Allow YCoding Interaction in System Settings › Privacy & Security › Screen & System Audio Recording",
-        ),
-        Capability::Microphone => (
-            "Microphone permission",
-            "voice is off; typed steering still works",
-            "Allow YCoding in System Settings › Privacy & Security › Microphone",
-        ),
-        Capability::Helper => (
-            "Attended control in the YCoding Interaction helper",
-            "Work with me and Show me are unavailable; Work in background still works",
-            "Update YCoding so the signed helper reports attended control",
-        ),
-        Capability::ChromeExtension => (
-            "Attended control in the YCoding Chrome extension",
-            "Work with me and Show me are unavailable for tabs",
-            "Update the YCoding Interaction extension and approve one tab",
-        ),
-    };
-    let state = match access {
-        Access::Granted => "is available",
-        Access::Missing => "is missing",
-        Access::Unsupported => "is not supported here",
-        Access::Unknown => "could not be checked",
-    };
-    format!("{name} {state}: {effect}. {remedy}.")
 }
 
 pub fn fact(metadata: &Value) -> Option<(String, String)> {
@@ -830,51 +697,6 @@ pub fn fact(metadata: &Value) -> Option<(String, String)> {
         .collect::<Vec<_>>()
         .join(" · ");
     Some((format!("Live control · {kind}"), line))
-}
-
-#[derive(Default)]
-pub struct Draft {
-    sent: Option<String>,
-    sending: bool,
-}
-
-impl Draft {
-    pub fn submit(&mut self, text: &str) {
-        self.sent = Some(text.trim().to_owned());
-        self.sending = false;
-    }
-
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    pub fn observe(
-        &mut self,
-        busy: Option<crate::interaction::Mutation>,
-        failed: bool,
-        current: &str,
-    ) -> bool {
-        use crate::interaction::Mutation;
-        let Some(sent) = &self.sent else {
-            return false;
-        };
-        match busy {
-            Some(Mutation::Steer) => {
-                self.sending = true;
-                false
-            }
-            Some(_) => {
-                self.reset();
-                false
-            }
-            None if self.sending => {
-                let clear = !failed && current.trim() == sent;
-                self.reset();
-                clear
-            }
-            None => false,
-        }
-    }
 }
 
 #[cfg(test)]

@@ -825,7 +825,7 @@ impl Desktop {
             companion_window: None,
             workbench,
             voice: voice::Voice::new(voice_prefs, cx),
-            live: live_control::Panel::new(cx),
+            live: live_control::Panel::default(),
             attention_output: AttentionOutput::new(attention, wake),
             attention: Default::default(),
             attention_scope: (0, None),
@@ -1790,17 +1790,6 @@ impl Desktop {
                     InputEvent::Command {
                         command: InputCommand::Escape,
                         ..
-                    } if field == live_control::CORRECTION => {
-                        sender
-                            .try_send(Action::Live(live_control::Action::Escape))
-                            .is_ok()
-                            && sender
-                                .try_send(Action::Live(live_control::Action::Close))
-                                .is_ok()
-                    }
-                    InputEvent::Command {
-                        command: InputCommand::Escape,
-                        ..
                     } if field == "interaction-url" => sender
                         .try_send(Action::Interaction(interaction::Action::Cancel))
                         .is_ok(),
@@ -2445,7 +2434,6 @@ impl Desktop {
                             }
                             InputCommand::Escape if self.live_holds_voice() => {
                                 self.live_action(live_control::Action::Escape, window, cx);
-                                self.live_action(live_control::Action::Close, window, cx);
                             }
                             InputCommand::Escape if self.request.is_some() => {
                                 self.collapse_or_dismiss_request(window, cx, true);
@@ -4274,8 +4262,6 @@ impl Desktop {
             Some(Action::Voice(voice::Action::Dismiss))
         } else if self.voice.open() {
             Some(Action::Voice(voice::Action::Close))
-        } else if self.live.open {
-            Some(Action::Live(live_control::Action::Close))
         } else if self.request.is_some() {
             Some(Action::CloseRequest)
         } else if self.find {
@@ -5313,10 +5299,7 @@ impl Desktop {
             .children(self.voice_entry(palette))
             .children(self.live_entry(palette))
             .children(self.meeting_entry(palette));
-        let composer = composer
-            .relative()
-            .children(self.voice_strip(palette))
-            .children(self.live_panel(palette));
+        let composer = composer.relative().children(self.voice_strip(palette));
         if stacked {
             return composer.child(editor.w_full()).child(
                 tools

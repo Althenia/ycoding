@@ -698,14 +698,13 @@ impl Desktop {
         let Some(view) = self.live_view().cloned() else {
             return false;
         };
-        let supported = self.live.target == crate::live_control::Target::MacWindow
-            && view.can_request()
+        let supported = view.can_request()
             && view.controlled().is_none()
             && view.report.as_ref().is_some_and(|report| report.pill);
         if supported {
             self.dispatch(Intent::Interaction(
                 view.owner.clone(),
-                Command::OpenPill(self.entry_mode()),
+                Command::OpenPill(crate::live_control::Mode::WorkWithMe),
             ));
         }
         supported

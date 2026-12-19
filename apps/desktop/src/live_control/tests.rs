@@ -58,94 +58,6 @@ fn a_second_escape_within_one_second_stops_control_and_a_slow_one_does_not() {
 }
 
 #[test]
-fn first_run_names_each_missing_capability_and_keeps_typing_independent_of_voice() {
-    let report = Report::parse(&json!({
-        "capabilities": {
-            "accessibility": "missing",
-            "screenRecording": "granted",
-            "helperAttended": "granted",
-            "extensionAttended": "unsupported"
-        },
-        "destinations": {},
-        "machine": "Synthetic Mac"
-    }));
-    let typed = gaps(&report, Access::Missing, Needs::default());
-    assert_eq!(
-        typed.iter().map(|gap| gap.capability).collect::<Vec<_>>(),
-        [Capability::Accessibility]
-    );
-    assert!(typed[0].blocks_control);
-    assert!(
-        typed[0]
-            .message
-            .starts_with("Accessibility permission is missing")
-    );
-    let spoken = gaps(
-        &report,
-        Access::Missing,
-        Needs {
-            voice: true,
-            ..Needs::default()
-        },
-    );
-    let microphone = spoken.last().unwrap();
-    assert_eq!(microphone.capability, Capability::Microphone);
-    assert!(!microphone.blocks_control);
-    assert!(microphone.message.contains("typed steering still works"));
-    let chrome = gaps(
-        &report,
-        Access::Granted,
-        Needs {
-            target: Target::ChromeTab,
-            ..Needs::default()
-        },
-    );
-    assert_eq!(chrome.len(), 1);
-    assert!(chrome[0].message.contains("is not supported here"));
-    assert!(
-        gaps(
-            &report,
-            Access::Granted,
-            Needs {
-                target: Target::ChromeTab,
-                mode: Mode::Background,
-                voice: true
-            }
-        )
-        .is_empty()
-    );
-    let unreported = gaps(&Report::default(), Access::Unknown, Needs::default());
-    assert!(unreported[0].message.contains("could not be checked"));
-    assert_eq!(report.machine.as_deref(), Some("Synthetic Mac"));
-}
-
-#[test]
-fn routes_name_where_each_component_sends_data() {
-    let report = Report::parse(&json!({
-        "destinations": {
-            "planner": {"kind": "local", "name": "llama-server"},
-            "visual": {"kind": "remote", "name": "Gemini"}
-        }
-    }));
-    assert_eq!(
-        report.routes(Some("on this Mac")),
-        [
-            "Planner · on this Mac",
-            "Visual · sent to Gemini",
-            "Voice · on this Mac"
-        ]
-    );
-    assert_eq!(
-        Report::default().routes(None),
-        [
-            "Planner · not reported",
-            "Visual · not reported",
-            "Voice · off"
-        ]
-    );
-}
-
-#[test]
 fn status_extras_distinguish_modes_and_outcomes_and_unknown_modes_are_refused() {
     let status = json!({
         "state": "active",
@@ -163,7 +75,6 @@ fn status_extras_distinguish_modes_and_outcomes_and_unknown_modes_are_refused() 
     });
     let parsed = live(&status).unwrap();
     assert_eq!(parsed.mode, Mode::WorkWithMe);
-    assert_eq!(parsed.machine.as_deref(), Some("Synthetic Mac"));
     let task = parsed.task.unwrap();
     assert_eq!(task.intent, 3);
     assert_eq!(task.outcome, Some(Phase::Dispatched));
@@ -183,11 +94,6 @@ fn status_extras_distinguish_modes_and_outcomes_and_unknown_modes_are_refused() 
         Mode::Background
     );
     assert!(live(&json!({"state": "active", "control": "foreground"})).is_none());
-    assert!(
-        live(&json!({"state": "unavailable", "reason": "unsupported"}))
-            .unwrap()
-            .unsupported
-    );
     let labels = [
         Phase::Offered,
         Phase::Dispatched,
@@ -479,7 +385,6 @@ fn summary(intent: u64, text: &str) -> Task {
         outcome: Some(Phase::Verified),
         summary: Some(text.into()),
         anchor: None,
-        agent: None,
         decisions: 0,
         voice: None,
     }
@@ -598,39 +503,5 @@ fn listening_that_starts_mid_task_never_reads_the_summary_already_shown() {
             generation: generation.clone(),
             intent: 4
         }]
-    );
-}
-
-#[test]
-fn a_correction_draft_clears_only_when_unchanged_and_confirmed() {
-    use crate::interaction::Mutation;
-    let settle = |edit: Option<&str>, notice: bool, interrupted: bool| {
-        let mut draft = Draft::default();
-        draft.submit("Find the build settings");
-        assert!(!draft.observe(None, false, "Find the build settings"));
-        assert!(!draft.observe(Some(Mutation::Steer), false, "Find the build settings"));
-        let current = edit.unwrap_or("Find the build settings");
-        if interrupted {
-            assert!(!draft.observe(Some(Mutation::Pause), false, current));
-        }
-        let cleared = draft.observe(None, notice, current);
-        assert!(!draft.observe(None, false, current), "a draft clears once");
-        cleared
-    };
-    assert!(
-        settle(None, false, false),
-        "an unchanged draft clears on confirmed success"
-    );
-    assert!(
-        !settle(Some("Find the build settings now"), false, false),
-        "text typed while sending survives acceptance"
-    );
-    assert!(
-        !settle(None, true, false),
-        "a rejected correction keeps the draft"
-    );
-    assert!(
-        !settle(None, false, true),
-        "an interrupt abandons the submission"
     );
 }
