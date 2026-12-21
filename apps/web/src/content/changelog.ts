@@ -22,9 +22,9 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
-    version: "0.4.1-local.1",
-    date: "2026-12-20",
-    title: "Local candidate: workbench views, queued-input editing, route discovery and Session fixes",
+    version: "0.4.1",
+    date: "2026-12-21",
+    title: "Workbench views, queued-input editing, reversible workspace removal and Session fixes",
     tags: ["Added", "Changed", "Fixed"],
     changes: [
       {
@@ -36,8 +36,16 @@ export const RELEASES: readonly ReleaseEntry[] = [
         text: "In the terminal, queued user inputs that carry an edit revision can be edited in place through the Edit queued message modal and Pending inputs dialog without withdrawing the input or replacing the composer draft.",
       },
       {
+        tag: "Added",
+        text: "Sessions now support reversible workspace removal across TUI, Desktop and Web, distinguishing removal from ordinary archival while keeping removed timestamps available in session records and logs.",
+      },
+      {
         tag: "Changed",
         text: "Meeting and Voice readiness are reported independently, so Settings → Voice & audio can offer both configured OpenAI and Google cloud API-key profiles when route discovery is enabled while keeping unavailable controls visible with their setup message.",
+      },
+      {
+        tag: "Changed",
+        text: "Project continuity ranking and overflow summaries now prioritize open, risky work so key items remain discoverable under tight context budgets.",
       },
       {
         tag: "Fixed",

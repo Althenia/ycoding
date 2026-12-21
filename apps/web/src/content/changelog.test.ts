@@ -6,7 +6,7 @@ const tags = ["Added", "Changed", "Fixed"] as const
 describe("release entries", () => {
   test("lists the current releases newest first", async () => {
     const versions = RELEASES.map((entry) => entry.version)
-    expect(versions).toEqual(["0.4.1-local.1", "0.4.0", "0.3.9", "0.3.8", "0.3.7", "0.3.6", "0.3.5", "0.3.4", "0.3.3", "0.3.2", "0.3.1", "0.3.0", "0.2.3", "0.2.2", "0.2.1", "0.2.0", "0.1.4", "0.1.3", "0.1.2", "0.1.1", "0.1.0"])
+    expect(versions).toEqual(["0.4.1", "0.4.0", "0.3.9", "0.3.8", "0.3.7", "0.3.6", "0.3.5", "0.3.4", "0.3.3", "0.3.2", "0.3.1", "0.3.0", "0.2.3", "0.2.2", "0.2.1", "0.2.0", "0.1.4", "0.1.3", "0.1.2", "0.1.1", "0.1.0"])
     expect(releaseYears(RELEASES)).toEqual(["2026"])
     const directory = new URL("../../../../docs/releases/", import.meta.url)
     const notes = Array.from(new Bun.Glob("v*.md").scanSync(Bun.fileURLToPath(directory)))
@@ -27,14 +27,14 @@ describe("release entries", () => {
   })
 
   test("counts the changes by category", () => {
-    expect(changeTagCounts(RELEASES)).toEqual({ Added: 52, Changed: 55, Fixed: 90 })
+    expect(changeTagCounts(RELEASES)).toEqual({ Added: 53, Changed: 56, Fixed: 90 })
   })
 
   test("records the expected UTC release date for 0.4.0", () => {
     expect(RELEASES.find((entry) => entry.version === "0.4.0")?.date).toBe("2026-12-19")
   })
 
-  test("records the expected UTC candidate date for 0.4.1-local.1", () => {
-    expect(RELEASES.find((entry) => entry.version === "0.4.1-local.1")?.date).toBe("2026-12-20")
+  test("records the expected UTC release date for 0.4.1", () => {
+    expect(RELEASES.find((entry) => entry.version === "0.4.1")?.date).toBe("2026-12-21")
   })
 })
