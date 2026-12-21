@@ -2509,8 +2509,13 @@ message session_archive_Request_params {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
 }
 
+message session_archive_Request_payload {
+  optional bool removed = 1;
+}
+
 message session_archive_Request {
   required session_archive_Request_params params = 1;
+  optional session_archive_Request_payload payload = 2;
 }
 
 message session_archive_Result {
@@ -3811,6 +3816,7 @@ message Session_Info_time {
   optional double active = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session.ts#Session.Info" }];
   optional double archived = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session.ts#Session.Info" }];
   optional double pinned = 5 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session.ts#Session.Info" }];
+  optional double removed = 6 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session.ts#Session.Info" }];
 }
 
 message Session_Revert {
@@ -7273,6 +7279,7 @@ message SessionLogItemValue9_durable {
 
 message SessionLogItemValue9_data {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  optional bool removed = 2;
 }
 
 message SessionLogItemValue10 {

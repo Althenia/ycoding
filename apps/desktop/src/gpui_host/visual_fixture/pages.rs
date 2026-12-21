@@ -19,7 +19,6 @@ fn session(
         activity,
         archived: false,
         removed: false,
-        removed: false,
         pinned,
         ordinary: true,
         status_known: true,

@@ -1126,6 +1126,7 @@ async fn archive_session_local(
         params: v5::SessionArchiveRequestParams {
             session_id: convert::text(sid),
         },
+        payload: None,
     };
     let settled = dispatcher
         .invoke(

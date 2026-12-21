@@ -658,6 +658,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const confirmedModelSwitchLimit = 64
   const sealedCoveredLimit = 512
   const sealedPartsLimit = 1024
+  const deletedSessionLimit = 512
+  const deletedSessionIDs = new WeakMap<RemoteTransport, Set<string>>()
   const notificationTitles = new Map<string, string>()
   const activeNoticeTitleReads = new Map<string, AbortController>()
   const noticeTitleQueue = new Map<string, { readonly until: number; readonly delay: number }>()
@@ -671,6 +673,21 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
     return set
   }
+
+  const recordDeletedSession = (owner: RemoteTransport | undefined, sessionID: string) => {
+    if (!owner) return
+    let deleted = deletedSessionIDs.get(owner)
+    if (!deleted) {
+      deleted = new Set<string>()
+      deletedSessionIDs.set(owner, deleted)
+    }
+    deleted.delete(sessionID)
+    deleted.add(sessionID)
+    capSet(deleted, deletedSessionLimit)
+  }
+
+  const isDeletedSession = (owner: RemoteTransport | undefined, sessionID: string) =>
+    owner !== undefined && deletedSessionIDs.get(owner)?.has(sessionID) === true
 
   const recordConfirmedModelSwitch = (
     current: Readonly<Record<string, { readonly revision: number; readonly model: ModelRefView }>> | undefined,
@@ -1677,7 +1694,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         activity.set(item.sessionID, { at: next.activeAt, ended })
       if (type === "session.renamed" && next.title !== undefined && next.title.length > 0)
         renamedTitles.set(item.sessionID, next.title)
-      if (type === "session.deleted") deletedSessions.add(item.sessionID)
+      if (type === "session.deleted") {
+        deletedSessions.add(item.sessionID)
+        recordDeletedSession(transport, item.sessionID)
+      }
       if (type === "session.compaction.ended") {
         recordCovered(view, next)
         const retained = new Set(next.messages.map((row) => row.id))
@@ -4672,14 +4692,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const key = JSON.stringify([container.state.activeDeviceID, sessionID, "archive"])
     if (!owner || container.state.transport.kind !== "open") return { status: "failed", message: "Connect to the device before changing the session list." }
     if (teamCommands.has(key)) return { status: "failed", message: "The session list is already updating." }
-    if (deletedSessions.has(sessionID)) return { status: "failed", message: "This session has already been permanently deleted." }
+    if (isDeletedSession(owner, sessionID)) return { status: "failed", message: "This session has already been permanently deleted." }
     teamCommands.add(key)
     const request = archived && removed
       ? { sessionID, input: { removed: true }, timeoutMs: 10_000 }
       : { sessionID, timeoutMs: 10_000 }
     const outcome = await owner.request(archived ? "session.archive" : "session.unarchive", request).finally(() => teamCommands.delete(key))
     if (!isCurrentConnection(owner)) return { status: "unknown", message: "The connection changed. Recheck the session list." }
-    if (deletedSessions.has(sessionID)) return { status: "failed", message: "This session has already been permanently deleted." }
+    if (isDeletedSession(owner, sessionID)) return { status: "failed", message: "This session has already been permanently deleted." }
     const team = container.state.team
     if (outcome.status !== "ok") {
       if (outcome.status === "unknown") {
@@ -5547,6 +5567,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       for (const session of container.state.sessions) if (session.parentID === sessionID) removed.add(session.id)
       if (container.state.selectedSessionInfo?.parentID === sessionID) removed.add(container.state.selectedSessionInfo.id)
       for (const id of removed) {
+        recordDeletedSession(owner, id)
         purgeAnswers(container.state.activeDeviceID, id)
         notificationTitles.delete(id)
         retireNoticeTitle(id)

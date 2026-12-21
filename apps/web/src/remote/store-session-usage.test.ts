@@ -73,7 +73,7 @@ function fixture(queue: RemoteRequestOutcome[]) {
         }
         if (operation === "session.usageReport") {
           usageCalls += 1
-          return queue.shift() ?? { status: "failed", error: { code: "unexpected", message: "No queued usage response" } }
+          return queue.shift() ?? { status: "failed", error: { code: "internal_error", message: "No queued usage response" } }
         }
         return { status: "ok", value: { data: operation === "session.autonomy.get" ? autonomy : [] } }
       },
@@ -96,7 +96,7 @@ function fixture(queue: RemoteRequestOutcome[]) {
 
 test("startSessionUsageRead maps failed, unknown, and unavailable outcomes to typed failures", async () => {
   const f = fixture([
-    { status: "failed", error: { code: "unavailable", message: "Usage preparation failed and is retrying" } },
+    { status: "failed", error: { code: "service_unavailable", message: "Usage preparation failed and is retrying" } },
     { status: "unknown", error: { code: "outcome_unknown", message: "The stream did not settle before its deadline" } },
     { status: "unavailable", reason: "request-limit" },
   ])
@@ -107,7 +107,7 @@ test("startSessionUsageRead maps failed, unknown, and unavailable outcomes to ty
     expect(f.store.state().sessionUsage).toEqual({
       sessionID: "ses_a",
       unavailable: true,
-      failure: { code: "unavailable", message: "Usage preparation failed and is retrying" },
+      failure: { code: "service_unavailable", message: "Usage preparation failed and is retrying" },
     })
 
     await f.store.selectSession("ses_b")
@@ -225,7 +225,7 @@ test("startSessionUsageRead clears sessionUsage and suppresses further reads on 
 test("startSessionUsageRead does not carry stale total across different sessions", async () => {
   const f = fixture([
     okUsage(0.42, 2),
-    { status: "failed", error: { code: "unavailable", message: "Usage preparation failed and is retrying" } },
+    { status: "failed", error: { code: "service_unavailable", message: "Usage preparation failed and is retrying" } },
   ])
   try {
     f.store.connect("dev_usage")
@@ -238,7 +238,7 @@ test("startSessionUsageRead does not carry stale total across different sessions
     expect(f.store.state().sessionUsage).toEqual({
       sessionID: "ses_b",
       unavailable: true,
-      failure: { code: "unavailable", message: "Usage preparation failed and is retrying" },
+      failure: { code: "service_unavailable", message: "Usage preparation failed and is retrying" },
     })
   } finally {
     f.store.dispose()

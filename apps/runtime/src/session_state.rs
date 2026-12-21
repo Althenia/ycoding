@@ -14,7 +14,12 @@ pub async fn archive(
     request: v5::SessionArchiveRequest,
 ) -> Result<v5::SessionArchiveResult, Failure> {
     let id = invocation.session(&request.params.session_id)?;
-    change(&invocation, &request.params.session_id, Change::Archive).await?;
+    let target = if request.payload.and_then(|payload| payload.removed) == Some(true) {
+        Change::RemoveFromWorkspace
+    } else {
+        Change::Archive
+    };
+    change(&invocation, &request.params.session_id, target).await?;
     if let Ok(core) = invocation.core() {
         core.locations.retire_session(&id).await;
     }

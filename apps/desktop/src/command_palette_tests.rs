@@ -47,7 +47,6 @@ fn row(id: &str, title: &str) -> SessionRow {
         activity: 1,
         archived: false,
         removed: false,
-        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,

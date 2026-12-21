@@ -2201,6 +2201,7 @@ mod store_path {
                 params: v5::SessionArchiveRequestParams {
                     session_id: support::text(&id),
                 },
+                payload: None,
             },
         )
         .await;
@@ -2216,6 +2217,61 @@ mod store_path {
         )
         .await;
         assert!(result.data.time.archived.is_some());
+        assert!(result.data.time.removed.is_none());
+        assert!(!location.exists());
+        let archived_at = result.data.time.archived;
+        let _: v5::SessionArchiveResult = support::wire::ask(
+            &mut client,
+            "session.archive",
+            support::session_scope(&id),
+            v5::SessionArchiveRequest {
+                params: v5::SessionArchiveRequestParams {
+                    session_id: support::text(&id),
+                },
+                payload: Some(v5::SessionArchiveRequestPayload {
+                    removed: Some(true),
+                }),
+            },
+        )
+        .await;
+        let removed: v5::SessionGetResult = support::wire::ask(
+            &mut client,
+            "session.get",
+            support::session_scope(&id),
+            v5::SessionGetRequest {
+                params: v5::SessionGetRequestParams {
+                    session_id: support::text(&id),
+                },
+            },
+        )
+        .await;
+        assert_eq!(removed.data.time.archived, archived_at);
+        assert!(removed.data.time.removed.is_some());
+        assert!(!location.exists());
+        let _: v5::SessionUnarchiveResult = support::wire::ask(
+            &mut client,
+            "session.unarchive",
+            support::session_scope(&id),
+            v5::SessionUnarchiveRequest {
+                params: v5::SessionUnarchiveRequestParams {
+                    session_id: support::text(&id),
+                },
+            },
+        )
+        .await;
+        let restored: v5::SessionGetResult = support::wire::ask(
+            &mut client,
+            "session.get",
+            support::session_scope(&id),
+            v5::SessionGetRequest {
+                params: v5::SessionGetRequestParams {
+                    session_id: support::text(&id),
+                },
+            },
+        )
+        .await;
+        assert!(restored.data.time.archived.is_none());
+        assert!(restored.data.time.removed.is_none());
         assert!(!location.exists());
         drop(client);
         stop(runtime);

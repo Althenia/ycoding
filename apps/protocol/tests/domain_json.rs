@@ -499,6 +499,188 @@ fn records_encode_to_the_canonical_wire_and_decode_back() {
 }
 
 #[test]
+fn session_archive_request_time_and_log_item_preserve_optional_removed_without_input_alias() {
+    let request_meta = domain_json::message("ycoding.v5.session_archive_Request").unwrap();
+    let request_fields = request_meta
+        .fields
+        .iter()
+        .map(|field| {
+            (
+                field.name,
+                field.tag,
+                field.required,
+                field.repeated,
+                field.target,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        request_fields,
+        [
+            (
+                "params",
+                1,
+                true,
+                false,
+                "ycoding.v5.session_archive_Request_params"
+            ),
+            (
+                "payload",
+                2,
+                false,
+                false,
+                "ycoding.v5.session_archive_Request_payload"
+            ),
+        ]
+    );
+    let payload_meta = domain_json::message("ycoding.v5.session_archive_Request_payload").unwrap();
+    assert_eq!(
+        payload_meta
+            .fields
+            .iter()
+            .map(|field| (field.name, field.tag, field.required, field.repeated))
+            .collect::<Vec<_>>(),
+        [("removed", 1, false, false)]
+    );
+    let time_meta = domain_json::message("ycoding.v5.Session_Info_time").unwrap();
+    assert_eq!(
+        time_meta
+            .fields
+            .iter()
+            .find(|field| field.name == "removed")
+            .map(|field| (field.tag, field.required, field.repeated)),
+        Some((6, false, false))
+    );
+    let log_meta = domain_json::message("ycoding.v5.SessionLogItemValue9_data").unwrap();
+    assert_eq!(
+        log_meta
+            .fields
+            .iter()
+            .find(|field| field.name == "removed")
+            .map(|field| (field.tag, field.required, field.repeated)),
+        Some((2, false, false))
+    );
+
+    let archive_name = v5::SessionArchiveRequest::full_name();
+    let params = object(&[("sessionID", text("ses_archive"))]);
+    for (value, expected) in [
+        (
+            object(&[("params", params.clone())]),
+            v5::SessionArchiveRequest {
+                params: v5::SessionArchiveRequestParams {
+                    session_id: lossless("ses_archive"),
+                },
+                payload: None,
+            },
+        ),
+        (
+            object(&[("params", params.clone()), ("payload", object(&[]))]),
+            v5::SessionArchiveRequest {
+                params: v5::SessionArchiveRequestParams {
+                    session_id: lossless("ses_archive"),
+                },
+                payload: Some(v5::SessionArchiveRequestPayload { removed: None }),
+            },
+        ),
+        (
+            object(&[
+                ("params", params.clone()),
+                ("payload", object(&[("removed", Domain::Bool(false))])),
+            ]),
+            v5::SessionArchiveRequest {
+                params: v5::SessionArchiveRequestParams {
+                    session_id: lossless("ses_archive"),
+                },
+                payload: Some(v5::SessionArchiveRequestPayload {
+                    removed: Some(false),
+                }),
+            },
+        ),
+        (
+            object(&[
+                ("params", params.clone()),
+                ("payload", object(&[("removed", Domain::Bool(true))])),
+            ]),
+            v5::SessionArchiveRequest {
+                params: v5::SessionArchiveRequestParams {
+                    session_id: lossless("ses_archive"),
+                },
+                payload: Some(v5::SessionArchiveRequestPayload {
+                    removed: Some(true),
+                }),
+            },
+        ),
+    ] {
+        let bytes = encode(&archive_name, &value).unwrap();
+        assert_eq!(bytes, expected.encode_to_vec());
+        assert_eq!(domain_json::decode(&archive_name, &bytes).unwrap(), value);
+    }
+    for invalid in [
+        object(&[
+            ("params", params.clone()),
+            ("input", object(&[("removed", Domain::Bool(true))])),
+        ]),
+        object(&[
+            ("params", params.clone()),
+            ("payload", object(&[("removed", text("true"))])),
+        ]),
+        object(&[
+            ("params", params),
+            (
+                "payload",
+                object(&[
+                    ("removed", Domain::Bool(true)),
+                    ("extra", Domain::Bool(false)),
+                ]),
+            ),
+        ]),
+    ] {
+        assert!(encode(&archive_name, &invalid).is_err());
+    }
+
+    let time_name = v5::SessionInfoTime::full_name();
+    for value in [
+        object(&[
+            ("created", Domain::Number(10.0)),
+            ("updated", Domain::Number(20.0)),
+            ("archived", Domain::Number(30.0)),
+        ]),
+        object(&[
+            ("created", Domain::Number(10.0)),
+            ("updated", Domain::Number(20.0)),
+            ("archived", Domain::Number(30.0)),
+            ("removed", Domain::Number(40.0)),
+        ]),
+    ] {
+        let bytes = encode(&time_name, &value).unwrap();
+        assert_eq!(domain_json::decode(&time_name, &bytes).unwrap(), value);
+    }
+
+    let log_name = v5::SessionLogItemValue9Data::full_name();
+    for value in [
+        object(&[("sessionID", text("ses_archive"))]),
+        object(&[
+            ("sessionID", text("ses_archive")),
+            ("removed", Domain::Bool(false)),
+        ]),
+        object(&[
+            ("sessionID", text("ses_archive")),
+            ("removed", Domain::Bool(true)),
+        ]),
+    ] {
+        let bytes = encode(&log_name, &value).unwrap();
+        assert_eq!(domain_json::decode(&log_name, &bytes).unwrap(), value);
+    }
+    assert!(
+        encode(
+            &log_name,
+            &object(&[("sessionID", text("ses_archive")), ("removed", text("yes"))]),
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn lossless_strings_preserve_lone_surrogates() {
     let lone = Domain::Text(vec![0x61, 0xd800]);
     let value = object(&[("payload", object(&[("agent", lone.clone())]))]);

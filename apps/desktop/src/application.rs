@@ -26663,8 +26663,9 @@ mod live_voice_tests {
     #[test]
     fn queued_stale_answer_evicts_without_blocking_valid_send_or_retry() {
         let bike_v1 = include_str!("../../schema/tests/fixtures/ui-v2/bicycle.md");
-        let bike_v2 = format!(
-            "{bike_v1}\n```ycoding-ui\n{{\"v\":2,\"op\":\"patch\",\"id\":\"bike\",\"base\":1,\"title\":\"Revised drivetrain\"}}\n```"
+        let bike_v2 = bike_v1.replace(
+            "{\"v\":2,\"op\":\"finalize\",\"id\":\"bike\",\"base\":1}",
+            "{\"v\":2,\"op\":\"patch\",\"id\":\"bike\",\"base\":1,\"title\":\"Revised drivetrain\"}\n```\n```ycoding-ui\n{\"v\":2,\"op\":\"finalize\",\"id\":\"bike\",\"base\":2}",
         );
         let target = ui::AnswerTarget {
             key: crate::scenario_sync::Key {
@@ -26731,9 +26732,9 @@ mod live_voice_tests {
         update(&snapshot, |s| {
             *s = make_state("ses_1", vec![answer_msg(bike_v1)]);
         });
-        let mut view = View {
+        let mut view = super::View {
             selected: Some("ses_1".into()),
-            ..View::default()
+            ..super::View::default()
         };
         view.outbox
             .push(make_entry("ses_1", "msg_valid", vec![target.clone()]));

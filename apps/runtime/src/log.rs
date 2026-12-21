@@ -188,7 +188,8 @@ pub fn record(
             Value9,
             SessionLogItemValue9,
             v5::SessionLogItemValue9Data {
-                session_id: text(data, "sessionID")?
+                session_id: text(data, "sessionID")?,
+                removed: data.opt("removed").map(J::boolean).transpose()?
             }
         ),
         Some("session.unarchived") => item!(

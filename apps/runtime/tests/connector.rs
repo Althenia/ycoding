@@ -734,6 +734,7 @@ async fn scoped_shared_reads_follow_backend_movement_and_reject_unknown_or_delet
                     params: v5::SessionArchiveRequestParams {
                         session_id: text(id),
                     },
+                    payload: None,
                 }
                 .encode_to_vec(),
             )

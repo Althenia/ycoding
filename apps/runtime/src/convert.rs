@@ -889,6 +889,7 @@ fn time(value: &JsonValue) -> Result<v5::SessionInfoTime, DecodeError> {
         active: object.optional("active")?,
         archived: object.optional("archived")?,
         pinned: object.optional("pinned")?,
+        removed: object.optional("removed")?,
     })
 }
 

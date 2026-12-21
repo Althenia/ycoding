@@ -193,3 +193,95 @@ fn typescript_nonempty_forms_and_relocated_file_diffs_preserve_bounds_and_bytes(
         bytes
     );
 }
+
+#[test]
+fn session_archive_wire_preserves_optional_payload_and_removed_fields() {
+    let session_id = encode_lossless(&"ses_archive_1".encode_utf16().collect::<Vec<_>>());
+    let absent = v5::SessionArchiveRequest {
+        params: v5::SessionArchiveRequestParams {
+            session_id: session_id.clone(),
+        },
+        payload: None,
+    };
+    let empty_payload = v5::SessionArchiveRequest {
+        params: v5::SessionArchiveRequestParams {
+            session_id: session_id.clone(),
+        },
+        payload: Some(v5::SessionArchiveRequestPayload { removed: None }),
+    };
+    let removed_false = v5::SessionArchiveRequest {
+        params: v5::SessionArchiveRequestParams {
+            session_id: session_id.clone(),
+        },
+        payload: Some(v5::SessionArchiveRequestPayload {
+            removed: Some(false),
+        }),
+    };
+    let removed_true = v5::SessionArchiveRequest {
+        params: v5::SessionArchiveRequestParams {
+            session_id: session_id.clone(),
+        },
+        payload: Some(v5::SessionArchiveRequestPayload {
+            removed: Some(true),
+        }),
+    };
+    let encoded = [
+        absent.encode_to_vec(),
+        empty_payload.encode_to_vec(),
+        removed_false.encode_to_vec(),
+        removed_true.encode_to_vec(),
+    ];
+    for (index, left) in encoded.iter().enumerate() {
+        for right in &encoded[index + 1..] {
+            assert_ne!(left, right);
+        }
+    }
+    for (expected, bytes) in [
+        (&absent, &encoded[0]),
+        (&empty_payload, &encoded[1]),
+        (&removed_false, &encoded[2]),
+        (&removed_true, &encoded[3]),
+    ] {
+        let decoded = decode_strict::<v5::SessionArchiveRequest>(bytes).unwrap();
+        assert_eq!(&decoded, expected);
+        assert_eq!(decoded.encode_to_vec(), *bytes);
+    }
+
+    let info_time = |removed| v5::SessionInfoTime {
+        created: 10.0,
+        updated: 20.0,
+        active: None,
+        archived: Some(30.0),
+        pinned: None,
+        removed,
+    };
+    for expected in [info_time(None), info_time(Some(40.0))] {
+        let bytes = expected.encode_to_vec();
+        let decoded = decode_strict::<v5::SessionInfoTime>(&bytes).unwrap();
+        assert_eq!(decoded, expected);
+        assert_eq!(decoded.encode_to_vec(), bytes);
+    }
+    assert_eq!(
+        decode_strict::<v5::SessionInfoTime>(&info_time(Some(f64::NAN)).encode_to_vec())
+            .unwrap_err(),
+        WireError("nonfinite")
+    );
+
+    let legacy_log = v5::SessionLogItemValue9Data {
+        session_id: session_id.clone(),
+        removed: None,
+    };
+    for removed in [None, Some(false), Some(true)] {
+        let event_data = v5::SessionLogItemValue9Data {
+            session_id: session_id.clone(),
+            removed,
+        };
+        let bytes = event_data.encode_to_vec();
+        let decoded = decode_strict::<v5::SessionLogItemValue9Data>(&bytes).unwrap();
+        assert_eq!(decoded, event_data);
+        assert_eq!(decoded.encode_to_vec(), bytes);
+        if removed.is_some() {
+            assert_ne!(bytes, legacy_log.encode_to_vec());
+        }
+    }
+}

@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "565b7d07431d0d76ff31247441e7b65a54f42fcb5643e48806594cc65b771409"
+export const CONTRACT_DIGEST = "eddf560ddf125167efa0d4f77005aa6489e55c76fd4fc1708ae9d268a9367a7e"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -7848,6 +7848,19 @@ export const messages = {
       },
     ],
   },
+  "ycoding.v5.session_archive_Request_payload": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "removed",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+    ],
+  },
   "ycoding.v5.session_archive_Request": {
     oneofs: 0,
     fields: [
@@ -7858,6 +7871,14 @@ export const messages = {
         required: true,
         repeated: false,
         target: "ycoding.v5.session_archive_Request_params",
+      },
+      {
+        tag: 2,
+        name: "payload",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.session_archive_Request_payload",
       },
     ],
   },
@@ -14399,6 +14420,17 @@ export const messages = {
       {
         tag: 5,
         name: "pinned",
+        type: 1,
+        required: false,
+        repeated: false,
+        target: "",
+        constraints: {
+          domainObligations: ["packages/schema/src/session.ts#Session.Info"],
+        },
+      },
+      {
+        tag: 6,
+        name: "removed",
         type: 1,
         required: false,
         repeated: false,
@@ -32100,6 +32132,14 @@ export const messages = {
         constraints: {
           domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
         },
+      },
+      {
+        tag: 2,
+        name: "removed",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
       },
     ],
   },

@@ -2309,7 +2309,7 @@ function createFixtureStore(): Fixture {
         return {
           ...wire,
           request: async (operation, request) => {
-            if (accountParams.has("relaySessions") && ["workspace.list", "session.list", "session.status"].includes(operation)) {
+            if (accountParams.has("relaySessions") && ["workspace.list", "session.list", "session.status", "session.archive", "session.unarchive", "session.remove"].includes(operation)) {
               if (operation === "session.list") inventoryInputs.push(request?.input ?? {})
               return wire.request(operation, request)
             }

@@ -263,7 +263,6 @@ mod tests {
             activity: 0,
             archived,
             removed: false,
-            removed: false,
             pinned: false,
             ordinary: true,
             status_known: false,

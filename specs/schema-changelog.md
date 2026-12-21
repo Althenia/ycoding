@@ -1386,7 +1386,7 @@ Compatibility:
 
 ## 2026-12-21: Reversible Workspace Removal Subtype On `session.archive`
 
-- Add optional `payload` (field `2`, matching `session.rename` at `protocol/ycoding/v5/session.proto:5530`, no `input` alias) with `optional bool removed = 1` to `session_archive_Request` so `session.archive` can record reversible workspace removal (`{ removed: true }`) distinctly from regular archive. High-level JS `request.input` remains unchanged.
+- Add optional `payload` (field `2`, matching `session.rename` at `protocol/ycoding/v5/session.proto:5534`, no `input` alias) with `optional bool removed = 1` to `session_archive_Request` so `session.archive` can record reversible workspace removal (`{ removed: true }`) distinctly from regular archive. High-level JS `request.input` remains unchanged.
 - Add optional `removed: true` to durable `session.archived.2`.
 - Project `time_removed: Option<i64>` alongside `time_archived` via the versioned `SessionTable` codec.
 - Add optional `double removed = 6` to `Session_Info_time` (`Session.Info.time.removed`).

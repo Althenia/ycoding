@@ -157,6 +157,8 @@ import {
   remoteActivityDestinations,
   remoteSurfaceComposition,
   connectionStatusView,
+  crossWorkspaceSessionStatus,
+  filterSessionLibraryRows,
   sessionChips,
   sessionNeedsAttention,
   prioritizePanelSessions,
@@ -171,7 +173,9 @@ import {
   views,
   visibleCarouselSessions,
   type RemoteView,
+  type SessionLibraryLifecycle,
 } from "./shell-model"
+export { filterSessionLibraryRows, type SessionLibraryLifecycle } from "./shell-model"
 
 
 function McpResultPicker(props: { readonly scope: string; readonly close: () => void; readonly sessions: () => void }) {
@@ -3361,18 +3365,6 @@ function SessionsTopAnchor(props: { readonly slot: HTMLElement; readonly scroll:
   return <Portal mount={props.slot}><JumpControls onTop={scrolled() ? () => props.scroll()?.scrollTo({ top: 0, behavior: jumpBehavior() }) : undefined} /></Portal>
 }
 
-export type SessionLibraryLifecycle = "all" | "recent" | "archived" | "removed"
-
-export function filterSessionLibraryRows(
-  sessions: readonly SessionInfoView[],
-  lifecycle: SessionLibraryLifecycle,
-): readonly SessionInfoView[] {
-  if (lifecycle === "removed") return sessions.filter((session) => session.removed === true)
-  if (lifecycle === "archived") return sessions.filter((session) => session.archived && session.removed !== true)
-  if (lifecycle === "recent") return sessions.filter((session) => !session.archived && session.removed !== true)
-  return sessions
-}
-
 function SessionsPage(props: {
   readonly project: SessionProjectLookup
   readonly canCreateSession: boolean
@@ -3393,7 +3385,8 @@ function SessionsPage(props: {
   const [undoError, setUndoError] = createSignal("")
   let undoRevision = 0
   onCleanup(() => { undoRevision += 1 })
-  createEffect(on(() => [remote.state().activeDeviceID, remote.state().selectedWorkspaceID] as const, () => {
+  const undoScope = createMemo(() => JSON.stringify([remote.state().activeDeviceID, remote.state().selectedWorkspaceID]))
+  createEffect(on(undoScope, () => {
     undoRevision += 1
     setArchivedUndo(undefined)
     setUndoBusy(false)
@@ -3547,7 +3540,7 @@ function SessionsPage(props: {
                 <ul class="sessions-page__cross-workspace-list">
                   <For each={otherWorkspaceSessions()}>{(entry) => {
                     const waiting = () => sessionNeedsAttention(entry, remote.state().view)
-                    const statusText = () => waiting() ? "Waiting for you" : entry.lostResult === true ? "Background result lost" : entry.running === true ? "Running" : "Recent"
+                    const statusText = () => crossWorkspaceSessionStatus(entry, remote.state().view)
                     return <li>
                       <button
                         type="button"

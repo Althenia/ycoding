@@ -194,11 +194,15 @@ fn outcome_rank(outcome: &ContinuityOutcome) -> (u8, u8, std::cmp::Reverse<i64>,
     let closed = u8::from(is_closed_outcome(&outcome.state));
     let state_rank = match outcome.state.as_str() {
         Some("blocked") => 0,
-        Some("assigned") => 1,
-        Some("pending") => 2,
-        Some("verified") => 4,
-        Some("cancelled") => 5,
-        _ => 3,
+        Some("attention") => 1,
+        Some("review") => 2,
+        Some("assigned") => 3,
+        Some("ready") => 4,
+        Some("scheduled") => 5,
+        Some("watching") => 6,
+        Some("verified") => 7,
+        Some("cancelled") => 8,
+        _ => 6,
     };
     (
         closed,
@@ -441,7 +445,7 @@ impl Package {
                 (text, bytes, tokens)
             })
             .collect();
-        let worker_msgs: Vec<(String, usize, i64, Option<(String, usize, i64)>)> = self
+        let worker_msgs: Vec<_> = self
             .view
             .workers
             .iter()
@@ -534,12 +538,20 @@ impl Package {
         let mut used_bytes = 0usize;
         let mut used_tokens = 0i64;
         let can_add = |bytes: usize, tokens: i64, used_b: usize, used_t: i64| -> bool {
-            used_b.saturating_add(bytes).saturating_add(SUMMARY_RESERVE_BYTES) <= LIMIT
-                && used_t.saturating_add(tokens).saturating_add(SUMMARY_RESERVE_TOKENS) <= headroom
+            used_b
+                .saturating_add(bytes)
+                .saturating_add(SUMMARY_RESERVE_BYTES)
+                <= LIMIT
+                && used_t
+                    .saturating_add(tokens)
+                    .saturating_add(SUMMARY_RESERVE_TOKENS)
+                    <= headroom
         };
 
         let mut worker_order: Vec<usize> = (0..self.view.workers.len()).collect();
-        worker_order.sort_by(|&a, &b| worker_rank(&self.view.workers[a]).cmp(&worker_rank(&self.view.workers[b])));
+        worker_order.sort_by(|&a, &b| {
+            worker_rank(&self.view.workers[a]).cmp(&worker_rank(&self.view.workers[b]))
+        });
         let mut decision_order: Vec<usize> = (0..self.view.decisions.len()).collect();
         decision_order.sort_by(|&a, &b| {
             decision_rank(&self.view.decisions[a], &open_work)
@@ -554,7 +566,9 @@ impl Package {
                 continue;
             }
             let (_, bytes, tokens, _) = &worker_msgs[i];
-            if worker_pass1_bytes + *bytes <= LIMIT / 6 && can_add(*bytes, *tokens, used_bytes, used_tokens) {
+            if worker_pass1_bytes + *bytes <= LIMIT / 6
+                && can_add(*bytes, *tokens, used_bytes, used_tokens)
+            {
                 sel_workers[i] = true;
                 worker_pass1_bytes += *bytes;
                 used_bytes += *bytes;
@@ -661,8 +675,14 @@ impl Package {
             let mut enc = envelope().field("truncated", &true).field(
                 "omitted",
                 &ObjectEncoder::new()
-                    .field("outcomes", &JsonValue::Number(omitted_outcomes.len() as f64))
-                    .field("decisions", &JsonValue::Number(omitted_decisions.len() as f64))
+                    .field(
+                        "outcomes",
+                        &JsonValue::Number(omitted_outcomes.len() as f64),
+                    )
+                    .field(
+                        "decisions",
+                        &JsonValue::Number(omitted_decisions.len() as f64),
+                    )
                     .field("workers", &JsonValue::Number(omitted_workers.len() as f64))
                     .field("notes", &JsonValue::Number(omitted_notes as f64))
                     .finish(),
@@ -689,12 +709,40 @@ impl Package {
         };
 
         let mut summary = build_summary(&[], &[], &[], true);
-        if summary.len() <= max_summary_bytes && msg_tokens(&summary) <= max_summary_tokens {
+        if summary.len() > max_summary_bytes {
+            summary = build_summary(&[], &[], &[], false);
+        } else if msg_tokens(&summary) <= max_summary_tokens {
             let mut work_list = Vec::new();
             let mut worker_list = Vec::new();
             let mut decision_list = Vec::new();
-            for &i in &omitted_workers {
-                let w = &self.view.workers[i];
+            let try_work = |idx: usize,
+                            work_list: &mut Vec<JsonValue>,
+                            worker_list: &[JsonValue],
+                            decision_list: &[JsonValue],
+                            summary: &mut String| {
+                let o = &outcomes[idx];
+                work_list.push(
+                    ObjectEncoder::new()
+                        .field("workID", &o.work_id)
+                        .field("state", &o.state)
+                        .field("priority", &o.priority)
+                        .finish(),
+                );
+                let candidate = build_summary(work_list, worker_list, decision_list, true);
+                if candidate.len() <= max_summary_bytes
+                    && msg_tokens(&candidate) <= max_summary_tokens
+                {
+                    *summary = candidate;
+                } else {
+                    work_list.pop();
+                }
+            };
+            let try_worker = |idx: usize,
+                              work_list: &[JsonValue],
+                              worker_list: &mut Vec<JsonValue>,
+                              decision_list: &[JsonValue],
+                              summary: &mut String| {
+                let w = &self.view.workers[idx];
                 worker_list.push(
                     ObjectEncoder::new()
                         .field("sessionID", &w.session_id)
@@ -704,55 +752,102 @@ impl Package {
                         .field("stopped", &w.stopped)
                         .finish(),
                 );
-                let candidate = build_summary(&work_list, &worker_list, &decision_list, true);
+                let candidate = build_summary(work_list, worker_list, decision_list, true);
                 if candidate.len() <= max_summary_bytes
                     && msg_tokens(&candidate) <= max_summary_tokens
                 {
-                    summary = candidate;
+                    *summary = candidate;
                 } else {
                     worker_list.pop();
-                    break;
                 }
-            }
-            for &i in &omitted_outcomes {
-                let o = &outcomes[i];
-                work_list.push(
-                    ObjectEncoder::new()
-                        .field("workID", &o.work_id)
-                        .field("state", &o.state)
-                        .field("priority", &o.priority)
-                        .finish(),
-                );
-                let candidate = build_summary(&work_list, &worker_list, &decision_list, true);
-                if candidate.len() <= max_summary_bytes
-                    && msg_tokens(&candidate) <= max_summary_tokens
-                {
-                    summary = candidate;
-                } else {
-                    work_list.pop();
-                    break;
-                }
-            }
-            for &i in &omitted_decisions {
-                let d = &self.view.decisions[i];
+            };
+            let try_decision = |idx: usize,
+                                work_list: &[JsonValue],
+                                worker_list: &[JsonValue],
+                                decision_list: &mut Vec<JsonValue>,
+                                summary: &mut String| {
+                let d = &self.view.decisions[idx];
                 decision_list.push(
                     ObjectEncoder::new()
                         .field("key", &d.key)
                         .optional("workID", &d.work_id)
                         .finish(),
                 );
-                let candidate = build_summary(&work_list, &worker_list, &decision_list, true);
+                let candidate = build_summary(work_list, worker_list, decision_list, true);
                 if candidate.len() <= max_summary_bytes
                     && msg_tokens(&candidate) <= max_summary_tokens
                 {
-                    summary = candidate;
+                    *summary = candidate;
                 } else {
                     decision_list.pop();
-                    break;
+                }
+            };
+            for &i in &omitted_outcomes {
+                if !is_closed_outcome(&outcomes[i].state) {
+                    try_work(
+                        i,
+                        &mut work_list,
+                        &worker_list,
+                        &decision_list,
+                        &mut summary,
+                    );
                 }
             }
-        } else {
-            summary = build_summary(&[], &[], &[], false);
+            for &i in &omitted_workers {
+                if worker_is_risky(&self.view.workers[i]) {
+                    try_worker(
+                        i,
+                        &work_list,
+                        &mut worker_list,
+                        &decision_list,
+                        &mut summary,
+                    );
+                }
+            }
+            for &i in &omitted_decisions {
+                if decision_rank(&self.view.decisions[i], &open_work).0 <= 1 {
+                    try_decision(
+                        i,
+                        &work_list,
+                        &worker_list,
+                        &mut decision_list,
+                        &mut summary,
+                    );
+                }
+            }
+            for &i in &omitted_workers {
+                if !worker_is_risky(&self.view.workers[i]) {
+                    try_worker(
+                        i,
+                        &work_list,
+                        &mut worker_list,
+                        &decision_list,
+                        &mut summary,
+                    );
+                }
+            }
+            for &i in &omitted_outcomes {
+                if is_closed_outcome(&outcomes[i].state) {
+                    try_work(
+                        i,
+                        &mut work_list,
+                        &worker_list,
+                        &decision_list,
+                        &mut summary,
+                    );
+                }
+            }
+            for &i in &omitted_decisions {
+                if decision_rank(&self.view.decisions[i], &open_work).0 > 1 {
+                    try_decision(
+                        i,
+                        &work_list,
+                        &worker_list,
+                        &mut decision_list,
+                        &mut summary,
+                    );
+                }
+            }
         }
 
         let mut out = Vec::new();

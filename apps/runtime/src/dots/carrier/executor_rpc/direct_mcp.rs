@@ -889,6 +889,7 @@ impl LocalDirectTools {
                 params: v5::SessionArchiveRequestParams {
                     session_id: convert::text(sid),
                 },
+                payload: None,
             }
             .encode_to_vec(),
             "session_unarchive" => v5::SessionUnarchiveRequest {

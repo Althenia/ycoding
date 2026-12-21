@@ -5,6 +5,8 @@ import {
   settingsSessionReturn,
   activeWorkspaceTool,
   companionEdgeForDisplay,
+  crossWorkspaceSessionStatus,
+  filterSessionLibraryRows,
   groupRailSessions,
   isMeetingOpenOnDevice,
   missingCapabilityKeys,
@@ -424,5 +426,35 @@ describe("resolveSettingsCatalogTarget", () => {
         sessionGroups: groups,
       }),
     ).toBeUndefined()
+  })
+})
+
+describe("filterSessionLibraryRows and crossWorkspaceSessionStatus", () => {
+  test("filterSessionLibraryRows keeps Recent, Archived, and Removed strictly disjoint", () => {
+    const rows = [
+      session({ id: "ses_recent", title: "Recent", updatedAt: 3, archived: false }),
+      session({ id: "ses_archived", title: "Archived", updatedAt: 2, archived: true }),
+      session({ id: "ses_removed", title: "Removed", updatedAt: 1, archived: true, removed: true, removedAt: 1 }),
+    ]
+    expect(filterSessionLibraryRows(rows, "recent").map((row) => row.id)).toEqual(["ses_recent"])
+    expect(filterSessionLibraryRows(rows, "archived").map((row) => row.id)).toEqual(["ses_archived"])
+    expect(filterSessionLibraryRows(rows, "removed").map((row) => row.id)).toEqual(["ses_removed"])
+    expect(filterSessionLibraryRows(rows, "all").map((row) => row.id)).toEqual(["ses_recent", "ses_archived", "ses_removed"])
+    expect(filterSessionLibraryRows([], "removed")).toEqual([])
+  })
+
+  test("crossWorkspaceSessionStatus derives status from actual SessionInfoView.lost, attention, and running data", () => {
+    expect(crossWorkspaceSessionStatus(session({ lost: true }), undefined)).toBe("Background result lost")
+    expect(crossWorkspaceSessionStatus(session({ lost: true, running: true }), undefined)).toBe("Background result lost")
+    expect(crossWorkspaceSessionStatus(session({ lost: true, attention: true }), undefined)).toBe("Background result lost")
+    expect(crossWorkspaceSessionStatus(session({ attention: true, running: true }), undefined)).toBe("Waiting for you")
+    expect(
+      crossWorkspaceSessionStatus(
+        session({ lost: true }),
+        view({ requests: [{ kind: "permission", id: "per_1", action: "shell", resources: ["bun test"], askedAt: 0 }] }),
+      ),
+    ).toBe("Waiting for you")
+    expect(crossWorkspaceSessionStatus(session({ running: true }), undefined)).toBe("Running")
+    expect(crossWorkspaceSessionStatus(session(), undefined)).toBe("Recent")
   })
 })

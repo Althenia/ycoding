@@ -637,8 +637,8 @@ describe("Web 73 session action commands and UI", () => {
     }
   })
 
-  test("filterSessionLibraryRows keeps Recent, Archived, and Removed strictly disjoint and undoArchive guards scope", async () => {
-    const { filterSessionLibraryRows } = await import("./ui/shell")
+  test("filterSessionLibraryRows keeps Recent, Archived, and Removed strictly disjoint", async () => {
+    const { filterSessionLibraryRows } = await import("./ui/shell-model")
     const rows = [
       { id: "ses_recent", title: "Recent", updatedAt: 3, archived: false },
       { id: "ses_archived", title: "Archived", updatedAt: 2, archived: true },
@@ -651,10 +651,68 @@ describe("Web 73 session action commands and UI", () => {
     expect(archived).toEqual(["ses_archived"])
     expect(removed).toEqual(["ses_removed"])
     expect(filterSessionLibraryRows(rows, "all").map((row) => row.id)).toEqual(["ses_recent", "ses_archived", "ses_removed"])
+  })
 
-    const shellSource = await Bun.file(new URL("./ui/shell.tsx", import.meta.url)).text()
-    expect(shellSource).toContain("undoRevision")
-    expect(shellSource).toContain("revision !== undoRevision")
+  test("archiveSession refuses deleted sessions, never resurrects on late success after deleteSession, and preserves normal restore", async () => {
+    const requests: { readonly operation: string; readonly sessionID?: string; readonly input?: unknown }[] = []
+    let finishArchive: (() => void) | undefined
+    const f = storeTracksFixture({
+      respond: (request, dispatch, peer) => {
+        requests.push({ operation: request.operation, sessionID: request.sessionID, input: request.input })
+        if (request.operation === "session.archive" && request.sessionID === "ses_race") {
+          finishArchive = () => peer.result(dispatch, { data: {} })
+          return true
+        }
+        if (request.operation === "session.remove" || request.operation === "session.unarchive") {
+          peer.result(dispatch, { data: {} })
+          return true
+        }
+        return false
+      },
+    })
+    try {
+      await f.flushMicrotasks()
+      f.store.container.setState((current) => ({
+        ...current,
+        sessions: [
+          { id: "ses_race", title: "Racing", updatedAt: 10, archived: false },
+          { id: "ses_live", title: "Live", updatedAt: 10, archived: true, removed: true },
+        ],
+        carouselSessions: [
+          { id: "ses_race", title: "Racing", workspaceName: "work", updatedAt: 10, archived: false },
+        ],
+      }))
+      requests.length = 0
+
+      const archivePromise = f.store.archiveSession("ses_race", true, { removed: true })
+      await f.flushMicrotasks()
+      expect(finishArchive).toBeDefined()
+
+      const deleted = await f.store.deleteSession("ses_race")
+      expect(deleted.status).toBe("ok")
+      expect(f.store.state().sessions.some((entry) => entry.id === "ses_race")).toBe(false)
+
+      finishArchive!()
+      const lateArchive = await archivePromise
+      expect(lateArchive.status).toBe("failed")
+      expect(lateArchive.message).toContain("permanently deleted")
+      expect(f.store.state().sessions.some((entry) => entry.id === "ses_race")).toBe(false)
+      expect(f.store.state().carouselSessions?.some((entry) => entry.id === "ses_race")).toBe(false)
+
+      const beforeRetryCount = requests.length
+      const afterDelete = await f.store.archiveSession("ses_race", false)
+      expect(afterDelete.status).toBe("failed")
+      expect(afterDelete.message).toContain("permanently deleted")
+      expect(requests.length).toBe(beforeRetryCount)
+
+      const restored = await f.store.restoreSession("ses_live")
+      expect(restored).toEqual({ status: "ok", message: "" })
+      const liveRow = f.store.state().sessions.find((entry) => entry.id === "ses_live")
+      expect(liveRow?.archived).toBe(false)
+      expect(liveRow?.removed).toBe(false)
+    } finally {
+      f.cleanup()
+    }
   })
 
   test("SessionManagePanel distinguishes Remove from workspace, Archive, and permanent Delete", () => {

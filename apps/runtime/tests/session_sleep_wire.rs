@@ -223,6 +223,7 @@ async fn defer_is_family_wide_and_persists_through_user_prompts_and_archive() {
                 params: v5::SessionArchiveRequestParams {
                     session_id: text(id),
                 },
+                payload: None,
             }
             .encode_to_vec()
         };

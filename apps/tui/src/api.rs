@@ -308,12 +308,14 @@ pub(crate) fn parse(args: Vec<OsString>) -> io::Result<Invocation> {
         data.insert("query".into(), Value::Object(query));
     }
     let body = matches.get_one::<String>("data");
-    if field(root, "payload").is_some() {
-        let body = body
-            .map(|body| serde_json::from_str(body).map_err(|_| error("Invalid JSON request body")))
-            .transpose()?
-            .unwrap_or_else(|| json!({}));
-        data.insert("payload".into(), body);
+    if let Some(payload) = field(root, "payload") {
+        if let Some(body) = body {
+            let body =
+                serde_json::from_str(body).map_err(|_| error("Invalid JSON request body"))?;
+            data.insert("payload".into(), body);
+        } else if payload.required {
+            data.insert("payload".into(), json!({}));
+        }
     } else if body.is_some() {
         return Err(error(format!(
             "Operation does not accept a request body: {name}"
@@ -714,5 +716,67 @@ mod tests {
         assert_eq!(subscribed.scope, Scope::Global);
         assert!(subscribed.stream);
         assert_eq!(subscribed.body, json!({"scope": {"global": {}}}));
+    }
+
+    #[test]
+    fn session_archive_cli_preserves_absent_payload_and_accepts_removed_flag() {
+        let absent = request(&["session.archive", "--param", "sessionID=ses_fixture"]);
+        assert_eq!(absent.operation, "session.archive");
+        assert_eq!(absent.scope, Scope::Session("ses_fixture".into()));
+        assert_eq!(absent.body, json!({"params": {"sessionID": "ses_fixture"}}));
+        assert!(absent.body.get("payload").is_none());
+
+        let removed = request(&[
+            "session.archive",
+            "--param",
+            "sessionID=ses_fixture",
+            "-d",
+            r#"{"removed":true}"#,
+        ]);
+        assert_eq!(removed.operation, "session.archive");
+        assert_eq!(removed.scope, Scope::Session("ses_fixture".into()));
+        assert_eq!(
+            removed.body,
+            json!({"params": {"sessionID": "ses_fixture"}, "payload": {"removed": true}})
+        );
+
+        let empty = request(&[
+            "session.archive",
+            "--param",
+            "sessionID=ses_fixture",
+            "-d",
+            "{}",
+        ]);
+        assert_eq!(
+            empty.body,
+            json!({"params": {"sessionID": "ses_fixture"}, "payload": {}})
+        );
+
+        for bad in [
+            r#"{"removed":"yes"}"#,
+            r#"{"input":{"removed":true}}"#,
+            r#"{"removed":true,"extra":false}"#,
+        ] {
+            let error = match parse(
+                [
+                    "session.archive",
+                    "--param",
+                    "sessionID=ses_fixture",
+                    "-d",
+                    bad,
+                ]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+            ) {
+                Err(error) => error,
+                Ok(_) => panic!("invalid archive payload accepted: {bad}"),
+            };
+            assert!(error.to_string().contains("Invalid request"), "{error}");
+        }
+
+        let created = request(&["session.create"]);
+        assert_eq!(created.operation, "session.create");
+        assert_eq!(created.body, json!({"payload": {}}));
     }
 }

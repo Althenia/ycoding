@@ -28,11 +28,14 @@ fn project_wire_messages(request: &serde_json::Value) -> Vec<(String, serde_json
         .iter()
         .filter_map(|item| {
             let text = super::responses_item_text(item);
-            let body = text
-                .strip_prefix(BRIEF)
-                .or_else(|| text.strip_prefix(ACTIVITY))?;
+            let parsed: serde_json::Value = {
+                let body = text
+                    .strip_prefix(BRIEF)
+                    .or_else(|| text.strip_prefix(ACTIVITY))?;
+                serde_json::from_str(body).unwrap()
+            };
             assert_eq!(item["role"], "user");
-            Some((text, serde_json::from_str(body).unwrap()))
+            Some((text, parsed))
         })
         .collect()
 }
@@ -499,11 +502,13 @@ data: {"type":"response.completed","response":{"id":"resp_read","status":"comple
     assert!(!emitted_work_ids.is_empty());
     let summary = first_messages
         .iter()
-        .find_map(|(_, entry)| (entry["truncated"] == true && entry.get("omitted").is_some()).then_some(entry))
+        .find_map(|(_, entry)| {
+            (entry["truncated"] == true && entry.get("omitted").is_some()).then_some(entry)
+        })
         .expect("over-budget Master request must include compact overflow summary");
     let omitted_outcomes = summary["omitted"]["outcomes"].as_u64().unwrap() as usize;
     assert!(omitted_outcomes > 0);
-    assert_eq!(emitted_work_ids.len() + omitted_outcomes, 14);
+    assert_eq!(emitted_work_ids.len() + omitted_outcomes, 15);
     assert_eq!(summary["discover"]["tool"], "project");
     assert_eq!(summary["discover"]["action"], "work");
     assert!(!session_layout(&world.store, &id("ses_master")).is_empty());
@@ -2177,17 +2182,85 @@ async fn initial_project_dispatch_waits_for_two_handbacks_and_reprepares_without
     let _ = std::fs::remove_dir_all(&root);
 }
 
+fn responses_local_with_context_limit(
+    store: &ycoding_store::Store,
+    endpoint: &str,
+    registry: Arc<ycoding_core::tools::registry::Registry>,
+    agent: ycoding_schema::agent::Info,
+    context_limit: i64,
+    output_limit: i64,
+) -> super::Local {
+    let models = json!({
+        "openai": {
+            "id": "openai",
+            "name": "OpenAI",
+            "env": ["OPENAI_API_KEY"],
+            "npm": "@ai-sdk/openai",
+            "api": "https://api.openai.com/v1",
+            "models": {
+                "gpt-5.5": {
+                    "id": "gpt-5.5",
+                    "name": "Responses Model",
+                    "release_date": "2026-01-01",
+                    "attachment": false,
+                    "reasoning": false,
+                    "temperature": true,
+                    "tool_call": true,
+                    "limit": {
+                        "context": context_limit,
+                        "output": output_limit
+                    }
+                }
+            }
+        }
+    });
+    let provider_config = json!({
+        "model": { "providerID": "openai", "model": "gpt-5.5" },
+        "providers": {
+            "openai": {
+                "package": "@ai-sdk/openai",
+                "settings": { "apiKey": "fixture", "baseURL": endpoint }
+            }
+        }
+    });
+    let mut catalog = super::Catalog::new(
+        super::models_dev::normalize(&parse_json(&models.to_string()).unwrap()).unwrap(),
+    );
+    catalog
+        .configure(&[parse_json(&provider_config.to_string()).unwrap()])
+        .unwrap();
+    let services = super::fixture_services(
+        store,
+        catalog,
+        vec![agent],
+        registry,
+        Arc::new(super::WallClock),
+        vec![],
+    );
+    super::Local::new(services)
+}
+
 #[compio::test]
 async fn project_continuity_budget_enforces_escaped_utf8_priority_anchors_and_tool_access() {
     if isolated_project_context_test() {
         return;
     }
     let (world, runtime, execution, _group, _wakes) = setup_churn_world().await;
+    let _project_tool = world
+        .context
+        .registry
+        .register(
+            vec![(
+                ycoding_core::tools::builtin::project::NAME.into(),
+                Arc::new(ycoding_core::tools::builtin::project::Project {
+                    runtime: Arc::new(std::sync::OnceLock::from(runtime.clone())),
+                }),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
     let service = Service::new(world.store.client());
     let master = id("ses_master");
-    let member = id("ses_member");
-    initial_context_for(&world.store, "ses_master");
-    initial_context_for(&world.store, "ses_member");
 
     let escaped_objective = format!(
         "Escaped <tag> & \"quotes\" \\ path 保留 {}",
@@ -2204,7 +2277,7 @@ async fn project_continuity_budget_enforces_escaped_utf8_priority_anchors_and_to
                 "kind": "assignment",
                 "objective": escaped_objective,
                 "acceptance": escaped_acceptance,
-                "priority": 100
+                "priority": 5
             }),
         )
         .await;
@@ -2214,14 +2287,15 @@ async fn project_continuity_budget_enforces_escaped_utf8_priority_anchors_and_to
                 "action": "resolve",
                 "workID": format!("archived_{index}"),
                 "revision": 1,
-                "outcome": "verified",
-                "evidence": "done"
+                "outcome": "cancelled",
+                "evidence": "superseded"
             }),
         )
         .await;
     }
     for index in 0..8 {
         let work_id = format!("active_{index}");
+        let priority = (index % 4) + 1;
         work(
             &runtime,
             json!({
@@ -2230,18 +2304,29 @@ async fn project_continuity_budget_enforces_escaped_utf8_priority_anchors_and_to
                 "kind": "assignment",
                 "objective": escaped_objective,
                 "acceptance": escaped_acceptance,
-                "priority": 10 + index
+                "priority": priority
             }),
         )
         .await;
     }
     work(
         &runtime,
+        json!({
+            "action": "resolve",
+            "workID": "active_0",
+            "revision": 1,
+            "outcome": "blocked",
+            "evidence": "waiting on dependency"
+        }),
+    )
+    .await;
+    work(
+        &runtime,
         json!({"action": "decide", "key": "scope_rule", "value": "Preserve <exact> UTF-8", "revision": 0}),
     )
     .await;
 
-    let (endpoint, observed, srv) = server(vec![RESPONSES_TEXT; 3]).await;
+    let (endpoint, observed, srv) = server(vec![RESPONSES_TEXT; 4]).await;
     let runner = Coordinator::new(Arc::new(
         responses_local_with_mode(
             &world.store,
@@ -2277,8 +2362,8 @@ async fn project_continuity_budget_enforces_escaped_utf8_priority_anchors_and_to
         .map(|item| item["workID"].as_str().unwrap().to_owned())
         .collect();
     assert!(
-        emitted_ids.iter().any(|id| id.starts_with("active_")),
-        "expected active work ahead of archived history: {emitted_ids:?}"
+        emitted_ids.iter().any(|id| id == "active_0"),
+        "expected blocked active_0 ahead of lower-urgency/archived items: {emitted_ids:?}"
     );
     assert!(
         !emitted_ids.iter().any(|id| id.starts_with("archived_")),
@@ -2290,9 +2375,44 @@ async fn project_continuity_budget_enforces_escaped_utf8_priority_anchors_and_to
             (entry["truncated"] == true && entry.get("omitted").is_some()).then_some(entry)
         })
         .expect("expected compact overflow summary");
+    let omitted_outcomes = summary["omitted"]["outcomes"].as_u64().unwrap() as usize;
+    assert_eq!(emitted_ids.len() + omitted_outcomes, 16);
     assert_eq!(summary["discover"]["tool"], "project");
     assert_eq!(summary["discover"]["action"], "work");
+    let omitted_work = summary["omittedWork"]
+        .as_array()
+        .expect("expected omittedWork descriptors in compact summary");
+    assert!(!omitted_work.is_empty());
+    let first_omitted_id = omitted_work[0]["workID"].as_str().unwrap();
+    assert!(
+        first_omitted_id.starts_with("active_"),
+        "expected active omittedWork IDs ahead of archived entries, got {omitted_work:?}"
+    );
     assert!(!session_layout(&world.store, &master).is_empty());
+
+    admit_session_input(
+        &service,
+        "ses_master",
+        "esc_2",
+        "Follow up with unchanged anchors",
+        "steer",
+    )
+    .await;
+    runner.run(&master).await.unwrap();
+    let second = observed.try_recv().unwrap();
+    assert_prefix(
+        &first,
+        &second,
+        "over-budget escaped follow-up reuses prior anchors without prefix drift",
+    );
+    let second_json = to_serde(&second);
+    let second_msgs = project_wire_messages(&second_json);
+    assert!(!second_msgs.is_empty());
+    let second_bytes: usize = second_msgs.iter().map(|(raw, _)| raw.len()).sum();
+    assert!(
+        second_bytes <= 32 * 1024,
+        "follow-up escaped UTF-8 bytes (reused anchors) {second_bytes} exceeded 32 KiB"
+    );
 
     work(
         &runtime,
@@ -2302,19 +2422,26 @@ async fn project_continuity_budget_enforces_escaped_utf8_priority_anchors_and_to
     admit_session_input(
         &service,
         "ses_master",
-        "esc_2",
+        "esc_3",
         "Follow up after decision delta",
         "steer",
     )
     .await;
     runner.run(&master).await.unwrap();
-    let second = observed.try_recv().unwrap();
-    let second_json = to_serde(&second);
-    let second_msgs = project_wire_messages(&second_json);
-    let second_bytes: usize = second_msgs.iter().map(|(raw, _)| raw.len()).sum();
+    let third = observed.try_recv().unwrap();
+    let third_json = to_serde(&third);
+    let third_msgs = project_wire_messages(&third_json);
+    assert!(!third_msgs.is_empty());
+    let third_bytes: usize = third_msgs.iter().map(|(raw, _)| raw.len()).sum();
     assert!(
-        second_bytes <= 32 * 1024,
-        "follow-up escaped UTF-8 bytes (reused anchors + delta) {second_bytes} exceeded 32 KiB"
+        third_bytes <= 32 * 1024,
+        "delta escaped UTF-8 bytes (reused anchors + delta) {third_bytes} exceeded 32 KiB"
+    );
+    assert!(
+        third_msgs
+            .iter()
+            .any(|(raw, _)| raw.contains("followup_rule")),
+        "expected newly added decision delta in follow-up request"
     );
 
     let mut denied_agent = agent::empty("build".into());
@@ -2337,28 +2464,598 @@ async fn project_continuity_budget_enforces_escaped_utf8_priority_anchors_and_to
     admit_session_input(
         &service,
         "ses_master",
-        "esc_3",
+        "esc_4",
         "Restricted work access check",
         "steer",
     )
     .await;
     restricted.run(&master).await.unwrap();
-    let third = observed.try_recv().unwrap();
-    let third_json = to_serde(&third);
-    let third_msgs = project_wire_messages(&third_json);
-    let third_summary = third_msgs
+    let fourth = observed.try_recv().unwrap();
+    let fourth_json = to_serde(&fourth);
+    let fourth_msgs = project_wire_messages(&fourth_json);
+    assert!(!fourth_msgs.is_empty());
+    let fourth_summary = fourth_msgs
         .iter()
         .find_map(|(_, entry)| {
             (entry["truncated"] == true && entry.get("omitted").is_some()).then_some(entry)
         })
         .expect("expected compact overflow summary for restricted Master");
     assert!(
-        third_summary.get("discover").is_none(),
-        "must not advertise unreachable project work action: {third_summary}"
+        fourth_summary.get("discover").is_none(),
+        "must not advertise unreachable project work action: {fourth_summary}"
     );
-    let _ = member;
     srv.await.unwrap();
     restricted.shutdown().await.unwrap();
+    runner.shutdown().await.unwrap();
+    execution.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn project_continuity_tight_headroom_and_non_master_roles() {
+    if isolated_project_context_test() {
+        return;
+    }
+    let (world, runtime, execution, _group, _wakes) = setup_churn_world().await;
+    let _project_tool = world
+        .context
+        .registry
+        .register(
+            vec![(
+                ycoding_core::tools::builtin::project::NAME.into(),
+                Arc::new(ycoding_core::tools::builtin::project::Project {
+                    runtime: Arc::new(std::sync::OnceLock::from(runtime.clone())),
+                }),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let service = Service::new(world.store.client());
+    let master = id("ses_master");
+    let supervisor = id("ses_supervisor");
+    let member = id("ses_member");
+
+    let large_objective = format!(
+        "Tight headroom obligation <xml> & \"quotes\" 保留 {}",
+        "verify-exact-contract ".repeat(70)
+    );
+    let large_acceptance = format!(
+        "Preserve whole obligations & UTF-8 {}",
+        "check-field ".repeat(70)
+    );
+    for index in 0..4 {
+        work(
+            &runtime,
+            json!({
+                "action": "track",
+                "workID": format!("tight_{index}"),
+                "kind": "assignment",
+                "objective": large_objective,
+                "acceptance": large_acceptance,
+                "priority": 4
+            }),
+        )
+        .await;
+    }
+    let (tight_endpoint, tight_observed, tight_srv) = server(vec![RESPONSES_TEXT]).await;
+    let tight_runner = Coordinator::new(Arc::new(
+        responses_local_with_context_limit(
+            &world.store,
+            &tight_endpoint,
+            world.context.registry.clone(),
+            agent::empty("build".into()),
+            19000,
+            1000,
+        )
+        .with_instructions(world.context.clone()),
+    ));
+    admit_session_input(
+        &service,
+        "ses_master",
+        "tight_1",
+        "Check tight headroom summary",
+        "steer",
+    )
+    .await;
+    tight_runner.run(&master).await.unwrap();
+    let tight_req = tight_observed.try_recv().unwrap();
+    let tight_json = to_serde(&tight_req);
+    let tight_msgs = project_wire_messages(&tight_json);
+    assert!(!tight_msgs.is_empty());
+    let tight_bytes: usize = tight_msgs.iter().map(|(raw, _)| raw.len()).sum();
+    assert!(
+        tight_bytes <= 32 * 1024,
+        "tight headroom bytes {tight_bytes} exceeded 32 KiB"
+    );
+    let tight_emitted: Vec<String> = tight_msgs
+        .iter()
+        .flat_map(|(_, entry)| entry["work"].as_array().into_iter().flatten())
+        .map(|item| item["workID"].as_str().unwrap().to_owned())
+        .collect();
+    let tight_summary = tight_msgs
+        .iter()
+        .find_map(|(_, entry)| {
+            (entry["truncated"] == true && entry.get("omitted").is_some()).then_some(entry)
+        })
+        .expect("tight token headroom must emit compact overflow summary even under 32 KiB");
+    let tight_omitted = tight_summary["omitted"]["outcomes"].as_u64().unwrap() as usize;
+    assert!(tight_omitted > 0);
+    assert_eq!(tight_emitted.len() + tight_omitted, 4);
+    assert_eq!(tight_summary["discover"]["tool"], "project");
+    assert_eq!(tight_summary["discover"]["action"], "work");
+    tight_srv.await.unwrap();
+    tight_runner.shutdown().await.unwrap();
+
+    for index in 0..14 {
+        let work_id = format!("role_{index}");
+        let task_id = format!("msg_role_{index}");
+        work(
+            &runtime,
+            json!({
+                "action": "track",
+                "workID": work_id,
+                "kind": "assignment",
+                "objective": large_objective,
+                "acceptance": large_acceptance,
+                "priority": 4
+            }),
+        )
+        .await;
+        runtime
+            .send_task(
+                &supervisor,
+                SendInput {
+                    session_id: member.clone(),
+                    text: format!("Execute {work_id}").into(),
+                    delivery: Some(ycoding_schema::session_delivery::Delivery::Steer),
+                    message_id: Some(session_message::Id::new(task_id.clone()).unwrap()),
+                    model: None,
+                },
+                TaskOptions {
+                    title: format!("Task {work_id}").into(),
+                    dependencies: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        work(
+            &runtime,
+            json!({
+                "action": "link",
+                "workID": work_id,
+                "revision": 1,
+                "taskID": task_id
+            }),
+        )
+        .await;
+    }
+
+    let (role_endpoint, role_observed, role_srv) = server(vec![RESPONSES_TEXT; 2]).await;
+    let role_runner = Coordinator::new(Arc::new(
+        responses_local_with_mode(
+            &world.store,
+            &role_endpoint,
+            world.context.registry.clone(),
+            agent::empty("build".into()),
+            vec![],
+            false,
+        )
+        .with_instructions(world.context.clone()),
+    ));
+    admit_session_input(
+        &service,
+        "ses_supervisor",
+        "sup_1",
+        "Check supervisor over-budget continuity",
+        "steer",
+    )
+    .await;
+    role_runner.run(&supervisor).await.unwrap();
+    let sup_req = role_observed.try_recv().unwrap();
+    let sup_json = to_serde(&sup_req);
+    let sup_msgs = project_wire_messages(&sup_json);
+    assert!(!sup_msgs.is_empty());
+    let sup_bytes: usize = sup_msgs.iter().map(|(raw, _)| raw.len()).sum();
+    assert!(sup_bytes <= 32 * 1024);
+    assert!(
+        sup_msgs
+            .iter()
+            .all(|(_, entry)| entry["role"] == "supervisor")
+    );
+    let sup_summary = sup_msgs
+        .iter()
+        .find_map(|(_, entry)| {
+            (entry["truncated"] == true && entry.get("omitted").is_some()).then_some(entry)
+        })
+        .expect("supervisor over-budget request must include compact overflow summary");
+    assert!(sup_summary["omitted"]["outcomes"].as_u64().unwrap() > 0);
+    assert!(
+        sup_summary.get("discover").is_none(),
+        "supervisor must not advertise Master-only project work action: {sup_summary}"
+    );
+
+    role_runner.run(&member).await.unwrap();
+    let mem_req = role_observed.try_recv().unwrap();
+    assert!(role_observed.is_empty());
+    let mem_json = to_serde(&mem_req);
+    let mem_msgs = project_wire_messages(&mem_json);
+    assert!(!mem_msgs.is_empty());
+    let mem_bytes: usize = mem_msgs.iter().map(|(raw, _)| raw.len()).sum();
+    assert!(mem_bytes <= 32 * 1024);
+    assert!(
+        mem_msgs
+            .iter()
+            .all(|(_, entry)| entry["role"] == "executor")
+    );
+    let mem_summary = mem_msgs
+        .iter()
+        .find_map(|(_, entry)| {
+            (entry["truncated"] == true && entry.get("omitted").is_some()).then_some(entry)
+        })
+        .expect("executor over-budget request must include compact overflow summary");
+    assert!(mem_summary["omitted"]["outcomes"].as_u64().unwrap() > 0);
+    assert!(
+        mem_summary.get("discover").is_none(),
+        "executor must not advertise Master-only project work action: {mem_summary}"
+    );
+
+    role_srv.await.unwrap();
+    role_runner.shutdown().await.unwrap();
+    execution.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn project_continuity_resolved_handbacks_and_decision_overflow_preserves_values_and_anchors()
+{
+    if isolated_project_context_test() {
+        return;
+    }
+    let (world, runtime, execution, group, _wakes) = setup_churn_world().await;
+    let _project_tool = world
+        .context
+        .registry
+        .register(
+            vec![(
+                ycoding_core::tools::builtin::project::NAME.into(),
+                Arc::new(ycoding_core::tools::builtin::project::Project {
+                    runtime: Arc::new(std::sync::OnceLock::from(runtime.clone())),
+                }),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let service = Service::new(world.store.client());
+    let master = id("ses_master");
+    let member = id("ses_member");
+    let other = id("ses_other");
+    let supervisor = id("ses_supervisor");
+    let scout = id("ses_scout");
+    world
+        .context
+        .coordination
+        .add_member(&group.id, other.clone(), Some(scout.clone()), true)
+        .await
+        .unwrap();
+
+    let feed = Feed::attach(&world.store.client());
+    let subscriber = feed
+        .subscribe_types(
+            ycoding_core::event_feed::Scope::Global,
+            ycoding_core::coordination::runtime::HANDLED_EVENTS,
+            || {},
+        )
+        .unwrap();
+    let (worker_endpoint, _worker_requests, worker_server) = server(vec![RESPONSES_TEXT; 6]).await;
+    let worker_runner = Coordinator::new(Arc::new(responses_local_fast(
+        &world.store,
+        &worker_endpoint,
+        world.context.registry.clone(),
+        agent::empty("build".into()),
+        world.context.clone(),
+    )));
+    for index in 0..6 {
+        let work_id = format!("hb_{index}");
+        let task_id = format!("msg_hb_{index}");
+        let (sender, target) = if index % 2 == 0 {
+            (&supervisor, &member)
+        } else {
+            (&scout, &other)
+        };
+        work(
+            &runtime,
+            json!({
+                "action": "track",
+                "workID": work_id,
+                "kind": "assignment",
+                "objective": format!("Handback {index} <xml> & \"quotes\" 保留"),
+                "acceptance": format!("Verify handback {index}"),
+                "priority": 3
+            }),
+        )
+        .await;
+        runtime
+            .send_task(
+                sender,
+                SendInput {
+                    session_id: target.clone(),
+                    message_id: Some(session_message::Id::new(task_id.clone()).unwrap()),
+                    text: format!("Complete handback {index}").into(),
+                    delivery: Some(ycoding_schema::session_delivery::Delivery::Steer),
+                    model: None,
+                },
+                TaskOptions {
+                    title: format!("Handback {index}").into(),
+                    dependencies: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        work(
+            &runtime,
+            json!({
+                "action": "link",
+                "workID": work_id,
+                "revision": 1,
+                "taskID": task_id
+            }),
+        )
+        .await;
+        bounded_secs(10, worker_runner.run(target), "resolved handback worker")
+            .await
+            .unwrap();
+        let target_id = target.clone();
+        world
+            .store
+            .submit(move |tx| {
+                let event = ycoding_store::session::NewEvent {
+                    id: format!("evt_hb_done_{index}").into(),
+                    aggregate_id: target_id.as_lossless().clone(),
+                    created: chrono::Utc::now().timestamp_millis(),
+                    type_: "session.execution.succeeded.1".into(),
+                    data: ycoding_schema::ObjectEncoder::new()
+                        .field("sessionID", &target_id)
+                        .finish(),
+                };
+                ycoding_store::session::append(tx, &event, None)?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        while let Some(item) = subscriber.next().unwrap() {
+            runtime.handle(&item.payload).await.unwrap();
+        }
+        work(
+            &runtime,
+            json!({
+                "action": "resolve",
+                "workID": work_id,
+                "revision": 2,
+                "outcome": "verified",
+                "taskID": task_id,
+                "evidence": format!("handback-{index} verified")
+            }),
+        )
+        .await;
+    }
+    let board = runtime.board(&group.id).await.unwrap();
+    assert_eq!(board.tasks.len(), 6);
+    assert!(
+        board
+            .tasks
+            .iter()
+            .all(|task| task.state == ycoding_schema::coordination::TaskState::Completed)
+    );
+
+    work(
+        &runtime,
+        json!({
+            "action": "track",
+            "workID": "active_live",
+            "kind": "assignment",
+            "objective": "Keep active live obligation intact",
+            "acceptance": "Verify active live state",
+            "priority": 5
+        }),
+    )
+    .await;
+
+    let decision_value = |index: usize| format!("Rule {index:02} {}", "\"\\<保留>".repeat(80));
+    for index in 0..32 {
+        let value = decision_value(index);
+        assert!(value.chars().count() <= 500);
+        work(
+            &runtime,
+            json!({
+                "action": "decide",
+                "key": format!("dec_{index:02}"),
+                "value": value,
+                "revision": 0
+            }),
+        )
+        .await;
+    }
+
+    let (endpoint, observed, master_server) = server(vec![RESPONSES_TEXT; 2]).await;
+    let runner = Coordinator::new(Arc::new(
+        responses_local_with_mode(
+            &world.store,
+            &endpoint,
+            world.context.registry.clone(),
+            agent::empty("build".into()),
+            vec![],
+            false,
+        )
+        .with_instructions(world.context.clone()),
+    ));
+    let prompt_1 = "Audit resolved handbacks and decision overflow";
+    admit_session_input(&service, "ses_master", "dec_overflow_1", prompt_1, "steer").await;
+    runner.run(&master).await.unwrap();
+    let first = observed.try_recv().unwrap();
+    assert!(observed.is_empty());
+    let first_json = to_serde(&first);
+    assert_eq!(first_json["input"].to_string().matches(prompt_1).count(), 1);
+    let first_msgs = project_wire_messages(&first_json);
+    assert!(!first_msgs.is_empty());
+    let first_bytes: usize = first_msgs.iter().map(|(raw, _)| raw.len()).sum();
+    assert!(
+        first_bytes <= 32 * 1024,
+        "decision-overflow escaped UTF-8 bytes {first_bytes} exceeded 32 KiB"
+    );
+    assert!(
+        first_msgs.iter().any(|(_, entry)| {
+            entry["work"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["workID"] == "active_live"))
+        }),
+        "active_live outcome must remain visible under decision overflow"
+    );
+
+    let mut emitted_decision_keys = std::collections::BTreeSet::new();
+    for (_, entry) in &first_msgs {
+        if let Some(key) = entry["decision"]["key"].as_str() {
+            assert!(
+                emitted_decision_keys.insert(key.to_owned()),
+                "duplicate emitted decision key {key}"
+            );
+        }
+    }
+    let summary = first_msgs
+        .iter()
+        .find_map(|(_, entry)| {
+            (entry["truncated"] == true && entry.get("omitted").is_some()).then_some(entry)
+        })
+        .expect("decision overflow must emit compact overflow summary");
+    let omitted_decisions = summary["omitted"]["decisions"].as_u64().unwrap() as usize;
+    assert!(omitted_decisions > 0);
+    assert_eq!(emitted_decision_keys.len() + omitted_decisions, 32);
+    let omitted_decision_entries = summary["omittedDecisions"]
+        .as_array()
+        .expect("expected omittedDecisions keys in compact summary");
+    assert!(!omitted_decision_entries.is_empty());
+    for entry in omitted_decision_entries {
+        let key = entry["key"].as_str().unwrap();
+        assert!(key.starts_with("dec_"));
+        assert!(!emitted_decision_keys.contains(key));
+    }
+    let omitted_outcomes = summary["omitted"]["outcomes"].as_u64().unwrap();
+    if omitted_outcomes == 0 {
+        assert!(
+            summary.get("discover").is_none(),
+            "must not advertise project work discovery when zero outcomes are omitted: {summary}"
+        );
+    } else {
+        assert_eq!(summary["discover"]["tool"], "project");
+        assert_eq!(summary["discover"]["action"], "work");
+    }
+    assert!(!session_layout(&world.store, &master).is_empty());
+
+    let stored = to_serde(
+        &runtime
+            .work(&master, &parse_json(r#"{"action":"continuity"}"#).unwrap())
+            .await
+            .unwrap(),
+    );
+    let stored_decisions = stored["decisions"].as_array().unwrap();
+    assert_eq!(stored_decisions.len(), 32);
+    for index in 0..32 {
+        let key = format!("dec_{index:02}");
+        let found = stored_decisions
+            .iter()
+            .find(|item| item["key"] == key)
+            .expect("missing stored decision");
+        assert_eq!(found["value"].as_str().unwrap(), decision_value(index));
+    }
+
+    let events_1 = session_events(&world.store, "ses_master");
+    assert_eq!(
+        events_1
+            .iter()
+            .filter(|name| name.as_str() == "session.step.started.1")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events_1
+            .iter()
+            .filter(|name| name.as_str() == "session.step.ended.1")
+            .count(),
+        1
+    );
+    assert_eq!(
+        events_1
+            .iter()
+            .filter(|name| name.as_str() == "session.step.failed.1")
+            .count(),
+        0
+    );
+    assert_eq!(
+        events_1
+            .iter()
+            .filter(|name| name.as_str() == "session.provider.request.recorded.2")
+            .count(),
+        1
+    );
+
+    let prompt_2 = "Confirm reused anchors under decision overflow";
+    admit_session_input(&service, "ses_master", "dec_overflow_2", prompt_2, "steer").await;
+    runner.run(&master).await.unwrap();
+    let second = observed.try_recv().unwrap();
+    assert!(observed.is_empty());
+    assert_prefix(
+        &first,
+        &second,
+        "decision-overflow follow-up reuses prior anchors without prefix drift",
+    );
+    let second_json = to_serde(&second);
+    assert_eq!(
+        second_json["input"].to_string().matches(prompt_2).count(),
+        1
+    );
+    let second_msgs = project_wire_messages(&second_json);
+    assert!(!second_msgs.is_empty());
+    let second_bytes: usize = second_msgs.iter().map(|(raw, _)| raw.len()).sum();
+    assert!(
+        second_bytes <= 32 * 1024,
+        "follow-up escaped UTF-8 bytes (reused anchors) {second_bytes} exceeded 32 KiB"
+    );
+    println!(
+        "decision_overflow_metrics first_bytes={first_bytes} second_bytes={second_bytes} cap={} emitted_decisions={} omitted_decisions={omitted_decisions} omitted_outcomes={omitted_outcomes}",
+        32 * 1024,
+        emitted_decision_keys.len()
+    );
+    let events_2 = session_events(&world.store, "ses_master");
+    assert_eq!(
+        events_2
+            .iter()
+            .filter(|name| name.as_str() == "session.step.started.1")
+            .count(),
+        2
+    );
+    assert_eq!(
+        events_2
+            .iter()
+            .filter(|name| name.as_str() == "session.step.ended.1")
+            .count(),
+        2
+    );
+    assert_eq!(
+        events_2
+            .iter()
+            .filter(|name| name.as_str() == "session.step.failed.1")
+            .count(),
+        0
+    );
+    assert_eq!(
+        events_2
+            .iter()
+            .filter(|name| name.as_str() == "session.provider.request.recorded.2")
+            .count(),
+        2
+    );
+
+    master_server.await.unwrap();
+    worker_server.await.unwrap();
+    worker_runner.shutdown().await.unwrap();
     runner.shutdown().await.unwrap();
     execution.shutdown().await.unwrap();
 }

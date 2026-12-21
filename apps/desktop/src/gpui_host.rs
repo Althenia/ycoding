@@ -6541,8 +6541,9 @@ mod tests {
     #[test]
     fn queued_stale_answer_restores_raw_draft_attachments_and_allows_explicit_retarget() {
         let bike_v1 = include_str!("../../schema/tests/fixtures/ui-v2/bicycle.md");
-        let bike_v2 = format!(
-            "{bike_v1}\n```ycoding-ui\n{{\"v\":2,\"op\":\"patch\",\"id\":\"bike\",\"base\":1,\"title\":\"Revised drivetrain\"}}\n```"
+        let bike_v2 = bike_v1.replace(
+            "{\"v\":2,\"op\":\"finalize\",\"id\":\"bike\",\"base\":1}",
+            "{\"v\":2,\"op\":\"patch\",\"id\":\"bike\",\"base\":1,\"title\":\"Revised drivetrain\"}\n```\n```ycoding-ui\n{\"v\":2,\"op\":\"finalize\",\"id\":\"bike\",\"base\":2}",
         );
         let mut state = State::default();
         state.connection.phase = ui::ConnectionPhase::Ready {

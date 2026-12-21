@@ -84,6 +84,7 @@ async fn lifecycle_archiving_a_running_session_preserves_its_current_drain() {
                     session_scope("ses_archive_running"),
                     v5::SessionArchiveRequest {
                         params: params("ses_archive_running"),
+                        payload: None,
                     }
                     .encode_to_vec(),
                 )
@@ -349,6 +350,7 @@ async fn archive_pin_and_rename_change_the_session_and_report_unknown_ones() {
                     scope(),
                     v5::SessionArchiveRequest {
                         params: params("ses_state_flags"),
+                        payload: None,
                     }
                     .encode_to_vec(),
                 )
@@ -428,6 +430,7 @@ async fn archive_pin_and_rename_change_the_session_and_report_unknown_ones() {
                     session_scope("ses_state_nowhere"),
                     v5::SessionArchiveRequest {
                         params: params("ses_state_nowhere"),
+                        payload: None,
                     }
                     .encode_to_vec(),
                 )
@@ -757,6 +760,193 @@ async fn revert_commit_drops_the_reverted_history_and_clears_the_stage() {
                 .await,
         );
         assert_eq!(missing.type_name, v5::SessionNotFoundError::full_name());
+        server.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
+async fn session_archive_payload_distinguishes_reversible_workspace_removal_from_archive_and_delete()
+ {
+    async fn get_session(client: &mut Client, session: &str) -> v5::SessionInfo {
+        let result: v5::SessionGetResult = success(
+            client
+                .call(
+                    "session.get",
+                    session_scope(session),
+                    v5::SessionGetRequest {
+                        params: v5::SessionGetRequestParams {
+                            session_id: text(session),
+                        },
+                    }
+                    .encode_to_vec(),
+                )
+                .await,
+        );
+        result.data
+    }
+
+    async fn archive_session(
+        client: &mut Client,
+        session: &str,
+        payload: Option<v5::SessionArchiveRequestPayload>,
+    ) {
+        let _: v5::SessionArchiveResult = success(
+            client
+                .call(
+                    "session.archive",
+                    session_scope(session),
+                    v5::SessionArchiveRequest {
+                        params: params(session),
+                        payload,
+                    }
+                    .encode_to_vec(),
+                )
+                .await,
+        );
+    }
+
+    bounded(async {
+        insert_session("ses_rm_wire_target", "/project/team", None).await;
+        insert_session("ses_rm_wire_regular", "/project/team", None).await;
+        insert_session("ses_rm_wire_untouched", "/project/team", None).await;
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+
+        archive_session(&mut client, "ses_rm_wire_regular", None).await;
+        let regular = get_session(&mut client, "ses_rm_wire_regular").await;
+        assert!(regular.time.archived.is_some());
+        assert!(regular.time.removed.is_none());
+
+        archive_session(
+            &mut client,
+            "ses_rm_wire_target",
+            Some(v5::SessionArchiveRequestPayload {
+                removed: Some(false),
+            }),
+        )
+        .await;
+        let archived_only = get_session(&mut client, "ses_rm_wire_target").await;
+        assert!(archived_only.time.archived.is_some());
+        assert!(archived_only.time.removed.is_none());
+
+        archive_session(
+            &mut client,
+            "ses_rm_wire_target",
+            Some(v5::SessionArchiveRequestPayload {
+                removed: Some(true),
+            }),
+        )
+        .await;
+        let removed = get_session(&mut client, "ses_rm_wire_target").await;
+        assert_eq!(removed.time.archived, archived_only.time.archived);
+        assert!(removed.time.removed.is_some());
+
+        archive_session(&mut client, "ses_rm_wire_target", None).await;
+        archive_session(
+            &mut client,
+            "ses_rm_wire_target",
+            Some(v5::SessionArchiveRequestPayload {
+                removed: Some(true),
+            }),
+        )
+        .await;
+        let repeated = get_session(&mut client, "ses_rm_wire_target").await;
+        assert_eq!(repeated.time.archived, removed.time.archived);
+        assert_eq!(repeated.time.removed, removed.time.removed);
+
+        let listed_items = list(&mut client, listed("ses_rm_wire_")).await;
+        let find_listed = |name: &str| {
+            listed_items
+                .data
+                .data
+                .items
+                .iter()
+                .find(|item| units(&item.id) == name)
+                .unwrap()
+        };
+        assert_eq!(
+            find_listed("ses_rm_wire_target").time.removed,
+            removed.time.removed
+        );
+        assert!(find_listed("ses_rm_wire_regular").time.removed.is_none());
+        assert!(find_listed("ses_rm_wire_untouched").time.archived.is_none());
+        assert!(find_listed("ses_rm_wire_untouched").time.removed.is_none());
+
+        let _: v5::SessionUnarchiveResult = success(
+            client
+                .call(
+                    "session.unarchive",
+                    session_scope("ses_rm_wire_target"),
+                    v5::SessionUnarchiveRequest {
+                        params: v5::SessionUnarchiveRequestParams {
+                            session_id: text("ses_rm_wire_target"),
+                        },
+                    }
+                    .encode_to_vec(),
+                )
+                .await,
+        );
+        let restored = get_session(&mut client, "ses_rm_wire_target").await;
+        assert!(restored.time.archived.is_none());
+        assert!(restored.time.removed.is_none());
+
+        let _: v5::SessionRemoveResult = success(
+            client
+                .call(
+                    "session.remove",
+                    session_scope("ses_rm_wire_target"),
+                    v5::SessionRemoveRequest {
+                        params: v5::SessionRemoveRequestParams {
+                            command_id: None,
+                            session_id: text("ses_rm_wire_target"),
+                        },
+                    }
+                    .encode_to_vec(),
+                )
+                .await,
+        );
+        let archive_after_delete = rejected(
+            client
+                .call(
+                    "session.archive",
+                    session_scope("ses_rm_wire_target"),
+                    v5::SessionArchiveRequest {
+                        params: params("ses_rm_wire_target"),
+                        payload: Some(v5::SessionArchiveRequestPayload {
+                            removed: Some(true),
+                        }),
+                    }
+                    .encode_to_vec(),
+                )
+                .await,
+        );
+        assert_eq!(
+            archive_after_delete.type_name,
+            v5::SessionNotFoundError::full_name()
+        );
+        let unarchive_after_delete = rejected(
+            client
+                .call(
+                    "session.unarchive",
+                    session_scope("ses_rm_wire_target"),
+                    v5::SessionUnarchiveRequest {
+                        params: v5::SessionUnarchiveRequestParams {
+                            session_id: text("ses_rm_wire_target"),
+                        },
+                    }
+                    .encode_to_vec(),
+                )
+                .await,
+        );
+        assert_eq!(
+            unarchive_after_delete.type_name,
+            v5::SessionNotFoundError::full_name()
+        );
+        let untouched = get_session(&mut client, "ses_rm_wire_untouched").await;
+        assert!(untouched.time.archived.is_none());
+        assert!(untouched.time.removed.is_none());
+
         server.shutdown().await.unwrap();
     })
     .await;

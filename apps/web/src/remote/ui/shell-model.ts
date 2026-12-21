@@ -258,6 +258,24 @@ export function sessionChips(session: SessionInfoView, view: SessionView | undef
   return chips
 }
 
+export type SessionLibraryLifecycle = "all" | "recent" | "archived" | "removed"
+
+export function filterSessionLibraryRows(
+  sessions: readonly SessionInfoView[],
+  lifecycle: SessionLibraryLifecycle,
+): readonly SessionInfoView[] {
+  if (lifecycle === "removed") return sessions.filter((session) => session.removed === true)
+  if (lifecycle === "archived") return sessions.filter((session) => session.archived && session.removed !== true)
+  if (lifecycle === "recent") return sessions.filter((session) => !session.archived && session.removed !== true)
+  return sessions
+}
+
+export function crossWorkspaceSessionStatus(session: SessionInfoView, view: SessionView | undefined): string {
+  if (sessionNeedsAttention(session, view)) return "Waiting for you"
+  if (session.lost === true) return lostResultLabel
+  return session.running === true ? "Running" : "Recent"
+}
+
 export function filterSessions(
   sessions: readonly SessionInfoView[],
   query: string,

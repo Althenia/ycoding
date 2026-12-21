@@ -2267,14 +2267,14 @@ mod tests {
 
         let (archived, archive_call) = timeout(
             deadline,
-            futures_util::join!(
+            futures_util::future::join(
                 perform(
                     &client,
                     &location,
                     Op::Archive("ses_arch".into()),
-                    Vec::new()
+                    Vec::new(),
                 ),
-                peer.answer(json!({"data": {}}))
+                peer.answer(json!({"data": {}})),
             ),
         )
         .await
@@ -2290,14 +2290,14 @@ mod tests {
 
         let (removed, remove_call) = timeout(
             deadline,
-            futures_util::join!(
+            futures_util::future::join(
                 perform(
                     &client,
                     &location,
                     Op::RemoveWorkspace("ses_rem".into()),
-                    Vec::new()
+                    Vec::new(),
                 ),
-                peer.answer(json!({"data": {}}))
+                peer.answer(json!({"data": {}})),
             ),
         )
         .await
@@ -2316,14 +2316,14 @@ mod tests {
 
         let (restored, unarchive_call) = timeout(
             deadline,
-            futures_util::join!(
+            futures_util::future::join(
                 perform(
                     &client,
                     &location,
                     Op::Unarchive("ses_rem".into()),
-                    Vec::new()
+                    Vec::new(),
                 ),
-                peer.answer(json!({"data": {}}))
+                peer.answer(json!({"data": {}})),
             ),
         )
         .await
@@ -2342,9 +2342,9 @@ mod tests {
 
         let (deleted, delete_call) = timeout(
             deadline,
-            futures_util::join!(
+            futures_util::future::join(
                 perform(&client, &location, Op::Delete("ses_del".into()), Vec::new()),
-                peer.answer(json!({"data": {}}))
+                peer.answer(json!({"data": {}})),
             ),
         )
         .await

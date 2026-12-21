@@ -20,7 +20,7 @@ type FixtureSession = {
   readonly title: string
   readonly projectID: string
   readonly location: { readonly directory: string; readonly workspaceID: string }
-  readonly time: { readonly created: number; readonly updated: number; readonly archived?: number }
+  readonly time: { readonly created: number; readonly updated: number; readonly archived?: number; readonly removed?: number }
 }
 
 const now = Date.now()
@@ -219,7 +219,7 @@ const snapshotScript = `(() => {
     duplicateInnerRail: document.querySelector('.sessions-page__rail') !== null,
     workspaceVisible: visible(document.querySelector('.sessions-page__workspace-select')),
     fullSearchVisible: visible(document.querySelector('.sessions-page__find input[type="search"]')),
-    hasRemovedRestore: /Restore removed|Removed\\s*\\(/i.test(pageText),
+    hasRemovedRestore: /Restore removed/i.test(pageText),
     rows,
     emptyNote: /No Sessions yet|Nothing matches that filter\\./i.test(pageText) || document.querySelector('.sessions-page__empty') !== null,
     errorVisible: document.querySelector('[role="alert"]') !== null,
@@ -514,11 +514,10 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
     }
   }, 45_000)
 
-  test("surfaces cross-workspace active roots and offers archive Undo removal without resurrecting permanent session.remove tombstones", async () => {
+  test("surfaces cross-workspace active roots and distinguishes Archive Restore from Remove from workspace Undo removal without session.remove", async () => {
     const otherWorkspaceID = "wsp_other"
     const otherProjectID = "prj_other"
     const otherDirectory = "/workspace/other"
-    const mutable = inventory.map((item) => ({ ...item, time: { ...item.time } }))
     const crossRoot: FixtureSession = {
       id: "ses_other_running",
       title: "Other workspace active root",
@@ -526,9 +525,9 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
       location: { directory: otherDirectory, workspaceID: otherWorkspaceID },
       time: { created: now - 4_000, updated: now - 500 },
     }
-    const allRows = [...mutable, crossRoot]
+    const rowsByID = new Map<string, FixtureSession>([...inventory, crossRoot].map((item) => [item.id, item]))
     const activeRunning = new Set([...runningIds, crossRoot.id])
-    const ops: string[] = []
+    const ops: { readonly operation: string; readonly removed?: boolean }[] = []
     const relay = await startRelayDouble({
       handler: (request) => {
         if (request.operation === "workspace.list") {
@@ -546,26 +545,46 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
           return { ok: true, value: { running: [...activeRunning], attention: [...waitingIds] } }
         }
         if (request.operation === "session.archive") {
-          ops.push("session.archive")
-          const target = allRows.find((entry) => entry.id === request.sessionID)
-          if (target) target.time = { ...target.time, archived: Date.now() }
-          return { ok: true, value: {} }
+          const removed = request.input?.removed === true
+          ops.push({ operation: "session.archive", ...(removed ? { removed: true } : {}) })
+          const target = request.sessionID === undefined ? undefined : rowsByID.get(request.sessionID)
+          if (target) {
+            const stamped = Date.now()
+            rowsByID.set(target.id, {
+              ...target,
+              time: {
+                ...target.time,
+                archived: target.time.archived ?? stamped,
+                ...(removed ? { removed: target.time.removed ?? stamped } : {}),
+              },
+            })
+          }
+          return { ok: true, value: { data: {} } }
         }
         if (request.operation === "session.unarchive") {
-          ops.push("session.unarchive")
-          const target = allRows.find((entry) => entry.id === request.sessionID)
-          if (target) target.time = { created: target.time.created, updated: Date.now() }
-          return { ok: true, value: {} }
+          ops.push({ operation: "session.unarchive" })
+          const target = request.sessionID === undefined ? undefined : rowsByID.get(request.sessionID)
+          if (target) {
+            rowsByID.set(target.id, {
+              ...target,
+              time: { created: target.time.created, updated: Date.now() },
+            })
+          }
+          return { ok: true, value: { data: {} } }
+        }
+        if (request.operation === "session.remove") {
+          ops.push({ operation: "session.remove" })
+          return { ok: true, value: { data: {} } }
         }
         if (request.operation !== "session.list") return "default"
         const workspace = request.input?.workspace
         const status = request.input?.status
-        const data = allRows.filter((session) => {
+        const data = [...rowsByID.values()].filter((session) => {
           if (workspace !== undefined && session.location.workspaceID !== workspace) return false
           if (status === undefined) return true
           if (status === "waiting") return waitingIds.has(session.id)
           if (status === "running") return activeRunning.has(session.id) && !waitingIds.has(session.id)
-          return !activeRunning.has(session.id) && !waitingIds.has(session.id) && session.time.archived === undefined
+          return !activeRunning.has(session.id) && !waitingIds.has(session.id) && session.time.archived === undefined && session.time.removed === undefined
         })
         return {
           ok: true,
@@ -595,15 +614,28 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
       expect(await page.evaluate(`document.querySelector('.sessions-page__cross-workspace')?.textContent ?? ''`, decodeString)).toContain("Other")
 
       await page.evaluate(`document.querySelector('.sessions-table__row[data-session-id="ses_idle_01"] button[data-tooltip="Manage session"]').click()`)
-      await waitForExpression(page, `document.querySelector('dialog[open] .session-actions__panel') !== null`, "manage dialog open")
+      await waitForExpression(page, `document.querySelector('dialog[open] .session-actions__panel') !== null`, "manage dialog open for archive")
       await page.evaluate(`[...document.querySelectorAll('dialog[open] button')].find((el) => el.textContent?.trim() === 'Archive').click()`)
-      await waitForExpression(page, `document.querySelector('.sessions-page__undo button') !== null`, "Undo removal button visible after archive")
-      expect(ops).toContain("session.archive")
-      expect(await page.evaluate(`document.querySelector('.sessions-page__undo button')?.textContent?.trim() ?? ''`, decodeString)).toContain("Undo removal")
+      await waitForExpression(page, `document.querySelector('.sessions-page__undo button') !== null`, "Restore button visible after archive")
+      expect(ops).toContainEqual({ operation: "session.archive" })
+      expect(await page.evaluate(`document.querySelector('.sessions-page__undo')?.textContent ?? ''`, decodeString)).toContain("Archived Active idle root work.")
+      expect(await page.evaluate(`document.querySelector('.sessions-page__undo button')?.textContent?.trim() ?? ''`, decodeString)).toBe("Restore")
+      await page.evaluate(`document.querySelector('dialog[open]')?.querySelector('button[aria-label="Close"]')?.click()`)
+      await page.evaluate(`document.querySelector('.sessions-page__undo button').click()`)
+      await waitForExpression(page, `document.querySelector('.sessions-page__undo') === null`, "Archive restore clears after session.unarchive")
+
+      await page.evaluate(`document.querySelector('.sessions-table__row[data-session-id="ses_idle_01"] button[data-tooltip="Manage session"]').click()`)
+      await waitForExpression(page, `document.querySelector('dialog[open] .session-actions__panel') !== null`, "manage dialog open for removal")
+      await page.evaluate(`[...document.querySelectorAll('dialog[open] button')].find((el) => el.textContent?.trim() === 'Remove from workspace').click()`)
+      await waitForExpression(page, `document.querySelector('.sessions-page__undo button') !== null`, "Undo removal button visible after workspace removal")
+      expect(ops).toContainEqual({ operation: "session.archive", removed: true })
+      expect(await page.evaluate(`document.querySelector('.sessions-page__undo')?.textContent ?? ''`, decodeString)).toContain("Removed Active idle root work from workspace.")
+      expect(await page.evaluate(`document.querySelector('.sessions-page__undo button')?.textContent?.trim() ?? ''`, decodeString)).toBe("Undo removal")
       await page.evaluate(`document.querySelector('dialog[open]')?.querySelector('button[aria-label="Close"]')?.click()`)
       await page.evaluate(`document.querySelector('.sessions-page__undo button').click()`)
       await waitForExpression(page, `document.querySelector('.sessions-page__undo') === null`, "Undo removal clears after session.unarchive")
-      expect(ops).toContain("session.unarchive")
+      expect(ops.filter((entry) => entry.operation === "session.unarchive")).toHaveLength(2)
+      expect(ops.some((entry) => entry.operation === "session.remove")).toBe(false)
     } finally {
       await page.close()
       await relay.stop()

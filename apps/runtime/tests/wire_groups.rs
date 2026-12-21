@@ -86,6 +86,7 @@ fn session_row(id: &str, project_id: &str, directory: &str, updated: i64) -> ses
         time_created: 1,
         time_updated: updated,
         time_archived: None,
+        time_removed: None,
         time_active: None,
         time_pinned: None,
         time_suspended: None,

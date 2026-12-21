@@ -1873,3 +1873,56 @@ fn provider_executed_acp_tool_lifecycle_keeps_state_results_and_failures_on_the_
         }
     }
 }
+
+#[test]
+fn session_archived_log_record_preserves_optional_removed_from_canonical_encoder() {
+    let id = session::Id::new(SESSION).unwrap();
+    let epoch = LosslessString::from("source-epoch-test");
+    for (seq, event_id, raw_data, expected_removed) in [
+        (
+            1,
+            "evt_wire_archive_regular",
+            r#"{"sessionID":"ses_wire_events"}"#,
+            None,
+        ),
+        (
+            2,
+            "evt_wire_archive_removed",
+            r#"{"sessionID":"ses_wire_events","removed":true}"#,
+            Some(true),
+        ),
+    ] {
+        let raw = format!(
+            r#"{{"id":"{event_id}","created":42,"sourceEpoch":"source-epoch-test","type":"session.archived","durable":{{"aggregateID":"ses_wire_events","seq":{seq},"version":2}},"data":{raw_data}}}"#
+        );
+        let event = session_event::DurableEvent::decode(&parse_json(&raw).unwrap()).unwrap();
+        let entry = Entry {
+            seq,
+            version: 2,
+            event,
+        };
+        let record = log::record(&entry, &id, &epoch).unwrap();
+        let bytes = record.item.encode_to_vec();
+        let decoded = decode_strict::<v5::SessionLogItem>(&bytes).unwrap();
+        assert_eq!(decoded, record.item);
+        let Some(v5::session_log_item::Kind::Value9(item)) = decoded.kind else {
+            panic!("expected session.archived log item");
+        };
+        assert_eq!(units(&item.data.session_id), SESSION);
+        assert_eq!(item.data.removed, expected_removed);
+    }
+
+    let raw = r#"{"id":"evt_wire_archive_bad","created":42,"sourceEpoch":"source-epoch-test","type":"session.archived","durable":{"aggregateID":"ses_wire_events","seq":3,"version":2},"data":{"sessionID":"ses_wire_events"}}"#;
+    let mut entry = Entry {
+        seq: 3,
+        version: 2,
+        event: session_event::DurableEvent::decode(&parse_json(raw).unwrap()).unwrap(),
+    };
+    entry
+        .event
+        .0
+        .data
+        .0
+        .insert("removed".into(), JsonValue::String("yes".into()));
+    assert!(log::record(&entry, &id, &epoch).is_err());
+}
