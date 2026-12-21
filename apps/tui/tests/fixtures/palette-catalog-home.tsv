@@ -8,6 +8,7 @@ Session	Generate prompt	Draft a prompt from a rough intent		/prompt
 Session	Daybreak: off (cycle off→blue→red, /daybreak blue|red|off)			/daybreak
 Session	Move session	Move to another project dir		/move
 Session	Connect Chrome			
+Session	Voice conversation			/voice
 Autonomy	Set autonomous goal			/goal
 Autonomy	Set approval mode to Always Ask			/always-ask
 Autonomy	Set approval mode to Approve for me			/approve-for-me
@@ -29,13 +30,14 @@ Integration	Connect integration			/connect
 Integration	Refresh models and providers			
 System	Open settings			/settings
 System	Telemetry: off	Toggle telemetry on this machine		
-System	View status		⌃x s	/status
+System	View status		⌃x s	/status /monitor
 System	Pair device			/pair
 System	View debug info			/debug
 System	Switch theme		⌃x t	/themes
 System	Switch to light mode	Toggle between dark and light		
 System	Lock theme mode	Keep the current mode instead of following the terminal theme		
 System	Help			/help
+System	Commands		⌃p	/commands
 System	Open documentation	Open the YCoding documentation in your browser		/docs
 System	Exit the app		⌃c, ⌃d, ⌃x q	/exit /quit /q
 System	Toggle debug panel			
@@ -48,7 +50,7 @@ System	Disable file context	Toggle editor file context in prompts
 System	Disable diff wrapping	Toggle diff line wrapping		
 System	Disable paste summary	Toggle compact summaries of pasted text		
 VCS	Open diff viewer			/diff
-Debug	Open scrap screen			
+Debug	Open scrap screen			/scrap
 Prompt	Skills			/skills
 Services	Dots connection			/dots
 Dots	Dot threads		⌃x k	/dot-threads /dots-threads /dot

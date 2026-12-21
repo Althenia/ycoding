@@ -324,6 +324,7 @@ pub fn sent_context_journey(viewport: Option<&str>, output: Option<PathBuf>) -> 
                     state.chat.pending_inputs = Read::Ready(ui::AtRevision {
                         revision: 1,
                         value: vec![ui::PendingInput {
+                            edit_revision: None,
                             id: id.clone(),
                             text: draft.text.clone(),
                             delivery: ui::PendingDelivery::Steer,

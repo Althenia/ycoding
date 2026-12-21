@@ -1238,6 +1238,7 @@ async fn pending_list_returns_user_and_synthetic_inputs_in_admission_order() {
                     "session.pending.list",
                     session_scope("ses_pending"),
                     v5::SessionPendingListRequest {
+                        include_edit_revision: None,
                         params: v5::SessionPendingListRequestParams {
                             session_id: text("ses_pending"),
                         },

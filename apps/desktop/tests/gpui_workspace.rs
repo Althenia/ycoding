@@ -114,6 +114,7 @@ fn project_board_is_requested_only_when_opened(cx: &mut TestAppContext) {
         value: vec![ui::ProjectGroup {
             id: "cgrp_example".into(),
             name: "Build".into(),
+            outcome: None,
             revision: 2,
             active: true,
             master: ui::Participant {
@@ -163,6 +164,7 @@ fn projects_state() -> ui::State {
         value: vec![ui::ProjectGroup {
             id: "cgrp_example".into(),
             name: "Build".into(),
+            outcome: None,
             revision: 2,
             active: true,
             master: ui::Participant {
@@ -354,8 +356,20 @@ fn project_board_sections_collapse_independently(cx: &mut TestAppContext) {
             group_revision: 2,
         },
         read: ui::Read::Ready(ui::ProjectBoard {
-            tasks: vec!["Build · running".into()],
-            nodes: vec!["Owner · master".into()],
+            tasks: vec![ui::ProjectBoardTask {
+                id: "task_build".into(),
+                session_id: "ses_master".into(),
+                title: "Build".into(),
+                state: "running".into(),
+                owner_id: "ses_master".into(),
+                dependencies: vec![],
+                summary: None,
+            }],
+            nodes: vec![ui::ProjectBoardEntry {
+                session_id: "ses_master".into(),
+                text: "Owner · master".into(),
+                parent_id: None,
+            }],
             ..Default::default()
         }),
     });
@@ -422,6 +436,36 @@ fn new_project_opens_a_form_that_dispatches_nothing_until_filled(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn new_project_form_exposes_optional_outcome_field(cx: &mut TestAppContext) {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let state = projects_state();
+    let (_, cx) = cx.add_window_view(move |_, _| Workspace {
+        state,
+        actions: output,
+    });
+    let new = cx.debug_bounds("projects-new").unwrap();
+    cx.simulate_click(new.center(), Default::default());
+    assert!(cx.debug_bounds("projects-create-form").is_some());
+    assert!(cx.debug_bounds("projects-create-outcome").is_some());
+}
+
+#[gpui::test]
+fn project_home_renders_optional_project_outcome_note(cx: &mut TestAppContext) {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let mut state = projects_state();
+    if let ui::Read::Ready(projects) = &mut state.projects {
+        projects.value[0].outcome = Some("Ship v3 desktop parity".into());
+    }
+    let (_, cx) = cx.add_window_view(move |_, _| Workspace {
+        state,
+        actions: output,
+    });
+    assert!(cx.debug_bounds("project-home-outcome-note").is_some());
+}
+
+#[gpui::test]
 fn team_inspects_without_opening_and_only_opens_the_selected_child(cx: &mut TestAppContext) {
     let mut state = ui::State {
         page: ui::Page::Team,
@@ -440,6 +484,7 @@ fn team_inspects_without_opening_and_only_opens_the_selected_child(cx: &mut Test
         origin: None,
         activity: 0,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,
@@ -549,6 +594,7 @@ fn team_and_usage_retain_content_read_only_across_reconnect_gap(cx: &mut TestApp
         origin: None,
         activity: 0,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,
@@ -665,6 +711,7 @@ fn projects_list_selects_a_project_into_the_detail_pane_by_click_and_arrow_keys(
     projects.value.push(ui::ProjectGroup {
         id: "cgrp_docs".into(),
         name: "Docs".into(),
+        outcome: None,
         revision: 1,
         active: false,
         master: participant("ses_docs", "Docs master", "idle"),
@@ -862,6 +909,7 @@ fn team_shows_the_master_above_indented_children_in_aligned_single_line_columns(
         origin: None,
         activity: 0,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,
@@ -983,6 +1031,7 @@ fn team_kill_shell_distinguishes_requested_accepted_failed_and_exited(cx: &mut T
         origin: None,
         activity: 0,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,

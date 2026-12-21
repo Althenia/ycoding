@@ -755,7 +755,7 @@ struct View {
     interaction: Option<interaction::Flow>,
     pending_correction: Option<interaction::Correction>,
     interaction_sequence: u64,
-    companion_reads: [Option<(u64, AbortHandle)>; 8],
+    companion_reads: [Option<(u64, AbortHandle)>; companion::Query::SLOTS],
     accounting_due: [Option<Instant>; 3],
     accounting_attempts: [u32; 3],
     companion_sequence: u64,
@@ -913,8 +913,12 @@ enum Job {
         command: crate::team_control::Command,
         outcome: crate::team_control::Outcome,
     },
+    TeamChildArchived {
+        request: crate::team_control::AgentArchive,
+        outcome: Result<(), WorkspaceError>,
+    },
     TeamShellControlled {
-        revision: u64,
+        request: crate::team_control::ShellRequest,
         outcome: Result<Option<String>, WorkspaceError>,
     },
     TeamShellOutput {
@@ -957,6 +961,7 @@ enum Job {
     ReviewAnswer(ui::ChildAnswerResult),
     PendingInput {
         token: u64,
+        edit_token: Option<u64>,
         revision: u64,
         session_id: String,
         outcome: Result<(), WorkspaceError>,
@@ -1032,6 +1037,7 @@ enum Job {
         revision: u64,
         session_id: String,
         archived: bool,
+        removed: bool,
         outcome: Result<(), WorkspaceError>,
     },
     Pinned {
@@ -1104,6 +1110,11 @@ enum Job {
         revision: u64,
         outcome: Result<(), WorkspaceError>,
     },
+    ProjectTaskControl {
+        revision: u64,
+        group_id: String,
+        outcome: Result<(), String>,
+    },
     ArtifactOpen {
         token: u64,
         revision: u64,
@@ -1167,6 +1178,89 @@ impl View {
             pending.union(std::mem::take(&mut self.active_reads));
         }
     }
+}
+
+fn start_team_archive(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    jobs: &mut JoinSet<Job>,
+    intent: Intent,
+) {
+    if workspace.revision() != lock(snapshot).connection.revision() {
+        return;
+    }
+    let mut request = None;
+    update(snapshot, |state| {
+        request = crate::team_control::AgentArchives::begin(state, intent)
+    });
+    let Some(request) = request else {
+        return;
+    };
+    let workspace = workspace.clone();
+    jobs.spawn(async move {
+        let change = if request.archived {
+            SessionChange::Archive
+        } else {
+            SessionChange::Unarchive
+        };
+        let outcome = workspace
+            .manage_session(request.revision, &request.child_id, change)
+            .await
+            .map(drop);
+        Job::TeamChildArchived { request, outcome }
+    });
+}
+
+fn start_team_shell_control(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    jobs: &mut JoinSet<Job>,
+    intent: Intent,
+) {
+    if workspace.revision() != lock(snapshot).connection.revision() {
+        return;
+    }
+    let mut request = None;
+    update(snapshot, |state| {
+        request = crate::team_control::ShellControls::begin(state, intent)
+    });
+    let Some(request) = request else {
+        return;
+    };
+    let workspace = workspace.clone();
+    jobs.spawn(async move {
+        let outcome = workspace
+            .team_shell_control(
+                request.revision,
+                &request.master_id,
+                &request.shell_id,
+                request.action,
+                request.expected_pid,
+            )
+            .await;
+        Job::TeamShellControlled { request, outcome }
+    });
+}
+
+fn finish_team_shell_control(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    request: &crate::team_control::ShellRequest,
+    outcome: Result<Option<String>, WorkspaceError>,
+) -> bool {
+    let mut refresh = false;
+    publish(workspace, snapshot, request.revision, |state| {
+        let error = outcome.as_ref().err().map(ToString::to_string);
+        if state.team_shell_controls.settle(request, outcome)
+            && state.chat.selected_session.as_deref() == Some(request.master_id.as_str())
+        {
+            if error.is_some() {
+                state.notice = error;
+            }
+            refresh = state.page == ui::Page::Team;
+        }
+    });
+    refresh
 }
 
 async fn run(
@@ -1840,6 +1934,9 @@ async fn window_loop(
                             if state.page == ui::Page::Projects || page == ui::Page::Projects {
                                 state.project_home.invalidate();
                             }
+                            if page == ui::Page::Projects {
+                                state.project_home.show_overview();
+                            }
                             state.page = page;
                             state.project_panel = false;
                             if page != ui::Page::Chat {
@@ -2091,42 +2188,11 @@ async fn window_loop(
                             Job::TeamControlled { command, outcome }
                         });
                     }
-                    Intent::TeamShellControl {
-                        revision,
-                        master_id,
-                        shell_id,
-                        action,
-                        expected_pid,
-                    } => {
-                        if !crate::team::current(&lock(&snapshot)).is_some_and(|(team, current)| {
-                            current == revision
-                                && team.session_id == master_id
-                                && (action == crate::team_control::ShellAction::Restore
-                                    || team.shells.iter().any(|shell| {
-                                        shell.id == shell_id
-                                            && crate::team_control::shell_action_allowed(
-                                                &shell.status,
-                                                action,
-                                                shell.pid,
-                                                expected_pid,
-                                            )
-                                    }))
-                        }) {
-                            continue;
-                        }
-                        let workspace = workspace.clone();
-                        jobs.spawn(async move {
-                            let outcome = workspace
-                                .team_shell_control(
-                                    revision,
-                                    &master_id,
-                                    &shell_id,
-                                    action,
-                                    expected_pid,
-                                )
-                                .await;
-                            Job::TeamShellControlled { revision, outcome }
-                        });
+                    control @ Intent::ArchiveTeamChild { .. } => {
+                        start_team_archive(&workspace, &snapshot, &mut jobs, control)
+                    }
+                    control @ Intent::TeamShellControl { .. } => {
+                        start_team_shell_control(&workspace, &snapshot, &mut jobs, control)
                     }
                     Intent::LoadTeamShellOutput {
                         revision,
@@ -2165,6 +2231,7 @@ async fn window_loop(
                         revision,
                         master_id,
                         child_id,
+                        created,
                         message_id,
                         text,
                         delivery,
@@ -2172,10 +2239,14 @@ async fn window_loop(
                         if !crate::team::current(&lock(&snapshot)).is_some_and(|(team, current)| {
                             current == revision
                                 && team.session_id == master_id
-                                && team
-                                    .children
-                                    .iter()
-                                    .any(|child| child.session_id == child_id)
+                                && team.children.iter().any(|child| {
+                                    child.session_id == child_id
+                                        && child.created == created
+                                        && matches!(
+                                            child.status.as_str(),
+                                            "running" | "waiting" | "starting" | "supervising"
+                                        )
+                                })
                         }) {
                             continue;
                         }
@@ -2198,14 +2269,19 @@ async fn window_loop(
                         revision,
                         master_id,
                         child_id,
+                        created,
                     } => {
                         if !crate::team::current(&lock(&snapshot)).is_some_and(|(team, current)| {
                             current == revision
                                 && team.session_id == master_id
-                                && team
-                                    .children
-                                    .iter()
-                                    .any(|child| child.session_id == child_id)
+                                && team.children.iter().any(|child| {
+                                    child.session_id == child_id
+                                        && child.created == created
+                                        && matches!(
+                                            child.status.as_str(),
+                                            "completed" | "cancelled" | "failed" | "lost"
+                                        )
+                                })
                         }) {
                             continue;
                         }
@@ -2796,6 +2872,7 @@ async fn window_loop(
                                 revision,
                                 name,
                                 directory,
+                                outcome,
                             } => (
                                 revision,
                                 ProjectChange::CreateInDirectory {
@@ -2803,6 +2880,7 @@ async fn window_loop(
                                     directory,
                                     master_title: None,
                                     members: Vec::new(),
+                                    outcome,
                                 },
                             ),
                             Intent::UpdateProject {
@@ -2881,6 +2959,68 @@ async fn window_loop(
                                 outcome: workspace.change_project(revision, native).await.map(drop),
                             }
                         });
+                    }
+                    Intent::ControlProjectTasks {
+                        revision,
+                        group_id,
+                        group_revision,
+                        action,
+                    } => {
+                        if workspace.revision() != Some(revision) {
+                            continue;
+                        }
+                        let already_pending = lock(&snapshot)
+                            .project_home
+                            .controls
+                            .pending
+                            .contains(&group_id);
+                        if already_pending {
+                            update(&snapshot, |state| {
+                                state.project_home.controls.errors.insert(
+                                    group_id.clone(),
+                                    "A Project action is already pending.".into(),
+                                );
+                            });
+                            continue;
+                        }
+                        let workspace = workspace.clone();
+                        let snapshot = snapshot.clone();
+                        jobs.spawn(async move {
+                            let outcome = control_project_tasks(
+                                &workspace,
+                                &snapshot,
+                                revision,
+                                &group_id,
+                                group_revision,
+                                action,
+                            )
+                            .await;
+                            Job::ProjectTaskControl {
+                                revision,
+                                group_id,
+                                outcome,
+                            }
+                        });
+                    }
+                    Intent::RestoreProjectFromList(group_id) => {
+                        if restore_project_from_list(&snapshot, &group_id) {
+                            pending_reads.project_home = true;
+                        }
+                    }
+                    Intent::OpenProjectTeam {
+                        revision,
+                        group_id,
+                        root_session_id,
+                    } => {
+                        let _ = open_project_team(
+                            &workspace,
+                            &mut view,
+                            &snapshot,
+                            &mut pending_reads,
+                            revision,
+                            group_id,
+                            root_session_id,
+                        );
                     }
                     Intent::OpenDotThread(thread_id) => {
                         let Some(revision) = workspace.revision() else {
@@ -3224,14 +3364,34 @@ async fn window_loop(
                         message_id,
                         action,
                     } => {
+                        let edit_token = match &action {
+                            ui::PendingInputAction::Edit { token, .. } => Some(*token),
+                            _ => None,
+                        };
                         if workspace.revision() != Some(revision)
                             || view.selected.as_deref() != Some(session_id.as_str())
-                            || lock(&snapshot).chat.pending_input_busy
                         {
                             continue;
                         }
-                        let listed = matches!(&lock(&snapshot).chat.pending_inputs, ui::Read::Ready(items) if items.revision == revision && items.value.iter().any(|item| item.id == message_id));
-                        if !listed {
+                        let eligible = {
+                            let state = lock(&snapshot);
+                            !state.chat.pending_input_busy
+                                && matches!(&state.chat.pending_inputs, ui::Read::Ready(items) if items.revision == revision && items.value.iter().any(|item| item.id == message_id && match &action {
+                                    ui::PendingInputAction::Edit { expected_revision, .. } => item.edit_revision == Some(*expected_revision),
+                                    _ => true,
+                                }))
+                        };
+                        if !eligible {
+                            if let Some(edit_token) = edit_token {
+                                update(&snapshot, |state| {
+                                    state.chat.pending_edit_result = Some((
+                                        edit_token,
+                                        Err("The pending queue changed. Review it before saving."
+                                            .into()),
+                                    ))
+                                });
+                                pending_reads.chat = true;
+                            }
                             continue;
                         }
                         view.pending_input_request = view.pending_input_request.wrapping_add(1);
@@ -3244,6 +3404,7 @@ async fn window_loop(
                                 .await;
                             Job::PendingInput {
                                 token,
+                                edit_token,
                                 revision,
                                 session_id,
                                 outcome,
@@ -3267,7 +3428,11 @@ async fn window_loop(
                                     .is_some_and(|page| {
                                         page.items.iter().any(|row| {
                                             row.id == session_id
-                                                && row.archived != archived
+                                                && if archived {
+                                                    !row.archived && !row.removed
+                                                } else {
+                                                    row.archived || row.removed
+                                                }
                                                 && row.parent_id.is_none()
                                                 && crate::view::session_listed(row)
                                         })
@@ -3295,6 +3460,43 @@ async fn window_loop(
                                 revision,
                                 session_id,
                                 archived,
+                                removed: false,
+                                outcome,
+                            }
+                        });
+                    }
+                    Intent::RemoveListed {
+                        revision,
+                        session_id,
+                    } => {
+                        if workspace.revision() != Some(revision) {
+                            continue;
+                        }
+                        {
+                            let mut state = lock(&snapshot);
+                            if !can_remove_listed(&state, revision, &session_id) {
+                                continue;
+                            }
+                            snapshot
+                                .edit(&mut state)
+                                .pending_archives
+                                .insert(session_id.clone());
+                        }
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace
+                                .manage_session(
+                                    revision,
+                                    &session_id,
+                                    SessionChange::RemoveFromWorkspace,
+                                )
+                                .await
+                                .map(drop);
+                            Job::ListedArchive {
+                                revision,
+                                session_id,
+                                archived: true,
+                                removed: true,
                                 outcome,
                             }
                         });
@@ -3588,39 +3790,10 @@ async fn window_loop(
                         {
                             continue;
                         }
-                        let mut token = 0;
-                        update(&snapshot, |state| {
-                            state.files.reset_for_scope(revision, &session_id);
-                            token = state.files.next_token();
-                            match &command {
-                                crate::files::Command::ListDir { .. }
-                                | crate::files::Command::FindFiles { .. } => {
-                                    state.files.entries = ui::Read::Loading;
-                                }
-                                crate::files::Command::ReadFile { .. } => {
-                                    state.files.preview = ui::Read::Loading;
-                                }
-                                crate::files::Command::LoadVcsDiff {
-                                    mode: crate::files::RevisionMode::Working,
-                                    ..
-                                } => state.files.working_diff = ui::Read::Loading,
-                                crate::files::Command::LoadVcsDiff {
-                                    mode: crate::files::RevisionMode::Branch,
-                                    ..
-                                } => state.files.branch_diff = ui::Read::Loading,
-                                crate::files::Command::StageRevert { .. }
-                                | crate::files::Command::CommitRevert { .. }
-                                | crate::files::Command::ClearRevert { .. } => {
-                                    state.files.restore_busy = true;
-                                    state.files.restore_error = None;
-                                }
-                                crate::files::Command::LoadMcpApp { .. } => {
-                                    state.files.mcp_view = ui::Read::Loading;
-                                }
-                                crate::files::Command::OpenHtml { .. }
-                                | crate::files::Command::LoadVcsDiff { .. } => {}
-                            }
-                        });
+                        let Some(token) = snapshot.edit(&mut lock(&snapshot)).files.begin(&command)
+                        else {
+                            continue;
+                        };
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
                             let outcome = crate::files::execute(&workspace, command).await;
@@ -3639,6 +3812,11 @@ async fn window_loop(
                     } => {
                         if workspace.revision() != Some(revision)
                             || view.selected.as_deref() != Some(session_id.as_str())
+                        {
+                            continue;
+                        }
+                        if matches!(&change, ui::SessionManage::ForkAt { .. })
+                            && !crate::view::current_fork(&lock(&snapshot), &change)
                         {
                             continue;
                         }
@@ -3689,6 +3867,9 @@ async fn window_loop(
                             let native = match change.clone() {
                                 ui::SessionManage::Archive => SessionChange::Archive,
                                 ui::SessionManage::Unarchive => SessionChange::Unarchive,
+                                ui::SessionManage::RemoveFromWorkspace => {
+                                    SessionChange::RemoveFromWorkspace
+                                }
                                 ui::SessionManage::Background => SessionChange::Background,
                                 ui::SessionManage::Defer => SessionChange::Defer,
                                 ui::SessionManage::SetDeferral { expected } => {
@@ -3734,6 +3915,9 @@ async fn window_loop(
                                 ui::SessionManage::RedoAt(id) => SessionChange::Redo(id),
                                 ui::SessionManage::Redo => SessionChange::Redo(String::new()),
                                 ui::SessionManage::Fork => SessionChange::Fork(None),
+                                ui::SessionManage::ForkAt { message_id, .. } => {
+                                    SessionChange::Fork(Some(message_id))
+                                }
                                 ui::SessionManage::Rename(title) => SessionChange::Rename(title),
                                 ui::SessionManage::Move(directory) => {
                                     SessionChange::Move(directory)
@@ -3749,6 +3933,7 @@ async fn window_loop(
                                 .manage_selected_outcome(revision, &session_id, native, || {
                                     let state = lock(&selected);
                                     state.page == ui::Page::Chat
+                                        && crate::view::current_fork(&state, &change)
                                         && state.chat.selected_session.as_ref() == Some(&session_id)
                                         && state
                                             .chat
@@ -3820,16 +4005,7 @@ async fn window_loop(
                         });
                     }
                     Intent::RetrySend(id) => {
-                        let current = lock(&snapshot).retry_send.as_ref() == Some(&id);
-                        if current
-                            && let Some(entry) = view
-                                .outbox
-                                .iter_mut()
-                                .find(|e| e.draft.ids.message_id == id && e.held)
-                        {
-                            entry.held = false;
-                            sync_chat_outbox(&view, &snapshot);
-                        }
+                        retry_held_outbox_entry(&mut view, &snapshot, &id);
                     }
                     Intent::Send(mut draft) => {
                         if draft.text.trim().is_empty()
@@ -3838,6 +4014,12 @@ async fn window_loop(
                                 .iter()
                                 .any(|entry| entry.draft.ids.message_id == draft.ids.message_id)
                         {
+                            continue;
+                        }
+                        let current_revision = workspace
+                            .revision()
+                            .filter(|rev| lock(&snapshot).connection.revision() == Some(*rev));
+                        if reject_if_stale_at_consumption(&snapshot, current_revision, &draft) {
                             continue;
                         }
                         if matches!(draft.target, ui::DraftTarget::New { .. })
@@ -4983,6 +5165,24 @@ async fn window_loop(
                         });
                     }
                 }
+                Some(Ok(Job::ProjectTaskControl {
+                    revision,
+                    group_id,
+                    outcome,
+                })) => {
+                    update(&snapshot, |state| {
+                        if let Err(error) = &outcome {
+                            state
+                                .project_home
+                                .controls
+                                .errors
+                                .insert(group_id.clone(), error.clone());
+                        }
+                    });
+                    if workspace.revision() == Some(revision) {
+                        pending_reads.project_home = true;
+                    }
+                }
                 Some(Ok(Job::Composer {
                     token,
                     revision,
@@ -5128,7 +5328,8 @@ async fn window_loop(
                             if !matches!(
                                 (&change, &outcome),
                                 (
-                                    ui::SessionManage::SetGoal { .. },
+                                    ui::SessionManage::SetGoal { .. }
+                                        | ui::SessionManage::ForkAt { .. },
                                     Err(WorkspaceError::NotSent(_))
                                 )
                             ) {
@@ -5172,7 +5373,15 @@ async fn window_loop(
                         pending_reads.page = true;
                     }
                     if let Some(fork) = fork {
-                        open_session(&mut view, &snapshot, &mut pending_reads, fork);
+                        if !matches!(&change, ui::SessionManage::ForkAt { .. })
+                            || crate::view::current_fork(&lock(&snapshot), &change)
+                        {
+                            open_session(&mut view, &snapshot, &mut pending_reads, fork);
+                        } else {
+                            update(&snapshot, |state| {
+                                state.notice = Some("Fork created. Open it from Sessions.".into())
+                            });
+                        }
                     }
                     if workspace.revision() == Some(revision) {
                         pending_reads.union(Reads {
@@ -5186,28 +5395,20 @@ async fn window_loop(
                     revision,
                     session_id,
                     archived,
+                    removed,
                     outcome,
                 })) => {
                     if workspace.revision() == Some(revision) {
                         view.cancel_refresh(&mut pending_reads);
                         publish(&workspace, &snapshot, revision, |state| {
-                            state.pending_archives.remove(&session_id);
-                            if let Err(error) = outcome {
-                                state.notice = Some(error.to_string());
-                                return;
-                            }
-                            if let ui::Read::Ready(page) = &mut state.sessions
-                                && page.revision == revision
-                                && let Some(row) =
-                                    page.value.items.iter_mut().find(|row| row.id == session_id)
-                            {
-                                row.archived = archived;
-                            }
-                            if let Some(row) = &mut state.chat.session
-                                && row.id == session_id
-                            {
-                                row.archived = archived;
-                            }
+                            apply_listed_archive_outcome(
+                                state,
+                                revision,
+                                &session_id,
+                                archived,
+                                removed,
+                                outcome,
+                            );
                         });
                         pending_reads.rail = true;
                     }
@@ -5264,15 +5465,20 @@ async fn window_loop(
                         pending_reads.page = true;
                     }
                 }
-                Some(Ok(Job::TeamShellControlled { revision, outcome })) => {
-                    if workspace.revision() == Some(revision) {
-                        if let Err(error) = outcome {
-                            update(&snapshot, |state| {
-                                state.notice = Some(error.to_string());
-                            });
+                Some(Ok(Job::TeamChildArchived { request, outcome })) => {
+                    publish(&workspace, &snapshot, request.revision, |state| {
+                        if state.team_archives.settle(&request, outcome)
+                            && state.page == ui::Page::Team
+                            && state.chat.selected_session.as_deref()
+                                == Some(request.master_id.as_str())
+                        {
+                            pending_reads.page = true;
                         }
-                        pending_reads.page = true;
-                    }
+                    });
+                }
+                Some(Ok(Job::TeamShellControlled { request, outcome })) => {
+                    pending_reads.page |=
+                        finish_team_shell_control(&workspace, &snapshot, &request, outcome);
                 }
                 Some(Ok(Job::TeamShellOutput {
                     request_id,
@@ -5455,6 +5661,7 @@ async fn window_loop(
                 }
                 Some(Ok(Job::PendingInput {
                     token,
+                    edit_token,
                     revision,
                     session_id,
                     outcome,
@@ -5465,6 +5672,15 @@ async fn window_loop(
                     {
                         update(&snapshot, |state| {
                             state.chat.pending_input_busy = false;
+                            if let Some(edit_token) = edit_token {
+                                state.chat.pending_edit_result = Some((
+                                    edit_token,
+                                    outcome.as_ref().map(|_| ()).map_err(ToString::to_string),
+                                ));
+                                if outcome.is_ok() {
+                                    state.notice = Some("Pending message updated.".into());
+                                }
+                            }
                             if let Err(error) = outcome {
                                 state.notice = Some(error.to_string());
                             }
@@ -9699,6 +9915,7 @@ async fn refresh_with_overlay(
             }
             if request.reads.page || request.reads.project_home {
                 refresh_project_home(&workspace, &snapshot, request.revision).await;
+                refresh_project_work(&workspace, &snapshot, request.revision).await;
             }
             return;
         }
@@ -10121,6 +10338,262 @@ async fn refresh_project_home(workspace: &Workspace, snapshot: &Snapshot, revisi
     });
 }
 
+async fn refresh_project_work(workspace: &Workspace, snapshot: &Snapshot, revision: u64) {
+    let groups: Vec<(u64, ui::ProjectGroup)> = {
+        let state = lock(snapshot);
+        if state.page != ui::Page::Projects
+            || state.connection.revision() != Some(revision)
+            || state.project_home.catalog_error.is_some()
+        {
+            return;
+        }
+        let Some(visible) = crate::view::visible(&state.projects, Some(revision)) else {
+            return;
+        };
+        visible
+            .iter()
+            .filter(|group| !state.project_home.controls.is_removed(&group.id))
+            .map(|group| (state.connection.generation, group.clone()))
+            .collect()
+    };
+    if groups.is_empty() {
+        return;
+    }
+    let Ok(lease) = workspace.lease(Some(revision), false) else {
+        return;
+    };
+    for (generation, group) in groups {
+        let outcome = match crate::project_home::controls::roster_roots(&group) {
+            Ok(roots) => workspace.project_families_at(&lease, &roots).await,
+            Err(error) => Err(error),
+        };
+        publish(workspace, snapshot, revision, |state| {
+            if state.page != ui::Page::Projects || state.connection.generation != generation {
+                return;
+            }
+            let still_matches =
+                crate::view::visible(&state.projects, Some(revision)).is_some_and(|list| {
+                    list.iter()
+                        .any(|item| item.id == group.id && item.revision == group.revision)
+                });
+            if !still_matches {
+                return;
+            }
+            let mut obs = crate::project_home::Observation::default();
+            obs.settle(outcome);
+            state.project_home.controls.work.insert(
+                group.id.clone(),
+                crate::project_home::controls::WorkRead {
+                    generation,
+                    revision,
+                    group_revision: group.revision,
+                    refreshing: false,
+                    work: obs,
+                },
+            );
+        });
+    }
+}
+
+async fn control_project_tasks(
+    workspace: &Workspace,
+    snapshot: &Snapshot,
+    revision: u64,
+    group_id: &str,
+    group_revision: u64,
+    action: crate::project_home::controls::ProjectTaskAction,
+) -> Result<(), String> {
+    use crate::project_home::controls::{
+        ProjectTaskAction, StoppedKey, plan_targets, select_after_remove,
+    };
+
+    let generation = {
+        let mut guard = lock(snapshot);
+        if guard.connection.revision() != Some(revision) {
+            return Err("Connection revision changed. Refresh before trying again.".into());
+        }
+        let state = snapshot.edit(&mut guard);
+        if !state
+            .project_home
+            .controls
+            .pending
+            .insert(group_id.to_owned())
+        {
+            return Err("A Project action is already pending.".into());
+        }
+        state.project_home.controls.errors.remove(group_id);
+        state.connection.generation
+    };
+
+    let key = StoppedKey {
+        generation,
+        revision,
+        group_id: group_id.to_owned(),
+        group_revision,
+    };
+
+    let result: Result<(), String> = async {
+        let lease = workspace
+            .lease(Some(revision), true)
+            .map_err(|error| error.to_string())?;
+        let roots = workspace
+            .verify_project_roots(&lease, group_id, group_revision)
+            .await?;
+        let work = workspace.project_families_at(&lease, &roots).await?;
+        let stopped_before = lock(snapshot)
+            .project_home
+            .controls
+            .stopped
+            .get(&key)
+            .cloned();
+        let targets = plan_targets(&work, action, stopped_before.as_ref())?;
+        let _ = workspace
+            .verify_project_roots(&lease, group_id, group_revision)
+            .await?;
+
+        let mut stopped = stopped_before.unwrap_or_default();
+        let mut errors = Vec::new();
+        for target in targets {
+            match workspace
+                .execute_project_target(&lease, &target, action)
+                .await
+            {
+                Ok(()) => match action {
+                    ProjectTaskAction::Stop | ProjectTaskAction::Remove => {
+                        stopped.insert(target.stamp().clone());
+                    }
+                    ProjectTaskAction::Restart => {
+                        stopped.remove(target.stamp());
+                    }
+                },
+                Err(error) => errors.push(error),
+            }
+        }
+
+        publish(workspace, snapshot, revision, |state| {
+            if state.connection.generation != generation {
+                return;
+            }
+            if stopped.is_empty() {
+                state.project_home.controls.stopped.remove(&key);
+            } else {
+                state
+                    .project_home
+                    .controls
+                    .stopped
+                    .insert(key.clone(), stopped);
+            }
+            if errors.is_empty() && action == ProjectTaskAction::Remove {
+                state
+                    .project_home
+                    .controls
+                    .remove_from_list(group_id.to_owned());
+                if let Some(groups) = crate::view::visible(&state.projects, Some(revision)) {
+                    state.project_home.selected = select_after_remove(
+                        groups,
+                        &state.project_home.controls.removed,
+                        state.project_home.selected.as_deref(),
+                    );
+                }
+            }
+        });
+
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        Ok(())
+    }
+    .await;
+
+    update(snapshot, |state| {
+        state.project_home.controls.pending.remove(group_id);
+        match &result {
+            Ok(()) => {
+                state.project_home.controls.errors.remove(group_id);
+            }
+            Err(error) => {
+                state
+                    .project_home
+                    .controls
+                    .errors
+                    .insert(group_id.to_owned(), error.clone());
+            }
+        }
+    });
+
+    result
+}
+
+fn restore_project_from_list(snapshot: &Snapshot, group_id: &str) -> bool {
+    let mut restored = false;
+    update(snapshot, |state| {
+        if state.project_home.controls.restore_to_list(group_id) {
+            restored = true;
+            state.project_home.controls.errors.remove(group_id);
+            if state.project_home.selected.is_none() {
+                state.project_home.selected = Some(group_id.to_owned());
+            }
+            state.project_home.invalidate();
+        }
+    });
+    restored
+}
+
+fn open_project_team(
+    workspace: &Workspace,
+    view: &mut View,
+    snapshot: &Snapshot,
+    pending: &mut Reads,
+    revision: u64,
+    group_id: String,
+    root_session_id: String,
+) -> bool {
+    if workspace.revision() != Some(revision)
+        || workspace::validate_session(&root_session_id).is_err()
+    {
+        return false;
+    }
+    let valid = {
+        let state = lock(snapshot);
+        crate::view::visible(&state.projects, Some(revision)).is_some_and(|groups| {
+            groups.iter().any(|group| {
+                group.id == group_id
+                    && (group.master.session_id == root_session_id
+                        || group
+                            .members
+                            .iter()
+                            .any(|member| member.session_id == root_session_id))
+            })
+        })
+    };
+    if !valid {
+        return false;
+    }
+    let already_selected = view.selected.as_deref() == Some(root_session_id.as_str())
+        && lock(snapshot).chat.selected_session.as_deref() == Some(root_session_id.as_str());
+    if !already_selected {
+        open_session_with_project(view, snapshot, pending, root_session_id.clone(), None);
+    } else {
+        view.cancel_refresh(pending);
+    }
+    update(snapshot, |state| {
+        let generation = state.connection.generation;
+        state.page = ui::Page::Team;
+        state.project_panel = false;
+        state.project_board = None;
+        state.project_home.selected = Some(group_id.clone());
+        state.project_home.show_detail();
+        state
+            .project_home
+            .record_team_jump(generation, group_id, root_session_id);
+        state.team = ui::Read::Loading;
+        state.team_shell_records = ui::Read::Loading;
+        state.team_shell_output = None;
+    });
+    pending.page = true;
+    true
+}
+
 fn publish(
     workspace: &Workspace,
     snapshot: &Snapshot,
@@ -10385,6 +10858,125 @@ fn meeting_draft_current(state: &ui::State, revision: Option<u64>, draft: &ui::D
         && state.chat.selected_session.as_deref() == Some(draft.ids.session_id.as_str())
 }
 
+fn reject_stale_send(snapshot: &Snapshot, draft: &ui::Draft) {
+    set_send(
+        snapshot,
+        draft,
+        ui::SendOutcome::Unconfirmed(crate::view::STALE_ANSWER.into()),
+    );
+    update(snapshot, |state| {
+        if state.stale_sends.iter().any(|item| {
+            item.ids.session_id == draft.ids.session_id
+                && item.ids.message_id == draft.ids.message_id
+        }) {
+            return;
+        }
+        state.stale_sends.push(ui::StaleSend {
+            ids: draft.ids.clone(),
+            targets: draft.answer_targets.clone(),
+            reason: crate::view::STALE_ANSWER.into(),
+        });
+        if state.stale_sends.len() > 32 {
+            let overflow = state.stale_sends.len() - 32;
+            state.stale_sends.drain(..overflow);
+        }
+    });
+}
+
+fn check_queued_answer_targets(
+    state: &ui::State,
+    revision: u64,
+    draft: &ui::Draft,
+) -> Option<bool> {
+    if draft.answer_targets.is_empty() {
+        return Some(true);
+    }
+    let transcript_ready = state.chat.selected_session.as_deref()
+        == Some(draft.ids.session_id.as_str())
+        && matches!(&state.chat.transcript, ui::Read::Ready(t) if t.revision == revision);
+    if !transcript_ready {
+        return None;
+    }
+    Some(crate::view::answer_targets_current(
+        state,
+        &draft.ids.session_id,
+        &draft.answer_targets,
+    ))
+}
+
+fn reject_if_stale_at_consumption(
+    snapshot: &Snapshot,
+    revision: Option<u64>,
+    draft: &ui::Draft,
+) -> bool {
+    if draft.answer_targets.is_empty() {
+        return false;
+    }
+    let stale = revision
+        .is_some_and(|rev| check_queued_answer_targets(&lock(snapshot), rev, draft) == Some(false));
+    if stale {
+        reject_stale_send(snapshot, draft);
+    }
+    stale
+}
+
+fn evict_stale_outbox_entries(view: &mut View, snapshot: &Snapshot, revision: u64) {
+    let mut stale = Vec::new();
+    view.outbox.retain(|entry| {
+        if entry.admitted || entry.in_flight.is_some() || entry.draft.answer_targets.is_empty() {
+            return true;
+        }
+        if check_queued_answer_targets(&lock(snapshot), revision, &entry.draft) == Some(false) {
+            stale.push(entry.draft.clone());
+            return false;
+        }
+        true
+    });
+    if stale.is_empty() {
+        return;
+    }
+    for draft in &stale {
+        reject_stale_send(snapshot, draft);
+    }
+    sync_chat_outbox(view, snapshot);
+}
+
+fn retry_held_outbox_entry(view: &mut View, snapshot: &Snapshot, id: &str) {
+    let (current, revision) = {
+        let state = lock(snapshot);
+        (
+            state.retry_send.as_ref().is_some_and(|retry| retry == id),
+            state.connection.revision(),
+        )
+    };
+    if !current {
+        return;
+    }
+    let Some(index) = view
+        .outbox
+        .iter()
+        .position(|entry| entry.draft.ids.message_id == id && entry.held)
+    else {
+        return;
+    };
+    if !view.outbox[index].draft.answer_targets.is_empty() {
+        let verdict = revision.and_then(|rev| {
+            check_queued_answer_targets(&lock(snapshot), rev, &view.outbox[index].draft)
+        });
+        if verdict == Some(false) {
+            let removed = view.outbox.remove(index);
+            reject_stale_send(snapshot, &removed.draft);
+            sync_chat_outbox(view, snapshot);
+            return;
+        }
+        if verdict != Some(true) {
+            return;
+        }
+    }
+    view.outbox[index].held = false;
+    sync_chat_outbox(view, snapshot);
+}
+
 fn pump_outbox(
     workspace: &Workspace,
     snapshot: &Snapshot,
@@ -10398,6 +10990,7 @@ fn pump_outbox(
     else {
         return;
     };
+    evict_stale_outbox_entries(view, snapshot, revision);
     if view
         .session_tool
         .as_ref()
@@ -10442,19 +11035,8 @@ fn pump_outbox(
             continue;
         }
         if !entry.draft.answer_targets.is_empty()
-            && !crate::view::answer_targets_current(
-                &lock(snapshot),
-                &entry.draft.ids.session_id,
-                &entry.draft.answer_targets,
-            )
+            && check_queued_answer_targets(&lock(snapshot), revision, &entry.draft) != Some(true)
         {
-            entry.held = true;
-            entry.retry_at = None;
-            set_send(
-                snapshot,
-                &entry.draft,
-                ui::SendOutcome::Unconfirmed(crate::view::STALE_ANSWER.into()),
-            );
             continue;
         }
         entry.in_flight = Some(revision);
@@ -10586,6 +11168,63 @@ fn to_read<T, U>(
     }
 }
 
+fn can_remove_listed(state: &ui::State, revision: u64, session_id: &str) -> bool {
+    state.connection.revision() == Some(revision)
+        && !state.pending_archives.contains(session_id)
+        && !state.session_action.busy
+        && state.session_action.uncertain.as_deref() != Some(session_id)
+        && crate::view::visible(&state.sessions, Some(revision)).is_some_and(|page| {
+            page.items.iter().any(|row| {
+                row.id == session_id
+                    && !row.removed
+                    && row.parent_id.is_none()
+                    && crate::view::session_listed(row)
+            })
+        })
+}
+
+fn apply_listed_archive_outcome(
+    state: &mut ui::State,
+    revision: u64,
+    session_id: &str,
+    archived: bool,
+    removed: bool,
+    outcome: Result<(), WorkspaceError>,
+) {
+    if state.connection.revision() != Some(revision) {
+        return;
+    }
+    state.pending_archives.remove(session_id);
+    if let Err(error) = outcome {
+        state.notice = Some(error.to_string());
+        return;
+    }
+    if let ui::Read::Ready(page) = &mut state.sessions
+        && page.revision == revision
+        && let Some(row) = page.value.items.iter_mut().find(|row| row.id == session_id)
+    {
+        row.archived = archived;
+        row.removed = removed;
+    }
+    if let Some(row) = &mut state.chat.session
+        && row.id == session_id
+    {
+        row.archived = archived;
+        row.removed = removed;
+    }
+}
+
+fn session_archive_wire(id: &str, removed: bool) -> (&'static str, Value) {
+    if removed {
+        (
+            "session.archive",
+            json!({"params":{"sessionID":id},"payload":{"removed":true}}),
+        )
+    } else {
+        ("session.archive", session_params(id))
+    }
+}
+
 pub(crate) fn session_row(item: SessionItem) -> ui::SessionRow {
     let synthetic = item
         .id
@@ -10604,6 +11243,7 @@ pub(crate) fn session_row(item: SessionItem) -> ui::SessionRow {
         status_known: false,
         activity: item.active.unwrap_or(item.updated) as u64,
         archived: item.archived.is_some(),
+        removed: item.removed.is_some(),
         id: item.id,
         title: item.title,
         directory: (!item.directory.is_empty()).then_some(item.directory),
@@ -10785,6 +11425,7 @@ pub enum SessionChange {
     Rename(String),
     Fork(Option<String>),
     Archive,
+    RemoveFromWorkspace,
     Unarchive,
     Delete,
     Move(String),
@@ -10844,12 +11485,14 @@ pub enum ProjectChange {
         name: String,
         master_session_id: String,
         members: Vec<String>,
+        outcome: Option<String>,
     },
     CreateInDirectory {
         name: String,
         directory: String,
         master_title: Option<String>,
         members: Vec<String>,
+        outcome: Option<String>,
     },
     Update {
         id: String,
@@ -11095,16 +11738,31 @@ impl Workspace {
         validate_session(id)?;
         let lease = self.lease(Some(revision), true)?;
         let params = json!({"sessionID":id});
+        let boundary = match &change {
+            SessionChange::Fork(Some(message_id)) => Some(message_id.clone()),
+            _ => None,
+        };
         let (operation, input) = match change {
             SessionChange::Rename(title) => (
                 "session.rename",
                 json!({"params":params,"payload":{"title":nonempty(&title)?}}),
             ),
-            SessionChange::Fork(boundary) => (
-                "session.fork",
-                json!({"params":params,"payload":boundary.map_or_else(|| json!({}), |id| json!({"messageID":id}))}),
-            ),
-            SessionChange::Archive => ("session.archive", session_params(id)),
+            SessionChange::Fork(boundary) => {
+                let payload = match boundary {
+                    Some(message_id) => {
+                        if !workspace::valid_fork_boundary(&message_id) || !selected() {
+                            return Err(WorkspaceError::NotSent(
+                                "The selected prompt is no longer available to fork.",
+                            ));
+                        }
+                        json!({"messageID":message_id})
+                    }
+                    None => json!({}),
+                };
+                ("session.fork", json!({"params":params,"payload":payload}))
+            }
+            SessionChange::Archive => session_archive_wire(id, false),
+            SessionChange::RemoveFromWorkspace => session_archive_wire(id, true),
             SessionChange::Unarchive => ("session.unarchive", session_params(id)),
             SessionChange::Delete => ("session.remove", session_params(id)),
             SessionChange::Move(directory) => {
@@ -11495,6 +12153,14 @@ impl Workspace {
             .mutate(&lease, operation, session_scope(id), input)
             .await?;
         if operation == "session.fork" {
+            if let Some(message_id) = boundary {
+                let receipt = &result["data"]["fork"];
+                if receipt["sessionID"] != id || receipt["messageID"] != message_id.as_str() {
+                    return Err(WorkspaceError::NotConfirmed(
+                        "The returned fork did not confirm the selected prompt. Check Sessions before trying again.",
+                    ));
+                }
+            }
             let fork = session_record(field(&result, "data").map_err(not_confirmed)?)
                 .map_err(not_confirmed)?
                 .item;
@@ -11526,18 +12192,36 @@ impl Workspace {
                 name,
                 master_session_id,
                 members,
+                outcome,
             } => {
-                let name = nonempty(&name)?;
-                validate_members(&master_session_id, &members)?;
-                self.mutate(&lease,"coordination.create",machine(),json!({"payload":{"name":name,"masterSessionID":master_session_id,"memberSessionIDs":members}})).await?;
+                let payload = coordination_create_payload(
+                    &name,
+                    &master_session_id,
+                    &members,
+                    outcome.as_deref(),
+                )?;
+                self.mutate(
+                    &lease,
+                    "coordination.create",
+                    machine(),
+                    json!({"payload": payload}),
+                )
+                .await?;
             }
             ProjectChange::CreateInDirectory {
                 name,
                 directory,
                 master_title,
                 members,
+                outcome,
             } => {
                 let name = nonempty(&name)?;
+                let validated_outcome = outcome
+                    .as_deref()
+                    .map(crate::members::parse_project_outcome)
+                    .transpose()
+                    .map_err(WorkspaceError::NotSent)?
+                    .flatten();
                 let title = master_title
                     .as_deref()
                     .map(str::trim)
@@ -11547,11 +12231,25 @@ impl Workspace {
                     WorkspaceError::NotSent("Choose an existing absolute directory.")
                 })?;
                 let master = new_id("ses_")?;
-                validate_members(&master, &members)?;
+                let payload = coordination_create_payload(
+                    name,
+                    &master,
+                    &members,
+                    validated_outcome.as_deref(),
+                )?;
                 register(self, &lease, &directory).await?;
                 self.create_bound(&lease, &master, Some(&directory), Some(title))
                     .await?;
-                if self.mutate(&lease,"coordination.create",machine(),json!({"payload":{"name":name,"masterSessionID":master,"memberSessionIDs":members}})).await.is_err() {
+                if self
+                    .mutate(
+                        &lease,
+                        "coordination.create",
+                        machine(),
+                        json!({"payload": payload}),
+                    )
+                    .await
+                    .is_err()
+                {
                     return Err(WorkspaceError::ProjectMaster(master));
                 }
             }
@@ -11742,6 +12440,214 @@ impl Workspace {
             }
         }
         self.projects_at(&lease,json!({"limit":50})).await.map_err(|_| WorkspaceError::Read("The Project change was confirmed, but the Projects view could not be refreshed."))
+    }
+
+    async fn verify_project_roots(
+        &self,
+        lease: &workspace::Lease,
+        group_id: &str,
+        group_revision: u64,
+    ) -> Result<Vec<String>, String> {
+        let response = self
+            .read(
+                lease,
+                "coordination.get",
+                machine(),
+                json!({"params": {"groupID": group_id}}),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let data = field(&response, "data").map_err(|error| error.to_string())?;
+        let roots =
+            crate::project_home::controls::parse_roster_roots(data, group_id, group_revision)?;
+        for root in &roots {
+            validate_session(root).map_err(|error| error.to_string())?;
+        }
+        Ok(roots)
+    }
+
+    async fn project_families_at(
+        &self,
+        lease: &workspace::Lease,
+        roots: &[String],
+    ) -> Result<crate::project_home::controls::ProjectWork, String> {
+        use std::collections::BTreeSet;
+
+        let root_set: BTreeSet<&str> = roots.iter().map(String::as_str).collect();
+        if root_set.len() != roots.len() {
+            return Err("Project membership contains duplicate root Sessions.".into());
+        }
+        for root in roots {
+            validate_session(root).map_err(|error| error.to_string())?;
+        }
+
+        let mut families = Vec::with_capacity(roots.len());
+        for root_id in roots {
+            let mut tasks = Vec::new();
+            let mut seen_tasks = BTreeSet::new();
+            let mut seen_cursors = BTreeSet::new();
+            let mut cursor: Option<String> = None;
+            let mut completed_pages = false;
+            for _ in 0..=50 {
+                let mut query = json!({"limit": 10});
+                if let Some(next_cursor) = &cursor {
+                    query["cursor"] = json!(next_cursor);
+                }
+                let response = self
+                    .read(
+                        lease,
+                        "session.subagent.list",
+                        session_scope(root_id),
+                        json!({"params": {"parentID": root_id}, "query": query}),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let page = field(&response, "data").map_err(|error| error.to_string())?;
+                for row in array(field(page, "data").map_err(|error| error.to_string())?)
+                    .map_err(|error| error.to_string())?
+                {
+                    let task = crate::project_home::controls::parse_subagent_row(row, root_id)?;
+                    validate_session(&task.session_id).map_err(|error| error.to_string())?;
+                    if root_set.contains(task.session_id.as_str())
+                        || !seen_tasks.insert(task.session_id.clone())
+                    {
+                        return Err(
+                            "Project subagent list contains invalid or duplicate Sessions.".into(),
+                        );
+                    }
+                    tasks.push(task);
+                }
+                let next = page
+                    .get("cursor")
+                    .and_then(|value| value.get("next"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                match next {
+                    None => {
+                        completed_pages = true;
+                        break;
+                    }
+                    Some(next_cursor) => {
+                        if !seen_cursors.insert(next_cursor.clone()) {
+                            return Err("Project subagent list pagination looped.".into());
+                        }
+                        cursor = Some(next_cursor);
+                    }
+                }
+            }
+            if !completed_pages {
+                return Err("Project subagent list exceeded the pagination limit.".into());
+            }
+
+            let shell_response = self
+                .read(
+                    lease,
+                    "session.team.shell.list",
+                    session_scope(root_id),
+                    json!({}),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            if shell_response.get("truncated").and_then(Value::as_bool) == Some(true) {
+                return Err("Project shell list was truncated by the runtime.".into());
+            }
+            let shell_rows =
+                array(field(&shell_response, "data").map_err(|error| error.to_string())?)
+                    .map_err(|error| error.to_string())?;
+            let mut shells = Vec::with_capacity(shell_rows.len());
+            let mut seen_shells = BTreeSet::new();
+            for row in shell_rows {
+                let record =
+                    crate::team::parse_shell_record(row).map_err(|error| error.to_string())?;
+                if record.id.is_empty()
+                    || record.owner_id.is_empty()
+                    || !seen_shells.insert(record.id.clone())
+                    || (root_set.contains(record.owner_id.as_str()) && record.owner_id != *root_id)
+                {
+                    return Err("Project shell list is unreadable.".into());
+                }
+                shells.push(record);
+            }
+
+            families.push(crate::project_home::controls::FamilyWork {
+                root_id: root_id.clone(),
+                tasks,
+                shells,
+            });
+        }
+
+        Ok(crate::project_home::controls::ProjectWork { families })
+    }
+
+    async fn execute_project_target(
+        &self,
+        lease: &workspace::Lease,
+        target: &crate::project_home::controls::PlannedTarget,
+        action: crate::project_home::controls::ProjectTaskAction,
+    ) -> Result<(), String> {
+        use crate::project_home::controls::{PlannedTarget, ProjectTaskAction};
+        use crate::team_control::{
+            SHELL_CONTROL_OPERATION_NAME, ShellAction, shell_control_payload,
+        };
+
+        match target {
+            PlannedTarget::Task {
+                root_id,
+                session_id,
+                ..
+            } => {
+                let op = match action {
+                    ProjectTaskAction::Stop | ProjectTaskAction::Remove => {
+                        "session.subagent.cancel"
+                    }
+                    ProjectTaskAction::Restart => "session.subagent.resume",
+                };
+                let response = self
+                    .mutate(
+                        lease,
+                        op,
+                        session_scope(root_id),
+                        json!({"params": {"parentID": root_id, "childID": session_id}}),
+                    )
+                    .await
+                    .map_err(|error| format!("{session_id}: {error}"))?;
+                let data = response.get("data");
+                let confirmed = data.is_some_and(|item| {
+                    item.get("sessionID").and_then(Value::as_str) == Some(session_id.as_str())
+                        && item.get("parentID").and_then(Value::as_str) == Some(root_id.as_str())
+                });
+                if !confirmed {
+                    return Err(format!("Unconfirmed subagent: {session_id}"));
+                }
+                Ok(())
+            }
+            PlannedTarget::Shell {
+                root_id, shell_id, ..
+            } => {
+                let shell_action = match action {
+                    ProjectTaskAction::Stop | ProjectTaskAction::Remove => ShellAction::Stop,
+                    ProjectTaskAction::Restart => ShellAction::Restart,
+                };
+                let payload = shell_control_payload(shell_id, shell_action)
+                    .map_err(|error| format!("{shell_id}: {error}"))?;
+                let response = self
+                    .mutate(
+                        lease,
+                        SHELL_CONTROL_OPERATION_NAME,
+                        session_scope(root_id),
+                        payload,
+                    )
+                    .await
+                    .map_err(|error| format!("{shell_id}: {error}"))?;
+                if shell_action == ShellAction::Restart {
+                    let next = response.get("shellID").and_then(Value::as_str);
+                    if !next.is_some_and(|id| id.starts_with("sh_") && id != shell_id) {
+                        return Err(format!("Unconfirmed shell restart: {shell_id}"));
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     async fn project_members(
@@ -12380,12 +13286,28 @@ impl Workspace {
                 );
                 snapshot.section(
                     "Skills",
-                    list(
-                        skills,
-                        &["id", "name", "description", "slash", "autoinvoke"],
-                    ),
+                    skills.and_then(|value| {
+                        check_location(&value, &directory, workspace.as_deref())?;
+                        Ok(Value::Array(
+                            array(field(&value, "data")?)?
+                                .iter()
+                                .filter_map(project_skill_item)
+                                .collect(),
+                        ))
+                    }),
                 );
-                snapshot.section("Plugins", list(plugins, &["id"]));
+                snapshot.section(
+                    "Plugins",
+                    plugins.and_then(|value| {
+                        check_location(&value, &directory, workspace.as_deref())?;
+                        Ok(Value::Array(
+                            array(field(&value, "data")?)?
+                                .iter()
+                                .filter_map(project_plugin_item)
+                                .collect(),
+                        ))
+                    }),
+                );
             }
             Err(_) => snapshot.notices.extend(["Agents", "Skills", "Plugins"]),
         }
@@ -12401,7 +13323,14 @@ impl Workspace {
             );
             snapshot.section(
                 "Session skills",
-                skills.and_then(|value| Ok(sanitize(field(&value, "data")?))),
+                skills.and_then(|value| {
+                    Ok(Value::Array(
+                        array(field(&value, "data")?)?
+                            .iter()
+                            .filter_map(project_session_skill_item)
+                            .collect(),
+                    ))
+                }),
             );
             snapshot.section(
                 "Paired browser",
@@ -12567,6 +13496,30 @@ impl SystemSnapshot {
     }
 }
 
+fn coordination_create_payload(
+    name: &str,
+    master_session_id: &str,
+    members: &[String],
+    outcome: Option<&str>,
+) -> Result<Value, WorkspaceError> {
+    let name = nonempty(name)?;
+    let outcome = outcome
+        .map(crate::members::parse_project_outcome)
+        .transpose()
+        .map_err(WorkspaceError::NotSent)?
+        .flatten();
+    validate_members(master_session_id, members)?;
+    let mut payload = json!({
+        "name": name,
+        "masterSessionID": master_session_id,
+        "memberSessionIDs": members,
+    });
+    if let Some(outcome) = outcome {
+        payload["outcome"] = json!(outcome);
+    }
+    Ok(payload)
+}
+
 fn validate_members(master: &str, members: &[String]) -> Result<(), WorkspaceError> {
     validate_session(master)?;
     for member in members {
@@ -12621,6 +13574,157 @@ fn credential_free_url(value: &str) -> Option<String> {
         return None;
     }
     Some(url.to_string())
+}
+
+fn logical_identifier(value: &Value) -> Option<&str> {
+    let id = value.as_str()?.trim();
+    (!id.is_empty() && !id.contains('/') && !id.contains('\\')).then_some(id)
+}
+
+fn logical_plugin_name(value: &Value) -> Option<&str> {
+    let name = value.as_str()?.trim();
+    if name.is_empty()
+        || name.len() > 128
+        || name.starts_with('.')
+        || name.starts_with('-')
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(name)
+}
+
+fn project_skill_item(item: &Value) -> Option<Value> {
+    let id = item.get("id").and_then(logical_identifier)?;
+    let mut projected = pick(item, &["name", "description", "slash", "autoinvoke"]);
+    if let Value::Object(map) = &mut projected {
+        map.insert("id".into(), Value::String(id.to_owned()));
+        if let Some(source) = item
+            .get("source")
+            .and_then(Value::as_str)
+            .filter(|s| matches!(*s, "builtin" | "project" | "global" | "directory" | "url"))
+        {
+            map.insert("source".into(), Value::String(source.to_owned()));
+        }
+        if let Some(scope) = item
+            .get("scope")
+            .and_then(Value::as_str)
+            .filter(|s| matches!(*s, "project" | "global"))
+        {
+            map.insert("scope".into(), Value::String(scope.to_owned()));
+        }
+        if let Some(skills) = item
+            .get("conflicts")
+            .and_then(|conflicts| conflicts.get("skills"))
+            .and_then(|skills| array(skills).ok())
+        {
+            let ids: Vec<Value> = skills
+                .iter()
+                .filter_map(logical_identifier)
+                .map(|id| Value::String(id.to_owned()))
+                .collect();
+            if !ids.is_empty() {
+                map.insert("conflicts".into(), json!({ "skills": ids }));
+            }
+        }
+    }
+    Some(projected)
+}
+
+fn project_plugin_item(item: &Value) -> Option<Value> {
+    let id = item.get("id").and_then(logical_plugin_name)?;
+    let mut map = serde_json::Map::new();
+    map.insert("id".into(), Value::String(id.to_owned()));
+    if let Some(kind) = item
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|k| matches!(*k, "builtin" | "extension"))
+    {
+        map.insert("kind".into(), Value::String(kind.to_owned()));
+    }
+    if let Some(tools) = item.get("tools").and_then(|tools| array(tools).ok()) {
+        let names: Vec<Value> = tools
+            .iter()
+            .filter_map(logical_plugin_name)
+            .take(256)
+            .map(|name| Value::String(name.to_owned()))
+            .collect();
+        map.insert("tools".into(), Value::Array(names));
+    }
+    Some(Value::Object(map))
+}
+
+fn project_session_skill_item(item: &Value) -> Option<Value> {
+    let id = item.get("id").and_then(logical_identifier)?;
+    let mut map = serde_json::Map::new();
+    map.insert("id".into(), Value::String(id.to_owned()));
+    if let Some(name) = item
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        map.insert("name".into(), Value::String(name.to_owned()));
+    }
+    if let Some(state) = item
+        .get("state")
+        .and_then(Value::as_str)
+        .filter(|state| matches!(*state, "active" | "inactive"))
+    {
+        map.insert("state".into(), Value::String(state.to_owned()));
+    }
+    if let Some(activated_by) = item
+        .get("activatedBy")
+        .and_then(Value::as_str)
+        .filter(|by| matches!(*by, "reference" | "tool"))
+    {
+        map.insert("activatedBy".into(), Value::String(activated_by.to_owned()));
+    }
+    if let Some(reason) = item
+        .get("inactiveReason")
+        .and_then(Value::as_str)
+        .filter(|reason| {
+            matches!(
+                *reason,
+                "agent_switched" | "compacted" | "conflict_resolved"
+            )
+        })
+    {
+        map.insert("inactiveReason".into(), Value::String(reason.to_owned()));
+    }
+    if let Some(conflicts) = item
+        .get("conflicts")
+        .and_then(|conflicts| array(conflicts).ok())
+    {
+        let projected: Vec<Value> = conflicts
+            .iter()
+            .filter_map(|conflict| {
+                if conflict.get("type").and_then(Value::as_str) != Some("skill") {
+                    return None;
+                }
+                let conflict_id = conflict.get("id").and_then(logical_identifier)?;
+                let mut entry = serde_json::Map::new();
+                entry.insert("type".into(), Value::String("skill".into()));
+                entry.insert("id".into(), Value::String(conflict_id.to_owned()));
+                if let Some(name) = conflict
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                {
+                    entry.insert("name".into(), Value::String(name.to_owned()));
+                }
+                Some(Value::Object(entry))
+            })
+            .collect();
+        if !projected.is_empty() {
+            map.insert("conflicts".into(), Value::Array(projected));
+        }
+    }
+    Some(Value::Object(map))
 }
 
 fn server_url(value: &str) -> Option<String> {
@@ -12806,6 +13910,7 @@ mod workspace_page_tests {
                 state.chat.pending_inputs = ui::Read::Ready(ui::AtRevision {
                     revision: 6,
                     value: vec![ui::PendingInput {
+                        edit_revision: None,
                         id: id.into(),
                         text: "Check the failing test".into(),
                         delivery: ui::PendingDelivery::Queue,
@@ -12980,6 +14085,7 @@ mod workspace_page_tests {
             origin: None,
             activity: 0,
             archived: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             running: true,
@@ -13055,6 +14161,7 @@ mod workspace_page_tests {
                     origin: None,
                     activity: 10,
                     archived: false,
+                    removed: false,
                     pinned: false,
                     ordinary: true,
                     running: true,
@@ -13096,6 +14203,7 @@ mod workspace_page_tests {
             origin: None,
             activity: 10,
             archived: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             running: true,
@@ -13145,6 +14253,7 @@ mod workspace_page_tests {
         state.chat.pending_inputs = ui::Read::Ready(ui::AtRevision {
             revision: 1,
             value: vec![ui::PendingInput {
+                edit_revision: None,
                 id: "msg_pending".into(),
                 text: "Queued".into(),
                 delivery: ui::PendingDelivery::Queue,
@@ -15499,10 +16608,14 @@ mod workspace_page_tests {
         assert!(client.calls().is_empty());
 
         let board = workspace.project_board(&target).await.unwrap();
-        assert_eq!(board.nodes, ["Lead · master · running"]);
-        assert!(board.tasks[0].contains("Depends on task_prep"));
-        assert!(board.handoffs[0].contains("ses_master → Unassigned"));
-        assert!(board.reviews[0].contains("Confirm plan"));
+        assert_eq!(board.nodes[0].text, "Lead · master · running");
+        assert_eq!(board.nodes[0].session_id, "ses_master");
+        assert_eq!(board.tasks[0].dependencies, ["task_prep"]);
+        assert_eq!(board.tasks[0].id, "task_build");
+        assert_eq!(board.tasks[0].session_id, "ses_member");
+        assert_eq!(board.tasks[0].owner_id, "ses_master");
+        assert!(board.handoffs[0].text.contains("ses_master → Unassigned"));
+        assert!(board.reviews[0].text.contains("Confirm plan"));
 
         let mut other = target;
         other.group_id = "cgrp_other".into();
@@ -16500,6 +17613,256 @@ mod workspace_page_tests {
     }
 
     #[compio::test]
+    async fn team_archive_and_restore_send_once_only_for_the_confirmed_stopped_child() {
+        use workspace_support::{assert_request_data, operation, success};
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let client = workspace_support::Script::new(move |request| {
+            let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                assert_eq!(
+                    request.scope.target,
+                    Some(workspace::session_scope("ses_worker"))
+                );
+                assert_eq!(
+                    operation(&request).diagnostic_name,
+                    ["session.archive", "session.unarchive"][n]
+                );
+                assert_request_data(&request, json!({"params":{"sessionID":"ses_worker"}}));
+                Ok(success(request, json!({"data":{}})))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        connection_ready(
+            &mut View::default(),
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
+        update(&snapshot, |state| {
+            state.page = ui::Page::Team;
+            state.chat.selected_session = Some("ses_master".into());
+            state.chat.session = Some(ui::SessionRow {
+                id: "ses_master".into(),
+                title: "Master".into(),
+                directory: Some("/work".into()),
+                parent_id: None,
+                origin: None,
+                activity: 1,
+                archived: false,
+                removed: false,
+                pinned: false,
+                ordinary: true,
+                status_known: true,
+                running: false,
+                waiting: false,
+            });
+            state.team = ui::Read::Ready(ui::AtRevision {
+                revision: 2,
+                value: ui::Team {
+                    session_id: "ses_master".into(),
+                    children: vec![ui::TeamChild {
+                        session_id: "ses_worker".into(),
+                        status: "completed".into(),
+                        created: Some(45),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            });
+        });
+        let mut jobs = JoinSet::new();
+        let intent = |archived, created| Intent::ArchiveTeamChild {
+            revision: 2,
+            master_id: "ses_master".into(),
+            child_id: "ses_worker".into(),
+            created: Some(created),
+            archived,
+        };
+        for invalid in [intent(false, 45), intent(true, 46)] {
+            start_team_archive(&workspace, &snapshot, &mut jobs, invalid);
+        }
+        assert_eq!(jobs.len(), 0);
+        for archived in [true, false] {
+            for _ in 0..2 {
+                start_team_archive(&workspace, &snapshot, &mut jobs, intent(archived, 45));
+            }
+            assert_eq!(jobs.len(), 1);
+            let Job::TeamChildArchived { request, outcome } =
+                jobs.join_next().await.unwrap().unwrap()
+            else {
+                panic!("wrong job")
+            };
+            assert!(outcome.is_ok(), "{outcome:?}");
+            let mut guard = lock(&snapshot);
+            let state = snapshot.edit(&mut guard);
+            assert!(state.team_archives.settle(&request, outcome));
+            assert!(!state.team_archives.settle(&request, Ok(())));
+        }
+        assert_eq!(client.calls().len(), 2);
+    }
+
+    #[compio::test]
+    async fn team_shell_restore_requires_a_confirmed_removal_in_this_family_and_revision() {
+        use crate::team_control::ShellAction;
+        use workspace_support::{assert_request_data, operation, success};
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let client = workspace_support::Script::new(move |request| {
+            let call = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                assert_eq!(
+                    request.scope.target,
+                    Some(workspace::session_scope("ses_master"))
+                );
+                let result = match operation(&request).diagnostic_name.as_str() {
+                    "session.team.shell.list" if matches!(call, 0 | 3) => {
+                        assert_request_data(&request, json!({}));
+                        json!({"data":[{"id":"sh_done","ownerID":"ses_master","command":"echo ok","status":"exited","startedAt":7,"completedAt":12,"pid":45,"exit":0,"cwd":"/work"}],"truncated":false})
+                    }
+                    "session.team.shell.control" if matches!(call, 1 | 2 | 4) => {
+                        let action = match call {
+                            1 => "remove",
+                            2 => "restore",
+                            _ => "restart",
+                        };
+                        assert_request_data(
+                            &request,
+                            json!({"payload":{"shellID":"sh_done","action":action}}),
+                        );
+                        if call == 4 {
+                            json!({"shellID":"sh_replacement"})
+                        } else {
+                            json!({})
+                        }
+                    }
+                    name => panic!("unexpected {name}"),
+                };
+                Ok(success(request, result))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        let snapshot = Snapshot::default();
+        connection_ready(
+            &mut View::default(),
+            &snapshot,
+            2,
+            "test".into(),
+            1,
+            ui::Mode::Shared,
+            None,
+        );
+        update(&snapshot, |state| {
+            state.page = ui::Page::Team;
+            state.chat.selected_session = Some("ses_master".into());
+            state.chat.session = Some(ui::SessionRow {
+                id: "ses_master".into(),
+                title: "Master".into(),
+                directory: Some("/work".into()),
+                parent_id: None,
+                origin: None,
+                activity: 1,
+                archived: false,
+                removed: false,
+                pinned: false,
+                ordinary: true,
+                status_known: true,
+                running: false,
+                waiting: false,
+            });
+            state.team = ui::Read::Ready(ui::AtRevision {
+                revision: 2,
+                value: ui::Team {
+                    session_id: "ses_master".into(),
+                    shells: vec![ui::TeamShell {
+                        id: "sh_done".into(),
+                        owner_session_id: "ses_master".into(),
+                        status: "exited".into(),
+                        pid: Some(45),
+                        directory: "/work".into(),
+                    }],
+                    ..Default::default()
+                },
+            });
+        });
+        let mut jobs = JoinSet::new();
+        let request = |action| Intent::TeamShellControl {
+            revision: 2,
+            master_id: "ses_master".into(),
+            shell_id: "sh_done".into(),
+            expected_pid: (action != ShellAction::Restore).then_some(45),
+            action,
+        };
+        start_team_shell_control(
+            &workspace,
+            &snapshot,
+            &mut jobs,
+            request(ShellAction::Restore),
+        );
+        assert_eq!(jobs.len(), 0, "unverified Restore must not be scheduled");
+        for action in [
+            ShellAction::Remove,
+            ShellAction::Remove,
+            ShellAction::Restore,
+        ] {
+            start_team_shell_control(&workspace, &snapshot, &mut jobs, request(action));
+        }
+        assert_eq!(jobs.len(), 1);
+        for action in [
+            ShellAction::Remove,
+            ShellAction::Restore,
+            ShellAction::Restart,
+        ] {
+            if action != ShellAction::Remove {
+                start_team_shell_control(&workspace, &snapshot, &mut jobs, request(action));
+            }
+            let Job::TeamShellControlled {
+                request: sent,
+                outcome,
+            } = jobs.join_next().await.unwrap().unwrap()
+            else {
+                panic!("expected shell result")
+            };
+            assert_eq!(sent.action, action);
+            assert!(outcome.is_ok(), "{outcome:?}");
+            assert!(finish_team_shell_control(
+                &workspace, &snapshot, &sent, outcome
+            ));
+            assert!(!finish_team_shell_control(
+                &workspace,
+                &snapshot,
+                &sent,
+                Ok(None)
+            ));
+            let state = lock(&snapshot);
+            let receipts = &state.team_shell_controls;
+            let result = receipts.result(2, "ses_master", "sh_done").unwrap();
+            assert_eq!(
+                result.permits(ShellAction::Restore),
+                action == ShellAction::Remove
+            );
+            assert_eq!(
+                result.replacement.as_deref(),
+                (action == ShellAction::Restart).then_some("sh_replacement")
+            );
+            assert!(receipts.scoped(2, "ses_other").next().is_none());
+            assert!(receipts.scoped(3, "ses_master").next().is_none());
+        }
+        start_team_shell_control(
+            &workspace,
+            &snapshot,
+            &mut jobs,
+            request(ShellAction::Restore),
+        );
+        assert_eq!(jobs.len(), 0);
+        assert_eq!(client.calls().len(), 5);
+    }
+
+    #[compio::test]
     async fn killing_a_shell_sends_one_scoped_removal_without_lookups() {
         use workspace_support::{assert_request_data, operation, success};
         let client = workspace_support::Script::new(move |request| {
@@ -16531,6 +17894,92 @@ mod workspace_page_tests {
             .await
             .unwrap();
         assert_eq!(client.calls().len(), 1);
+    }
+
+    #[compio::test]
+    async fn turn_fork_dispatches_only_the_current_exact_boundary_and_preserves_whole_fork() {
+        use workspace_support::{assert_request_data, operation, success};
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name, "session.fork");
+                assert_eq!(
+                    request.scope.target,
+                    Some(workspace::session_scope("ses_fixture"))
+                );
+                let whole = workspace_support::request_data(&request)
+                    == workspace_support::json_domain(
+                        json!({"params":{"sessionID":"ses_fixture"},"payload":{}}),
+                    );
+                let fork = if whole {
+                    json!({"sessionID":"ses_fixture"})
+                } else {
+                    json!({"sessionID":"ses_fixture", "messageID":"msg_turn"})
+                };
+                Ok(success(
+                    request,
+                    json!({"data":{
+                        "id":"ses_fork", "scope":"bound", "projectID":"prj_example", "cost":0,
+                        "fork":fork,
+                        "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                        "time":{"created":1,"updated":1}, "title":"Fork", "location":{"directory":"/synthetic"}
+                    }}),
+                ))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client.clone()).unwrap();
+        for (revision, boundary, selected) in [
+            (1, "msg_turn", true),
+            (2, "msg_turn", false),
+            (2, "", true),
+            (2, "msg_", true),
+            (2, " msg_turn", true),
+            (2, "ses_other", true),
+        ] {
+            assert!(matches!(
+                workspace
+                    .manage_selected(
+                        revision,
+                        "ses_fixture",
+                        SessionChange::Fork(Some(boundary.into())),
+                        || selected
+                    )
+                    .await,
+                Err(WorkspaceError::NotSent(_))
+            ));
+        }
+        assert!(client.calls().is_empty());
+        for boundary in [Some("msg_turn".to_owned()), None] {
+            let fork = workspace
+                .manage_session(2, "ses_fixture", SessionChange::Fork(boundary))
+                .await
+                .unwrap();
+            assert_eq!(fork.value.unwrap().id, "ses_fork");
+        }
+        assert!(matches!(
+            workspace
+                .manage_session(
+                    2,
+                    "ses_fixture",
+                    SessionChange::Fork(Some("msg_other".into()))
+                )
+                .await,
+            Err(WorkspaceError::NotConfirmed(_))
+        ));
+        let calls = client.calls();
+        assert_eq!(calls.len(), 3);
+        assert_request_data(
+            &calls[2],
+            json!({"params":{"sessionID":"ses_fixture"},"payload":{"messageID":"msg_other"}}),
+        );
+        assert_request_data(
+            &calls[0],
+            json!({"params":{"sessionID":"ses_fixture"},"payload":{"messageID":"msg_turn"}}),
+        );
+        assert_request_data(
+            &calls[1],
+            json!({"params":{"sessionID":"ses_fixture"},"payload":{}}),
+        );
     }
 
     #[compio::test]
@@ -17093,6 +18542,7 @@ mod workspace_page_tests {
                 origin: None,
                 activity: 0,
                 archived: false,
+                removed: false,
                 pinned: false,
                 ordinary: true,
                 status_known: true,
@@ -19440,7 +20890,7 @@ mod workspace_page_tests {
 
     #[compio::test]
     async fn plugins_refresh_projects_the_reported_location_inventory() {
-        use crate::management::{PluginInventory, Tab};
+        use crate::management::{PluginEntry, PluginInventory, Tab};
         use workspace_support::{json_domain, operation, request_data, success};
         let stage = std::sync::atomic::AtomicUsize::new(0);
         let client = workspace_support::Script::new(move |request| {
@@ -19478,12 +20928,15 @@ mod workspace_page_tests {
         let workspace = Workspace::default();
         workspace.connect(1, client).unwrap();
         for (stage, expected) in [
-            PluginInventory::Loaded(vec!["synthetic-z", "synthetic-a"]),
+            PluginInventory::Loaded(vec![
+                PluginEntry::id_only("synthetic-z"),
+                PluginEntry::id_only("synthetic-a"),
+            ]),
             PluginInventory::Empty,
             PluginInventory::Failed,
             PluginInventory::Failed,
             PluginInventory::Failed,
-            PluginInventory::Loaded(vec!["recovered"]),
+            PluginInventory::Loaded(vec![PluginEntry::id_only("recovered")]),
         ]
         .into_iter()
         .enumerate()
@@ -19507,6 +20960,222 @@ mod workspace_page_tests {
             let view = system_view(source, status.value, None);
             assert_eq!(PluginInventory::from_view(Some(&view)), expected);
         }
+    }
+
+    #[compio::test]
+    async fn skills_and_plugins_refresh_project_logical_metadata_without_paths_or_secrets() {
+        use crate::management::{PluginEntry, PluginInventory};
+        use workspace_support::{operation, success};
+        let client = workspace_support::Script::new(move |request| {
+            let op = operation(&request).diagnostic_name.to_owned();
+            Box::pin(async move {
+                let loc = json!({
+                    "directory": "/synthetic/current",
+                    "project": { "id": "proj_test", "directory": "/synthetic/current" }
+                });
+                match op.as_str() {
+                    "session.get" => Ok(success(
+                        request,
+                        json!({
+                            "data": {
+                                "id": "ses_skill_proj",
+                                "projectID": "proj_test",
+                                "scope": "bound",
+                                "cost": 0,
+                                "tokens": {
+                                    "input": 0,
+                                    "output": 0,
+                                    "reasoning": 0,
+                                    "cache": { "read": 0, "write": 0 }
+                                },
+                                "time": { "created": 1, "updated": 1 },
+                                "title": "Skill projection",
+                                "location": { "directory": "/synthetic/current" }
+                            }
+                        }),
+                    )),
+                    "skill.list" => Ok(success(
+                        request,
+                        json!({
+                            "location": loc,
+                            "data": [
+                                {
+                                    "id": "rust-dev",
+                                    "name": "Rust developer",
+                                    "description": "Build and repair Rust crates",
+                                    "slash": true,
+                                    "autoinvoke": true,
+                                    "source": "project",
+                                    "scope": "project",
+                                    "conflicts": {
+                                        "skills": ["legacy-rust", "/secret/path"],
+                                        "instructions": ["/Users/secret/AGENTS.md"]
+                                    },
+                                    "location": "/Users/secret/.agents/skills/rust-dev/SKILL.md",
+                                    "content": "PRIVATE SKILL BODY",
+                                    "apiKey": "sk-secret"
+                                },
+                                {
+                                    "id": "builtin-review",
+                                    "name": "Code reviewer",
+                                    "source": "builtin",
+                                    "scope": "invalid-scope",
+                                    "autoinvoke": false
+                                }
+                            ]
+                        }),
+                    )),
+                    "plugin.list" => Ok(success(
+                        request,
+                        json!({
+                            "location": loc,
+                            "data": [
+                                {
+                                    "id": "builtin-core",
+                                    "kind": "builtin",
+                                    "tools": ["read_file", "grep", "/Users/secret/bin", "../escape", "https://secret.example/tool"],
+                                    "path": "/Users/secret/plugin.so",
+                                    "secret": "top-secret"
+                                },
+                                { "id": "/Users/secret/bad-plugin.so", "kind": "extension" },
+                                { "id": ".hidden-plugin", "kind": "extension" },
+                                { "id": "   " },
+                                {
+                                    "id": "custom-ext",
+                                    "kind": "extension",
+                                    "tools": ["docs.search", "custom_run"]
+                                }
+                            ]
+                        }),
+                    )),
+                    "session.skills" => Ok(success(
+                        request,
+                        json!({
+                            "data": [
+                                {
+                                    "id": "rust-dev",
+                                    "name": "Rust developer",
+                                    "state": "active",
+                                    "activatedBy": "tool",
+                                    "activationMessageID": "msg_1",
+                                    "content": "PRIVATE SESSION SKILL BODY",
+                                    "declarations": {
+                                        "skills": ["legacy-rust"],
+                                        "instructions": ["/Users/secret/AGENTS.md"]
+                                    },
+                                    "conflicts": [
+                                        { "type": "skill", "id": "legacy-rust", "name": "Legacy Rust" },
+                                        { "type": "instruction", "id": "/Users/secret/AGENTS.md", "name": "AGENTS" }
+                                    ]
+                                },
+                                {
+                                    "id": "legacy-rust",
+                                    "name": "Legacy Rust",
+                                    "state": "active",
+                                    "activatedBy": "reference",
+                                    "activationMessageID": "msg_2",
+                                    "content": "PRIVATE OTHER BODY",
+                                    "declarations": { "skills": ["rust-dev"], "instructions": [] },
+                                    "conflicts": [
+                                        { "type": "skill", "id": "rust-dev", "name": "Rust developer" }
+                                    ]
+                                },
+                                {
+                                    "id": "retired-skill",
+                                    "name": "Retired skill",
+                                    "state": "inactive",
+                                    "activatedBy": "tool",
+                                    "inactiveReason": "conflict_resolved",
+                                    "content": "DO NOT CLONE",
+                                    "conflicts": []
+                                }
+                            ]
+                        }),
+                    )),
+                    _ => Err(crate::client::ClientError::Unavailable),
+                }
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client).unwrap();
+        let source = ui::ModelSource::Session("ses_skill_proj".into());
+        let status = workspace
+            .system_snapshot(native_source(source.clone()))
+            .await
+            .unwrap();
+        let view = system_view(source, status.value, None);
+
+        assert_eq!(
+            PluginInventory::from_view(Some(&view)),
+            PluginInventory::Loaded(vec![
+                PluginEntry {
+                    id: "builtin-core",
+                    kind: Some("builtin"),
+                    tools: Some(vec!["read_file", "grep"]),
+                },
+                PluginEntry {
+                    id: "custom-ext",
+                    kind: Some("extension"),
+                    tools: Some(vec!["docs.search", "custom_run"]),
+                },
+            ])
+        );
+
+        let skills = crate::management::rows(view.sections.get("Skills"));
+        assert_eq!(skills.len(), 2);
+        assert_eq!(crate::management::text(&skills[0], "id"), Some("rust-dev"));
+        assert_eq!(
+            crate::management::text(&skills[0], "source"),
+            Some("project")
+        );
+        assert_eq!(
+            crate::management::text(&skills[0], "scope"),
+            Some("project")
+        );
+        assert_eq!(
+            crate::management::property(&skills[0], "autoinvoke"),
+            Some(&ui::DisplayValue::Flag(true))
+        );
+        assert!(crate::management::property(&skills[0], "location").is_none());
+        assert!(crate::management::property(&skills[0], "content").is_none());
+        assert!(crate::management::property(&skills[0], "apiKey").is_none());
+        let conflicts = crate::management::property(&skills[0], "conflicts").unwrap();
+        assert!(crate::management::property(conflicts, "instructions").is_none());
+        assert_eq!(
+            crate::management::rows(crate::management::property(conflicts, "skills")),
+            &[ui::DisplayValue::Text("legacy-rust".into())]
+        );
+        assert_eq!(
+            crate::management::text(&skills[1], "source"),
+            Some("builtin")
+        );
+        assert!(crate::management::text(&skills[1], "scope").is_none());
+
+        let session_skills = crate::management::rows(view.sections.get("Session skills"));
+        assert_eq!(session_skills.len(), 3);
+        assert_eq!(
+            crate::management::text(&session_skills[0], "activatedBy"),
+            Some("tool")
+        );
+        assert!(crate::management::property(&session_skills[0], "content").is_none());
+        assert!(crate::management::property(&session_skills[0], "declarations").is_none());
+        assert!(crate::management::property(&session_skills[0], "activationMessageID").is_none());
+        let session_conflicts =
+            crate::management::rows(crate::management::property(&session_skills[0], "conflicts"));
+        assert_eq!(session_conflicts.len(), 1);
+        assert_eq!(
+            crate::management::text(&session_conflicts[0], "id"),
+            Some("legacy-rust")
+        );
+        assert_eq!(
+            crate::management::text(&session_skills[2], "inactiveReason"),
+            Some("conflict_resolved")
+        );
+        assert!(crate::management::property(&session_skills[2], "content").is_none());
+
+        let choices = crate::management::skill_choices(&view, Some("ses_skill_proj"));
+        assert_eq!(choices.len(), 2);
+        assert!(choices.iter().all(|control| control.enabled));
     }
 
     #[compio::test]
@@ -24949,4 +26618,336 @@ mod live_voice_tests {
         assert_eq!(priority_control(&ui::SessionManage::Compact), None);
         assert_eq!(priority_control(&ui::SessionManage::Defer), None);
     }
+
+    #[test]
+    fn coordination_create_payload_handles_optional_utf16_outcome() {
+        let omitted =
+            coordination_create_payload("Release", "ses_master", &[], Some("   ")).unwrap();
+        assert_eq!(
+            omitted,
+            json!({"name": "Release", "masterSessionID": "ses_master", "memberSessionIDs": []})
+        );
+        assert!(omitted.get("outcome").is_none());
+
+        let bom_omitted =
+            coordination_create_payload("Release", "ses_master", &[], Some(" \u{feff} ")).unwrap();
+        assert!(bom_omitted.get("outcome").is_none());
+
+        let nel_kept =
+            coordination_create_payload("Release", "ses_master", &[], Some("\u{0085}")).unwrap();
+        assert_eq!(nel_kept["outcome"], "\u{0085}");
+
+        let exact_utf16 = "😀".repeat(1000);
+        assert_eq!(exact_utf16.encode_utf16().count(), 2000);
+        let with_outcome =
+            coordination_create_payload("Release", "ses_master", &[], Some(&exact_utf16)).unwrap();
+        assert_eq!(with_outcome["outcome"], exact_utf16);
+
+        let over_utf16 = format!("{}a", "😀".repeat(1000));
+        assert_eq!(over_utf16.chars().count(), 1001);
+        assert_eq!(over_utf16.encode_utf16().count(), 2001);
+        assert!(
+            coordination_create_payload("Release", "ses_master", &[], Some(&over_utf16)).is_err()
+        );
+        assert!(
+            coordination_create_payload(
+                "Release",
+                "ses_master",
+                &[],
+                Some(&format!(" {}", "a".repeat(2000)))
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn queued_stale_answer_evicts_without_blocking_valid_send_or_retry() {
+        let bike_v1 = include_str!("../../schema/tests/fixtures/ui-v2/bicycle.md");
+        let bike_v2 = format!(
+            "{bike_v1}\n```ycoding-ui\n{{\"v\":2,\"op\":\"patch\",\"id\":\"bike\",\"base\":1,\"title\":\"Revised drivetrain\"}}\n```"
+        );
+        let target = ui::AnswerTarget {
+            key: crate::scenario_sync::Key {
+                message: "msg_assembly".into(),
+                part: 0,
+                block: "bike".into(),
+            },
+            revision: 1,
+            part: Some("sprocket-7".into()),
+        };
+        let make_state = |session: &str, messages: Vec<ui::Message>| {
+            let mut state = ui::State::default();
+            state.connection.phase = ui::ConnectionPhase::Ready {
+                revision: 5,
+                version: "test".into(),
+                pid: 1,
+            };
+            state.chat.selected_session = Some(session.into());
+            state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+                revision: 5,
+                value: messages,
+            });
+            state
+        };
+        let answer_msg = |body: &str| ui::Message {
+            id: "msg_assembly".into(),
+            created: 1,
+            streaming: false,
+            author: "assistant".into(),
+            text: body.into(),
+            from_user: false,
+            delivery: ui::DeliveryStatus::Sent,
+            parts: vec![ui::MessagePart::Text(body.into())],
+            rating: None,
+        };
+        let make_entry =
+            |session: &str, message_id: &str, targets: Vec<ui::AnswerTarget>| OutboxEntry {
+                held: false,
+                draft: ui::Draft {
+                    revision: 5,
+                    attempt: 1,
+                    ids: ui::DraftIds {
+                        session_id: session.into(),
+                        message_id: message_id.into(),
+                    },
+                    target: ui::DraftTarget::Existing,
+                    text: "Queued follow-up".into(),
+                    picks: Vec::new(),
+                    images: std::sync::Arc::from([]),
+                    pastes: std::sync::Arc::from([]),
+                    restored: None,
+                    editor: None,
+                    answer_targets: targets,
+                    revert: None,
+                },
+                progress: workspace::DraftProgress::default(),
+                in_flight: None,
+                admitted: false,
+                attempts: 0,
+                retry_at: None,
+            };
+
+        let snapshot = Snapshot::default();
+        update(&snapshot, |s| {
+            *s = make_state("ses_1", vec![answer_msg(bike_v1)]);
+        });
+        let mut view = View {
+            selected: Some("ses_1".into()),
+            ..View::default()
+        };
+        view.outbox
+            .push(make_entry("ses_1", "msg_valid", vec![target.clone()]));
+        assert_eq!(
+            check_queued_answer_targets(&lock(&snapshot), 5, &view.outbox[0].draft),
+            Some(true)
+        );
+        evict_stale_outbox_entries(&mut view, &snapshot, 5);
+        assert_eq!(view.outbox.len(), 1);
+        assert!(lock(&snapshot).stale_sends.is_empty());
+
+        view.outbox
+            .push(make_entry("ses_1", "msg_plain", Vec::new()));
+        update(&snapshot, |s| {
+            *s = make_state("ses_1", vec![answer_msg(&bike_v2)]);
+        });
+        evict_stale_outbox_entries(&mut view, &snapshot, 5);
+        assert_eq!(view.outbox.len(), 1);
+        assert_eq!(view.outbox[0].draft.ids.message_id, "msg_plain");
+        {
+            let state = lock(&snapshot);
+            assert!(state.retry_send.is_none());
+            assert_eq!(state.stale_sends.len(), 1);
+            assert_eq!(state.stale_sends[0].ids.session_id, "ses_1");
+            assert_eq!(state.stale_sends[0].ids.message_id, "msg_valid");
+            assert_eq!(state.stale_sends[0].targets, vec![target.clone()]);
+            assert_eq!(state.stale_sends[0].reason, crate::view::STALE_ANSWER);
+            assert_eq!(
+                state.send.as_ref().map(|r| &r.outcome),
+                Some(&ui::SendOutcome::Unconfirmed(
+                    crate::view::STALE_ANSWER.into()
+                ))
+            );
+        }
+
+        let mut removed_entry = make_entry("ses_1", "msg_removed", vec![target.clone()]);
+        removed_entry.held = true;
+        view.outbox.push(removed_entry);
+        update(&snapshot, |s| {
+            *s = make_state("ses_1", Vec::new());
+            s.retry_send = Some("msg_removed".into());
+        });
+        retry_held_outbox_entry(&mut view, &snapshot, "msg_removed");
+        assert!(
+            !view
+                .outbox
+                .iter()
+                .any(|e| e.draft.ids.message_id == "msg_removed")
+        );
+        assert!(lock(&snapshot).retry_send.is_none());
+        assert!(
+            lock(&snapshot)
+                .stale_sends
+                .iter()
+                .any(|s| s.ids.message_id == "msg_removed")
+        );
+
+        view.outbox
+            .push(make_entry("ses_1", "msg_cross", vec![target]));
+        view.selected = Some("ses_2".into());
+        update(&snapshot, |s| {
+            *s = make_state("ses_2", Vec::new());
+        });
+        assert_eq!(
+            check_queued_answer_targets(
+                &lock(&snapshot),
+                5,
+                &view
+                    .outbox
+                    .iter()
+                    .find(|e| e.draft.ids.message_id == "msg_cross")
+                    .unwrap()
+                    .draft
+            ),
+            None
+        );
+        evict_stale_outbox_entries(&mut view, &snapshot, 5);
+        assert!(
+            view.outbox
+                .iter()
+                .any(|e| e.draft.ids.message_id == "msg_cross")
+        );
+
+        let consumption_entry = make_entry(
+            "ses_1",
+            "msg_consume_stale",
+            vec![ui::AnswerTarget {
+                key: crate::scenario_sync::Key {
+                    message: "msg_assembly".into(),
+                    part: 0,
+                    block: "bike".into(),
+                },
+                revision: 1,
+                part: Some("sprocket-7".into()),
+            }],
+        );
+        assert!(!reject_if_stale_at_consumption(
+            &snapshot,
+            Some(5),
+            &consumption_entry.draft
+        ));
+        update(&snapshot, |s| {
+            *s = make_state("ses_1", vec![answer_msg(&bike_v2)]);
+        });
+        assert!(reject_if_stale_at_consumption(
+            &snapshot,
+            Some(5),
+            &consumption_entry.draft
+        ));
+        assert!(
+            lock(&snapshot)
+                .stale_sends
+                .iter()
+                .any(|s| s.ids.message_id == "msg_consume_stale")
+        );
+    }
+
+    #[test]
+    fn session_removal_wire_contract_and_listed_state_reconciliation() {
+        assert_eq!(
+            session_archive_wire("ses_1", false),
+            ("session.archive", json!({"params":{"sessionID":"ses_1"}}))
+        );
+        let (remove_op, remove_body) = session_archive_wire("ses_1", true);
+        assert_eq!(remove_op, "session.archive");
+        assert_eq!(
+            remove_body,
+            json!({"params":{"sessionID":"ses_1"},"payload":{"removed":true}})
+        );
+        assert!(remove_body.get("input").is_none());
+        assert_eq!(
+            priority_control(&ui::SessionManage::RemoveFromWorkspace),
+            None
+        );
+        assert_eq!(
+            priority_control(&ui::SessionManage::Delete),
+            Some(PriorityControl::Delete)
+        );
+
+        let make_row =
+            |id: &str, parent: Option<&str>, archived: bool, removed: bool| ui::SessionRow {
+                id: id.into(),
+                title: id.into(),
+                directory: Some("/work".into()),
+                parent_id: parent.map(str::to_owned),
+                origin: None,
+                activity: 10,
+                archived,
+                removed,
+                pinned: false,
+                ordinary: parent.is_none(),
+                status_known: true,
+                running: false,
+                waiting: false,
+            };
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 7,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.sessions = ui::Read::Ready(ui::AtRevision {
+            revision: 7,
+            value: ui::SessionPage {
+                items: vec![
+                    make_row("ses_active", None, false, false),
+                    make_row("ses_archived", None, true, false),
+                    make_row("ses_removed", None, true, true),
+                    make_row("ses_child", Some("ses_active"), false, false),
+                ],
+                next: None,
+            },
+        });
+        state.chat.session = Some(make_row("ses_active", None, false, false));
+
+        assert!(!can_remove_listed(&state, 8, "ses_active"));
+        assert!(!can_remove_listed(&state, 7, "ses_missing"));
+        assert!(!can_remove_listed(&state, 7, "ses_child"));
+        assert!(!can_remove_listed(&state, 7, "ses_removed"));
+        assert!(can_remove_listed(&state, 7, "ses_active"));
+        assert!(can_remove_listed(&state, 7, "ses_archived"));
+
+        apply_listed_archive_outcome(&mut state, 6, "ses_active", true, true, Ok(()));
+        assert!(!state.chat.session.as_ref().unwrap().removed);
+
+        apply_listed_archive_outcome(&mut state, 7, "ses_active", true, true, Ok(()));
+        let ui::Read::Ready(page) = &state.sessions else {
+            panic!("expected sessions page");
+        };
+        let active = page
+            .value
+            .items
+            .iter()
+            .find(|r| r.id == "ses_active")
+            .unwrap();
+        assert!(active.archived && active.removed);
+        assert!(state.chat.session.as_ref().unwrap().archived);
+        assert!(state.chat.session.as_ref().unwrap().removed);
+
+        apply_listed_archive_outcome(&mut state, 7, "ses_active", false, false, Ok(()));
+        let ui::Read::Ready(page) = &state.sessions else {
+            panic!("expected sessions page");
+        };
+        let restored = page
+            .value
+            .items
+            .iter()
+            .find(|r| r.id == "ses_active")
+            .unwrap();
+        assert!(!restored.archived && !restored.removed);
+        assert!(!state.chat.session.as_ref().unwrap().archived);
+        assert!(!state.chat.session.as_ref().unwrap().removed);
+    }
 }
+
+#[cfg(test)]
+mod project_controls_tests;

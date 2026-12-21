@@ -557,3 +557,150 @@ for (const [name, width, height, theme, leaders] of [["wide light", 1440, 900, "
     } finally { await page.close() }
   }, 90_000)
 }
+test("Board previews the saved revision once, restores live values, and preserves draft and camera across views", async () => {
+  const page = await open()
+  try {
+    await completed(page, "lens", "msg_lens")
+    await until(page, `Number(${el(`${block("lens")} canvas`)}?.dataset.triangles) > 0`)
+    await setNumber(page, `${block("lens")} [data-input="stop"] input[type=number]`, 13)
+    await page.evaluate(`[...document.querySelectorAll('${block("lens")} .scenario__actions button')].find(b => b.textContent === 'Save scenario').click()`)
+    await until(page, `!!${el('[data-saved]')}`)
+    await setNumber(page, `${block("lens")} [data-input="stop"] input[type=number]`, 0)
+    await choose(page, `${block("lens")} .scene-view__part[data-part="iris"]`)
+    await page.evaluate(`${el(`${block("lens")} canvas`)}.focus()`)
+    const originalCamera = await yaw(page, "lens")
+    await page.pressKey("ArrowRight", "ArrowRight", 39)
+    await until(page, `${el(`${block("lens")} canvas`)}.dataset.yaw !== ${JSON.stringify(originalCamera)}`, "camera rotated")
+    const camera = await yaw(page, "lens")
+    await typeDraft(page, "Keep the aperture draft")
+    await tab(page, "board")
+    const saved = '.session-board__saved-section .session-board__saved-btn'
+    await until(page, `!!${el(saved)}`)
+    await page.evaluate(`${el(saved)}.focus()`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await until(page, `!!${el('.prompt-view')}`)
+    expect(await page.evaluate(`document.activeElement === ${el('[data-action="project-board"]')}`)).toBe(true)
+    expect(await page.evaluate(`document.querySelectorAll('${block("lens")}').length`)).toBe(1)
+    expect(await page.evaluate(`${el('.prompt-view [data-variant] [data-action="open"]')}.getAttribute('aria-pressed')`)).toBe("true")
+    expect(await read(page, '.prompt-view [data-variant]')).toContain("revision 1")
+    await press(page, '.prompt-view [data-variant] [data-action="open"]')
+    await press(page, '[data-action="project-board"]')
+    await until(page, `!!${el(saved)}`)
+    expect(await page.evaluate(`document.activeElement === ${el(saved)}`)).toBe(true)
+    for (const view of ["timeline", "focus", "board"]) {
+      await tab(page, view)
+      await until(page, `!!${el(`${block("lens")} canvas`)}`)
+      expect(await yaw(page, "lens")).toBe(camera)
+      expect(await page.evaluate(`${el(`${block("lens")} .scene-view__part[data-part="iris"]`)}.getAttribute('aria-pressed')`)).toBe("true")
+      expect(await page.evaluate(`${el(`${block("lens")} [data-input="stop"] input[type=range]`)}.value`)).toBe("0")
+      expect(await page.evaluate(`${editor}.value`)).toBe("Keep the aperture draft")
+    }
+  } finally { await page.close() }
+}, 60_000)
+
+test("Board streams the current turn without replacing the focused prompt or scrolling the reader", async () => {
+  const page = await open(1440, 900, "board", "dark")
+  try {
+    const update = (text: string) => page.evaluate(`responseSnapshot([{ id:'msg_ask', type:'user', text:'Review the budget', time:{created:9000} }, { id:'msg_stream', type:'assistant', agent:'YCoding', model:{ id:'illustration', providerID:'synthetic' }, content:[{type:'text', text:${JSON.stringify(text)}}], time:{created:9100} }], [], true)`)
+    await update("Budget in review")
+    await until(page, `!!${el('.session-board__prompt-btn')}`)
+    await page.evaluate(`window.boardPrompt = ${el('.session-board__prompt-btn')}; window.boardPrompt.focus(); window.boardTop = window.boardPrompt.getBoundingClientRect().top`)
+    await update("Budget in review: three items")
+    expect(await read(page, '[data-board-lane="result"]')).toContain("Budget in review: three items")
+    expect(await page.evaluate(`document.activeElement === window.boardPrompt`)).toBe(true)
+    expect(await page.evaluate(`Math.abs(window.boardPrompt.getBoundingClientRect().top - window.boardTop)`, decodeNumber)).toBeLessThanOrEqual(1)
+  } finally { await page.close() }
+}, 45_000)
+
+test("Timeline follows only the current prompt and opens the inspected event in Focus without a stale viewer", async () => {
+  const page = await open(1440, 900, "timeline", "dark")
+  try {
+    const lens = await corpus("lens")
+    await page.evaluate(`responseSnapshot([{ id:'msg_ask', type:'user', text:'Explain the lens', time:{created:9000} }, { id:'msg_lens', type:'assistant', agent:'YCoding', model:{ id:'illustration', providerID:'synthetic' }, content:[{type:'text', text:${JSON.stringify(lens)}}], time:{created:9100, completed:9200} }, { id:'msg_next', type:'user', text:'Explain the invoice', time:{created:12000} }, { id:'msg_plain', type:'assistant', agent:'YCoding', model:{ id:'illustration', providerID:'synthetic' }, content:[{type:'text', text:'The invoice is paid.'}], time:{created:12500, completed:15000} }], [], false)`)
+    await until(page, `!!${el('[data-sheet-id="event:prompt:msg_next"]')}`)
+    expect(await page.evaluate(`!!${el('[data-timeline-live]')}`)).toBe(false)
+    await press(page, '[aria-controls="reader-changes"]')
+    await until(page, `!!${el('#reader-changes .reader-evidence')}`)
+    await press(page, '[data-sheet-id="event:prompt:msg_ask"]')
+    await until(page, `!!${el('[data-timeline-live] [data-block="lens"]')}`)
+    await press(page, '[data-sheet-id="event:prompt:msg_next"]')
+    expect(await page.evaluate(`!!${el('[data-timeline-live]')}`)).toBe(false)
+    expect(await page.evaluate(`${el('[data-sheet-id="event:prompt:msg_next"]')}.closest('li').querySelector('time')?.dateTime`)).toBe(new Date(12000).toISOString())
+    await press(page, '.timeline-view__head [data-action="open-focus"]')
+    await until(page, `document.querySelector('.conversation-pane')?.dataset.sessionView === 'focus'`)
+    expect(await page.evaluate(`document.body.innerText`)).toContain("Explain the invoice")
+  } finally { await page.close() }
+}, 45_000)
+
+test("a source replacement while Board is away cannot reopen the old prompt view for reused message IDs", async () => {
+  const page = await open(1100, 760, "board", "dark")
+  try {
+    await completed(page, "lens", "msg_scope")
+    await until(page, `!!${el('.session-board__prompt-view-btn')}`)
+    await press(page, '.session-board__prompt-view-btn')
+    await until(page, `!!${el('.prompt-view')}`)
+    await tab(page, "focus")
+    await until(page, `!!${el('.conversation-pane[data-session-view="focus"]')}`)
+    await page.evaluate(`remoteReadingTail('epoch')`)
+    await until(page, `providerAuthState().view?.sourceEpoch === "epoch_reading"`)
+    await tab(page, "board")
+    await until(page, `!!${el('.canvas')}`)
+    expect(await page.evaluate(`!!${el('.prompt-view')}`)).toBe(false)
+    expect(await page.evaluate(`!!${el('.session-board [data-block="lens"]')}`)).toBe(true)
+  } finally { await page.close() }
+}, 45_000)
+
+test("Timeline clears the inspected event when the source changes with the same IDs", async () => {
+  const page = await open(1440, 900, "timeline", "dark")
+  try {
+    await page.evaluate(`responseSnapshot([{ id:'msg_ask', type:'user', text:'Compare the plans', time:{created:9000} }, { id:'msg_second', type:'user', text:'Check the result', time:{created:12000} }], [], false)`)
+    await press(page, '[aria-controls="reader-changes"]')
+    await until(page, `!!${el('#reader-changes .reader-evidence')}`)
+    const card = el('[data-sheet-id="event:prompt:msg_ask"]')
+    await page.evaluate(`${card}.click()`)
+    expect(await page.evaluate(`${card}.getAttribute('aria-pressed')`)).toBe("true")
+    await page.evaluate(`transcriptRefresh()`)
+    expect(await page.evaluate(`${card}.getAttribute('aria-pressed')`)).toBe("true")
+    await page.evaluate(`remoteReadingTail('epoch')`)
+    await until(page, `providerAuthState().view?.sourceEpoch === 'epoch_reading'`)
+    expect(await page.evaluate(`${card}.getAttribute('aria-pressed')`)).not.toBe("true")
+    expect(await page.evaluate(`${el('#reader-changes .reader-evidence')}.innerText`)).toContain("Check the result")
+  } finally { await page.close() }
+}, 45_000)
+
+for (const [width, theme] of [[1100, "dark"], [390, "light"]] as const) test(`Board keeps partial text before its cause once across refresh and replaces both on successful recovery at ${width}px`, async () => {
+  const page = await open(width, 860, "board", theme)
+  try {
+    const ask = { id: "msg_ask", type: "user", text: "Check the balance", time: { created: 9000 } }
+    const assistant = { type: "assistant", agent: "YCoding", model: { id: "illustration", providerID: "synthetic" } }
+    const process = { ...assistant, id: "msg_process", content: [{ type: "text", text: "Starting inspection", phase: "commentary" }], time: { created: 9100, completed: 9200 } }
+    const failed = { ...assistant, id: "msg_answer", content: [{ type: "text", text: "Partial balance 13", phase: "final_answer" }], error: { code: "partial", message: "Stream closed unexpectedly" }, time: { created: 9300, completed: 9400 } }
+    const recovered = { ...assistant, id: "msg_recovered", content: [{ type: "text", text: "Balance 18", phase: "final_answer" }], time: { created: 9500, completed: 9600 } }
+    const snapshot = [ask, process, failed]
+    await page.evaluate(`responseSnapshot(${JSON.stringify(snapshot)}, [], false)`)
+    const lane = '[data-board-lane="result"]'
+    await until(page, `${text(lane)}?.includes('Partial balance 13')`)
+    const assertFailure = async () => {
+      const result = await read(page, lane)
+      expect(result).toMatch(/Partial balance 13[\s\S]*Stream closed unexpectedly/)
+      expect(result).not.toContain("No answer reported")
+      const all = await read(page, ".conversation-pane")
+      expect(all.match(/Stream closed unexpectedly/g)).toHaveLength(1)
+      expect(all.match(/Partial balance 13/g)).toHaveLength(1)
+      expect(all).not.toContain("Starting inspection")
+    }
+    await assertFailure()
+    await page.evaluate(`${el(lane)}.scrollIntoView({ block: 'center' })`)
+    await until(page, `Array.from(${el(lane)}.querySelectorAll('.session-board__prose')).every(p => p.getBoundingClientRect().height > 0 && p.scrollWidth <= p.clientWidth + 1 && p.getBoundingClientRect().bottom <= innerHeight && p.getBoundingClientRect().top >= 0)`)
+    await capture(page, `board-partial-${width}`)
+    await page.evaluate(`transcriptRefresh()`)
+    await assertFailure()
+    await page.evaluate(`responseSnapshot(${JSON.stringify([...snapshot, recovered])}, [], false)`)
+    await until(page, `${text(lane)}?.includes('Balance 18')`)
+    const result = await read(page, ".conversation-pane")
+    expect(result.match(/Balance 18/g)).toHaveLength(1)
+    expect(result).not.toContain("Partial balance 13")
+    expect(result).not.toContain("Stream closed unexpectedly")
+    expect(await page.evaluate(`window.requestLog.filter(row => row.operation === 'session.prompt').length`)).toBe(0)
+  } finally { await page.close() }
+}, 45_000)

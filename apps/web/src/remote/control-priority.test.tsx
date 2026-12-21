@@ -8,6 +8,7 @@ import { createRemoteStore } from "./store"
 import { ReviewItemCard } from "./ui/review-box"
 import { ComposerStatus } from "./ui/status-bar"
 import { SubagentBar } from "./ui/subagent-bar"
+import { fixtureSession } from "../../test/wire-peer"
 import { storeTracksFixture } from "../../test/tracks-store"
 
 const recoveryText =
@@ -105,14 +106,21 @@ describe("recovery review and control priority parity", () => {
   })
 
   test("deleteSession, interrupt, setAutonomous, and setExecution run immediately with pending state, unblocked by streaming or ordinary reads, and report failures clearly", async () => {
-    const sent: string[] = []
     const heldReads: { readonly resolve: () => void }[] = []
     let failMode: "none" | "failed" = "none"
     const f = storeTracksFixture({
       respond: (request, dispatch, peer) => {
-        sent.push(request.operation)
-        if (request.operation === "session.list" && sent.filter((op) => op === "session.list").length > 1) {
-          heldReads.push({ resolve: () => peer.result(dispatch, { data: [] }) })
+        if (request.operation === "workspace.list" && request.input?.sessionsOnly === true) {
+          peer.result(dispatch, { data: [{ id: "wsp_work", projectID: "prj_fixture", directory: "/work", name: "Work" }] })
+          return true
+        }
+        if (request.operation === "session.list" && request.input?.workspace === "wsp_work") {
+          const page = { data: { data: [fixtureSession("ses_a"), fixtureSession("ses_b")], cursor: {} } }
+          if (request.input.search === "stall") {
+            heldReads.push({ resolve: () => peer.result(dispatch, page) })
+            return true
+          }
+          peer.result(dispatch, page)
           return true
         }
         if (request.operation === "session.autonomy.set") {
@@ -181,13 +189,10 @@ describe("recovery review and control priority parity", () => {
           status: "running",
           autonomy: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual", execution: "sandboxed", revision: 1 },
         },
-        sessions: [
-          { id: "ses_a", title: "Session A", updatedAt: 10, archived: false },
-          { id: "ses_b", title: "Session B", updatedAt: 9, archived: false },
-        ],
       }))
       f.store.searchSessions("stall")
       await f.advance(250)
+      expect(heldReads).toHaveLength(1)
       expect(f.store.state().sessionRowsStale).toBe(true)
 
       const autoPromise = f.store.setAutonomous({ permissions: "auto", guardrails: "auto", answers: "auto" })

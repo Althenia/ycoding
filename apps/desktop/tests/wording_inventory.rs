@@ -5,6 +5,14 @@ use std::{
 
 const BANNED_IN_ANY_CASE: [&str; 2] = ["unreported", "incomplete"];
 const MACHINE_VALUES: [(&str, &str); 1] = [("decision_cli/watch.rs", "incomplete")];
+const MANDATED_COST_QUALIFIERS: [(&str, &str); 3] = [
+    ("gpui_host/companion/usage_dock.rs", "$0.00 · incomplete"),
+    ("gpui_host/companion/usage_dock.rs", "{} · incomplete"),
+    (
+        "gpui_host/companion/usage_dock.rs",
+        "{} · incomplete ({} unpriced)",
+    ),
+];
 
 const BANNED_PHRASES: [&str; 6] = [
     "Not reported",
@@ -78,6 +86,27 @@ fn protocol_token(literal: &str, rest: &str, line: &str) -> bool {
         || line.contains("matches!("))
 }
 
+fn mandated_cost_qualifier(file: &Path, literal: &str) -> bool {
+    MANDATED_COST_QUALIFIERS
+        .iter()
+        .any(|(path, value)| file.ends_with(path) && literal == *value)
+}
+
+fn is_violation(file: &Path, line: &str, literal: &str, rest: &str) -> bool {
+    let machine = MACHINE_VALUES
+        .iter()
+        .any(|(path, value)| file.ends_with(path) && literal == *value);
+    let lowered = literal.to_lowercase();
+    let banned_word = BANNED_IN_ANY_CASE.iter().any(|word| lowered.contains(word))
+        && !protocol_token(literal, rest, line)
+        && !element_id(literal)
+        && !machine
+        && !mandated_cost_qualifier(file, literal);
+    let banned_phrase = BANNED_PHRASES.iter().any(|phrase| literal.contains(phrase))
+        || matches!(literal, "Unavailable" | "Unavailable.");
+    banned_word || banned_phrase
+}
+
 fn violations(root: &Path) -> Vec<String> {
     let mut files = Vec::new();
     product_sources(root, &mut files);
@@ -85,11 +114,6 @@ fn violations(root: &Path) -> Vec<String> {
     let mut found = Vec::new();
     for file in files {
         let text = fs::read_to_string(&file).expect("read a product source");
-        let machine = |literal: &str| {
-            MACHINE_VALUES
-                .iter()
-                .any(|(path, value)| file.ends_with(path) && literal == *value)
-        };
         let lines = text.lines().collect::<Vec<_>>();
         let end = lines
             .windows(2)
@@ -104,14 +128,7 @@ fn violations(root: &Path) -> Vec<String> {
                 continue;
             }
             for (literal, rest) in literals(line) {
-                let lowered = literal.to_lowercase();
-                let banned_word = BANNED_IN_ANY_CASE.iter().any(|word| lowered.contains(word))
-                    && !protocol_token(&literal, rest, line)
-                    && !element_id(&literal)
-                    && !machine(&literal);
-                let banned_phrase = BANNED_PHRASES.iter().any(|phrase| literal.contains(phrase))
-                    || matches!(literal.as_str(), "Unavailable" | "Unavailable.");
-                if banned_word || banned_phrase {
+                if is_violation(&file, line, &literal, rest) {
                     found.push(format!("{}:{}: \"{literal}\"", file.display(), number + 1));
                 }
             }
@@ -134,17 +151,45 @@ fn desktop_and_terminal_product_text_avoids_ambiguous_wording() {
 
 #[test]
 fn the_inventory_scanner_finds_display_text_and_keeps_protocol_values() {
-    let flagged = |line: &str| {
-        literals(line).into_iter().any(|(literal, rest)| {
-            literal.to_lowercase().contains("incomplete") && !protocol_token(&literal, rest, line)
-        })
+    let other_file = Path::new("apps/desktop/src/usage.rs");
+    let usage_dock = Path::new("apps/desktop/src/gpui_host/companion/usage_dock.rs");
+    let flagged = |file: &Path, line: &str| {
+        literals(line)
+            .into_iter()
+            .any(|(literal, rest)| is_violation(file, line, &literal, rest))
     };
-    assert!(flagged(r#"    .child("incomplete")"#));
-    assert!(flagged(r#"    format!("{} · incomplete", cost)"#));
-    assert!(!flagged(r#"        "incomplete" => summary(),"#));
-    assert!(!flagged(r#"    if status == "incomplete" {"#));
+    assert!(flagged(other_file, r#"    .child("incomplete")"#));
+    assert!(flagged(
+        other_file,
+        r#"    format!("{} · incomplete", cost)"#
+    ));
+    assert!(flagged(other_file, r#"    "$0.00 · incomplete".into()"#));
     assert!(!flagged(
+        other_file,
+        r#"        "incomplete" => summary(),"#
+    ));
+    assert!(!flagged(other_file, r#"    if status == "incomplete" {"#));
+    assert!(!flagged(
+        other_file,
         r#"        Some("incomplete") | Some("failed") => {}"#
+    ));
+    assert!(!flagged(usage_dock, r#"    "$0.00 · incomplete".into()"#));
+    assert!(!flagged(
+        usage_dock,
+        r#"    |sum| format!("{} · incomplete", format_cost(sum)),"#
+    ));
+    assert!(!flagged(
+        usage_dock,
+        r#"    "{} · incomplete ({} unpriced)","#
+    ));
+    assert!(flagged(usage_dock, r#"    .child("incomplete")"#));
+    assert!(flagged(
+        usage_dock,
+        r#"    "$0.00 · incomplete data".into()"#
+    ));
+    assert!(flagged(
+        usage_dock,
+        r#"    quota.status.as_deref().unwrap_or("unreported")"#
     ));
     assert!(element_id("usage-model-{index}-{key}-incomplete"));
     assert!(!element_id("Search incomplete"));

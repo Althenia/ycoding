@@ -583,6 +583,8 @@ impl Desktop {
             Some(kind.title())
         } else if self.companion.usage_dock.is_some() {
             Some("Usage")
+        } else if matches!(self.visible_companion_tab(), Tab::Activity | Tab::Running) {
+            Some(self.visible_companion_tab().label())
         } else {
             None
         };

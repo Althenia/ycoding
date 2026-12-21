@@ -51,6 +51,7 @@ fn row(id: &str, parent: Option<&str>) -> tables::Session {
         time_created: 1,
         time_updated: 1,
         time_archived: None,
+        time_removed: None,
         time_active: None,
         time_pinned: None,
         time_suspended: None,
@@ -119,6 +120,7 @@ pub async fn world() -> PromptWorld {
             name: "Visibility".into(),
             master_session_id: id("ses_master"),
             member_session_ids: vec![id("ses_member")],
+            outcome: None,
         })
         .await
         .unwrap();

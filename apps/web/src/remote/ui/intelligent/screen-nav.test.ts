@@ -153,6 +153,19 @@ test("screen 45 opens and focuses Retry on the first real failed/interrupted blo
   expect(retryButton.focused).toBe(1)
 })
 
+test("screen 45 finds the retry after a truncated fence with no block ID", () => {
+  const retry = makeEl({ dataset: { action: "retry-update" } })
+  const warning = makeEl({ dataset: { interruptedUpdate: "true" }, children: [retry] })
+  const healthy = makeEl({ dataset: { block: "camera", state: "open" } })
+  const result = routeIntelligentScreen(45, makeEl({ children: [healthy, warning] }))
+  expect(result.matched).toBe(true)
+  expect(result.blockID).toBeUndefined()
+  expect(healthy.scrolled).toBe(0)
+  expect(warning.scrolled).toBe(1)
+  expect(retry.focused).toBe(1)
+  expect(retry.clicked).toBe(0)
+})
+
 test("missing live targets return honest prerequisites and fallback actions without faking state", () => {
   const empty = makeEl({})
   for (const screen of [18, 19, 20, 45] as const) {

@@ -1,0 +1,55 @@
+.telemetry-consent {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  flex: none;
+  box-sizing: border-box;
+  min-inline-size: 0;
+  scroll-margin-block-start: var(--yc-space-4);
+}
+
+.app--settings .workspace__scroll:has(> .telemetry-consent):has(> .route-panel--active > .preferences) {
+  display: flex;
+  flex-direction: column;
+}
+
+.app--settings .workspace__scroll:has(> .telemetry-consent) > .telemetry-consent,
+.workspace__scroll:has(> .telemetry-consent):has(> .op-page) > .telemetry-consent,
+.app--office .workspace__scroll:has(> .telemetry-consent) > .telemetry-consent,
+.app--meetings .workspace__scroll:has(> .telemetry-consent) > .telemetry-consent {
+  margin: var(--yc-space-3) var(--yc-gutter) var(--yc-space-2);
+}
+
+.app--conversation.app--selected
+  .workspace__main:has(.composer--metadata-in-transcript)
+  > .workspace__scroll:has(> .telemetry-consent)
+  > .telemetry-consent {
+  margin-block-start: var(--yc-space-3);
+}
+
+.app--settings .workspace__scroll:has(> .telemetry-consent) > .route-panel:has(> .preferences),
+.workspace__scroll:has(> .telemetry-consent) > .op-page,
+.app--office .workspace__scroll:has(> .telemetry-consent) > .route-panel:has(> .office-floor) {
+  flex: 1 1 0;
+  block-size: auto;
+  min-block-size: 0;
+}
+
+.workspace__scroll:has(> .telemetry-consent):has(> .op-page) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+@media (max-width: 767px) {
+  .telemetry-consent {
+    margin-block-start: 0;
+    padding: var(--yc-space-3);
+    gap: var(--yc-space-2) var(--yc-space-3);
+    overflow-wrap: anywhere;
+  }
+
+  .telemetry-consent__actions {
+    flex-wrap: wrap;
+  }
+}

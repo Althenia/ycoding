@@ -154,6 +154,28 @@ pub struct Transcript {
     pub start_ms: f64,
     pub end_ms: f64,
     pub text: String,
+    pub translation: Option<Translation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Translation {
+    pub original: Option<String>,
+    pub target_language: String,
+}
+
+impl Translation {
+    pub(super) fn record(&self, segment: &mut Value, text: &str) {
+        if let Some(original) = self
+            .original
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            segment["originalText"] = json!(original);
+        }
+        segment["translatedText"] = json!(text);
+        segment["targetLanguage"] = json!(self.target_language);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -610,6 +632,7 @@ impl TranscriptionProvider for HuggingFaceProvider {
                         start_ms: item.get("startMs")?.as_f64()?,
                         end_ms: item.get("endMs")?.as_f64()?,
                         text: item.get("text")?.as_str()?.into(),
+                        translation: None,
                     })
                 })
                 .collect())
@@ -878,6 +901,7 @@ impl TranscriptionProvider for LiveTranscriptionProvider {
                 }
                 let mut latest = String::new();
                 let mut segments = Vec::new();
+                let mut translation = None;
                 loop {
                     if context
                         .signal
@@ -899,6 +923,26 @@ impl TranscriptionProvider for LiveTranscriptionProvider {
                                 }
                             }
                         }
+                        Ok(ycoding_ai::live::Event::Translation {
+                            original,
+                            text,
+                            target_language,
+                        }) => {
+                            if !text.trim().is_empty() {
+                                latest.clear();
+                                segments.push(text.trim().to_owned());
+                                translation = Some(Translation {
+                                    original,
+                                    target_language,
+                                });
+                            }
+                        }
+                        Ok(
+                            ycoding_ai::live::Event::Interrupted
+                            | ycoding_ai::live::Event::SpeechStarted,
+                        ) => {
+                            latest.clear();
+                        }
                         Ok(ycoding_ai::live::Event::TurnEnd { .. }) => break,
                         Ok(_) => {}
                         Err(_) => break,
@@ -916,6 +960,7 @@ impl TranscriptionProvider for LiveTranscriptionProvider {
                         start_ms: chunk.start_ms,
                         end_ms: chunk.start_ms + duration_ms.max(1.0),
                         text,
+                        translation,
                     }])
                 }
             })

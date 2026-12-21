@@ -280,6 +280,14 @@ pub(crate) fn dialog_open(app: &App) -> bool {
     app.drafting.copy.is_some() || app.drafting.dialog.is_some()
 }
 
+pub(crate) fn overlay_open(app: &App) -> bool {
+    dialog_open(app)
+        || matches!(
+            app.drafting.removal,
+            Some(Removal::Review(..) | Removal::Sending(..))
+        )
+}
+
 pub(crate) fn engaged(app: &mut App) -> bool {
     if !matches!(app.modal, Modal::Models { .. }) {
         app.drafting.btw = None;

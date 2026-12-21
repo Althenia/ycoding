@@ -225,6 +225,7 @@ pub(crate) async fn authorize(
         "session.prompt"
             | "session.command"
             | "session.compact"
+            | "session.pending.edit"
             | "session.deleteMessage"
             | "session.regenerate"
             | "session.skill"

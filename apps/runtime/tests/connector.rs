@@ -793,6 +793,7 @@ async fn scoped_shared_reads_follow_backend_movement_and_reject_unknown_or_delet
 #[compio::test]
 async fn artifact_ranges_and_html_companions_are_confined_to_the_recorded_session() {
     use std::{fs, os::unix::fs::symlink};
+    use ycoding_core::{event_feed::Scope, ycoding_schema::session};
 
     let fixture =
         std::env::temp_dir().join(format!("ycoding-artifact-read-{}", std::process::id()));
@@ -873,7 +874,6 @@ async fn artifact_ranges_and_html_companions_are_confined_to_the_recorded_sessio
         assert!(empty.data.is_empty());
         assert_eq!(empty.size, size);
     }
-    let outside_path = fixture.join("outside.json");
     for (path, resource) in [
         ("index.html", Some("report/assets/data.json")),
         ("report/missing.html", Some("assets/data.json")),
@@ -889,7 +889,6 @@ async fn artifact_ranges_and_html_companions_are_confined_to_the_recorded_sessio
         ("report/index.HTML", Some("assets/link/outside.json")),
         ("report/index.HTML", Some("/assets/data.json")),
         ("../outside.json", None),
-        (outside_path.to_str().unwrap(), None),
         ("report/assets/link.json", None),
     ] {
         assert_eq!(
@@ -898,6 +897,49 @@ async fn artifact_ranges_and_html_companions_are_confined_to_the_recorded_sessio
             "{path}: {resource:?}"
         );
     }
+    let outside_path = fixture.join("outside.json");
+    let id = session::Id::new(session).unwrap();
+    let asked = Arc::new(WaitQueue::new());
+    let wake = asked.clone();
+    let _subscription = world()
+        .core
+        .events
+        .subscribe_types(
+            Scope::Session(id.clone()),
+            &["permission.asked"],
+            move || wake.wake(),
+        )
+        .unwrap();
+    let reject = async {
+        asked.wait().await.unwrap();
+        let (_, location) = world().core.locations.session_async(&id).await.unwrap();
+        let pending = location.permissions.for_session(&id);
+        let [request] = pending.as_slice() else {
+            panic!("expected one outside-directory request");
+        };
+        assert_eq!(request.action.as_str(), Some("external_directory"));
+        assert!(
+            request
+                .resources
+                .contains(&fixture.join("*").to_str().unwrap().into())
+        );
+        location.permissions.reject(&request.id, None).unwrap();
+        assert!(location.permissions.for_session(&id).is_empty());
+    };
+    let (denied, ()) = ycoding_core::exec::timeout(
+        connector_support::WAIT,
+        futures_util::future::join(read(outside_path.to_str().unwrap(), None, 0, 10), reject),
+    )
+    .await
+    .expect("outside artifact read did not ask and settle after rejection");
+    let error = failure(denied);
+    assert_eq!(error.type_name, v5::ConnectorError::full_name());
+    assert_eq!(
+        decode_strict::<v5::ConnectorError>(&error.payload)
+            .unwrap()
+            .code,
+        v5::ConnectorErrorCode::Forbidden as i32
+    );
     failure(read("report/index.HTML", None, 9_007_199_254_740_992, 1).await);
     failure(read("report/index.HTML", None, 0, 1_048_577).await);
     failure(
@@ -2091,6 +2133,33 @@ async fn managed_child_admission_rejects_input_but_preserves_btw_and_owning_scop
     );
     assert_eq!(count.load(Ordering::Acquire), 1);
     let dispatcher = standard().unwrap();
+    let managed = "ses_connector_managed";
+    let rejected = failure(
+        dispatcher
+            .invoke_remote(
+                environment(None),
+                "remote-test".into(),
+                &peer(),
+                request(
+                    "session.pending.edit",
+                    session_scope(managed),
+                    v5::SessionPendingEditRequest {
+                        params: v5::SessionPendingEditRequestParams {
+                            session_id: text(managed),
+                            message_id: text("msg_managed"),
+                        },
+                        payload: v5::SessionPendingEditRequestPayload {
+                            expected_revision: 0,
+                            text: text("not writable"),
+                        },
+                    }
+                    .encode_to_vec(),
+                ),
+            )
+            .await,
+    );
+    let error: v5::InvalidRequestError = decode_strict(&rejected.payload).unwrap();
+    assert_eq!(units(&error.kind.unwrap()), "subagent_read_only");
     let mismatched = failure(
         dispatcher
             .invoke_remote(

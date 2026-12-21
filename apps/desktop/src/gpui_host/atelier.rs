@@ -1905,6 +1905,9 @@ fn sheet_body(
                     .filter(|_| zoom != board::Zoom::Overview),
                 |card, answer| card.child(text(answer)),
             )
+            .when_some(unit.failure(), |card, reason| {
+                card.child(text(reason).text_color(rgb(palette.danger_ink)))
+            })
             .child(
                 div()
                     .flex()

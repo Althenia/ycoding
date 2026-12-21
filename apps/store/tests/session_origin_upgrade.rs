@@ -131,6 +131,7 @@ fn session_row(id: &str, title: &str) -> session::Session {
         time_created: 1,
         time_updated: 2,
         time_archived: None,
+        time_removed: None,
         time_active: Some(3),
         time_pinned: Some(4),
         time_suspended: None,

@@ -274,6 +274,7 @@ pub async fn fixture(
             name: "Admission".into(),
             master_session_id: id("ses_master"),
             member_session_ids: members.into_iter().map(id).collect(),
+            outcome: None,
         })
         .await
         .unwrap();

@@ -93,6 +93,7 @@ pub fn request_priority(name: &str) -> RequestPriority {
         | "session.command"
         | "session.turn.start"
         | "session.turn.steer"
+        | "session.pending.edit"
         | "session.pending.steer"
         | "session.pending.remove" => RequestPriority::Intent,
         _ => RequestPriority::Ordinary,

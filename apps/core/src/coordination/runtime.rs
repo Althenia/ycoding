@@ -311,6 +311,7 @@ impl Runtime {
             members,
             settings: group.settings,
             time: group.time,
+            outcome: group.outcome,
         })
     }
     pub async fn summaries(&self) -> Result<Vec<c::GroupSummary>, Error> {

@@ -183,6 +183,9 @@
 .top-bar:has(.reader-switch) .top-bar__middle { scrollbar-color:var(--yc-line-field) transparent; }
 .top-bar:has(.reader-switch) .top-bar__title { min-inline-size:0; }
 .top-bar:has(.reader-switch) .top-bar__switcher:not(:has(.attention-dot)) .top-bar__title { margin-inline-end:var(--yc-space-4); }
+@media (min-width:1400px) {
+  .app .top-bar:has(.reader-switch) .top-bar__end .top-bar__activity { min-inline-size:calc(11.1ch + var(--yc-space-2) + 6px); }
+}
 @media (min-width:768px) {
   .top-bar:has(.reader-switch) .top-bar__activity { min-inline-size:calc(11.1ch + var(--yc-space-2) + 6px); line-height:1.5; }
   .top-bar:has(.reader-switch) .top-bar__cost { min-inline-size:6ch; text-align:end; line-height:1.5; }

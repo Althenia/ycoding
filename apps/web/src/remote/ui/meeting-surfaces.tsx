@@ -1,12 +1,14 @@
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js"
 import { Icon } from "../../ui/icon"
 import {
+  advanceRecordingClock,
   buildMeetingExport,
   chooseMeetingPreferences,
   describeSegmentSource,
   filterMeetingSegments,
   formatElapsedClock,
   formatSegmentStamp,
+  hasMeetingAudio,
   inCall,
   isDisconnectedSnapshot,
   isPausedSnapshot,
@@ -24,7 +26,6 @@ import {
   snapshotCaptureSource,
   snapshotIncludeMic,
   textOf,
-  validJoin,
   validMeet,
   writeStoredBookmarks,
   type Join,
@@ -39,6 +40,21 @@ import type { MeetingIntelligence, MeetingSnapshot } from "../../../../shared/sr
 import { onScreenEvent } from "./intelligent/screen-events"
 import { MeetingRibbon } from "./meeting-ribbon"
 import { MeetingSettingsPanel } from "./meeting-settings"
+import {
+  copyNoticeFor,
+  dedupeMeetingSegments,
+  emptyTranscriptMessage,
+  escapeSelectorValue,
+  exportNoticeFor,
+  formatSegmentIso,
+  formatSegmentRangeTitle,
+  hasRecapContent,
+  meetingBookmarkStorageKey,
+  meetingEvidence,
+  nextRecapTab,
+  resolveEvidenceRefs,
+  transcriptRows,
+} from "./meeting-transcript"
 import { MeetingEmptyState, MeetingTranslationView } from "./meeting-translation"
 import "./meeting.css"
 
@@ -49,17 +65,32 @@ export type RecentMeetingSummary = {
   readonly elapsedMs?: number
 }
 
+export function createMeetingDraft() {
+  const prefs = readMeetingPreferences(MEETING_PREFERENCES_KEY)
+  return {
+    source: createSignal<MeetingSource>(prefs.source),
+    mic: createSignal(prefs.includeMic),
+    link: createSignal(""),
+  }
+}
+
 export type MeetingSurfaceProps = {
+  readonly historyStatus?: string
+  readonly draft?: ReturnType<typeof createMeetingDraft>
   readonly meeting: MeetingWorkspace
   readonly connected: boolean
   readonly generation: number
+  readonly deviceID?: string
+  readonly workspaceID?: string
   readonly readiness?: MeetingReadiness
   readonly snapshot?: MeetingSnapshot
   readonly notes?: MeetingIntelligence
   readonly titleOverride?: string
+  readonly elapsedMs?: number
   readonly recent?: readonly RecentMeetingSummary[]
   readonly recentError?: string
   readonly initialScreen?: MeetingScreen
+  readonly onScreenChange?: (next: MeetingScreen) => void
   readonly onStart?: (source: MeetingSource, mic: boolean, join?: Join) => void
   readonly onOpenRecent?: (id: string) => void
   readonly onSearchRecent?: (query: string) => void
@@ -70,7 +101,7 @@ export type MeetingSurfaceProps = {
 
 const sourceOptions: readonly { readonly value: MeetingSource; readonly label: string; readonly detail: string }[] = [
   { value: "meet-tab", label: "Meet tab", detail: "Browser tab audio sharing via Chrome extension." },
-  { value: "system-audio", label: "System audio", detail: "Native macOS system audio capture (requires desktop runtime)." },
+  { value: "system-audio", label: "System audio", detail: "Native system audio requires macOS 14.2 or newer on the runtime." },
 ]
 
 function downloadText(filename: string, content: string): void {
@@ -127,25 +158,58 @@ function sourceIconName(source?: string): "monitor" | "microphone" | "chat" | "a
 }
 
 export function MeetingSurface(props: MeetingSurfaceProps) {
-  const room = () => props.meeting.room()
-  const activeSnapshot = () => props.snapshot ?? room()?.snapshot
-  const activeNotes = () => props.notes ?? room()?.notes
+  const room = () => {
+    const current = props.meeting.room()
+    if (!current) return undefined
+    if (props.deviceID && current.scope.deviceID !== props.deviceID) return undefined
+    if (props.workspaceID && current.workspaceID !== props.workspaceID) return undefined
+    return current
+  }
+  const activeSnapshot = () => {
+    if (props.snapshot !== undefined) return props.snapshot
+    const current = room()
+    if (!current) return undefined
+    if (props.notes !== undefined) {
+      const notesID = textOf(props.notes.meetingId)
+      if (!notesID || notesID !== current.meetingID) return undefined
+    }
+    return current.snapshot
+  }
+  const activeNotes = () => {
+    const snap = activeSnapshot()
+    const snapID = snap ? textOf(snap.meetingId) : undefined
+    if (props.notes !== undefined) {
+      const notesID = textOf(props.notes.meetingId)
+      if (snapID && notesID && snapID !== notesID) return undefined
+      return props.notes
+    }
+    const current = room()
+    if (!current?.notes) return undefined
+    const roomNotesID = textOf(current.notes.meetingId)
+    if (snapID && roomNotesID && snapID !== roomNotesID) return undefined
+    return current.notes
+  }
   const currentReadiness = () => props.readiness ?? meetingReadiness()
   const setupIssue = () => meetingGate(currentReadiness())
 
-    let initial = props.initialScreen ?? (() => {
+  const initial = props.initialScreen ?? (() => {
       const snap = activeSnapshot()
       if (!snap) return "home"
       const kind = meetingPhaseKind(snap)
       return kind === "lost" ? "disconnected" : kind
     })()
   const initialPrefs = readMeetingPreferences(MEETING_PREFERENCES_KEY)
-  const [screen, setScreen] = createSignal<MeetingScreen>(initial)
+  const [screen, setLocalScreen] = createSignal<MeetingScreen>(initial)
+  const setScreen = (next: MeetingScreen) => {
+    if (props.onScreenChange) props.onScreenChange(next)
+    else setLocalScreen(next)
+  }
   const [prefs, setPrefs] = createSignal(initialPrefs)
-  const [source, setSource] = createSignal<MeetingSource>(initialPrefs.source)
+  const draft = props.draft ?? createMeetingDraft()
+  const [source, setSource] = draft.source
   const [sourceMenuOpen, setSourceMenuOpen] = createSignal(props.initialScreen === "sources")
-  const [micEnabled, setMicEnabled] = createSignal(initialPrefs.includeMic)
-  const [meetLink, setMeetLink] = createSignal("")
+  const [micEnabled, setMicEnabled] = draft.mic
+  const [meetLink, setMeetLink] = draft.link
   const [linkOpen, setLinkOpen] = createSignal(false)
   const [recentQuery, setRecentQuery] = createSignal("")
   const [recentSearchOpen, setRecentSearchOpen] = createSignal(false)
@@ -156,7 +220,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
   const [selectedSegment, setSelectedSegment] = createSignal("")
   const [followLive, setFollowLive] = createSignal(initialPrefs.followLive)
   const [askDraft, setAskDraft] = createSignal("")
-  const [askStatus, setAskStatus] = createSignal("")
+  const [asked, setAsked] = createSignal("")
   const [startStatus, setStartStatus] = createSignal("")
   const [exportOpen, setExportOpen] = createSignal(false)
   const [copyNotice, setCopyNotice] = createSignal("")
@@ -165,16 +229,46 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
   const [renameError, setRenameError] = createSignal("")
   const [renamePending, setRenamePending] = createSignal(false)
   const [customTitle, setCustomTitle] = createSignal<string | undefined>()
-  const [bookmarks, setBookmarks] = createSignal(new Set<string>())
 
   let transcriptScroll: HTMLDivElement | undefined
+  let transcriptSearchInput: HTMLInputElement | undefined
+  let exportWrap: HTMLDivElement | undefined
+  let exportButton: HTMLButtonElement | undefined
+  let selectedSource: HTMLButtonElement | undefined
+  let sourceButton: HTMLButtonElement | undefined
+  let linkInput: HTMLInputElement | undefined
+  let linkButton: HTMLButtonElement | undefined
+  let renameButton: HTMLButtonElement | undefined
+  let transcriptTabButton: HTMLButtonElement | undefined
+  let bookmarksTabButton: HTMLButtonElement | undefined
+  const savedScroll = new Map<string, number>()
 
-  const bookmarkStorageKey = createMemo(() => {
-    const current = room()
-    const id = activeSnapshot() ? textOf(activeSnapshot()!.meetingId) : undefined
-    if (!id) return undefined
-    return `ycoding.meeting.bookmarks.${current?.scope.deviceID ?? "local"}.${current?.workspaceID ?? "default"}.${id}`
+  const activeMeetingID = createMemo(() => {
+    const snap = activeSnapshot()
+    if (snap) return textOf(snap.meetingId)
+    const notes = activeNotes()
+    return notes ? textOf(notes.meetingId) : undefined
   })
+
+  const scrollViewKey = createMemo(() => {
+    const id = activeMeetingID()
+    if (!id) return undefined
+    return `${id}:${screen() === "recap" ? "recap" : "live"}`
+  })
+
+  const isBookmarkFilterActive = () =>
+    screen() === "recap" ? recapTab() === "bookmarks" : onlyBookmarks()
+
+  const isTranscriptFiltered = () =>
+    Boolean(transcriptQuery().trim()) || isBookmarkFilterActive()
+
+  const bookmarkStorageKey = createMemo(() =>
+    meetingBookmarkStorageKey(activeSnapshot(), activeNotes(), room(), props.meeting.reopened()),
+  )
+  const initialBookmarkKey = bookmarkStorageKey()
+  const [bookmarks, setBookmarks] = createSignal(
+    initialBookmarkKey ? readStoredBookmarks(initialBookmarkKey) : new Set<string>(),
+  )
 
   createEffect(on(meetingPreferences, next => {
     setPrefs(next)
@@ -187,24 +281,46 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
 
   createEffect(on(() => props.initialScreen, next => {
     if (!next) return
-    setScreen(next)
+    setLocalScreen(next)
     setSourceMenuOpen(next === "sources")
     if (next === "recap") setRecapTab("transcript")
   }, { defer: true }))
 
-  createEffect(on(() => activeSnapshot() ? textOf(activeSnapshot()!.meetingId) : undefined, () => {
+  createEffect(on(activeMeetingID, () => {
     setCustomTitle(undefined)
     setSelectedSegment("")
+    setCopyNotice("")
+    setAskDraft("")
+    setAsked("")
+    setMeetLink("")
+    setStartStatus("")
+    setRenamePending(false)
+    setRenameError("")
+    setRenameOpen(false)
+    setExportOpen(false)
+    setLinkOpen(false)
+    setTranscriptQuery("")
+    setOnlyBookmarks(false)
+    setRecapTab("transcript")
   }, { defer: true }))
 
-  createEffect(() => {
-    const key = bookmarkStorageKey()
+  createEffect(on(sourceMenuOpen, open => {
+    if (open) queueMicrotask(() => selectedSource?.focus())
+  }))
+
+  createEffect(on(transcriptSearchOpen, open => {
+    if (open && typeof queueMicrotask === "function") {
+      queueMicrotask(() => transcriptSearchInput?.focus())
+    }
+  }, { defer: true }))
+
+  createEffect(on(bookmarkStorageKey, key => {
     if (!key) {
       setBookmarks(new Set<string>())
       return
     }
     setBookmarks(readStoredBookmarks(key))
-  })
+  }, { defer: true }))
 
   const updatePrefs = (next: MeetingPreferences) => {
     setPrefs(next)
@@ -237,12 +353,22 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
       }
       setFollowLive(loaded.followLive)
     }
-    syncPrefs()
+    if (!props.draft) syncPrefs()
     const onStorage = (event: StorageEvent) => {
       if (event.key === MEETING_PREFERENCES_KEY || event.key === null) syncPrefs()
     }
+    const onPointerDown = (event: PointerEvent) => {
+      if (!exportOpen()) return
+      const target = event.target
+      if (target instanceof Node && exportWrap?.contains(target)) return
+      setExportOpen(false)
+    }
     window.addEventListener("storage", onStorage)
-    onCleanup(() => window.removeEventListener("storage", onStorage))
+    document.addEventListener("pointerdown", onPointerDown)
+    onCleanup(() => {
+      window.removeEventListener("storage", onStorage)
+      document.removeEventListener("pointerdown", onPointerDown)
+    })
     if (props.listenScreenEvents === false) return
     const stop = onScreenEvent(detail => {
       const target = readMeetingScreen(detail)
@@ -256,61 +382,134 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
 
   const meetingTitle = () => props.titleOverride ?? customTitle() ?? (activeSnapshot() ? textOf(activeSnapshot()!.title) : undefined) ?? "New meeting"
   const phase = () => activeSnapshot() ? phaseOf(activeSnapshot()!) : "idle"
+  const matchesActiveRoom = () => Boolean(room() && activeMeetingID() && activeMeetingID() === room()!.meetingID)
+  const pausing = () => props.meeting.pausing() && matchesActiveRoom()
   const paused = () => activeSnapshot() ? isPausedSnapshot(activeSnapshot()!) : false
   const disconnected = () => activeSnapshot() ? isDisconnectedSnapshot(activeSnapshot()!) : false
   const live = () => inCall(phase())
+  const listening = createMemo(() => {
+    const snapshot = activeSnapshot()
+    return !!snapshot && phase() === "listening" && props.connected && !pausing() && !paused() && !disconnected() &&
+      (!room() || props.meeting.verified()) && hasMeetingAudio(snapshot, activeNotes(), matchesActiveRoom() ? room()?.beforeGap : undefined)
+  })
+  const inactiveLabel = () => {
+    if (pausing()) return "Pausing…"
+    if (phase() === "leaving") return "Stopping…"
+    if (phase() === "joining") return "Joining meeting…"
+    if (phase() === "waiting") return "Waiting for admission"
+    if (phase() === "ready") return "Ready to join"
+    if (phase() === "listening") return props.connected ? "Waiting for audio…" : "Checking audio status…"
+    return "No active meeting"
+  }
   const canStop = () => live() || phase() === "ready"
   const controlsDisabled = () => !props.connected || props.meeting.pending() || !props.meeting.verified() || setupIssue() !== undefined
-  const recapSaved = () =>
-    phase() === "left" ||
-    Boolean(textOf(activeNotes()?.summary)?.trim()) ||
-    (activeNotes()?.segments.length ?? 0) > 0 ||
-    (activeNotes()?.findings.length ?? 0) > 0 ||
-    (activeNotes()?.proposals.length ?? 0) > 0
+  const interrupted = () => phase() === "failed" || phase() === "denied" || /interrupt|fail|denied|disconnect/i.test(props.historyStatus ?? "")
+  const notesUnavailable = () => interrupted() || Boolean(props.meeting.readError() && matchesActiveRoom())
+  const recapSaved = () => !notesUnavailable() && !live() && hasRecapContent(activeNotes())
 
   const sendControl = (action: MeetingControlAction) => {
-    if (controlsDisabled()) return
+    if (controlsDisabled() || !matchesActiveRoom()) return
     void props.meeting.act({ operation: "meeting.control", input: { action } })
   }
 
+  const [stopping, setStopping] = createSignal<{ id: string; screen: MeetingScreen }>()
+  createEffect(() => {
+    const target = stopping()
+    if (!target) return
+    if (activeMeetingID() !== target.id || screen() !== target.screen) {
+      setStopping(undefined)
+      return
+    }
+    if (props.meeting.pending() || phase() === "leaving") return
+    setStopping(undefined)
+    if (phase() !== "left" && phase() !== "failed" && phase() !== "denied") return
+    props.meeting.clearReopened()
+    setScreen("recap")
+    void props.meeting.refresh(true)
+  })
+
   const leave = () => {
-    if (!props.connected || props.meeting.pending()) return
-    void props.meeting.act({ operation: "meeting.leave" })
+    if (!props.connected || props.meeting.pending() || !matchesActiveRoom()) return
+    const id = activeMeetingID()
+    if (!id || !canStop()) return
+    const request = props.meeting.act({ operation: "meeting.leave" })
+    setStopping({ id, screen: screen() })
+    void request.then(ok => { if (!ok) setStopping(undefined) })
   }
 
   const toggleBookmark = (id: string) => {
+    const wasMarked = bookmarks().has(id)
     const next = new Set(bookmarks())
-    if (next.has(id)) next.delete(id)
-    if (!bookmarks().has(id)) next.add(id)
+    if (wasMarked) next.delete(id)
+    else next.add(id)
     setBookmarks(next)
     const key = bookmarkStorageKey()
     if (key) writeStoredBookmarks(key, next)
+    const row = segments().find(seg => textOf(seg.id) === id)
+    const stamp = row?.startMs !== undefined ? ` · ${formatSegmentStamp(row.startMs)}` : ""
+    setCopyNotice(wasMarked ? `Bookmark removed${stamp}` : `Bookmarked${stamp}`)
+  }
+
+  const restoreScrollPosition = () => {
+    const key = scrollViewKey()
+    if (!key || !transcriptScroll) return
+    const saved = savedScroll.get(key)
+    if (saved === undefined) return
+    if (screen() !== "recap" && followLive()) return
+    transcriptScroll.scrollTop = saved
   }
 
   const jumpToSegment = (id: string) => {
+    const target = segments().find(seg => textOf(seg.id) === id)
+    if (!target) {
+      setCopyNotice("Segment unavailable in loaded transcript")
+      return
+    }
     setTranscriptQuery("")
     setOnlyBookmarks(false)
     setRecapTab("transcript")
     setSelectedSegment(id)
     setFollowLive(false)
-    if (!transcriptScroll) return
-    const row = transcriptScroll.querySelector<HTMLElement>(`[data-segment="${CSS.escape(id)}"]`)
-    row?.scrollIntoView({ block: "nearest" })
+    const focusRow = () => {
+      if (!transcriptScroll) return
+      const row = transcriptScroll.querySelector<HTMLElement>(`[data-segment="${escapeSelectorValue(id)}"]`)
+      if (!row) return
+      if (typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "nearest" })
+      row.focus({ preventScroll: true })
+      const key = scrollViewKey()
+      if (key) savedScroll.set(key, transcriptScroll.scrollTop)
+    }
+    if (typeof queueMicrotask === "function") queueMicrotask(focusRow)
+    else focusRow()
   }
 
   const jumpToLive = () => {
     setFollowLive(true)
     if (!transcriptScroll) return
     transcriptScroll.scrollTop = transcriptScroll.scrollHeight
+    const key = scrollViewKey()
+    if (key) savedScroll.set(key, transcriptScroll.scrollTop)
   }
 
-  const segments = createMemo(() => activeNotes()?.segments ?? [])
+  const segments = createMemo(() => dedupeMeetingSegments(activeNotes()?.segments ?? []))
   createEffect(() => {
     const count = segments().length
-    if (count > 0 && followLive() && transcriptScroll) {
+    const partial = activeSnapshot() ? textOf(activeSnapshot()!.partialTranscript) : undefined
+    const filtered = isTranscriptFiltered()
+    if (filtered) return
+    if ((count > 0 || partial) && screen() !== "recap" && followLive() && transcriptScroll) {
       transcriptScroll.scrollTop = transcriptScroll.scrollHeight
+      const key = scrollViewKey()
+      if (key) savedScroll.set(key, transcriptScroll.scrollTop)
+      return
     }
+    if (typeof queueMicrotask === "function") queueMicrotask(restoreScrollPosition)
   })
+  createEffect(on([scrollViewKey, isTranscriptFiltered], ([, filtered], previous) => {
+    if (!previous || filtered) return
+    if (typeof queueMicrotask === "function") queueMicrotask(restoreScrollPosition)
+    else restoreScrollPosition()
+  }, { defer: true }))
   const visibleSegments = createMemo(() =>
     filterMeetingSegments(
       segments(),
@@ -320,12 +519,29 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     ),
   )
 
+  const partialSnapshot = () => screen() !== "recap" && listening() && !isTranscriptFiltered() ? activeSnapshot() : undefined
+  const rows = createMemo(() => transcriptRows(visibleSegments(), partialSnapshot()))
+
   const latestStartMs = createMemo(() => {
     const list = segments()
     if (!list.length) return undefined
     const last = list[list.length - 1]
     return last?.endMs ?? last?.startMs
   })
+
+  const [clockNow, setClockNow] = createSignal(performance.now())
+  createEffect(() => {
+    if (!listening()) return
+    setClockNow(performance.now())
+    const timer = setInterval(() => setClockNow(performance.now()), 1000)
+    onCleanup(() => clearInterval(timer))
+  })
+  const displayElapsedMs = () => {
+    const clock = matchesActiveRoom() ? room()?.clock : undefined
+    if (props.elapsedMs !== undefined) return props.elapsedMs
+    if (!clock || (!live() && !clock.elapsed)) return latestStartMs()
+    return advanceRecordingClock(clock, false, clockNow()).elapsed
+  }
 
   const filteredRecent = createMemo(() => {
     const needle = recentQuery().trim().toLowerCase()
@@ -357,49 +573,47 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
 
   const boundSource = () => {
     const snap = activeSnapshot()
-    return (snap && inCall(phase()) ? snapshotCaptureSource(snap) : undefined) ?? source()
+    return snap && inCall(phase()) ? snapshotCaptureSource(snap) : source()
   }
   const boundMic = () => {
     const snap = activeSnapshot()
-    return (snap && inCall(phase()) ? snapshotIncludeMic(snap) : undefined) ?? micEnabled()
+    return snap && inCall(phase()) ? snapshotIncludeMic(snap) : micEnabled()
   }
-  const sourceLabel = () => boundSource() === "system-audio" ? "System audio" : "Meet tab"
+  const sourceLabel = () => boundSource() === "system-audio" ? "System audio" : boundSource() === "meet-tab" ? "Meet tab" : "Source not reported"
+  const micLabel = () => boundMic() === undefined ? "Mic not reported" : boundMic() ? "Mic on" : "Mic off"
+  const nextSource = () => source() === "system-audio" ? "System audio" : "Meet tab"
   const languageLabel = () => prefs().language === "th" ? "Thai" : "English"
   const linkValid = () => !meetLink().trim() || validMeet(meetLink().trim())
   const meetAttached = () => Boolean(meetLink().trim() && validMeet(meetLink().trim()))
 
+  const answers = createMemo(() => meetingEvidence(segments(), asked()))
   const submitAsk = (event: Event) => {
     event.preventDefault()
     const question = askDraft().trim()
     if (!question) return
-    if (!segments().length) {
-      setAskStatus("No transcript evidence yet. Capture or add Meet chat context before asking.")
-      return
-    }
-    if (controlsDisabled()) {
-      setAskStatus("Reconnect and verify the meeting before sending a read-only question.")
-      return
-    }
-    setAskStatus("")
-    void props.meeting
-      .act({
-        operation: "meeting.prompt",
-        input: {
-          text: `Read-only meeting question (do not run tools or modify files): ${question}`,
-          include_transcript: true,
-        },
-      })
-      .then(ok => {
-        if (ok) {
-          setAskDraft("")
-          setAskStatus("Question sent to the private Session with transcript evidence (read-only).")
-        }
-      })
+    if (screen() !== "recap" && screen() !== "ask") setScreen("ask")
+    setAsked(question)
+    setAskDraft("")
   }
 
-  const handleCopySummary = () => {
+  const answer = () => (
+    <Show when={asked()}>
+      <section class="meeting-answer meeting-note-card" aria-label="Read-only answer" aria-live="polite">
+        <strong>{asked()}</strong>
+        <For each={answers()} fallback={<p>No matching speech or Meet chat in the loaded transcript.</p>}>{item => (
+          <div>
+            <span class="meeting-meta">{describeSegmentSource(textOf(item.source))}</span>
+            <p>{textOf(item.text)}</p>
+            {item.id && evidenceStamps([item.id])}
+          </div>
+        )}</For>
+      </section>
+    </Show>
+  )
+
+  const handleCopySummary = (ended = screen() === "recap") => {
     const text = buildMeetingExport(meetingTitle(), activeNotes(), "summary")
-    copyText(text, ok => setCopyNotice(ok ? "Summary copied" : "Clipboard unavailable"))
+    copyText(text, ok => setCopyNotice(copyNoticeFor(ended, ok)))
   }
 
   const handleExport = (kind: "summary" | "transcript") => {
@@ -407,28 +621,118 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     const content = buildMeetingExport(meetingTitle(), activeNotes(), kind)
     const suffix = kind === "transcript" ? "transcript" : "summary"
     downloadText(`${safeFileSlug(meetingTitle())}-${suffix}.txt`, content)
+    setCopyNotice(exportNoticeFor(kind))
+    exportButton?.focus({ preventScroll: true })
+  }
+
+  const handleSurfaceKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== "Escape" || event.defaultPrevented) return
+    if (exportOpen()) {
+      event.preventDefault()
+      event.stopPropagation()
+      setExportOpen(false)
+      exportButton?.focus({ preventScroll: true })
+      return
+    }
+    if (sourceMenuOpen()) {
+      event.preventDefault()
+      event.stopPropagation()
+      setSourceMenuOpen(false)
+      sourceButton?.focus({ preventScroll: true })
+      return
+    }
+    if (linkOpen()) {
+      event.preventDefault()
+      event.stopPropagation()
+      setLinkOpen(false)
+      linkButton?.focus({ preventScroll: true })
+      return
+    }
+    if (renameOpen()) {
+      event.preventDefault()
+      event.stopPropagation()
+      setRenameOpen(false)
+      setRenameError("")
+      renameButton?.focus({ preventScroll: true })
+    }
+  }
+
+  const switchRecapTab = (next: "transcript" | "bookmarks", focus = false) => {
+    setRecapTab(next)
+    setTranscriptQuery("")
+    if (focus) {
+      const target = next === "bookmarks" ? bookmarksTabButton : transcriptTabButton
+      target?.focus({ preventScroll: true })
+    }
+  }
+
+  const handleRecapTabKeyDown = (event: KeyboardEvent) => {
+    const next = nextRecapTab(recapTab(), event.key)
+    if (!next) return
+    event.preventDefault()
+    switchRecapTab(next, true)
+  }
+
+  const evidenceStamps = (ids: MeetingIntelligence["findings"][number]["segmentIds"]) => {
+    const refs = resolveEvidenceRefs(ids, segments())
+    return (
+      <Show when={refs.length > 0}>
+        <span class="meeting-stamps">
+          <For each={refs}>{item => (
+            <Show
+              when={item.available}
+              fallback={
+                <span
+                  class="meeting-stamp meeting-stamp--unavailable"
+                  data-segment-ref={item.id}
+                  aria-disabled="true"
+                  title={item.title}
+                >
+                  {item.label}
+                </span>
+              }
+            >
+              <button
+                type="button"
+                class="meeting-stamp"
+                data-segment-ref={item.id}
+                data-start-ms={item.startMs !== undefined ? String(item.startMs) : undefined}
+                aria-label={item.ariaLabel}
+                title={item.title}
+                onClick={() => jumpToSegment(item.id)}
+              >
+                {item.label}
+              </button>
+            </Show>
+          )}</For>
+        </span>
+      </Show>
+    )
   }
 
   const startRecording = () => {
+    if (live()) {
+      setScreen(paused() ? "paused" : disconnected() ? "disconnected" : "live")
+      return
+    }
+    if (props.meeting.pending() || !props.connected || setupIssue() || phase() === "leaving") return
     const trimmed = meetLink().trim()
-    if (trimmed && !validMeet(trimmed)) {
+    if (!validMeet(trimmed)) {
       setLinkOpen(true)
+      setStartStatus("Enter a Google Meet link or code to join from this browser.")
+      queueMicrotask(() => linkInput?.focus())
       return
     }
     setStartStatus("")
-    const joinPayload: Join | undefined = trimmed && validJoin({ meet: trimmed, mode: "when-addressed", speaking_enabled: false })
-      ? { meet: trimmed, mode: "when-addressed", speaking_enabled: false, source: source(), include_mic: micEnabled() }
-      : undefined
+    const joinPayload: Join = { meet: trimmed, mode: "when-addressed", speaking_enabled: false, source: source(), include_mic: micEnabled() }
+    if (phase() === "ready" && matchesActiveRoom() && props.connected && !setupIssue()) {
+      void props.meeting.act({ operation: "meeting.join", input: joinPayload }).then(ok => {
+        if (ok) setScreen("live")
+      })
+      return
+    }
     if (props.onStart) {
       props.onStart(source(), micEnabled(), joinPayload)
-      return
-    }
-    if (joinPayload && phase() === "ready" && props.connected && !setupIssue()) {
-      void props.meeting.act({ operation: "meeting.join", input: joinPayload })
-      return
-    }
-    if (live()) {
-      setScreen("live")
       return
     }
     setStartStatus(
@@ -444,11 +748,13 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
         <For each={sourceOptions}>{option => (
           <button
             type="button"
+            ref={element => { if (source() === option.value) selectedSource = element }}
             class={`meeting-source-option${source() === option.value ? " meeting-source-option--active" : ""}`}
             aria-pressed={source() === option.value}
             onClick={() => {
               setSource(option.value)
               setSourceMenuOpen(false)
+              sourceButton?.focus({ preventScroll: true })
             }}
           >
             <Icon name={option.value === "system-audio" ? "monitor" : "panel-left"} size={16} />
@@ -467,15 +773,16 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     <Show when={linkOpen()}>
       <div class="meeting-link-editor" role="group" aria-label="Google Meet link">
         <label class="field">
-          <span class="field__label">Google Meet link or code (optional)</span>
+          <span class="field__label">Google Meet link or code</span>
           <input
             class="input"
             type="text"
+            ref={linkInput}
             placeholder="https://meet.google.com/abc-defg-hij"
             autocomplete="off"
             spellcheck={false}
             value={meetLink()}
-            onInput={event => setMeetLink(event.currentTarget.value)}
+            onInput={event => { setMeetLink(event.currentTarget.value); setStartStatus("") }}
           />
           <Show when={!linkValid()}>
             <span class="field__error">Use a Meet code like abc-defg-hij or an exact HTTPS Meet URL.</span>
@@ -496,6 +803,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
         </Show>
         <h1>{meetingTitle()}</h1>
         <button
+          ref={renameButton}
           type="button"
           class="button button--ghost button--icon"
           aria-label="Rename meeting"
@@ -507,34 +815,42 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
           <Icon name="edit" size={16} />
         </button>
         <Show when={!ended}>
-          <button type="button" class={`button button--ghost button--small${meetAttached() ? " meeting-chip--active" : ""}`} onClick={() => setLinkOpen(open => !open)}>
+          <button ref={linkButton} type="button" class={`button button--ghost button--small${meetAttached() ? " meeting-chip--active" : ""}`} onClick={() => setLinkOpen(open => !open)}>
             <Icon name="external" size={15} />
-            {meetAttached() ? "Meet attached" : "Add Meet link"}
+            <span class="meeting-action-label">{meetAttached() ? "Meet attached" : "Add Meet link"}</span>
           </button>
-          <button type="button" class="button button--ghost button--small" disabled={!segments().length} onClick={bookmarkActiveSegment}>
+          <button type="button" class="button button--ghost button--small meeting-bookmark" disabled={!segments().length} onClick={bookmarkActiveSegment}>
             <Icon name="bookmark" size={15} />
-            Bookmark
+            <span class="meeting-action-label">Bookmark</span>
           </button>
         </Show>
       </div>
       <div class="meeting-head__tools">
         <Show when={ended}>
-          <div class="meeting-export-wrap">
-            <button type="button" class="button button--secondary button--small" aria-expanded={exportOpen()} onClick={() => setExportOpen(open => !open)}>
+          <div ref={exportWrap} class="meeting-export-wrap">
+            <button
+              ref={exportButton}
+              type="button"
+              class="button button--secondary button--small"
+              aria-haspopup="menu"
+              aria-expanded={exportOpen()}
+              aria-controls={exportOpen() ? "meeting-export-menu" : undefined}
+              onClick={() => setExportOpen(open => !open)}
+            >
               <Icon name="download" size={15} />
-              Export
+              <span class="meeting-action-label">Export</span>
               <Icon name="chevron-down" size={14} />
             </button>
             <Show when={exportOpen()}>
-              <div class="meeting-export-menu" role="menu">
+              <div id="meeting-export-menu" class="meeting-export-menu" role="menu">
                 <button type="button" role="menuitem" class="button button--ghost button--small" onClick={() => handleExport("summary")}>Summary and next steps</button>
                 <button type="button" role="menuitem" class="button button--ghost button--small" onClick={() => handleExport("transcript")}>Full transcript</button>
               </div>
             </Show>
           </div>
-          <button type="button" class="button button--primary button--small" onClick={handleCopySummary}>
+          <button type="button" class="button button--primary button--small" onClick={() => handleCopySummary(true)}>
             <Icon name="copy" size={15} />
-            Copy summary
+            <span class="meeting-action-label">Copy summary</span>
           </button>
         </Show>
         <Show when={!ended && copyNotice()}><span class="meeting-meta" role="status">{copyNotice()}</span></Show>
@@ -542,51 +858,63 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     </header>
   )
 
-  const transcriptEntries = () => (
+  const transcriptEntries = (panel?: { readonly id: string; readonly labelledBy: string }) => (
     <div
       ref={transcriptScroll}
+      id={panel?.id}
+      role={panel ? "tabpanel" : "region"}
+      aria-labelledby={panel?.labelledBy}
+      aria-label={panel ? undefined : "Meeting transcript"}
       class="meeting-entries"
-      role="region"
-      aria-label="Meeting transcript"
       tabindex="0"
       onScroll={() => {
-        if (!transcriptScroll) return
+        if (!transcriptScroll || isTranscriptFiltered()) return
+        const key = scrollViewKey()
+        if (key) savedScroll.set(key, transcriptScroll.scrollTop)
+        if (screen() === "recap") return
         const atBottom = transcriptScroll.scrollHeight - transcriptScroll.clientHeight - transcriptScroll.scrollTop < 25
         setFollowLive(atBottom)
       }}
     >
       <For
-        each={visibleSegments()}
+        each={[...rows().keys()]}
         fallback={
           <p class="meeting-empty">
-            {transcriptQuery() || onlyBookmarks() || (screen() === "recap" && recapTab() === "bookmarks")
-              ? "No matching lines."
-              : screen() === "recap"
-                ? "No speech detected."
-                : disconnected()
-                  ? "Waiting for audio source to reconnect…"
-                  : paused()
-                    ? "Recording paused. No paused audio enters the transcript."
-                    : "Listening for the first words…"}
+            {emptyTranscriptMessage({
+              query: transcriptQuery(),
+              bookmarksOnly: isBookmarkFilterActive(),
+              recap: screen() === "recap",
+              listening: listening(),
+              hasNotes: hasRecapContent(activeNotes()),
+              disconnected: disconnected(),
+              paused: paused(),
+            })}
           </p>
         }
-      >{segment => {
-        const id = () => textOf(segment.id) ?? ""
-        const src = () => textOf(segment.source)
-        const marked = () => bookmarks().has(id())
-        const stamp = () => segment.startMs !== undefined ? formatSegmentStamp(segment.startMs) : "--:--"
+      >{id => {
+        const row = () => rows().get(id)
+        const src = () => row()?.source
+        const marked = () => bookmarks().has(id)
+        const stamp = () => row()?.startMs !== undefined ? formatSegmentStamp(row()?.startMs) : "--:--"
+        const rangeTitle = () => formatSegmentRangeTitle(row()?.startMs, row()?.endMs)
+        const isoTime = () => formatSegmentIso(row()?.startMs)
         return (
           <article
-            data-segment={id()}
+            data-segment={id}
             data-source={src() ?? "unknown"}
-            aria-selected={selectedSegment() === id()}
+            data-partial={row()?.partial ? "true" : undefined}
+            data-start-ms={row()?.startMs !== undefined ? String(row()?.startMs) : undefined}
+            data-end-ms={row()?.endMs !== undefined ? String(row()?.endMs) : undefined}
+            data-selected={selectedSegment() === id ? "true" : undefined}
+            aria-current={selectedSegment() === id ? "location" : undefined}
             tabindex="0"
-            class={`meeting-entry${selectedSegment() === id() ? " meeting-entry--spot" : ""}${src() === "microphone" ? " meeting-entry--you" : src() === "chat" ? " meeting-entry--chat" : src() === "gap" ? " meeting-entry--gap" : ""}`}
-            onClick={() => setSelectedSegment(id())}
+            class={`meeting-entry${selectedSegment() === id ? " meeting-entry--spot" : ""}${src() === "microphone" ? " meeting-entry--you" : src() === "chat" ? " meeting-entry--chat" : src() === "gap" ? " meeting-entry--gap" : ""}`}
+            onClick={() => setSelectedSegment(id)}
             onKeyDown={event => {
+              if (event.target !== event.currentTarget) return
               if (event.key === "Enter" || event.key === " ") {
                 event.preventDefault()
-                setSelectedSegment(id())
+                setSelectedSegment(id)
               }
             }}
           >
@@ -595,25 +923,30 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
             </div>
             <div class="meeting-entry__content">
               <div class="meeting-entry__meta">
-                <strong>{describeSegmentSource(src())}</strong>
-                <time>{stamp()}</time>
-                <button
+                <strong>{row()?.partial ? "Live" : describeSegmentSource(src())}</strong>
+                <time dateTime={isoTime()} title={rangeTitle()}>{stamp()}</time>
+                <Show when={!row()?.partial}>
+                  <button
                   type="button"
                   class={`button button--ghost button--icon meeting-entry__mark${marked() ? " meeting-entry__mark--active" : ""}`}
                   aria-label={marked() ? "Remove bookmark" : "Bookmark this line"}
                   aria-pressed={marked()}
-                  onClick={() => toggleBookmark(id())}
+                  onClick={event => {
+                    event.stopPropagation()
+                    toggleBookmark(id)
+                  }}
                 >
                   <Icon name="bookmark" size={14} />
-                </button>
+                  </button>
+                </Show>
               </div>
-              <p>{textOf(segment.text)}</p>
+              <p class={row()?.partial ? "meeting-partial" : undefined} role={row()?.partial ? "status" : undefined}>{row()?.text}</p>
             </div>
           </article>
         )
       }}</For>
-      <Show when={activeSnapshot()?.partialTranscript}>
-        {partial => <p class="meeting-partial" role="status">Live · {textOf(partial())}</p>}
+      <Show when={!partialSnapshot()?.partialSegmentId && textOf(partialSnapshot()?.partialTranscript)?.trim()}>
+        {partial => <p class="meeting-partial" role="status">Live · {partial()}</p>}
       </Show>
     </div>
   )
@@ -675,18 +1008,61 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     </Show>
   )
 
+  const emptyState = (openTranscript: boolean) => (
+    <Show when={!notesUnavailable() || hasRecapContent(activeNotes())} fallback={
+      <section class="meeting-empty-view" aria-label="Meeting notes unavailable">
+        <p class="meeting-empty">{interrupted() ? "Finalization was interrupted. Check the source before starting again." : "Meeting notes could not be loaded. Refresh to retry without losing retained evidence."}</p>
+      </section>
+    }>
+      <MeetingEmptyState
+        ended={!live()}
+        elapsedMs={displayElapsedMs()}
+        notes={activeNotes()}
+        onOpenTranscript={openTranscript ? () => setScreen(live() ? "live" : "recap") : undefined}
+        onNewMeeting={() => setScreen("home")}
+        onAudioSources={() => {
+          setScreen("sources")
+          setSourceMenuOpen(true)
+        }}
+      />
+    </Show>
+  )
+
+  const readErrorBanner = () => (
+    <Show when={props.meeting.readError() && matchesActiveRoom()}>
+      <div class="meeting-alert meeting-alert--row" role="alert">
+        <span>{props.meeting.readError()}</span>
+        <Show when={props.connected}>
+          <button
+            type="button"
+            class="button button--secondary button--small"
+            disabled={props.meeting.pending()}
+            onClick={() => void props.meeting.refresh(true)}
+          >
+            <Icon name="refresh" size={14} />
+            Refresh
+          </button>
+        </Show>
+      </div>
+    </Show>
+  )
+
   return (
-    <section class="meeting-surface" data-screen={screen()} aria-label="Meeting workspace">
+    <section class="meeting-surface" data-screen={screen()} aria-label="Meeting workspace" onKeyDown={handleSurfaceKeyDown}>
       <Show when={screen() === "home" || screen() === "sources"}>
         <div class="meeting-home">
           <div class="meeting-home__sky" aria-hidden="true" />
           <div class="meeting-home__hero">
-            <MeetingRibbon paused={paused()} />
+            <MeetingRibbon paused={pausing() || paused() || disconnected()} />
             <h1>{live() ? meetingTitle() : "New meeting"}</h1>
+            <Show when={live()}>
+              <p class="meeting-meta">{`Current source: ${sourceLabel()} · ${micLabel()}`}</p>
+              <p class="meeting-meta">Changes below apply to the next meeting.</p>
+            </Show>
             <div class="meeting-source-row" role="group" aria-label="Meeting capture sources">
-              <button type="button" class="button button--ghost button--small" aria-expanded={sourceMenuOpen()} onClick={() => setSourceMenuOpen(open => !open)}>
+              <button ref={sourceButton} type="button" class="button button--ghost button--small" aria-expanded={sourceMenuOpen()} onClick={() => setSourceMenuOpen(open => !open)}>
                 <Icon name={source() === "system-audio" ? "monitor" : "panel-left"} size={16} />
-                {sourceLabel()}
+                {nextSource()}
                 <Icon name="chevron-down" size={14} />
               </button>
               <span class="meeting-divider" aria-hidden="true" />
@@ -695,25 +1071,26 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
                 {micEnabled() ? "Mic on" : "Mic off"}
               </button>
               <span class="meeting-divider" aria-hidden="true" />
-              <button type="button" class={`button button--ghost button--small${meetAttached() ? " meeting-chip--active" : ""}`} onClick={() => setLinkOpen(open => !open)}>
+              <button ref={linkButton} type="button" class={`button button--ghost button--small${meetAttached() ? " meeting-chip--active" : ""}`} onClick={() => setLinkOpen(open => !open)}>
                 <Icon name="external" size={16} />
                 {meetAttached() ? "Meet attached" : "Add Meet link"}
               </button>
             </div>
             {sourcePicker()}
             {linkEditor()}
-            <button type="button" class="button button--primary meeting-record-cta" onClick={startRecording}>
+            <button type="button" class="button button--primary meeting-record-cta" disabled={phase() === "leaving" || !live() && (props.meeting.pending() || !props.connected || !!setupIssue())} onClick={startRecording}>
               <span class="meeting-record-dot" aria-hidden="true" />
               {live() ? "Return to meeting" : "Start recording"}
             </button>
+            <Show when={props.meeting.error()}><p class="meeting-alert" role="alert">{props.meeting.error()}</p></Show>
             <p class="meeting-meta" role="status">
-              {setupIssue()
+              {!props.connected ? "Connect to the runtime before starting a meeting." : setupIssue()
                 ? setupIssue()
                 : startStatus()
                   ? startStatus()
                   : source() === "system-audio"
-                    ? `${sourceLabel()}${micEnabled() ? " and microphone" : " only"} · System audio requires the native desktop runtime; browser capture uses Meet tab.`
-                    : `${sourceLabel()}${micEnabled() ? " and microphone" : " only"} · A Meet link alone does not confirm capture.`}
+                    ? `${nextSource()}${micEnabled() ? " and microphone" : " only"} · Native capture requires macOS 14.2 or newer. Browser capture uses Meet tab.`
+                    : `${nextSource()}${micEnabled() ? " and microphone" : " only"} · A Meet link alone does not confirm capture.`}
             </p>
           </div>
           <section class="meeting-recent" aria-label="Recent meetings">
@@ -764,32 +1141,32 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
           {linkEditor()}
           <div class={`meeting-controls-card${disconnected() ? " meeting-controls-card--lost" : paused() ? " meeting-controls-card--paused" : ""}`} role="region" aria-label="Recording controls">
             <div class="meeting-readout">
-              <span class={`meeting-led${disconnected() || paused() ? " meeting-led--warn" : ""}`} aria-hidden="true" />
-              <time class="meeting-clock">{formatElapsedClock(latestStartMs())}</time>
+              <span class={`meeting-led${disconnected() || paused() ? " meeting-led--warn" : !listening() ? " meeting-led--idle" : ""}`} aria-hidden="true" />
+              <time class="meeting-clock" title="Observed recording time">{formatElapsedClock(displayElapsedMs())}</time>
             </div>
             <div class="meeting-meter-area" role="status">
               <Show when={disconnected()}><span class="meeting-state-word"><Icon name="refresh" size={16} class="meeting-spin" /> Reconnecting…</span></Show>
               <Show when={!disconnected() && paused()}><span class="meeting-state-word">Paused</span></Show>
-              <Show when={!disconnected() && !paused() && live()}>
+              <Show when={listening()}>
                 <div class="meeting-live-meter">
                   <MeetingMeter count={48} seed={3} moving wide />
                   <span class="meeting-sr-only">Listening</span>
                 </div>
               </Show>
-              <Show when={!disconnected() && !paused() && !live()}><span>No active meeting</span></Show>
+              <Show when={!disconnected() && !paused() && !listening()}><span>{inactiveLabel()}</span></Show>
             </div>
             <span class="meeting-divider meeting-divider--tall" aria-hidden="true" />
             <div class="meeting-source-row meeting-source-row--compact">
-              <button type="button" class="button button--ghost button--small" aria-expanded={sourceMenuOpen()} onClick={() => setSourceMenuOpen(open => !open)}>
+              <button ref={sourceButton} type="button" class="button button--ghost button--small" aria-expanded={sourceMenuOpen()} onClick={() => setSourceMenuOpen(open => !open)}>
                 <Icon name={boundSource() === "system-audio" ? "monitor" : "panel-left"} size={15} />
                 {sourceLabel()}
               </button>
               <button type="button" class={`button button--ghost button--small${boundMic() ? " meeting-chip--active" : ""}`} aria-pressed={boundMic()} onClick={() => setMicEnabled(on => !on)}>
                 <Icon name={boundMic() ? "microphone" : "microphone-off"} size={15} />
-                {boundMic() ? "Mic on" : "Mic off"}
+                {micLabel()}
               </button>
               <Show when={live()}>
-                <span class="meeting-meta">Source changes apply to your next meeting.</span>
+                <span class="meeting-meta">Next meeting: {nextSource()} · {micEnabled() ? "Mic on" : "Mic off"}</span>
               </Show>
             </div>
             <div class="meeting-control-actions">
@@ -815,16 +1192,20 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
           {sourcePicker()}
           <Show when={disconnected()}>
             <p class="meeting-alert" role="alert">
-              {textOf(activeSnapshot()?.reason) ?? "Audio source disconnected. Prior transcript evidence is preserved."}
+              {textOf(activeSnapshot()?.reason) ?? "Audio source disconnected."} Audio gap · Earlier transcript entries are preserved.
             </p>
           </Show>
           <Show when={!disconnected() && screen() === "disconnected"}>
             <p class="meeting-meta" role="status">
               {live()
-                ? "Audio source is connected — no disconnect reported."
+                ? listening() ? "Audio source is connected — no disconnect reported." : "No disconnect reported. Waiting for audio."
                 : "No active meeting. Recovery controls appear here when an audio source disconnects mid-meeting."}
             </p>
           </Show>
+          <Show when={props.meeting.error()}>
+            <p class="meeting-alert" role="alert">{props.meeting.error()}</p>
+          </Show>
+          {readErrorBanner()}
           <Show when={!paused() && screen() === "paused"}>
             <p class="meeting-meta" role="status">
               {live()
@@ -850,6 +1231,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
               </div>
               <Show when={transcriptSearchOpen()}>
                 <input
+                  ref={transcriptSearchInput}
                   class="input meeting-search-input"
                   type="search"
                   aria-label="Filter transcript"
@@ -859,7 +1241,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
                 />
               </Show>
               {transcriptEntries()}
-              <Show when={live() && !disconnected() && !paused()}>
+              <Show when={listening()}>
                 <div class="meeting-listening" role="status">
                   <MeetingMeter count={7} seed={5} moving />
                   <span>Listening…</span>
@@ -871,7 +1253,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
               <Show when={!disconnected() && paused()}>
                 <div class="meeting-listening" role="status">Paused</div>
               </Show>
-              <Show when={!followLive() && !onlyBookmarks() && !transcriptQuery()}>
+              <Show when={!followLive() && !onlyBookmarks() && !transcriptQuery().trim()}>
                 <button type="button" class="button button--secondary button--small meeting-jump-live" onClick={jumpToLive}>
                   Jump to live
                   <Icon name="chevron-down" size={14} />
@@ -885,48 +1267,42 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
                   <button type="button" class="button button--ghost button--small" onClick={() => setScreen(screen() === "ask" ? "live" : "ask")}>
                     {screen() === "ask" ? "Live notes" : "Questions"}
                   </button>
-                  <button type="button" class="button button--ghost button--icon" aria-label="Copy live notes" onClick={handleCopySummary}>
+                  <button type="button" class="button button--ghost button--icon" aria-label="Copy live notes" onClick={() => handleCopySummary(false)}>
                     <Icon name="copy" size={15} />
                   </button>
                 </div>
               </div>
               <div class="meeting-notes-body">
                 <Show when={screen() === "ask"} fallback={
-                  <For each={[...(activeNotes()?.findings ?? []), ...(activeNotes()?.proposals ?? [])]} fallback={<p class="meeting-empty">Decisions and next steps will appear here.</p>}>
-                    {item => {
-                      const firstRef = () => item.segmentIds[0] ? textOf(item.segmentIds[0]) : undefined
-                      const refRow = () => segments().find(seg => textOf(seg.id) === firstRef())
-                      return (
-                        <article class="meeting-note-card">
-                          <div class="meeting-note-card__head">
-                            <strong>{textOf(item.status) ?? "Note"}</strong>
-                            <Show when={firstRef()}>
-                              {refID => (
-                                <button type="button" class="meeting-stamp" onClick={() => jumpToSegment(refID())}>
-                                  {refRow()?.startMs !== undefined ? formatSegmentStamp(refRow()!.startMs) : refID()}
-                                </button>
-                              )}
-                            </Show>
-                          </div>
-                          <p>{textOf(item.text)}</p>
-                        </article>
-                      )
-                    }}
+                  <For
+                    each={[
+                      ...(activeNotes()?.findings ?? []).map(item => ({
+                        item,
+                        tone: isQuestionItem(item) ? "question" : "decision",
+                        label: isQuestionItem(item) ? "Open question" : "Decision",
+                      })),
+                      ...(activeNotes()?.proposals ?? []).map(item => ({
+                        item,
+                        tone: "action",
+                        label: "Action item",
+                      })),
+                    ]}
+                    fallback={<p class="meeting-empty">Decisions and next steps will appear here.</p>}
+                  >
+                    {entry => (
+                      <article class={`meeting-note-card meeting-note-card--${entry.tone}`}>
+                        <div class="meeting-note-card__head">
+                          <strong>{entry.label}</strong>
+                          {evidenceStamps(entry.item.segmentIds)}
+                        </div>
+                        <p>{textOf(entry.item.text)}</p>
+                      </article>
+                    )}
                   </For>
                 }>
-                  <p class="meeting-meta">Read-only grounded answers cite transcript and Meet chat timestamps. Tools that modify work are disabled here.</p>
-                  <Show when={props.meeting.heldWork()}>
-                    <div class="meeting-note-card" role="status">
-                      <p>Admission unconfirmed. Check the private Session before retrying or discarding this request.</p>
-                      <Show when={!props.meeting.pending()}>
-                        <button type="button" class="button button--secondary button--small" onClick={() => props.meeting.discardWork()}>
-                          Discard local request
-                        </button>
-                      </Show>
-                    </div>
-                  </Show>
-                  <Show when={askStatus()}><p class="meeting-empty" role="status">{askStatus()}</p></Show>
-                  <Show when={!segments().length && !askStatus()}>
+                  <p class="meeting-meta">Read-only answers quote the loaded transcript and Meet chat. No tools run.</p>
+                  {answer()}
+                  <Show when={!segments().length && !asked()}>
                     <p class="meeting-empty">No transcript evidence yet. Missing evidence will be reported instead of guessed.</p>
                   </Show>
                 </Show>
@@ -942,83 +1318,62 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
           {headBar(true)}
           {renameEditor()}
           <div class="meeting-meta-row">
-            <span>{sourceLabel()}</span>
-            <time>{formatElapsedClock(latestStartMs())}</time>
+            <span>{activeSnapshot() && snapshotCaptureSource(activeSnapshot()!) === "system-audio" ? "System audio" : activeSnapshot() && snapshotCaptureSource(activeSnapshot()!) === "meet-tab" ? "Meet tab" : "Source not reported"}</span>
+            <span class="meeting-meta-sep" aria-hidden="true" />
+            <time>{formatElapsedClock(displayElapsedMs())}</time>
+            <Show when={interrupted()}><span class="meeting-meta" role="status">Interrupted · {hasRecapContent(activeNotes()) ? "Retained notes shown below" : "No finalized notes reported"}</span></Show>
             <Show when={recapSaved()}>
+              <span class="meeting-meta-sep" aria-hidden="true" />
               <span class="meeting-saved"><Icon name="check" size={14} /> Saved</span>
             </Show>
             <Show when={copyNotice()}><span role="status">{copyNotice()}</span></Show>
           </div>
+          <Show when={props.meeting.error()}>
+            <p class="meeting-alert" role="alert">{props.meeting.error()}</p>
+          </Show>
+          {readErrorBanner()}
           <Show
-            when={segments().length > 0 || (activeNotes()?.findings.length ?? 0) > 0 || (activeNotes()?.proposals.length ?? 0) > 0 || Boolean(textOf(activeNotes()?.summary))}
-            fallback={
-              <MeetingEmptyState
-                elapsedMs={latestStartMs()}
-                notes={activeNotes()}
-                onNewMeeting={() => setScreen("home")}
-                onAudioSources={() => {
-                  setScreen("sources")
-                  setSourceMenuOpen(true)
-                }}
-              />
-            }
+            when={hasRecapContent(activeNotes())}
+            fallback={emptyState(false)}
           >
             <div class="meeting-live-grid meeting-recap-grid">
               <section class="meeting-summary-pane">
                 <h2>Summary</h2>
-                <p>{textOf(activeNotes()?.summary) ?? "No summary reported."}</p>
+                <p>{textOf(activeNotes()?.summary)?.trim() || "No summary reported."}</p>
                 <Show when={recapDecisions().length > 0}>
-                  <section>
+                  <section class="meeting-recap-section">
                     <h2>Decisions</h2>
-                    <For each={recapDecisions()}>{item => {
-                      const firstRef = () => item.segmentIds[0] ? textOf(item.segmentIds[0]) : undefined
-                      const refRow = () => segments().find(seg => textOf(seg.id) === firstRef())
-                      return (
-                        <div class="meeting-fact">
-                          <Icon name="check" size={16} />
-                          <span>{textOf(item.text)}</span>
-                          <Show when={firstRef()}>
-                            {refID => <button type="button" class="meeting-stamp" onClick={() => jumpToSegment(refID())}>{refRow()?.startMs !== undefined ? formatSegmentStamp(refRow()!.startMs) : refID()}</button>}
-                          </Show>
-                        </div>
-                      )
-                    }}</For>
+                    <For each={recapDecisions()}>{item => (
+                      <div class="meeting-fact">
+                        <Icon name="check" size={16} />
+                        <span>{textOf(item.text)}</span>
+                        {evidenceStamps(item.segmentIds)}
+                      </div>
+                    )}</For>
                   </section>
                 </Show>
                 <Show when={(activeNotes()?.proposals.length ?? 0) > 0}>
-                  <section>
+                  <section class="meeting-recap-section">
                     <h2>Next steps</h2>
-                    <For each={activeNotes()?.proposals}>{item => {
-                      const firstRef = () => item.segmentIds[0] ? textOf(item.segmentIds[0]) : undefined
-                      const refRow = () => segments().find(seg => textOf(seg.id) === firstRef())
-                      return (
-                        <div class="meeting-fact">
-                          <Icon name="arrow-right" size={16} />
-                          <span>{textOf(item.text)}</span>
-                          <Show when={firstRef()}>
-                            {refID => <button type="button" class="meeting-stamp" onClick={() => jumpToSegment(refID())}>{refRow()?.startMs !== undefined ? formatSegmentStamp(refRow()!.startMs) : refID()}</button>}
-                          </Show>
-                        </div>
-                      )
-                    }}</For>
+                    <For each={activeNotes()?.proposals}>{item => (
+                      <div class="meeting-fact">
+                        <Icon name="arrow-right" size={16} />
+                        <span>{textOf(item.text)}</span>
+                        {evidenceStamps(item.segmentIds)}
+                      </div>
+                    )}</For>
                   </section>
                 </Show>
                 <Show when={recapQuestions().length > 0}>
-                  <section>
+                  <section class="meeting-recap-section">
                     <h2>Open questions</h2>
-                    <For each={recapQuestions()}>{item => {
-                      const firstRef = () => item.segmentIds[0] ? textOf(item.segmentIds[0]) : undefined
-                      const refRow = () => segments().find(seg => textOf(seg.id) === firstRef())
-                      return (
-                        <div class="meeting-fact">
-                          <Icon name="help" size={16} />
-                          <span>{textOf(item.text)}</span>
-                          <Show when={firstRef()}>
-                            {refID => <button type="button" class="meeting-stamp" onClick={() => jumpToSegment(refID())}>{refRow()?.startMs !== undefined ? formatSegmentStamp(refRow()!.startMs) : refID()}</button>}
-                          </Show>
-                        </div>
-                      )
-                    }}</For>
+                    <For each={recapQuestions()}>{item => (
+                      <div class="meeting-fact">
+                        <Icon name="help" size={16} />
+                        <span>{textOf(item.text)}</span>
+                        {evidenceStamps(item.segmentIds)}
+                      </div>
+                    )}</For>
                   </section>
                 </Show>
                 <Show when={textOf(activeNotes()?.plan)?.trim()}>
@@ -1033,8 +1388,30 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
               <section class="meeting-notes-pane">
                 <div class="meeting-pane-head">
                   <div class="meeting-seg meeting-seg--underline" role="tablist" aria-label="Recap view">
-                    <button type="button" role="tab" aria-selected={recapTab() === "transcript"} class={`meeting-seg__btn${recapTab() === "transcript" ? " meeting-seg__btn--active" : ""}`} onClick={() => setRecapTab("transcript")}>Transcript</button>
-                    <button type="button" role="tab" aria-selected={recapTab() === "bookmarks"} class={`meeting-seg__btn${recapTab() === "bookmarks" ? " meeting-seg__btn--active" : ""}`} onClick={() => setRecapTab("bookmarks")}>Bookmarks</button>
+                    <button
+                      ref={transcriptTabButton}
+                      id="meeting-recap-tab-transcript"
+                      type="button"
+                      role="tab"
+                      aria-selected={recapTab() === "transcript"}
+                      aria-controls="meeting-recap-panel-transcript"
+                      tabindex={recapTab() === "transcript" ? 0 : -1}
+                      class={`meeting-seg__btn${recapTab() === "transcript" ? " meeting-seg__btn--active" : ""}`}
+                      onClick={() => switchRecapTab("transcript")}
+                      onKeyDown={handleRecapTabKeyDown}
+                    >Transcript</button>
+                    <button
+                      ref={bookmarksTabButton}
+                      id="meeting-recap-tab-bookmarks"
+                      type="button"
+                      role="tab"
+                      aria-selected={recapTab() === "bookmarks"}
+                      aria-controls="meeting-recap-panel-bookmarks"
+                      tabindex={recapTab() === "bookmarks" ? 0 : -1}
+                      class={`meeting-seg__btn${recapTab() === "bookmarks" ? " meeting-seg__btn--active" : ""}`}
+                      onClick={() => switchRecapTab("bookmarks")}
+                      onKeyDown={handleRecapTabKeyDown}
+                    >Bookmarks</button>
                   </div>
                   <button type="button" class="button button--ghost button--icon" aria-label="Search transcript" onClick={() => setTranscriptSearchOpen(open => !open)}>
                     <Icon name="search" size={15} />
@@ -1042,6 +1419,7 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
                 </div>
                 <Show when={transcriptSearchOpen()}>
                   <input
+                    ref={transcriptSearchInput}
                     class="input meeting-search-input"
                     type="search"
                     aria-label="Filter recap transcript"
@@ -1050,7 +1428,11 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
                     onInput={event => setTranscriptQuery(event.currentTarget.value)}
                   />
                 </Show>
-                {transcriptEntries()}
+                {transcriptEntries({
+                  id: recapTab() === "bookmarks" ? "meeting-recap-panel-bookmarks" : "meeting-recap-panel-transcript",
+                  labelledBy: recapTab() === "bookmarks" ? "meeting-recap-tab-bookmarks" : "meeting-recap-tab-transcript",
+                })}
+                {answer()}
                 {askComposer()}
               </section>
             </div>
@@ -1077,6 +1459,13 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
             language={prefs().language}
             liveProvider={activeSnapshot() ? textOf(activeSnapshot()!.liveProvider) : undefined}
             liveModel={activeSnapshot() ? textOf(activeSnapshot()!.liveModel) : undefined}
+            ended={phase() === "left" || (!live() && Boolean(activeNotes()) && !activeSnapshot())}
+            paused={paused()}
+            disconnected={disconnected()}
+            error={props.meeting.error() || undefined}
+            readError={matchesActiveRoom() ? (props.meeting.readError() || undefined) : undefined}
+            onRefresh={props.connected && matchesActiveRoom() ? () => void props.meeting.refresh(true) : undefined}
+            onBack={props.onBack}
             onOpenTranscript={() => setScreen(live() ? "live" : "recap")}
           />
         </div>
@@ -1084,15 +1473,8 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
 
       <Show when={screen() === "empty"}>
         <div class="meeting-page">
-          <MeetingEmptyState
-            elapsedMs={latestStartMs()}
-            notes={activeNotes()}
-            onNewMeeting={() => setScreen("home")}
-            onAudioSources={() => {
-              setScreen("sources")
-              setSourceMenuOpen(true)
-            }}
-          />
+          {readErrorBanner()}
+          {emptyState(true)}
         </div>
       </Show>
     </section>

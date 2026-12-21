@@ -3,7 +3,7 @@ import type { VoiceChoice } from "./voice-session"
 
 export type CueMoment = "listen" | "pause" | "done"
 
-export type SpeechRequest = { readonly key: string; readonly route: "device" | VoiceChoice; readonly text: string; readonly voice: string; readonly persona: VoicePersona; readonly locale: string; readonly speed: number; readonly profile?: string }
+export type SpeechRequest = { readonly key: string; readonly route: "device" | VoiceChoice; readonly text: string; readonly voice: string; readonly persona: VoicePersona; readonly locale: string; readonly speed: number; readonly profile?: string; readonly routeToken?: string }
 export type CueRequest = { readonly key: string; readonly route: "cue"; readonly cue: "glass" | "felt"; readonly moment: CueMoment }
 export type AuditionRequest = SpeechRequest | CueRequest
 

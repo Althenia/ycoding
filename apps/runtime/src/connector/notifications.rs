@@ -16,6 +16,8 @@ use ycoding_protocol::v5;
 pub(super) const TYPES: &[&str] = &[
     "session.created.2",
     "session.deleted.2",
+    "session.archived.2",
+    "session.unarchived.2",
     "session.updated.1",
     "session.renamed.1",
     "session.moved.1",

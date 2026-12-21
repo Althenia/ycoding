@@ -148,6 +148,14 @@ export function reportLabel(row: Pick<UsageReportRow, "key" | "label">, group: U
 
 export const visibleProviders = (providers: readonly UsageProvider[]) => providers.filter((provider) => provider.source !== "local_session")
 
+export function sortProvidersActiveFirst(providers: readonly UsageProvider[]): readonly UsageProvider[] {
+  const isUnsupportedOnly = (provider: UsageProvider) => provider.status === "unsupported" && provider.windows.length === 0
+  return [
+    ...providers.filter((provider) => !isUnsupportedOnly(provider)),
+    ...providers.filter(isUnsupportedOnly),
+  ]
+}
+
 export const zonedTime = (time: number, timeZone?: string) => new Intl.DateTimeFormat("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone, timeZoneName: "short" }).format(time)
 
 export function providerLimitStatus(provider: UsageProvider, timeZone?: string): { readonly text: string; readonly action?: "sign-in" | "retry" } | undefined {

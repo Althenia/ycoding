@@ -278,6 +278,7 @@ async fn admit(
             .map_err(|_| VoiceError::Invalid)?,
         preview: params.preview.unwrap_or(false),
         profile: params.profile,
+        route_token: params.route_token,
         live_generation: params.live_generation,
         live_intent: params.live_intent,
         check: params.check.unwrap_or(false),

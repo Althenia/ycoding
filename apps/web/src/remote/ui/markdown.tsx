@@ -305,7 +305,7 @@ export function Markdown(props: { readonly text: string; readonly assistant?: An
     return value && (value.blocks.length > 0 || (!value.legacy.length && value.segments.some(segment => segment.type === "pending"))) ? value : undefined
   }
   return <Show when={interleaved() && props.assistant} fallback={<LegacyMarkdown text={props.text} assistant={props.assistant} />}>{origin =>
-    <div class="transcript-md"><Interleaved compiled={interleaved()!} origin={origin()} text={TextBlocks} /></div>}
+    <div class="transcript-md"><Interleaved compiled={interleaved()!} origin={origin()} streaming={props.streaming} text={TextBlocks} /></div>}
   </Show>
 }
 

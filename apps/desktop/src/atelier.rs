@@ -403,6 +403,7 @@ pub(crate) struct Step {
     pub agent: Option<String>,
     pub completed: Option<u64>,
     pub parts: Vec<Recorded>,
+    pub failure: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -586,6 +587,7 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
             agent: unit.agent.clone(),
             completed: None,
             parts: Vec::new(),
+            failure: None,
         };
         let mut has_text = false;
         for (ordinal, part) in message.parts.iter().enumerate() {
@@ -678,6 +680,24 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
                         }),
                     }
                 }
+                MessagePart::Failure { message, completed } => {
+                    step.completed = *completed;
+                    step.failure = Some(message.clone());
+                    unit.status = Status::Failed;
+                    let title = crate::timeline::first_line(message, 72);
+                    if let Some(Recorded::Reply { title: last, .. }) = step.parts.last_mut() {
+                        *last = title;
+                    } else {
+                        step.parts.push(Recorded::Reply {
+                            ordinal,
+                            title,
+                            status: Status::Failed,
+                        });
+                    }
+                    if !has_text {
+                        unit.answer = None;
+                    }
+                }
                 _ => {}
             }
         }
@@ -704,6 +724,10 @@ pub fn units(messages: &[Message], running: bool) -> Vec<Unit> {
 }
 
 impl Unit {
+    pub(crate) fn failure(&self) -> Option<&str> {
+        self.recorded.last()?.failure.as_deref()
+    }
+
     fn record_reply(
         &mut self,
         step: &mut Step,

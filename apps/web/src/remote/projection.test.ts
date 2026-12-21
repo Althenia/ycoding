@@ -82,7 +82,7 @@ test("guardrail grades survive review items, pending escalations, and live settl
   const settled = applySessionEvent(createSessionView("ses_a"), event, 3)
   expect(settled.guardrailDecisions).toEqual([{ sessionID: "ses_a", requestID: "grq_a", created: 3, reply: "always", ...escalation }])
   expect(applySessionEvent(settled, event, 4).guardrailDecisions).toHaveLength(1)
-  expect(applySessionEvent(settled, { type: "guardrail.replied", created: 3, data: { sessionID: "ses_a", rootSessionID: "ses_root", requestID: "grq_a", reply: "always", decidedBy: "decision-model", ...escalation } }, 3).guardrailDecisions).toEqual(settled.guardrailDecisions)
+  expect(applySessionEvent(settled, { type: "guardrail.replied", created: 3, data: { sessionID: "ses_a", rootSessionID: "ses_root", requestID: "grq_a", reply: "always", decidedBy: "decision-model", ...escalation } }, 3).guardrailDecisions).toEqual([{ sessionID: "ses_a", requestID: "grq_a", created: 3, reply: "always", ...escalation, decidedBy: "decision-model" }])
   expect(applySessionEvent(createSessionView("ses_other"), event, 3).guardrailDecisions).toEqual([])
   expect(applySessionEvent(createSessionView("ses_a"), { id: "evt_escalation", type: "session.guardrail.escalated.1", created: 2, data: { sessionID: "ses_a", ...escalation } }, 2).messages[0]).toMatchObject({ kind: "system", guardrail: escalation })
 })

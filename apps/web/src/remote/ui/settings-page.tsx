@@ -11,9 +11,10 @@ import type { PaletteModelBinding } from "./command-palette-model"
 import { navigateWorkspace } from "./composer-shortcuts"
 import { MeetingDefaults } from "./meeting-settings"
 import { ModelControl } from "./model-control"
+import { resolveVoicePageScreen } from "./voice-audio-page"
 import { QuotaInterval } from "./quota-interval"
 import { parseScreenHash, screenByNumber } from "./screen-index-model"
-import { ManagementPage } from "./management-pages"
+import { createManagementNavigation, ManagementPage } from "./management-pages"
 import { AccountSettings, AppSettings, AppearanceSettings, DeviceSettings, ExternalNotificationSettings, LatencySettings, MachineSettings, NotificationSettings, OfficeSettings, PermissionSettings, VoiceSettings } from "./settings"
 import { allSettingsPages, isManagementPage, managementMatches, managementPages, settingsDestination, settingsGroups, settingsMatches, settingsPages, type SettingsPageInfo } from "./settings-navigation"
 import { useTheme } from "../../theme/theme-store"
@@ -105,10 +106,18 @@ function SwitchControl(props: {
   )
 }
 
+function formatShortcut(chord: string, mac: boolean): string {
+  if (!mac) return chord.replace("Mod", "Ctrl")
+  return chord
+    .split("+")
+    .map((part) => part === "Mod" ? "⌘" : part === "Alt" ? "⌥" : part === "Shift" ? "⇧" : part)
+    .join(" ")
+}
+
 function KeyboardSettings(props: { readonly registerReset: (handler: (() => void) | undefined) => void }) {
   const [recording, record] = createSignal<WorkspaceAction>()
   const [message, report] = createSignal("")
-  const platform = navigator.platform.includes("Mac") ? "⌘" : "Ctrl"
+  const isMac = navigator.platform.includes("Mac")
   const resetShortcuts = () => {
     record(undefined)
     report(updateWorkspaceDisplay({ keys: displayDefaults.keys }) ? "Shortcuts reset to defaults." : "Cannot save shortcuts in this browser.")
@@ -137,7 +146,7 @@ function KeyboardSettings(props: { readonly registerReset: (handler: (() => void
     <section class="preferences__group" aria-labelledby="keys-workspace-heading">
       <h2 id="keys-workspace-heading">Workspace</h2>
       <For each={actionKeys}>{(action) => <SettingsRow label={workspaceActions[action]}>
-        <button type="button" class="button preferences__key-button" aria-pressed={recording() === action} onClick={() => { report(""); record(recording() === action ? undefined : action) }}><kbd>{recording() === action ? "Press keys…" : workspaceDisplay().keys[action].replace("Mod", platform)}</kbd></button>
+        <button type="button" class="button preferences__key-button" aria-pressed={recording() === action} onClick={() => { report(""); record(recording() === action ? undefined : action) }}><kbd>{recording() === action ? "Press keys…" : formatShortcut(workspaceDisplay().keys[action], isMac)}</kbd></button>
       </SettingsRow>}</For>
     </section>
     <section class="preferences__group" aria-labelledby="keys-control-heading">
@@ -191,7 +200,7 @@ function DisplaySettings(props: { readonly reducedMotion: boolean; readonly regi
               >
                 <span class="preferences__swatch-dot" style={{ "--swatch-color": accents[name] }}>
                   <Show when={pressed()}>
-                    <Icon name="check" size={14} />
+                    <Icon name="check" size={15} />
                   </Show>
                 </span>
               </button>
@@ -281,6 +290,7 @@ const toolCallLabels: Record<ToolCallMode, string> = {
 function WorkspaceSettings(props: {
   readonly goalDrafts: () => Readonly<Record<string, string>>
   readonly setGoalDraft: (sessionID: string, value: string | undefined) => void
+  readonly registerReset: (handler: (() => void) | undefined) => void
   readonly onOpenModels: (source: HTMLElement) => void
 }) {
   const remote = useRemote()
@@ -292,9 +302,22 @@ function WorkspaceSettings(props: {
   const [goalStatus, setGoalStatus] = createSignal("")
   const [goalSaving, setGoalSaving] = createSignal(false)
   const [failed, setFailed] = createSignal<Partial<WorkspaceDisplay>>()
+  const [displayStatus, setDisplayStatus] = createSignal("")
   const changeDisplay = (patch: Partial<WorkspaceDisplay>) => {
+    setDisplayStatus("")
     setFailed(updateWorkspaceDisplay(patch) ? undefined : patch)
   }
+  const resetConversationPrefs = () => {
+    const patch: Partial<WorkspaceDisplay> = {
+      toolCalls: displayDefaults.toolCalls,
+      collapsePastes: displayDefaults.collapsePastes,
+    }
+    const saved = updateWorkspaceDisplay(patch)
+    setFailed(saved ? undefined : patch)
+    setDisplayStatus(saved ? "Local tool grouping and paste preferences reset." : "")
+  }
+  props.registerReset(resetConversationPrefs)
+  onCleanup(() => props.registerReset(undefined))
   const currentDraft = () => {
     const id = sessionID()
     return id ? props.goalDrafts()[id] : undefined
@@ -330,7 +353,7 @@ function WorkspaceSettings(props: {
           ? `Live session · changes apply immediately to ${sessionLabel()}.`
           : "Select a live session to change autonomy, sandbox, or session goal."}
       </p>
-      <Show when={autonomy()} fallback={<div class="preferences__row"><span class="preferences__copy"><strong>Session defaults</strong><small>Select a session to edit live autonomy and sandbox settings.</small></span><button type="button" class="button preferences__select-action" onClick={() => navigateWorkspace(4)}>Select a session</button></div>}>{(modes) => <>
+      <Show when={autonomy()} fallback={<div class="preferences__row"><span class="preferences__copy"><strong>No active session</strong><small>Select a session to edit live autonomy and sandbox settings.</small></span><button type="button" class="button preferences__select-action" onClick={() => navigateWorkspace(4)}>Select a session</button></div>}>{(modes) => <>
         <For each={autonomyCategories}>{(category) => <SettingsRow label={category.charAt(0).toUpperCase() + category.slice(1)}>
           <select aria-label={category} value={modes()[category]} disabled={!enabled()} onChange={(event) => {
             const mode = readAutonomyMode(event.currentTarget.value)
@@ -400,9 +423,10 @@ function WorkspaceSettings(props: {
       </SettingsRow>
       <div class="preferences__row">
         <span class="preferences__copy"><strong>Model & reasoning</strong><small>Use your own model and variant.</small></span>
-        <button type="button" class="button preferences__select-action" onClick={(event) => props.onOpenModels(event.currentTarget)}>Model & reasoning</button>
+        <button type="button" class="preferences__link-action" onClick={(event) => props.onOpenModels(event.currentTarget)}>Model & reasoning<Icon name="chevron-right" size={18} aria-hidden="true" /></button>
       </div>
       <Show when={failed()}>{(patch) => <p class="preferences__alert" role="alert">This browser could not save your preference. <button type="button" class="button button--small" onClick={() => changeDisplay(patch())}>Retry</button></p>}</Show>
+      <Show when={displayStatus()}><p class="preferences__status" role="status">{displayStatus()}</p></Show>
     </section>
   </>
 }
@@ -599,6 +623,12 @@ function CatalogSettings(props: SettingsProps & { integrations: boolean }) {
 }
 
 export function SettingsPage(props: SettingsProps) {
+  const remote = useRemote()
+  const navigationScope = createMemo(() => JSON.stringify([remote.state().owner?.id, remote.state().activeDeviceID, props.target && catalogKey(props.target)]))
+  const navigation = createMemo(() => {
+    navigationScope()
+    return createManagementNavigation()
+  })
   const [query, setQuery] = createSignal("")
   const [list, showList] = createSignal(false)
   const motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)")
@@ -617,6 +647,10 @@ export function SettingsPage(props: SettingsProps) {
     return target === undefined ? undefined : allSettingsPages.find((page) => page.id === target)
   }
   const [current, select] = createSignal(fromHash() ?? settingsPages[0]!)
+  const [accessScreen, setAccessScreen] = createSignal(parseScreenHash(location.hash))
+  const [voiceScreen, setVoiceScreen] = createSignal(resolveVoicePageScreen(parseScreenHash(location.hash))?.screen ?? 56)
+  const voiceOverview = () => current().id === 56 && voiceScreen() === 56
+  const management = () => isManagementPage(current().id)
   const [goalDrafts, setGoalDrafts] = createSignal<Readonly<Record<string, string>>>({})
   const setGoalDraft = (sessionID: string, value: string | undefined) => {
     setGoalDrafts((prev) => {
@@ -628,12 +662,27 @@ export function SettingsPage(props: SettingsProps) {
   const origin = () => origins().at(-1)
   const matches = createMemo(() => settingsMatches(query()))
   const mgMatches = createMemo(() => managementMatches(query()))
-  const allMatches = createMemo(() => [...matches(), ...mgMatches()])
+  const allMatches = createMemo(() => {
+    const term = query().trim().toLowerCase()
+    const pages = [...matches(), ...mgMatches()]
+    const exact = pages.find((page) => page.title.toLowerCase() === term)
+    return exact ? [exact, ...pages.filter((page) => page !== exact)] : pages
+  })
   const offsets = new Map<number, number>()
   let input!: HTMLInputElement
   let railNav!: HTMLElement
   let body!: HTMLElement
+  let inner!: HTMLDivElement
   let title!: HTMLHeadingElement
+  const narrowQuery = window.matchMedia("(max-width: 760px)")
+  const saveScrollOffset = () => {
+    if (!list() && body?.isConnected) offsets.set(current().id, body.scrollTop)
+  }
+  const revealCurrentNav = () => {
+    queueMicrotask(() => {
+      railNav?.parentElement?.querySelector<HTMLButtonElement>('button[aria-current="page"]')?.scrollIntoView({ block: "nearest" })
+    })
+  }
   const restoreScroll = (pageID: number, targetOffset: number) => {
     const apply = () => {
       if (!body.isConnected || current().id !== pageID) return
@@ -644,18 +693,27 @@ export function SettingsPage(props: SettingsProps) {
       if (targetOffset > 0) requestAnimationFrame(apply)
     })
   }
-  const open = (page: SettingsPageInfo, updateHash = true, options?: { readonly resetOrigin?: boolean; readonly restoreFocusLabel?: string; readonly scrollTop?: number }) => {
-    const samePage = current().id === page.id && !list()
+  const open = (page: SettingsPageInfo, updateHash = true, options?: { readonly screen?: number; readonly resetOrigin?: boolean; readonly restoreFocusLabel?: string; readonly scrollTop?: number }) => {
+    const nextVoice = resolveVoicePageScreen(options?.screen)?.screen ?? 56
+    const changedAccess = accessScreen() !== options?.screen && (page.id === 59 || page.id === 63)
+    setAccessScreen(options?.screen)
+    const samePage = !changedAccess && current().id === page.id && !list() && (page.id !== 56 || voiceScreen() === nextVoice)
     if (options?.resetOrigin) setOrigins([])
     if (samePage) {
       if (updateHash) history.replaceState(history.state, "", `#settings/${page.slug}`)
+      revealCurrentNav()
       return
     }
-    offsets.set(current().id, body.scrollTop)
-    const targetOffset = options?.scrollTop ?? offsets.get(page.id) ?? 0
+    saveScrollOffset()
+    const targetOffset = changedAccess ? 0 : options?.scrollTop ?? offsets.get(page.id) ?? 0
+    if (page.id === 56) setVoiceScreen(nextVoice)
     select(page)
+    inner.classList.remove("preferences__scene")
+    inner.getAnimations()
+    inner.classList.add("preferences__scene")
     showList(false)
     if (updateHash) history.replaceState(history.state, "", `#settings/${page.slug}`)
+    revealCurrentNav()
     restoreScroll(page.id, targetOffset)
     queueMicrotask(() => {
       if (!body.isConnected || current().id !== page.id) return
@@ -686,11 +744,18 @@ export function SettingsPage(props: SettingsProps) {
     setOrigins(stack.slice(0, -1))
     open(frame.page, true, { restoreFocusLabel: frame.triggerLabel, scrollTop: frame.scrollTop })
   }
-  const search = () => { showList(true); input.focus() }
+  const search = () => {
+    if (props.phoneLayout || narrowQuery.matches) {
+      saveScrollOffset()
+      showList(true)
+    }
+    input.focus()
+  }
   const backToList = () => {
+    saveScrollOffset()
     showList(true)
     queueMicrotask(() => {
-      const active = railNav?.querySelector<HTMLButtonElement>('button[aria-current="page"]')
+      const active = railNav?.parentElement?.querySelector<HTMLButtonElement>('button[aria-current="page"]')
       if (active) {
         active.scrollIntoView({ block: "nearest" })
         active.focus({ preventScroll: true })
@@ -699,7 +764,9 @@ export function SettingsPage(props: SettingsProps) {
       input.focus({ preventScroll: true })
     })
   }
+  const pairingScreen = () => current().id === 63 && accessScreen() === 67
   const relatedLinks = createMemo(() => current().related.flatMap((id) => {
+    if (voiceOverview() || pairingScreen()) return []
     const entry = screenByNumber(id)
     if (!entry) return []
     const dest = settingsDestination(id)
@@ -708,28 +775,52 @@ export function SettingsPage(props: SettingsProps) {
     return [{ id, name: entry.name, target }]
   }))
   onMount(() => {
+    revealCurrentNav()
+    const syncNarrow = (event: MediaQueryListEvent) => {
+      if (!event.matches && list()) {
+        showList(false)
+        restoreScroll(current().id, offsets.get(current().id) ?? 0)
+        revealCurrentNav()
+      }
+    }
     const jump = (event: Event) => {
       if (!(event instanceof CustomEvent) || typeof event.detail !== "number") return
       const page = allSettingsPages.find((entry) => entry.id === settingsDestination(event.detail))
-      if (page) open(page, false)
+      if (page) open(page, false, { resetOrigin: true, screen: event.detail })
     }
-    const hash = () => { const page = fromHash(); if (page) open(page, false) }
+    const hash = () => {
+      const page = fromHash()
+      if (page) open(page, false, { resetOrigin: true, screen: parseScreenHash(location.hash) })
+    }
     const key = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.altKey || event.metaKey || document.querySelector("dialog[open]") || body.closest("[inert]")) return
       if (event.key === "/" && !(event.target instanceof HTMLElement && event.target.closest("input,textarea,select,[contenteditable]"))) { event.preventDefault(); search() }
-      if (event.key === "Escape" && (list() || query())) { event.preventDefault(); if (query()) setQuery(""); else { showList(false); title.focus() } }
+      if (event.key === "Escape" && (list() || query())) {
+        event.preventDefault()
+        if (query()) {
+          setQuery("")
+        } else {
+          showList(false)
+          restoreScroll(current().id, offsets.get(current().id) ?? 0)
+          title.focus({ preventScroll: true })
+        }
+      }
     }
+    narrowQuery.addEventListener("change", syncNarrow)
     window.addEventListener("ycoding-screen", jump)
     window.addEventListener("hashchange", hash)
     document.addEventListener("keydown", key, true)
     onCleanup(() => {
+      narrowQuery.removeEventListener("change", syncNarrow)
       window.removeEventListener("ycoding-screen", jump)
       window.removeEventListener("hashchange", hash)
       document.removeEventListener("keydown", key, true)
     })
   })
+  const accountLabel = () => remote.state().owner?.id?.trim() || "Account"
+  const accountInitial = () => accountLabel().slice(0, 1).toUpperCase()
   const item = (page: SettingsPageInfo) => <button type="button" aria-current={current().id === page.id ? "page" : undefined} onClick={() => open(page, true, { resetOrigin: true })}><Icon name={page.icon} size={18} />{page.title}</button>
-  return <section class="preferences" classList={{ "preferences--list": list() }} data-reduced-motion={reducedMotion() ? "system" : undefined} aria-label="Settings">
+  return <section class="preferences" classList={{ "preferences--list": list(), "preferences--management": management() }} data-reduced-motion={reducedMotion() ? "system" : undefined} aria-label="Settings">
     <aside class="preferences__rail"><label><Icon name="search" size={17} /><input ref={input} type="search" placeholder="Search settings" aria-label="Search settings" value={query()} onInput={(event) => setQuery(event.currentTarget.value)} onKeyDown={(event) => {
       const first = allMatches()[0]
       if (!event.isComposing && event.key === "Enter" && query().trim().length > 0 && first) { event.preventDefault(); open(first, true, { resetOrigin: true }) }
@@ -738,36 +829,50 @@ export function SettingsPage(props: SettingsProps) {
         <For each={allMatches()} fallback={<><p>No matching settings.</p><button type="button" onClick={() => { setQuery(""); input.focus() }}>Clear search</button></>}>{item}</For>
       </Show>
     </nav><button type="button" class="preferences__person" aria-current={current().id === settingsPages[14]!.id ? "page" : undefined} onClick={() => open(settingsPages[14]!, true, { resetOrigin: true })}>
-      <span class="preferences__person-avatar" aria-hidden="true">P</span>
-      <span class="preferences__person-copy">Personal<small>Account & devices</small></span>
+      <span class="preferences__person-avatar" aria-hidden="true">{accountInitial()}</span>
+      <span class="preferences__person-copy"><span class="preferences__person-name">{accountLabel()}</span><small>Account & devices</small></span>
+      <Icon name="chevron-right" size={16} />
     </button></aside>
-    <article ref={body} class="preferences__body" aria-label="Settings details"><div class="preferences__inner">
-      <button type="button" class="preferences__back" onClick={backToList}><Icon name="arrow-left" />All settings</button>
+    <article ref={body} class="preferences__body" aria-label="Settings details"><div ref={inner} class="preferences__inner preferences__scene">
+      <button type="button" class="preferences__back" onClick={backToList}><Icon name="chevron-left" size={17} />{management() ? "All pages" : "All settings"}</button>
       <Show when={origin()}>{(frame) => <button type="button" class="preferences__origin" onClick={returnToOrigin}><Icon name="arrow-left" size={16} />Back to {frame().page.title}</button>}</Show>
       <div class="preferences__heading">
-        <h1 ref={title} tabIndex={-1}>{current().title}</h1>
-        <Show when={current().id === 49 || current().id === 52}>
-          <button type="button" class="preferences__reset" aria-label={current().id === 49 ? "Reset Appearance settings" : "Reset Keyboard shortcuts"} onClick={() => pageReset?.()}>
+        <Show when={management() || pairingScreen()}><span class="mg-kicker">{management() ? "Management" : "Access & navigation"}</span></Show>
+        <h1 ref={title} tabIndex={-1}>{pairingScreen() ? "Pair a device" : current().title}</h1>
+        <Show when={current().id === 49 || current().id === 50 || current().id === 52 || voiceOverview()}>
+          <button type="button" class="preferences__reset" aria-label={current().id === 49 ? "Reset Appearance settings" : current().id === 50 ? "Reset local tool grouping and paste preferences" : `Reset ${current().title}`} onClick={() => pageReset?.()}>
             <Icon name="reset" size={15} />Reset
           </button>
         </Show>
       </div>
       <div class="settings"><Switch>
-        <Match when={isManagementPage(current().id)}><ManagementPage pageID={current().id} phoneLayout={props.phoneLayout} target={props.target} connect={props.connect} dots={props.dots} onOpenPage={(page) => drillTo(page)} onOpenSession={props.onOpenSession} /></Match>
+        <Match when={management()}><ManagementPage navigation={navigation()} pageID={current().id} phoneLayout={props.phoneLayout} target={props.target} connect={props.connect} dots={props.dots} onOpenPage={drillTo} onOpenSession={props.onOpenSession} /></Match>
         <Match when={current().id === 49}><DisplaySettings reducedMotion={reducedMotion()} registerReset={(handler) => { pageReset = handler }} /></Match>
-        <Match when={current().id === 50}><WorkspaceSettings goalDrafts={goalDrafts} setGoalDraft={setGoalDraft} onOpenModels={(source) => drillTo(settingsPages[5]!, source)} /></Match>
+        <Match when={current().id === 50}><WorkspaceSettings goalDrafts={goalDrafts} setGoalDraft={setGoalDraft} registerReset={(handler) => { pageReset = handler }} onOpenModels={(source) => drillTo(settingsPages[5]!, source)} /></Match>
         <Match when={current().id === 51}><NotificationSettings /><ExternalNotificationSettings /></Match>
         <Match when={current().id === 52}><KeyboardSettings registerReset={(handler) => { pageReset = handler }} /></Match>
-        <Match when={current().id === 53}><Show when={!props.phoneLayout} fallback={<p class="preferences__notice">Office view is available on wider screens.</p>}><OfficeSettings office={props.office} /></Show></Match>
+        <Match when={current().id === 53}><OfficeSettings office={props.office} /><Show when={props.phoneLayout}><p class="preferences__notice">Phones use the simplified Office floor; the detailed interactive map is available on wider screens.</p></Show></Match>
         <Match when={[54, 60].includes(current().id)}><CatalogSettings {...props} integrations={current().id === 60} /></Match>
         <Match when={current().id === 55}><AgentsSkillsSettings {...props} onOpenWorkspace={(source) => drillTo(settingsPages[1]!, source)} onOpenSkillsManager={(source) => drillTo(managementPages[4]!, source)} /></Match>
-        <Match when={current().id === 56}><VoiceSettings /></Match>
+        <Match when={current().id === 56}><VoiceSettings screen={voiceScreen()} registerReset={(handler) => { pageReset = handler }} /></Match>
         <Match when={current().id === 57}><MeetingDefaults /></Match>
         <Match when={current().id === 58}><section class="preferences__group" aria-labelledby="control-pill-heading"><h2 id="control-pill-heading">Control pill</h2><SettingsRow label="Stop immediately" hint="Interrupt active control."><kbd>Esc</kbd></SettingsRow><div class="preferences__row"><span class="preferences__copy"><strong>Live Control</strong><small>Open the Live Control surface and screen overlays.</small></span><button type="button" class="button preferences__select-action" onClick={() => navigateWorkspace(43)}>Manage Live Control</button></div></section></Match>
-        <Match when={current().id === 59}><MachineSettings phoneLayout={props.phoneLayout} /></Match>
-        <Match when={current().id === 61}><PermissionSettings /></Match>
+        <Match when={current().id === 59}><MachineSettings phoneLayout={props.phoneLayout} recovery={accessScreen() === 68} compact /></Match>
+        <Match when={current().id === 61}><PermissionSettings onOpenDiagnostics={(source) => drillTo(settingsPages[13]!, source)} /></Match>
         <Match when={current().id === 62}><AppSettings /><LatencySettings /></Match>
-        <Match when={current().id === 63}><AccountSettings /><DeviceSettings /></Match>
+        <Match when={current().id === 63}>
+          <Show when={accessScreen() === 66}>
+            <section class="preferences__group" data-invite-required aria-labelledby="invite-required-title">
+              <h2 id="invite-required-title">Workspace invitation</h2>
+              <p class="settings__hint">Open the private invitation link from the workspace owner. Review the issuer and destination before accepting. Accepting replaces this browser’s current account.</p>
+            </section>
+          </Show>
+          <Show when={!pairingScreen()}><AccountSettings /></Show>
+          <DeviceSettings
+            pairingCard={pairingScreen()}
+            onCancelPairing={pairingScreen() ? () => open(settingsPages[14]!, true, { resetOrigin: true }) : undefined}
+          />
+        </Match>
       </Switch></div>
       <Show when={relatedLinks().length}><section class="preferences__group" aria-labelledby="related-pages-heading"><h2 id="related-pages-heading">Related pages</h2><For each={relatedLinks()}>{(entry) => <button type="button" class="preferences__link" onClick={(event) => { if (entry.target) drillTo(entry.target, event.currentTarget); else navigateWorkspace(entry.id) }}>{entry.name}<Icon name="chevron-right" /></button>}</For></section></Show>
     </div></article>

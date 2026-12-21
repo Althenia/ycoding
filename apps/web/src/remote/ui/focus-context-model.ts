@@ -1,4 +1,5 @@
 import type { RemoteCompactionHistory } from "@ycoding-ai/remote"
+import type { RecallState } from "../presentation/cue-recall"
 import type { ContextBreakdownView, ContextPoint, RemoteMessageView } from "../projection"
 
 export type ContextCategoryChild = {
@@ -22,6 +23,13 @@ export type ContextCategoryResult = {
   readonly total: number
   readonly maxTokens: number
   readonly categories: readonly ContextCategoryGroup[]
+}
+
+export type RingArc = {
+  readonly id: ContextCategoryGroup["id"]
+  readonly toneVar: string
+  readonly len: number
+  readonly offset: number
 }
 
 export type ContextCompactionDetail = {
@@ -61,6 +69,7 @@ export type ContextSourceResolution =
   | { readonly kind: "missing"; readonly previousID: string }
 
 const shellTools = new Set(["shell", "bash", "pty", "terminal", "exec", "command"])
+const searchTools = new Set(["grep", "glob", "websearch", "webfetch", "search", "find", "lsp"])
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === "object" && value !== null
@@ -70,20 +79,39 @@ function estimateTextTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4))
 }
 
-function toolPartEstimate(messages: readonly RemoteMessageView[]): { readonly shell: number; readonly search: number } {
-  const weights = messages.flatMap(message => message.kind === "assistant" ? message.parts : [])
+function allocateByWeight(total: number, weights: readonly number[]): readonly number[] {
+  const sum = weights.reduce((acc, weight) => acc + weight, 0)
+  if (total <= 0 || sum <= 0) return weights.map(() => 0)
+  const exact = weights.map(weight => (total * weight) / sum)
+  const floors = exact.map(Math.floor)
+  const remainder = total - floors.reduce((acc, value) => acc + value, 0)
+  const ranked = exact
+    .map((value, index) => ({ index, fraction: value - floors[index]! }))
+    .sort((left, right) => right.fraction - left.fraction || left.index - right.index)
+    .slice(0, Math.max(0, remainder))
+  const bonus = new Set(ranked.map(item => item.index))
+  return floors.map((value, index) => value + (bonus.has(index) ? 1 : 0))
+}
+
+function toolPartEstimate(messages: readonly RemoteMessageView[]): { readonly shell: number; readonly search: number; readonly other: number } {
+  const boundary = messages.findLastIndex(message => message.kind === "compaction" && message.status === "completed")
+  const weights = messages.slice(boundary + 1).flatMap(message => message.kind === "assistant" ? message.parts : [])
     .filter((part): part is Extract<typeof part, { readonly kind: "tool" }> => part.kind === "tool")
     .map(part => {
       const text = part.content
-        .map(block => block.kind === "text" ? block.text : "")
+        .map(block => block.kind === "text" ? block.text : block.kind === "other" ? block.summary : "")
         .join("")
-      const raw = `${part.inputText ?? ""}${text}${part.shellOutput?.text ?? ""}`
-      const tokens = raw.length > 0 ? estimateTextTokens(raw) : 1
-      return shellTools.has(part.name.toLowerCase()) ? { shell: tokens, search: 0 } : { shell: 0, search: tokens }
+      const raw = part.shellOutput?.text || text
+      const tokens = raw && (part.status === "completed" || part.status === "failed") ? estimateTextTokens(raw) : 0
+      const name = part.name.toLowerCase()
+      if (part.shellOutput !== undefined || shellTools.has(name)) return { shell: tokens, search: 0, other: 0 }
+      if (searchTools.has(name)) return { shell: 0, search: tokens, other: 0 }
+      return { shell: 0, search: 0, other: tokens }
     })
   return {
     shell: weights.reduce((sum, item) => sum + item.shell, 0),
     search: weights.reduce((sum, item) => sum + item.search, 0),
+    other: weights.reduce((sum, item) => sum + item.other, 0),
   }
 }
 
@@ -96,10 +124,43 @@ export function compactTokens(value: number): string {
   return `${sign}${Math.round(abs)}`
 }
 
+export function formatDeltaTokens(value: number): string {
+  if (!Number.isFinite(value) || value === 0) return "0"
+  return value > 0 ? `+${compactTokens(value)}` : compactTokens(value)
+}
+
+export function arcDashLength(len: number): number {
+  if (!Number.isFinite(len) || len <= 0) return 0
+  if (len <= 0.66) return len
+  return Math.max(0.3, len - 0.66)
+}
+
+export function buildRingArcs(
+  categories: readonly Pick<ContextCategoryGroup, "id" | "toneVar" | "tokens">[],
+  totalBreakdownTokens: number,
+  used: number,
+  limit: number,
+): readonly RingArc[] {
+  if (used <= 0 || limit <= 0 || totalBreakdownTokens <= 0) return []
+  const fillPct = Math.min(100, (used / limit) * 100)
+  return categories.reduce<{ readonly offset: number; readonly items: readonly RingArc[] }>((acc, category) => {
+    const value = category.tokens ?? 0
+    if (value <= 0) return acc
+    const len = Math.min(fillPct - acc.offset, (value / totalBreakdownTokens) * fillPct)
+    if (len <= 0) return acc
+    return {
+      offset: acc.offset + len,
+      items: [...acc.items, { id: category.id, toneVar: category.toneVar, len, offset: acc.offset }],
+    }
+  }, { offset: 0, items: [] }).items
+}
+
 export function buildContextCategories(
   breakdown: ContextBreakdownView,
   messages: readonly RemoteMessageView[],
   goalText?: string,
+  recall?: RecallState,
+  goalStatus?: string,
 ): ContextCategoryResult {
   const conversationTokens = breakdown.user + breakdown.assistant + breakdown.reasoning
   const assistantTokens = breakdown.assistant + breakdown.reasoning
@@ -109,32 +170,66 @@ export function buildContextCategories(
   const total = conversationTokens + toolTokens + fileTokens + instructionTokens
 
   const toolEstimate = toolPartEstimate(messages)
-  const toolWeightTotal = toolEstimate.shell + toolEstimate.search
+  const toolWeightTotal = toolEstimate.shell + toolEstimate.search + toolEstimate.other
   const hasToolEstimate = toolTokens > 0 && toolWeightTotal > 0
-  const shellShare = hasToolEstimate ? Math.round(toolTokens * (toolEstimate.shell / toolWeightTotal)) : undefined
-  const searchShare = hasToolEstimate && shellShare !== undefined ? toolTokens - shellShare : undefined
   const toolGap = toolTokens > 0 && !hasToolEstimate
     ? "No loaded tool outputs in this window to apportion Shell output vs. Search results."
-    : undefined
+    : hasToolEstimate && toolEstimate.other > 0
+      ? "Apportioned from loaded tool outputs in this window; Read tool results are counted under Tool results by backend diagnostics."
+      : hasToolEstimate
+        ? "Apportioned from loaded tool outputs in this window."
+        : undefined
 
-  const toolChildren: readonly ContextCategoryChild[] = hasToolEstimate
+  const toolChildren: readonly ContextCategoryChild[] = toolTokens === 0
     ? [
-        { label: "Shell output", tokens: shellShare, estimated: true },
-        { label: "Search results", tokens: searchShare, estimated: true },
+        { label: "Shell output", tokens: 0 },
+        { label: "Search results", tokens: 0 },
       ]
-    : [
-        { label: "Shell output", tokens: undefined, gapNote: toolGap },
-        { label: "Search results", tokens: undefined, gapNote: toolGap },
-      ]
+    : hasToolEstimate
+      ? (() => {
+          if (toolEstimate.other > 0) {
+            const [shellShare = 0, searchShare = 0, otherShare = 0] = allocateByWeight(toolTokens, [
+              toolEstimate.shell,
+              toolEstimate.search,
+              toolEstimate.other,
+            ])
+            return [
+              { label: "Shell output", tokens: shellShare, estimated: true },
+              { label: "Search results", tokens: searchShare, estimated: true },
+              { label: "File reads & other tools", tokens: otherShare, estimated: true },
+            ]
+          }
+          const [shellShare = 0, searchShare = 0] = allocateByWeight(toolTokens, [
+            toolEstimate.shell,
+            toolEstimate.search,
+          ])
+          return [
+            { label: "Shell output", tokens: shellShare, estimated: true },
+            { label: "Search results", tokens: searchShare, estimated: true },
+          ]
+        })()
+      : [
+          { label: "Shell output", tokens: undefined, gapNote: toolGap },
+          { label: "Search results", tokens: undefined, gapNote: toolGap },
+        ]
 
+  const latestInjectedRecall = recall?.entries
+    .filter(entry => entry.outcome === "injected" && entry.injectedTokens > 0)
+    .at(-1)
+  const latestRecallItems = latestInjectedRecall?.items
+    .filter(item => item.stage === "injected" || item.stage === "restored")
+    .length ?? 0
+
+  const trimmedGoal = goalText?.trim()
+  const goalStatusSuffix = goalStatus && goalStatus !== "active" ? ` Status: ${goalStatus}.` : ""
   const instructionChildren: readonly ContextCategoryChild[] = [
     { label: "Workspace rules", tokens: breakdown.system },
     { label: "Tool definitions", tokens: breakdown.tools },
-    ...(goalText !== undefined && goalText.trim() !== ""
+    ...(trimmedGoal
       ? [{
-          label: `Session goal · ${goalText.trim()}`,
+          label: `Session goal · ${trimmedGoal}`,
           tokens: undefined,
-          gapNote: "Included in Workspace rules; backend does not report goal tokens separately.",
+          gapNote: `Included in Workspace rules; backend diagnostics do not measure goal tokens separately.${goalStatusSuffix}`,
         }]
       : []),
   ]
@@ -173,7 +268,7 @@ export function buildContextCategories(
         },
         {
           label: "Attached files",
-          tokens: fileTokens > 0 ? fileTokens : undefined,
+          tokens: fileTokens,
           gapNote: "Residual non-text parts from backend diagnostics.",
         },
       ],
@@ -185,8 +280,22 @@ export function buildContextCategories(
       tokens: undefined,
       gapNote: "Backend diagnostics do not separate Memory/Recall tokens from system and conversation buckets.",
       children: [
-        { label: "Project notes", tokens: undefined, gapNote: "Not reported separately." },
-        { label: "Retrieved references", tokens: undefined, gapNote: "Not reported separately." },
+        {
+          label: "Project notes",
+          tokens: undefined,
+          gapNote: "Included in system and conversation estimates; not separated by backend diagnostics.",
+        },
+        latestInjectedRecall
+          ? {
+              label: "Retrieved references",
+              tokens: latestInjectedRecall.injectedTokens,
+              gapNote: `Latest recall receipt (${latestRecallItems} item${latestRecallItems === 1 ? "" : "s"}); included in backend totals and excluded from this sum to prevent double-counting.`,
+            }
+          : {
+              label: "Retrieved references",
+              tokens: undefined,
+              gapNote: "No recall tokens separated from system and conversation buckets.",
+            },
       ],
     },
     {
@@ -275,36 +384,12 @@ export function buildMeasuredSegments<T extends MeasuredPlotPoint>(points: reado
     .filter(run => run.length > 0)
 }
 
-function matchCompactionJob(
-  at: number,
-  jobs: readonly RemoteCompactionHistory["data"][number][],
-  usedJobIDs: Set<string>,
-): RemoteCompactionHistory["data"][number] | undefined {
-  const candidates = jobs
-    .filter(job => job.status === "completed" && !usedJobIDs.has(job.jobID))
-    .map(job => ({ job, distance: Math.abs(job.created - at) }))
-    .sort((left, right) => left.distance - right.distance)
-  const best = candidates[0]
-  if (!best || best.distance > 120_000) return undefined
-  usedJobIDs.add(best.job.jobID)
-  return best.job
-}
-
-function nearestMeasuredBefore(points: readonly ContextPoint[], index: number): number | undefined {
-  const prior = points.slice(0, index).filter(point => point.used !== undefined)
-  return prior.at(-1)?.used
-}
-
-function nearestMeasuredAfter(points: readonly ContextPoint[], index: number): number | undefined {
-  return points.slice(index + 1).find(point => point.used !== undefined)?.used
-}
-
 export function buildContextTurns(
   points: readonly ContextPoint[],
   compactionHistory: RemoteCompactionHistory | undefined,
 ): ContextTurnChart {
-  const jobs = compactionHistory?.data ?? []
-  const usedJobIDs = new Set<string>()
+  const completed = compactionHistory?.data.filter(job => job.status === "completed") ?? []
+  const linked = new Set(points.flatMap(point => point.jobID ? [point.jobID] : []))
   const turns: readonly ContextTurnPoint[] = points.map((point, index) => {
     const isCompaction = point.compaction === true
     if (!isCompaction) {
@@ -317,13 +402,18 @@ export function buildContextTurns(
         isCompaction: false,
       }
     }
-    const matched = matchCompactionJob(point.at, jobs, usedJobIDs)
-    const metrics = matched?.metrics
-    const beforeAdjacent = nearestMeasuredBefore(points, index)
-    const afterAdjacent = nearestMeasuredAfter(points, index)
+    const candidates = completed.filter(job => point.jobID !== undefined ? job.jobID === point.jobID : !linked.has(job.jobID) && job.created === point.at)
+    const matched = candidates.length === 1 && (point.jobID !== undefined || points.filter(other => other.compaction && other.at === point.at).length === 1) ? candidates[0] : undefined
+    const jobID = point.jobID ?? matched?.jobID
+    const metrics = point.metrics ?? matched?.metrics
+    const before = points[index - 1]
+    const after = points[index + 1]
+    const comparable = before && after && !before.compaction && !after.compaction && before.model === after.model && before.limit === after.limit
+    const beforeAdjacent = comparable ? before.used : undefined
+    const afterAdjacent = comparable ? after.used : undefined
     const compaction: ContextCompactionDetail = metrics !== undefined
       ? {
-          jobID: matched?.jobID,
+          jobID,
           trigger: matched?.trigger,
           beforeTokens: metrics.inputTokens,
           afterTokens: metrics.retainedTokens,
@@ -332,7 +422,7 @@ export function buildContextTurns(
         }
       : beforeAdjacent !== undefined && afterAdjacent !== undefined
         ? {
-            jobID: matched?.jobID,
+            jobID,
             trigger: matched?.trigger,
             beforeTokens: beforeAdjacent,
             afterTokens: afterAdjacent,
@@ -340,7 +430,7 @@ export function buildContextTurns(
             source: "adjacent",
           }
         : {
-            jobID: matched?.jobID,
+            jobID,
             trigger: matched?.trigger,
             source: "unavailable",
           }

@@ -677,3 +677,92 @@ async fn plugin_list_places_native_pre_capabilities_then_extensions_then_native_
     owner.close().await;
     fixture.cleanup();
 }
+
+#[compio::test]
+async fn plugin_list_reports_kind_and_registered_tools_for_builtins_extensions_and_updates() {
+    use ycoding_schema::DomainEncode;
+
+    let fixture = ToolFixture::new();
+    let (owner, _, _, _) = owner(&fixture);
+    owner
+        .activate(
+            ["trusted-process", "another"]
+                .map(|id| configuration(&fixture, id, "lifecycle"))
+                .to_vec(),
+        )
+        .await
+        .unwrap();
+    let initial = owner.plugin_list().await;
+    let find = |list: &[ycoding_schema::plugin::Info], id: &str| {
+        list.iter()
+            .find(|info| info.id.as_str() == Some(id))
+            .map(|info| match info.encode() {
+                JsonValue::Object(object) => object,
+                other => panic!("expected plugin JSON object, got {other:?}"),
+            })
+    };
+    let read = find(&initial, "ycoding.tool.read").unwrap();
+    assert_eq!(
+        read.get(&"kind".into()),
+        Some(&JsonValue::String("builtin".into()))
+    );
+    assert_eq!(
+        read.get(&"tools".into()),
+        Some(&JsonValue::Array(vec![JsonValue::String("read".into())]))
+    );
+    let agent = find(&initial, "ycoding.agent").unwrap();
+    assert_eq!(
+        agent.get(&"kind".into()),
+        Some(&JsonValue::String("builtin".into()))
+    );
+    assert_eq!(agent.get(&"tools".into()), Some(&JsonValue::Array(vec![])));
+    let trusted = find(&initial, "trusted-process").unwrap();
+    assert_eq!(
+        trusted.get(&"kind".into()),
+        Some(&JsonValue::String("extension".into()))
+    );
+    assert_eq!(
+        trusted.get(&"tools".into()),
+        Some(&JsonValue::Array(vec![JsonValue::String(
+            "trusted-process_echo".into()
+        )]))
+    );
+    let another = find(&initial, "another").unwrap();
+    assert_eq!(
+        another.get(&"kind".into()),
+        Some(&JsonValue::String("extension".into()))
+    );
+    assert_eq!(
+        another.get(&"tools".into()),
+        Some(&JsonValue::Array(vec![JsonValue::String(
+            "another_echo".into()
+        )]))
+    );
+
+    owner
+        .activate(vec![configuration(
+            &fixture,
+            "trusted-process",
+            "lifecycle",
+        )])
+        .await
+        .unwrap();
+    let updated = owner.plugin_list().await;
+    assert!(find(&updated, "another").is_none());
+    let trusted = find(&updated, "trusted-process").unwrap();
+    assert_eq!(
+        trusted.get(&"kind".into()),
+        Some(&JsonValue::String("extension".into()))
+    );
+    assert_eq!(
+        trusted.get(&"tools".into()),
+        Some(&JsonValue::Array(vec![JsonValue::String(
+            "trusted-process_echo".into()
+        )]))
+    );
+
+    owner.close().await;
+    let closed = owner.plugin_list().await;
+    assert!(find(&closed, "trusted-process").is_none());
+    fixture.cleanup();
+}

@@ -177,6 +177,7 @@ pub struct State {
     pub recent_models: Option<AtRevision<Vec<(u64, ModelChoice)>>>,
     pub opened_directory: Option<AtRevision<Directory>>,
     pub send: Option<SendResult>,
+    pub stale_sends: Vec<StaleSend>,
     pub notice: Option<String>,
     pub composer_source: Option<ModelSource>,
     pub composer_generation: u64,
@@ -196,6 +197,8 @@ pub struct State {
     pub preferences_error: Option<String>,
     pub team: Read<AtRevision<Team>>,
     pub team_controls: crate::team_control::TeamControls,
+    pub team_archives: crate::team_control::AgentArchives,
+    pub team_shell_controls: crate::team_control::ShellControls,
     pub team_shell_records: Read<AtRevision<Vec<crate::team::ShellRecord>>>,
     pub team_shell_output: Option<(String, Read<crate::team::ShellOutputPage>)>,
     pub project_panel: bool,
@@ -242,6 +245,7 @@ pub struct Participant {
 pub struct ProjectGroup {
     pub id: String,
     pub name: String,
+    pub outcome: Option<String>,
     pub revision: u64,
     pub active: bool,
     pub master: Participant,
@@ -263,10 +267,28 @@ pub struct ProjectBoardRead {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProjectBoard {
-    pub nodes: Vec<String>,
-    pub tasks: Vec<String>,
-    pub handoffs: Vec<String>,
-    pub reviews: Vec<String>,
+    pub nodes: Vec<ProjectBoardEntry>,
+    pub tasks: Vec<ProjectBoardTask>,
+    pub handoffs: Vec<ProjectBoardEntry>,
+    pub reviews: Vec<ProjectBoardEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectBoardEntry {
+    pub session_id: String,
+    pub text: String,
+    pub parent_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectBoardTask {
+    pub id: String,
+    pub session_id: String,
+    pub owner_id: String,
+    pub title: String,
+    pub state: String,
+    pub dependencies: Vec<String>,
+    pub summary: Option<String>,
 }
 
 impl ProjectBoardTarget {
@@ -711,6 +733,7 @@ mod desktop_update_tests {
             origin: None,
             activity: 1,
             archived: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known: true,
@@ -976,6 +999,7 @@ pub struct FileSearch {
 pub enum SessionManage {
     Archive,
     Unarchive,
+    RemoveFromWorkspace,
     Background,
     Defer,
     SetDeferral {
@@ -1010,6 +1034,13 @@ pub enum SessionManage {
     Redo,
     RedoAt(String),
     Fork,
+    ForkAt {
+        session_id: String,
+        message_id: String,
+        epoch: String,
+        revision: u64,
+        generation: u64,
+    },
     Rename(String),
     Move(String),
     Daybreak(Option<Daybreak>),
@@ -1071,6 +1102,7 @@ impl SessionManage {
         match self {
             Self::Archive => "archive",
             Self::Unarchive => "unarchive",
+            Self::RemoveFromWorkspace => "remove from workspace",
             Self::Background => "background",
             Self::Defer | Self::SetDeferral { .. } => "defer",
             Self::Sandbox | Self::SetExecution { .. } => "sandbox",
@@ -1084,7 +1116,7 @@ impl SessionManage {
             Self::Delete => "delete",
             Self::Compact => "compact",
             Self::Redo | Self::RedoAt(_) => "redo",
-            Self::Fork => "fork",
+            Self::Fork | Self::ForkAt { .. } => "fork",
             Self::Rename(_) => "rename",
             Self::Move(_) => "move",
             Self::Daybreak(_) => "daybreak",
@@ -1118,11 +1150,16 @@ impl SessionManage {
                 format!("Change execution mode to {}?", execution.label())
             }
             Self::SetApproval(mode) => AutonomyModes([*mode, *mode, *mode]).confirmation(),
+            Self::RemoveFromWorkspace => {
+                "Remove this Session from the workspace? You can restore it later from Removed."
+                    .into()
+            }
             Self::Delete => "Permanently delete this Session and its descendants?".into(),
             Self::Compact => {
                 "Compact this Session now? Earlier messages are replaced by a summary.".into()
             }
             Self::Fork => "Fork this Session?".into(),
+            Self::ForkAt { message_id, .. } => format!("Fork this Session immediately before prompt {message_id}? The prompt and all later messages will be excluded."),
             Self::Redo | Self::RedoAt(_) => "Cancel the staged revert? Restoring the original files may overwrite changes made since staging.".into(),
             Self::Rename(title) => format!("Rename this Session to {title}?"),
             Self::Move(directory) => format!("Move this Session to {directory}?"),
@@ -1162,6 +1199,7 @@ pub struct SessionRow {
     pub origin: Option<String>,
     pub activity: u64,
     pub archived: bool,
+    pub removed: bool,
     pub pinned: bool,
     pub ordinary: bool,
     pub status_known: bool,
@@ -1188,6 +1226,7 @@ pub struct Chat {
     pub child_answer_result: Option<ChildAnswerResult>,
     pub pending_inputs: Read<AtRevision<Vec<PendingInput>>>,
     pub pending_input_busy: bool,
+    pub pending_edit_result: Option<(u64, Result<(), String>)>,
     pub files: Read<AtRevision<Vec<crate::workspace::FileChange>>>,
     pub directories: Read<AtRevision<Vec<Directory>>>,
     pub outbox: Vec<OutboxMessage>,
@@ -1504,6 +1543,7 @@ pub enum TranscriptNotice {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingInput {
+    pub edit_revision: Option<u64>,
     pub id: String,
     pub text: String,
     pub delivery: PendingDelivery,
@@ -1515,10 +1555,15 @@ pub enum PendingDelivery {
     Steer,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingInputAction {
     Remove,
     Steer,
+    Edit {
+        expected_revision: u64,
+        text: String,
+        token: u64,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1687,6 +1732,10 @@ pub enum MessagePart {
         text: String,
         completed: Option<u64>,
         failed: bool,
+    },
+    Failure {
+        message: String,
+        completed: Option<u64>,
     },
     Reasoning(ReasoningPart),
     Tool {
@@ -2095,6 +2144,13 @@ pub enum SendOutcome {
     Unconfirmed(String),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StaleSend {
+    pub ids: DraftIds,
+    pub targets: Vec<AnswerTarget>,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
     LoadScenarios {
@@ -2167,6 +2223,13 @@ pub enum Intent {
         master_id: String,
         target: crate::team_control::Target,
     },
+    ArchiveTeamChild {
+        revision: u64,
+        master_id: String,
+        child_id: String,
+        created: Option<u64>,
+        archived: bool,
+    },
     TeamShellControl {
         revision: u64,
         master_id: String,
@@ -2185,6 +2248,7 @@ pub enum Intent {
         revision: u64,
         master_id: String,
         child_id: String,
+        created: Option<u64>,
         message_id: String,
         text: String,
         delivery: String,
@@ -2193,6 +2257,7 @@ pub enum Intent {
         revision: u64,
         master_id: String,
         child_id: String,
+        created: Option<u64>,
     },
     SelectSession {
         revision: u64,
@@ -2215,6 +2280,10 @@ pub enum Intent {
         revision: u64,
         session_id: String,
         archived: bool,
+    },
+    RemoveListed {
+        revision: u64,
+        session_id: String,
     },
     Pin {
         revision: u64,
@@ -2319,6 +2388,7 @@ pub enum Intent {
         revision: u64,
         name: String,
         directory: String,
+        outcome: Option<String>,
     },
     UpdateProject {
         revision: u64,
@@ -2333,6 +2403,18 @@ pub enum Intent {
         revision: u64,
         project: String,
         name: String,
+    },
+    ControlProjectTasks {
+        revision: u64,
+        group_id: String,
+        group_revision: u64,
+        action: crate::project_home::controls::ProjectTaskAction,
+    },
+    RestoreProjectFromList(String),
+    OpenProjectTeam {
+        revision: u64,
+        group_id: String,
+        root_session_id: String,
     },
     OpenDotThread(String),
     RefreshDotThread,
@@ -2360,4 +2442,38 @@ pub enum Intent {
         decision: Option<String>,
         answers: Option<BTreeMap<String, Vec<String>>>,
     },
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    #[test]
+    fn session_manage_distinguishes_archive_remove_unarchive_and_permanent_delete() {
+        assert_eq!(SessionManage::Archive.name(), "archive");
+        assert_eq!(SessionManage::Unarchive.name(), "unarchive");
+        assert_eq!(
+            SessionManage::RemoveFromWorkspace.name(),
+            "remove from workspace"
+        );
+        assert_eq!(SessionManage::Delete.name(), "delete");
+        assert!(
+            SessionManage::RemoveFromWorkspace
+                .prompt()
+                .contains("Removed")
+        );
+        assert!(
+            SessionManage::Delete
+                .prompt()
+                .contains("Permanently delete")
+        );
+        assert_ne!(
+            SessionManage::RemoveFromWorkspace.prompt(),
+            SessionManage::Delete.prompt()
+        );
+        assert_ne!(
+            SessionManage::RemoveFromWorkspace.prompt(),
+            SessionManage::Archive.prompt()
+        );
+    }
 }

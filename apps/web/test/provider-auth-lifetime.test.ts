@@ -5,7 +5,7 @@ import { createRemoteHttp } from "../src/remote/http"
 test("a captured provider-auth scope cannot send secrets through a replacement machine connection", async () => {
   const calls: { deviceID: string; operation: string }[] = []
   const store = createRemoteStore({ http: createRemoteHttp(), createTransport: (deviceID, handlers) => ({
-    connect: () => handlers.onStatus?.({ kind: "open" }), close: () => {}, setPriority: () => {}, status: () => ({ kind: "open" }),
+    connect: () => handlers.onStatus?.({ kind: "open" }), close: () => {}, setPriority: () => {}, status: () => ({ kind: "open" }), hasMatchingContract: () => true,
     request: async (operation) => { calls.push({ deviceID, operation }); return { status: "ok", value: { data: [] } } },
   }) })
   try {

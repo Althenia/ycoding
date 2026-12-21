@@ -476,7 +476,7 @@ pub mod tokens {
     pub const RADIUS_DETAIL: f32 = 4.;
     pub const RADIUS_CONTROL: f32 = 6.;
     pub const RADIUS_CARD: f32 = 8.;
-    pub const RADIUS_COMPOSER: f32 = 20.;
+    pub const RADIUS_COMPOSER: f32 = 22.;
     pub const RADIUS_BUBBLE: f32 = 12.;
     pub const SEND_RADIUS: f32 = 13.;
     pub const SEND_SLOT: f32 = 37.;

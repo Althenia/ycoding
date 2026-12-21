@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, expect, mock, test } from "bun:test"
+import { readFileSync } from "node:fs"
+import { join } from "node:path"
 import { renderToString } from "solid-js/web"
 import * as context from "../context"
 
@@ -26,14 +28,16 @@ const sampleFiles = [
     path: "src/VoicePreview.tsx",
     additions: 1,
     deletions: 1,
-    files: [{ diff: "@@ -1 +1 @@\n-if (!session) return\n+await player.preview(voice)", unavailable: false }],
+    status: "modified" as const,
+    files: [{ path: "src/VoicePreview.tsx", additions: 1, deletions: 1, status: "modified" as const, diff: "@@ -1 +1 @@\n-if (!session) return\n+await player.preview(voice)", unavailable: false }],
   },
   {
     placementMessageID: "msg_1",
     path: "src/meeting.css",
     additions: 1,
     deletions: 1,
-    files: [{ diff: "@@ -1 +1 @@\n-height: auto\n+min-height: 84px", unavailable: false }],
+    status: "modified" as const,
+    files: [{ path: "src/meeting.css", additions: 1, deletions: 1, status: "modified" as const, diff: "@@ -1 +1 @@\n-height: auto\n+min-height: 84px", unavailable: false }],
   },
 ]
 
@@ -110,4 +114,82 @@ test("FocusReview renders View diff action and disables controls while a decisio
   expect(html).toContain('data-action="view-diff"')
   expect(html).toContain("View diff")
   expect(html).toContain('<fieldset disabled')
+})
+
+test("FocusChanges never leaks stale capturedChanges when view.id does not match activeSessionID", async () => {
+  const mod = await import("./focus-changes")
+  expect(typeof (mod as { scopedChangesView?: unknown }).scopedChangesView).toBe("function")
+  const fn = (mod as {
+    scopedChangesView: (activeSessionID: string | undefined, view: { id: string; capturedChanges?: typeof sampleFiles } | undefined) => unknown
+  }).scopedChangesView
+  expect(fn("ses_2", { id: "ses_1", capturedChanges: sampleFiles })).toBeUndefined()
+  expect(fn(undefined, { id: "ses_1", capturedChanges: sampleFiles })).toBeUndefined()
+  expect(fn("ses_1", { id: "ses_1", capturedChanges: sampleFiles })?.valueOf()).toBeDefined()
+})
+
+test("FocusChanges diff helpers exclude unavailable patches, compare selected file by key, and render Inspect file + honest revision scope", async () => {
+  const mod = await import("./focus-changes")
+  const { collectCopyableDiffText } = mod as {
+    collectCopyableDiffText: (files: readonly { readonly path: string; readonly files: readonly { readonly diff: string; readonly unavailable?: boolean }[] }[]) => string
+  }
+  expect(collectCopyableDiffText([
+    { path: "a.ts", files: [{ diff: "@@ -1 +1 @@\n-old\n+new", unavailable: false }] },
+    { path: "b.ts", files: [{ diff: "stale-unavailable-payload", unavailable: true }] },
+  ])).toBe("--- a.ts\n@@ -1 +1 @@\n-old\n+new")
+
+  const html = renderToString(() => mod.FocusChanges({
+    room: { events: () => [], tab: () => "Changes", setTab: () => undefined } as never,
+  }))
+  expect(html).toContain('data-action="inspect-file"')
+  expect(html).toContain("Captured revision")
+  expect(html).toContain("Entire Session")
+  expect(html).not.toContain('data-revision-tab="Working"')
+  expect(html).not.toContain('data-revision-tab="Branch"')
+  expect(html).not.toContain("Connect vcs.diff")
+  expect(html).not.toContain('data-action="stage-revert"')
+})
+
+test("focus-changes.tsx guards stale view/clipboard/modal state, supports modal View toggle & keyboard nav, and keeps CSS token-clean", () => {
+  const source = readFileSync(join(import.meta.dir, "focus-changes.tsx"), "utf8")
+  expect(source).not.toContain("aria-pressed={current() === file}")
+  expect(source).not.toContain("remote.select(state => state.view?.capturedChanges)")
+  expect(source).toContain('data-mode-option=')
+  expect(source).toContain("ArrowDown")
+  expect(source).toContain("ArrowUp")
+  expect(source).toContain("Home")
+  expect(source).toContain("End")
+  expect(source).toContain("signal.aborted")
+  expect(source).toContain('state().connection.kind !== "connected"')
+  const css = readFileSync(join(import.meta.dir, "focus-changes.css"), "utf8")
+  expect(css).toContain("--yc-")
+  expect(css).toContain(":focus-visible")
+  expect(css).toContain("@media (prefers-reduced-motion: reduce)")
+  expect(css).toContain("@media (forced-colors: active)")
+  expect(css.match(/#[0-9a-fA-F]{3,8}\b/g)).toBeNull()
+})
+
+test("FocusChanges wires DiffCompare, ReviewChangesPanel, and ChangesRestore for screens 21/22/96/97/98 without localStorage or fake outcomes", async () => {
+  const mod = await import("./focus-changes")
+  const { computePatchHash } = mod as { computePatchHash: (file: (typeof sampleFiles)[number]) => string }
+  const h1 = computePatchHash(sampleFiles[0]!)
+  const h2 = computePatchHash({
+    ...sampleFiles[0]!,
+    files: [{ ...sampleFiles[0]!.files[0]!, diff: "@@ -1 +1 @@\n-if (!session) return\n+await player.preview(nextVoice)" }],
+  })
+  expect(h1).toMatch(/^[0-9a-f]{8}$/)
+  expect(h1).not.toBe(h2)
+  expect(h1).toBe(computePatchHash(sampleFiles[0]!))
+
+  const source = readFileSync(join(import.meta.dir, "focus-changes.tsx"), "utf8")
+  expect(source).toContain("DiffCompare")
+  expect(source).toContain("ReviewChangesPanel")
+  expect(source).toContain("ChangesRestore")
+  expect(source).toContain('screen === 22')
+  expect(source).toContain('screen === 98')
+  expect(source).toContain('availability="unavailable"')
+  expect(source).toContain('persistence="session-local"')
+  expect(source).toContain('data-changes-section=')
+  expect(source).not.toContain("localStorage")
+  expect(source).not.toContain("sessionStorage")
+  expect(source).not.toContain('role="tab"')
 })

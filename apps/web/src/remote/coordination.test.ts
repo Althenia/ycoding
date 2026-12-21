@@ -25,6 +25,7 @@ import {
   normalizeFilter,
   parseConcurrency,
   parseList,
+  parseProjectOutcome,
   parseProjectName,
   projectOf,
   pushFilterWire,
@@ -111,6 +112,17 @@ describe("readers", () => {
     expect(readProject({ data: { ...info, members: [participant("a", { pending: [{ kind: "chat", requestID: "q", fingerprint: "f", summary: "" }] })] } })).toBeUndefined()
     expect(readProject({ data: { ...info, members: "none" } })).toBeUndefined()
     expect(readProject({})).toBeUndefined()
+  })
+
+  test("reads optional inert project outcome and rejects blank, non-string or oversized values", () => {
+    expect(readProject({ data: info })?.outcome).toBeUndefined()
+    expect(readProject({ data: { ...info, outcome: "Ship billing migration cleanly" } })?.outcome).toBe("Ship billing migration cleanly")
+    expect(readProject({ data: { ...info, outcome: "😀".repeat(1000) } })?.outcome).toBe("😀".repeat(1000))
+    expect(readProject({ data: { ...info, outcome: "😀".repeat(1000) + "a" } })).toBeUndefined()
+    expect(readProject({ data: { ...info, outcome: "" } })).toBeUndefined()
+    expect(readProject({ data: { ...info, outcome: "   \n  " } })).toBeUndefined()
+    expect(readProject({ data: { ...info, outcome: "x".repeat(2001) } })).toBeUndefined()
+    expect(readProject({ data: { ...info, outcome: 42 } })).toBeUndefined()
   })
 
   test("reads the central delegation policy and keeps an off policy distinct from an unreadable one", () => {
@@ -256,6 +268,19 @@ describe("project input", () => {
 
   test("creating names the master and starts with no members", () => {
     expect(createProjectInput("Billing", ses("lead"))).toEqual({ name: "Billing", masterSessionID: ses("lead"), memberSessionIDs: [] })
+    expect(createProjectInput("Billing", ses("lead"), "   ")).toEqual({ name: "Billing", masterSessionID: ses("lead"), memberSessionIDs: [] })
+    expect(createProjectInput("Billing", ses("lead"), "  Deliver v3 parity  ")).toEqual({ name: "Billing", masterSessionID: ses("lead"), memberSessionIDs: [], outcome: "Deliver v3 parity" })
+  })
+
+  test("parses optional project outcome, omits blank, and enforces 2000-character limit", () => {
+    const astral2000 = "😀".repeat(1000)
+    expect(parseProjectOutcome("")).toEqual({ value: undefined })
+    expect(parseProjectOutcome("   \t\n  ")).toEqual({ value: undefined })
+    expect(parseProjectOutcome("  Ship #82 cleanly  ")).toEqual({ value: "Ship #82 cleanly" })
+    expect(parseProjectOutcome("x".repeat(2000))).toEqual({ value: "x".repeat(2000) })
+    expect(parseProjectOutcome("x".repeat(2001))).toEqual({ error: "Project outcome is at most 2000 characters" })
+    expect(parseProjectOutcome(astral2000)).toEqual({ value: astral2000 })
+    expect(parseProjectOutcome(`${astral2000}a`)).toEqual({ error: "Project outcome is at most 2000 characters" })
   })
 
   test("every update carries the revision it was opened with and only the changed field; member attach and detach name the group and Session alone", () => {

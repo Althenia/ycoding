@@ -36,7 +36,7 @@ export const COMPONENT_STATE_SCREENS: readonly ComponentStateInfo[] = [
     screen: 134,
     key: "composer",
     title: "Composer states",
-    summary: "Live composer readiness, active steering mode and direct actions without moving controls.",
+    summary: "Live composer readiness, steering, delivery failure/retry and direct actions without moving controls.",
   },
   {
     screen: 135,
@@ -173,27 +173,79 @@ export function classifyRecoveryState(input: RecoveryInput): RecoverySnapshot {
   }
 }
 
+export type ComposerSlot = "ready" | "steering" | "disabled" | "failed" | "unknown"
+
+export const COMPOSER_SLOTS: readonly ComposerSlot[] = [
+  "ready",
+  "steering",
+  "disabled",
+  "failed",
+  "unknown",
+]
+
+export type ComposerHeldMutation = {
+  readonly id: string
+  readonly label: string
+  readonly state: "failed" | "unknown"
+  readonly phase?: "preparing" | "admitting" | "evidence"
+  readonly detail?: string
+}
+
 export type ComposerLiveInput = {
   readonly canSend: boolean
   readonly disabled: boolean
   readonly running: boolean
   readonly pendingCount: number
+  readonly connected?: boolean
+  readonly heldSend?: ComposerHeldMutation
 }
 
 export type ComposerLiveState = {
-  readonly mode: "disabled" | "steering" | "ready"
+  readonly mode: ComposerSlot
   readonly label: string
   readonly pendingCount: number
+  readonly detail?: string
+  readonly heldId?: string
+  readonly retryLabel?: string
+  readonly dismissLabel?: string
+  readonly canRetry: boolean
 }
 
 export function describeComposerLiveState(input: ComposerLiveInput): ComposerLiveState {
+  const pendingCount = Math.max(0, input.pendingCount)
+  const held = input.heldSend
+  if (held) {
+    const isUnknown = held.state === "unknown" && held.phase !== "preparing"
+    const isModelSwitch = held.phase === "preparing"
+    const retryLabel = held.phase === "evidence"
+      ? "Recheck and retry prompt"
+      : isModelSwitch
+        ? "Retry model switch and send"
+        : `Retry ${held.label.toLowerCase()}`
+    const dismissLabel = held.phase === "evidence"
+      ? "Dismiss prompt"
+      : `Discard unsent ${held.label}`
+    const summary = isUnknown
+      ? "Outcome unknown. Check the Session before retrying."
+      : `${held.label} not sent.`
+    return {
+      mode: held.state,
+      label: isUnknown ? "Outcome unknown" : "Delivery failed",
+      pendingCount,
+      detail: held.detail ? `${summary} ${held.detail}` : summary,
+      heldId: held.id,
+      retryLabel,
+      dismissLabel,
+      canRetry: input.canSend && !input.disabled && input.connected !== false,
+    }
+  }
   if (!input.canSend || input.disabled) {
-    return { mode: "disabled", label: "Sending disabled", pendingCount: Math.max(0, input.pendingCount) }
+    return { mode: "disabled", label: "Sending disabled", pendingCount, canRetry: false }
   }
   if (input.running) {
-    return { mode: "steering", label: "Steering active work", pendingCount: Math.max(0, input.pendingCount) }
+    return { mode: "steering", label: "Steering active work", pendingCount, canRetry: false }
   }
-  return { mode: "ready", label: "Ready to send", pendingCount: Math.max(0, input.pendingCount) }
+  return { mode: "ready", label: "Ready to send", pendingCount, canRetry: false }
 }
 
 export type MotionStateInput = {
@@ -228,12 +280,10 @@ export function describeMotionState(input: MotionStateInput): MotionStateSnapsho
 }
 
 export const STATUS_COLOR_TOKENS: readonly { readonly label: string; readonly token: string }[] = [
-  { label: "Accent", token: "--yc-accent-graphic" },
-  { label: "Info", token: "--yc-info-graphic" },
-  { label: "Success", token: "--yc-success-graphic" },
-  { label: "Warning", token: "--yc-warning-graphic" },
-  { label: "Danger", token: "--yc-danger-graphic" },
-  { label: "Note", token: "--yc-note-graphic" },
+  { label: "mint", token: "--yc-accent-graphic" },
+  { label: "cyan", token: "--yc-info-graphic" },
+  { label: "lilac", token: "--yc-note-graphic" },
+  { label: "rose", token: "--yc-danger-graphic" },
 ]
 
 export function resolveComponentStateTransition(

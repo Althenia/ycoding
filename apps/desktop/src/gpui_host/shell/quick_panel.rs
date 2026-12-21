@@ -5,7 +5,6 @@ use gpui::{AnyElement, Div, FontWeight, Role, Stateful, div, prelude::*, px, rgb
 use super::{
     HeaderGlyph, alpha, glow, header_glyph,
     icons::{Icon, icon},
-    row_tone, status_dot,
 };
 use crate::{
     companion::{SessionPolicy, Tab},
@@ -65,10 +64,14 @@ pub(in crate::gpui_host) fn transition_for_screen(id: usize) -> Option<DockReset
             companion_tab: None,
             quick_panel: Some(Kind::Sessions),
         }),
-        5 => Some(DockReset {
+        5 | 13 => Some(DockReset {
             close_left_sessions: true,
             close_companion: false,
-            companion_tab: Some(Tab::Activity),
+            companion_tab: Some(if id == 13 {
+                Tab::Running
+            } else {
+                Tab::Activity
+            }),
             quick_panel: None,
         }),
         6 => Some(DockReset {
@@ -125,7 +128,14 @@ pub(super) fn session_archive_intent(revision: u64, row: &SessionRow) -> Intent 
     Intent::ArchiveListed {
         revision,
         session_id: row.id.clone(),
-        archived: !row.archived,
+        archived: !(row.archived || row.removed),
+    }
+}
+
+pub(super) fn session_remove_intent(revision: u64, row: &SessionRow) -> Intent {
+    Intent::RemoveListed {
+        revision,
+        session_id: row.id.clone(),
     }
 }
 
@@ -133,6 +143,15 @@ pub(super) fn autonomy_is_on(policy: &SessionPolicy) -> bool {
     policy
         .modes()
         .is_some_and(|modes| modes.0.contains(&Autonomy::Auto))
+}
+
+fn autonomy_label(policy: &SessionPolicy) -> String {
+    let label = match policy.modes() {
+        Some(AutonomyModes([a, b, c])) if a == b && b == c => a.label(),
+        Some(_) => "Mixed",
+        None => "Unknown",
+    };
+    format!("Autonomy · {label}")
 }
 
 pub(super) fn sandbox_is_on(policy: &SessionPolicy) -> bool {
@@ -228,6 +247,7 @@ impl Desktop {
     ) -> Stateful<Div> {
         let mut panel_nav = div()
             .flex()
+            .justify_between()
             .flex_none()
             .items_center()
             .h(px(41.))
@@ -349,6 +369,7 @@ impl Desktop {
         .px(px(9.))
         .py(px(10.))
         .rounded(px(10.))
+        .when(active, |btn| btn.shadow(Vec::new()))
         .when(active || mint, |btn| {
             btn.bg(alpha(
                 palette.accent_graphic,
@@ -366,8 +387,8 @@ impl Desktop {
         stack = stack.child(self.quick_list_button(
             "quick-session-library",
             "Session library",
-            icon(Icon::Sessions, 18., palette.current_ink).into_any_element(),
-            QuickRow::Primary,
+            icon(Icon::MessagesSquare, 18., palette.secondary_ink).into_any_element(),
+            QuickRow::Destination,
             palette,
             Action::Intent(Intent::Show(Page::Sessions)),
         ));
@@ -439,12 +460,15 @@ impl Desktop {
                         if state.pending_archives.contains(&row.id) {
                             stack = stack.child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .min_h(px(42.))
                                     .text_color(rgb(palette.secondary_ink))
                                     .child("Updating Sessions…"),
                             );
                             continue;
                         }
-                        if row.archived {
+                        if row.archived || row.removed {
                             if let Some(revision) = actionable {
                                 stack = stack.child(self.quick_list_button(
                                     format!("quick-session-restore-{}", row.id),
@@ -463,8 +487,12 @@ impl Desktop {
                             .as_ref()
                             .is_some_and(|session| session.id == row.id);
                         let title = view::safe_text(&row.title);
-                        let tone = row_tone(row);
-                        let lead = status_dot(tone, palette, false, &row.id);
+                        let ink = if selected {
+                            palette.current_ink
+                        } else {
+                            palette.secondary_ink
+                        };
+                        let lead = icon(Icon::MessageSquare, 17., ink).into_any_element();
                         if let Some(revision) = actionable {
                             let select = self.quick_list_button(
                                 format!("quick-session-{}", row.id),
@@ -485,7 +513,7 @@ impl Desktop {
                             let tx = self.sender.clone();
                             let archive = gpui_view::action_button_with_body(
                                 format!("quick-session-archive-{}", row.id),
-                                icon(Icon::Trash, 16., palette.secondary_ink),
+                                icon(Icon::Folder, 16., palette.secondary_ink),
                                 format!("Archive {title}"),
                                 None,
                                 Rc::new(move || {
@@ -496,7 +524,28 @@ impl Desktop {
                             .items_center()
                             .justify_center()
                             .flex_none()
-                            .size(px(36.))
+                            .size(px(32.))
+                            .p_0()
+                            .rounded(px(10.))
+                            .hover(move |style| style.bg(rgb(palette.hover)))
+                            .focus_visible(move |style| style.shadow(glow(palette)));
+                            let remove_intent = session_remove_intent(revision, row);
+                            let remove_tx = self.sender.clone();
+                            let remove = gpui_view::action_button_with_body(
+                                format!("quick-session-remove-{}", row.id),
+                                icon(Icon::Trash, 16., palette.secondary_ink),
+                                format!("Remove {title}"),
+                                None,
+                                Rc::new(move || {
+                                    let _ =
+                                        remove_tx.try_send(Action::Intent(remove_intent.clone()));
+                                }),
+                            )
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_none()
+                            .size(px(32.))
                             .p_0()
                             .rounded(px(10.))
                             .hover(move |style| style.bg(rgb(palette.hover)))
@@ -507,7 +556,8 @@ impl Desktop {
                                     .items_center()
                                     .gap(px(5.))
                                     .child(div().flex_1().min_w_0().child(select))
-                                    .child(archive),
+                                    .child(archive)
+                                    .child(remove),
                             );
                         } else {
                             stack = stack.child(
@@ -542,7 +592,13 @@ impl Desktop {
         }
 
         stack = stack.child(section_heading("Meetings", palette));
-        let active_room = state.meeting.room.as_ref().filter(|room| room.active());
+        let history = &state.meeting;
+        let current = history.current(state.connection.revision())
+            && meeting::meeting_location(state, &self.draft).as_ref() == Some(&history.directory);
+        let active_room = history
+            .room
+            .as_ref()
+            .filter(|room| current && room.active());
         if let Some(room) = active_room {
             let title = room
                 .title
@@ -558,7 +614,7 @@ impl Desktop {
                 Action::ComposerDestination(24),
             ));
         }
-        if state.meeting.recents.is_empty() && active_room.is_none() {
+        if !current || history.recents.is_empty() && active_room.is_none() {
             stack = stack.child(
                 self.quick_list_button(
                     "quick-meeting-open",
@@ -571,7 +627,7 @@ impl Desktop {
                 ),
             );
         } else {
-            for recent in state.meeting.recents.iter().take(6) {
+            for recent in history.recents.iter().take(6) {
                 let title = view::safe_text(&recent.title);
                 stack = stack.child(self.quick_list_button(
                     format!("quick-meeting-{}", recent.meeting_id),
@@ -596,10 +652,17 @@ impl Desktop {
             header_glyph(HeaderGlyph::Settings2, 18., palette.current_ink).into_any_element(),
             QuickRow::Primary,
             palette,
-            Action::Intent(Intent::Show(Page::Settings)),
+            Action::ComposerDestination(49),
         ));
 
-        stack = stack.child(section_heading("Workspace defaults", palette));
+        stack = stack.child(section_heading(
+            if state.chat.session.is_some() {
+                "Session controls"
+            } else {
+                "New session defaults"
+            },
+            palette,
+        ));
         let owner = crate::companion::Owner::current(state);
         let policy = self.current_companion_policy();
 
@@ -617,7 +680,7 @@ impl Desktop {
                 );
                 self.quick_switch_row(
                     "quick-switch-autonomy",
-                    "Autonomy",
+                    autonomy_label(policy),
                     on,
                     palette,
                     action.map(Action::Intent),
@@ -632,13 +695,22 @@ impl Desktop {
                 };
                 self.quick_switch_row(
                     "quick-switch-autonomy",
-                    "Autonomy",
+                    format!(
+                        "Autonomy · {}",
+                        self.draft.autonomy.map_or("Default", Autonomy::label)
+                    ),
                     on,
                     palette,
                     (!self.draft.locked()).then_some(Action::Autonomy(next)),
                 )
             }
-            _ => self.quick_switch_row("quick-switch-autonomy", "Autonomy", false, palette, None),
+            _ => self.quick_switch_row(
+                "quick-switch-autonomy",
+                "Autonomy · Unknown",
+                false,
+                palette,
+                None,
+            ),
         };
         stack = stack.child(autonomy_row);
 
@@ -655,21 +727,28 @@ impl Desktop {
                 );
                 self.quick_switch_row(
                     "quick-switch-sandbox",
-                    "Sandbox",
+                    format!("Sandbox · {}", policy.execution.label()),
                     on,
                     palette,
                     action.map(Action::Intent),
                 )
             }
-            _ => self.quick_switch_row("quick-switch-sandbox", "Sandbox", false, palette, None),
+            _ => self.quick_switch_row(
+                "quick-switch-sandbox",
+                "Sandbox · Unknown",
+                false,
+                palette,
+                None,
+            ),
         };
         stack = stack.child(sandbox_row);
 
         let facts = self.footer_facts();
-        let goal_label = policy.and_then(|p| p.goal.as_ref()).map_or_else(
-            || "Set a goal".to_owned(),
-            |(text, _)| view::safe_text(text),
-        );
+        let (goal_state, _, _) = SessionPolicy::labels(policy);
+        let goal_label = match policy.and_then(|p| p.goal.as_ref()) {
+            Some((text, _)) => format!("{goal_state} · {}", view::safe_text(text)),
+            None => goal_state,
+        };
         stack = stack.child(self.quick_list_button(
             "quick-goal",
             goal_label,
@@ -729,7 +808,7 @@ impl Desktop {
             icon(Icon::Grid, 18., palette.secondary_ink).into_any_element(),
             QuickRow::Item,
             palette,
-            Action::SettingsPage(49),
+            Action::ComposerDestination(49),
         ));
 
         stack = stack.child(section_heading("On this Mac", palette));
@@ -800,11 +879,12 @@ impl Desktop {
     fn quick_switch_row(
         &self,
         id: &'static str,
-        label: &'static str,
+        label: impl Into<String>,
         on: bool,
         palette: ShellPalette,
         action: Option<Action>,
     ) -> AnyElement {
+        let label = label.into();
         let content = div()
             .flex()
             .items_center()
@@ -820,7 +900,7 @@ impl Desktop {
                     } else {
                         palette.tertiary_ink
                     }))
-                    .child(label),
+                    .child(label.clone()),
             )
             .child(switch_track(on, palette));
         let Some(action) = action else {
@@ -831,7 +911,7 @@ impl Desktop {
                 .flex()
                 .items_center()
                 .w_full()
-                .h(px(45.))
+                .min_h(px(45.))
                 .px(px(9.))
                 .rounded(px(10.))
                 .opacity(0.6)
@@ -842,7 +922,7 @@ impl Desktop {
         gpui_view::action_button_with_body(
             id.into(),
             content,
-            label.into(),
+            label,
             Some(on),
             Rc::new(move || {
                 let _ = tx.try_send(action.clone());
@@ -852,7 +932,7 @@ impl Desktop {
         .flex()
         .items_center()
         .w_full()
-        .h(px(45.))
+        .min_h(px(45.))
         .px(px(9.))
         .py_0()
         .rounded(px(10.))
@@ -892,6 +972,10 @@ mod tests {
         assert!(!activity.close_companion);
         assert_eq!(activity.companion_tab, Some(Tab::Activity));
         assert_eq!(activity.quick_panel, None);
+
+        let running = transition_for_screen(13).expect("Running opens next to the conversation");
+        assert_eq!(running.companion_tab, Some(Tab::Running));
+        assert!(!running.close_companion);
 
         let settings = transition_for_screen(6).expect("screen 06 transition");
         assert!(settings.close_left_sessions);
@@ -954,6 +1038,7 @@ mod tests {
             origin: None,
             activity: 1,
             archived: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known: true,
@@ -968,11 +1053,30 @@ mod tests {
                 archived: true,
             }
         );
+        assert_eq!(
+            session_remove_intent(9, &row),
+            Intent::RemoveListed {
+                revision: 9,
+                session_id: "ses_abc".into(),
+            }
+        );
 
-        let mut archived = row;
+        let mut archived = row.clone();
         archived.archived = true;
         assert_eq!(
             session_archive_intent(9, &archived),
+            Intent::ArchiveListed {
+                revision: 9,
+                session_id: "ses_abc".into(),
+                archived: false,
+            }
+        );
+
+        let mut removed = row;
+        removed.archived = true;
+        removed.removed = true;
+        assert_eq!(
+            session_archive_intent(9, &removed),
             Intent::ArchiveListed {
                 revision: 9,
                 session_id: "ses_abc".into(),
@@ -993,6 +1097,13 @@ mod tests {
             execution: ExecutionMode::Sandboxed,
         };
         assert!(autonomy_is_on(&policy));
+        assert_eq!(autonomy_label(&policy), "Autonomy · Mixed");
+        let mut uniform = policy.clone();
+        uniform.permissions = "manual".into();
+        assert_eq!(autonomy_label(&uniform), "Autonomy · Always Ask");
+        uniform.answers = "unknown".into();
+        assert_eq!(autonomy_label(&uniform), "Autonomy · Unknown");
+        assert_eq!(next_autonomy_modes(&uniform), None);
         assert!(sandbox_is_on(&policy));
         assert_eq!(
             next_autonomy_modes(&policy),

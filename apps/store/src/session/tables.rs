@@ -8,7 +8,7 @@ use ycoding_schema::{
     session_origin, session_revert, session_scope, tool_invocation, usage_anchor,
 };
 
-table!(SessionTable, Session, "session", {
+table!(versioned 2, SessionTable, Session, "session", {
     id: LosslessString, project_id: LosslessString, workspace_id: Option<LosslessString>, parent_id: Option<LosslessString>,
     fork_session_id: Option<LosslessString>, fork_message_id: Option<LosslessString>, fork_seq: Option<i64>, directory: LosslessString,
     path: Option<LosslessString>, title: LosslessString, cost: f64, tokens_input: i64, tokens_output: i64, tokens_reasoning: i64,
@@ -18,6 +18,8 @@ table!(SessionTable, Session, "session", {
     daybreak: Option<LosslessString>, time_created: i64, time_updated: i64, time_archived: Option<i64>, time_active: Option<i64>,
     time_pinned: Option<i64>, time_suspended: Option<i64>, usage_pruned_through: Option<i64>,
     origin: Option<LosslessString>, scope: LosslessString
+}, {
+    2 => time_removed: Option<i64>
 }, r, key(&r.id), &[
     IndexDefinition::secondary("session_project_idx"), IndexDefinition::secondary("session_workspace_idx"),
     IndexDefinition::secondary("session_parent_idx"), IndexDefinition::secondary("session_time_suspended_idx")
@@ -29,7 +31,8 @@ table!(SessionTable, Session, "session", {
     _ => Err(Error::UnregisteredIndex)
 }, {
     check(r.origin.as_ref().is_none_or(|origin| session_origin::Origin::decode(&JsonValue::String(origin.clone())).is_ok()), "session_origin_check")?;
-    check(session_scope::Scope::decode(&JsonValue::String(r.scope.clone())).is_ok(), "session_scope_check")
+    check(session_scope::Scope::decode(&JsonValue::String(r.scope.clone())).is_ok(), "session_scope_check")?;
+    check(r.time_removed.is_none() || r.time_archived.is_some(), "session_removed_archived_check")
 }, tx, {
     require::<crate::project::ProjectTable>(tx, &key(&r.project_id))?;
     crate::resources::source_changed(tx, "session", key(&r.id), false)?;

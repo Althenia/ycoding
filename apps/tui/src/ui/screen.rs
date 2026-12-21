@@ -148,6 +148,16 @@ impl Component for Surface {
                 }
                 for slice in &line.images {
                     let start = usize::from(slice.col);
+                    if matches!(slice.picture, crate::graphics::Picture::Overlay(_)) {
+                        images.draw(
+                            &mut canvas,
+                            start as isize,
+                            y as isize,
+                            slice,
+                            super::images::Layer::OverText,
+                        );
+                        continue;
+                    }
                     let visible = (start..start + usize::from(slice.cols))
                         .map(|col| {
                             marked

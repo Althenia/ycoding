@@ -1015,3 +1015,19 @@ fn native_question_settlement_is_a_private_durable_fact() {
         "session.question.settled.1"
     ));
 }
+
+#[test]
+fn queued_edits_require_positive_revisions_and_do_not_publish_private_text() {
+    let name = "session.input.edited";
+    let data =
+        r#"{"sessionID":"ses_child","inputID":"msg_first","text":"revision","editRevision":1}"#;
+    assert_eq!(durable(name, data).unwrap(), json(data));
+    assert!(public(name, data).is_err());
+    assert!(has(
+        &durable_event_manifest::definitions(),
+        "session.input.edited.1"
+    ));
+    for invalid in ["0", "-1", "1.5", "9007199254740992"] {
+        assert!(durable(name, &data.replace(":1}", &format!(":{invalid}}}"))).is_err());
+    }
+}

@@ -9,6 +9,9 @@ export type GuardrailDecisionView = DecisionProvenanceView & {
   readonly created: number
   readonly reply: "once" | "always" | "reject"
   readonly ruleIDs?: readonly string[]
+  readonly closed?: "expired" | "cancelled"
+  readonly decidedBy?: "decision-model" | "coordinator"
+  readonly source?: { readonly type: "tool"; readonly messageID: string; readonly callID: string } | { readonly type: "external"; readonly invocationID: string }
 }
 
 const choices = ["allow", "deny", "escalate", "approve_all", "approve", "reject"]
@@ -69,19 +72,38 @@ export function readGradedAnswers(value: unknown): readonly { readonly name: str
   })
 }
 
+function decisionSource(source: unknown): GuardrailDecisionView["source"] {
+  if (!record(source)) return undefined
+  if (source.type === "external" && typeof source.invocationID === "string" && source.invocationID)
+    return { type: "external", invocationID: source.invocationID }
+  if ((source.type === "tool" || source.type === undefined) && typeof source.messageID === "string" && source.messageID && typeof source.callID === "string" && source.callID)
+    return { type: "tool", messageID: source.messageID, callID: source.callID }
+  return undefined
+}
+
 export function readGuardrailDecisions(value: unknown, sessionID: string): readonly GuardrailDecisionView[] | undefined {
   if (!record(value) || !record(value.data) || !Array.isArray(value.data.decisions)) return undefined
   return value.data.decisions.flatMap((item): readonly GuardrailDecisionView[] => {
     if (!record(item) || item.sessionID !== sessionID || typeof item.requestID !== "string" || typeof item.created !== "number" ||
       !Number.isFinite(item.created) || item.created < 0 || (item.reply !== "once" && item.reply !== "always" && item.reply !== "reject")) return []
+    const source = decisionSource(item.source)
     return [{ sessionID, requestID: item.requestID, created: item.created, reply: item.reply, ...readGuardrailProvenance(item),
+      ...(source ? { source } : {}),
+      ...(item.reason === "expired" || item.reason === "cancelled" ? { closed: item.reason } : {}),
+      ...(item.actor === "coordinator" ? { decidedBy: "coordinator" } : item.decidedBy === "decision-model" ? { decidedBy: "decision-model" } : {}),
       ...(Array.isArray(item.ruleIDs) && item.ruleIDs.every((rule) => typeof rule === "string") ? { ruleIDs: item.ruleIDs } : {}),
     }]
   })
 }
 
 export function mergeGuardrailDecisions(prior: readonly GuardrailDecisionView[], incoming: readonly GuardrailDecisionView[]): readonly GuardrailDecisionView[] {
-  return [...new Map([...prior, ...incoming].map((item) => [item.requestID, item])).values()]
+  const rows = new Map(prior.map(item => [item.requestID, item]))
+  for (const item of incoming) {
+    const previous = rows.get(item.requestID)
+    rows.set(item.requestID, previous?.sessionID === item.sessionID && previous.reply === item.reply
+      ? { ...previous, ...item, ...(previous.decidedBy === "coordinator" ? { decidedBy: previous.decidedBy } : {}) } : item)
+  }
+  return [...rows.values()]
     .sort((left, right) => left.created - right.created || left.requestID.localeCompare(right.requestID)).slice(-100)
 }
 

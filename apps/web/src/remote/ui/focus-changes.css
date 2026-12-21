@@ -1,0 +1,104 @@
+.focus-changes__sections {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  margin-block-end: var(--yc-space-2);
+  padding: 2px;
+  border: var(--yc-border-width) solid var(--yc-line-field);
+  border-radius: var(--yc-radius-control);
+  background: var(--yc-plane-recess);
+}
+
+.focus-changes__sections button {
+  min-block-size: var(--yc-control-h-dense);
+  padding-inline: var(--yc-space-2);
+  border: 0;
+  border-radius: var(--yc-radius-detail);
+  background: transparent;
+  color: var(--yc-ink-secondary);
+  font: var(--yc-weight-medium) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-app);
+}
+
+.focus-changes__sections button[aria-pressed="true"] {
+  background: var(--yc-plane-selected);
+  color: var(--yc-ink);
+  font-weight: var(--yc-weight-semibold);
+}
+
+.focus-changes__summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--yc-space-2);
+  margin-block: var(--yc-space-2);
+}
+
+.focus-changes__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--yc-space-2) var(--yc-space-3);
+}
+
+.focus-changes__modes {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--yc-space-1);
+}
+
+.focus-changes__modes button[aria-checked="true"] {
+  color: var(--yc-ink);
+  font-weight: var(--yc-weight-semibold);
+  text-decoration: underline;
+  text-underline-offset: var(--yc-space-1);
+}
+
+.focus-changes__boundary {
+  color: var(--yc-ink-secondary);
+  font: var(--yc-weight-regular) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
+  overflow-wrap: anywhere;
+}
+
+.focus-changes :is(button, summary):focus-visible,
+.focus-full :is(button, [tabindex]):focus-visible {
+  outline: 2px solid var(--yc-focus);
+  outline-offset: -2px;
+}
+
+.focus-full__content nav button[aria-pressed="true"] {
+  color: var(--yc-ink);
+  font-weight: var(--yc-weight-semibold);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .focus-changes__actions button,
+  .focus-changes__modes button,
+  .focus-full__content nav button {
+    min-block-size: var(--yc-hit-min);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .focus-changes *,
+  .focus-full * {
+    transition: none;
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .focus-changes :is(button, summary):focus-visible,
+  .focus-full :is(button, [tabindex]):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .focus-changes__modes button[aria-checked="true"],
+  .focus-full__content nav button[aria-pressed="true"] {
+    outline: 1px solid Highlight;
+    outline-offset: -1px;
+  }
+}

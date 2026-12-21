@@ -96,6 +96,7 @@ pub const DURABLE: &[&str] = &[
     "session.harness.before.1",
     "session.harness.after.1",
     "session.profile.bound.1",
+    "session.input.edited.1",
     "session.question.settled.1",
     "session.guardrail.approved.1",
     "session.permission.approved.1",

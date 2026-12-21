@@ -12,11 +12,11 @@ import {
   opsActivityCounts,
   parseOpsScreenEvent,
   parseProjectScreenEvent,
-  projectScopedTargets,
   removeOpsGroup,
   removeProjectFromList,
   restoreLastRemovedGroup,
   restoreProjectToList,
+  stopOwnedWork,
   shellOutputNotice,
   shellPidMatches,
   shouldPollTeamShellOutput,
@@ -26,8 +26,10 @@ import {
   validateOpsRestoreGroup,
   type OpsArchiveState,
   type OpsProjectRef,
+  groupShellsByOwner,
+  hasActiveOpsFilters,
 } from "./team-ops"
-import type { TeamShell, TeamSubagent } from "./team-model"
+import { taskExecution, shellExecution, type TeamShell, type TeamSubagent } from "./team-model"
 
 const projects: readonly OpsProjectRef[] = [
   { id: "proj_ycoding", name: "ycoding", directory: "~/Code/ycoding", machineID: "mac_a", branch: "main" },
@@ -202,14 +204,6 @@ test("removal tracks backend-confirmed ids for real restore without fabricating 
   expect(countsAfterUndo).toEqual({ activeTasks: 2, runningShells: 2, totalTasks: 3, totalShells: 3 })
 })
 
-test("projectScopedTargets isolates one project's tasks and shells and excludes sibling projects", () => {
-  const scoped = projectScopedTargets("proj_ycoding", ["ses_arch"], tasks, shells)
-  expect(scoped.taskIDs).toEqual(["ses_arch", "ses_child_of_arch"])
-  expect(scoped.shellIDs).toEqual(["sh_arch", "sh_independent"])
-  expect(scoped.taskIDs).not.toContain("ses_win")
-  expect(scoped.shellIDs).not.toContain("sh_win")
-})
-
 test("summarizeBatchOutcomes surfaces per-item failures and unknown outcomes without hiding them", () => {
   const okOnly = summarizeBatchOutcomes("Stop subtree", [
     { id: "ses_a", outcome: { status: "ok" } },
@@ -259,6 +253,7 @@ test("project removal hides only the removed project and leaves sibling projects
 
 test("shellOutputNotice distinguishes empty stream from unavailable error and shellPidMatches guards reused PIDs", () => {
   expect(shellOutputNotice({ loading: false, hasLoaded: true, text: "", error: undefined })).toEqual({ kind: "empty", message: "No output reported." })
+  expect(shellOutputNotice({ loading: true, hasLoaded: true, text: "" })).toEqual({ kind: "empty", message: "No output reported." })
   expect(shellOutputNotice({ loading: false, hasLoaded: false, text: "", error: "Transport closed" })).toEqual({ kind: "unavailable", message: "Transport closed" })
   expect(shellOutputNotice({ loading: true, hasLoaded: false, text: "", error: undefined })).toEqual({ kind: "loading", message: "Loading output…" })
   expect(shellOutputNotice({ loading: false, hasLoaded: true, text: "ok\n", error: undefined })).toBeUndefined()
@@ -287,4 +282,85 @@ test("ops remove and restore guards refuse silent local mutations without backen
   expect(validateOpsRestoreGroup({ taskIDs: ["t1"], shellIDs: [] }, { hasTaskRestore: false, hasShellRestore: true }).status).toBe("failed")
   expect(validateOpsRestoreGroup({ taskIDs: [], shellIDs: ["s1"] }, { hasTaskRestore: true, hasShellRestore: false }).status).toBe("failed")
   expect(validateOpsRestoreGroup({ taskIDs: ["t1"], shellIDs: ["s1"] }, { hasTaskRestore: true, hasShellRestore: true }).status).toBe("ok")
+})
+
+test("a partial inventory preserves remote owners separately from independent lead shells", () => {
+  const side = { ...shells[0]!, id: "side", ownerID: "ses_btw" }
+  const tree = buildTeamTree({ rootID: "ses_root", tasks, shells: [...shells, side], filters: defaultOpsFilters, archive: createEmptyArchiveState() })
+  expect(tree.rootShells.map(shell => shell.id)).toEqual(["sh_independent"])
+  expect(tree.otherShells.map(shell => shell.ownerID)).toEqual(["ses_btw"])
+})
+
+test("an invalidated subagent cannot claim newly reported processes under a missing parent", () => {
+  expect(collectOwnedSubtree("ses_arch", tasks.slice(1), shells)).toEqual({ taskIDs: [], shellIDs: [] })
+})
+
+test("stop subtree skips terminal rows, rejects changed executions and reports each child failure", async () => {
+  const calls: string[] = []
+  const source = { tasks, shells: [...shells, { ...shells[1]!, ownerID: "ses_arch" }] }
+  const stop = (target: TeamSubagent) => stopOwnedWork(target, source, async child => {
+    calls.push(child.sessionID)
+    return child.sessionID === "ses_arch" ? { status: "ok" } : { status: "failed", message: "Refused" }
+  }, async shell => {
+    calls.push(shell.id)
+    return { status: "unknown", message: "No receipt" }
+  })
+  expect((await stop({ ...tasks[0]!, startedAt: 0 })).status).toBe("failed")
+  expect((await stop({ ...tasks[0]!, revision: 0 })).status).toBe("failed")
+  expect((await stop({ ...tasks[0]!, state: "completed" })).status).toBe("failed")
+  expect(calls).toEqual([])
+  const result = await stop(tasks[0]!)
+  expect(calls.sort()).toEqual(["ses_arch", "ses_child_of_arch", "sh_arch"])
+  expect(result.status !== "ok" && result.message).toContain("ses_child_of_arch: Refused")
+  expect(result.status !== "ok" && result.message).toContain("sh_arch: No receipt")
+})
+
+test("removing a stopped record never hides a new execution with the same logical identifier", () => {
+  const stopped = { ...tasks[0]!, state: "completed" as const }
+  const exited = { ...shells[0]!, status: "exited" as const }
+  const removed = removeOpsGroup(createEmptyArchiveState(), {
+    label: "stopped work", taskIDs: [stopped.sessionID], shellIDs: [exited.id],
+    executions: [taskExecution(stopped), shellExecution(exited)],
+  })
+  const restarted = { ...stopped, startedAt: 9000, state: "running" as const }
+  const process = { ...exited, startedAt: 9000, status: "running" as const }
+  expect(filterSubagents([stopped], defaultOpsFilters, removed)).toEqual([])
+  expect(filterShells([exited], defaultOpsFilters, removed)).toEqual([])
+  expect(filterSubagents([restarted], defaultOpsFilters, removed)).toEqual([restarted])
+  expect(filterShells([process], defaultOpsFilters, removed)).toEqual([process])
+  expect(buildTeamTree({ rootID: stopped.parentID, tasks: [restarted], shells: [process], filters: defaultOpsFilters, archive: removed }).nodes[0]?.shells).toEqual([process])
+})
+
+test("groupShellsByOwner merges shells from the same owner in first-seen order without mixing owners", () => {
+  const s1 = { ...shells[0]!, id: "sh_o1", ownerID: "ses_side_a" }
+  const s2 = { ...shells[1]!, id: "sh_o2", ownerID: "ses_side_b" }
+  const s3 = { ...shells[2]!, id: "sh_o3", ownerID: "ses_side_a" }
+  const grouped = groupShellsByOwner([s1, s2, s3])
+  expect(grouped.map(g => [g.ownerID, g.shells.map(s => s.id)])).toEqual([
+    ["ses_side_a", ["sh_o1", "sh_o3"]],
+    ["ses_side_b", ["sh_o2"]],
+  ])
+  expect(groupShellsByOwner([])).toEqual([])
+})
+
+test("hasActiveOpsFilters detects project, machine, or state filters independently", () => {
+  expect(hasActiveOpsFilters(defaultOpsFilters)).toBe(false)
+  expect(hasActiveOpsFilters({ ...defaultOpsFilters, projectID: "proj_ycoding" })).toBe(true)
+  expect(hasActiveOpsFilters({ ...defaultOpsFilters, machineID: "win_b" })).toBe(true)
+  expect(hasActiveOpsFilters({ ...defaultOpsFilters, state: "running" })).toBe(true)
+  expect(hasActiveOpsFilters({ ...defaultOpsFilters, state: "stopped" })).toBe(true)
+})
+
+test("collectOpsProjects preserves explicit Project-scoped roots alongside independent machine and state filtering", () => {
+  const scoped: readonly OpsProjectRef[] = [
+    { id: "cgrp_release", name: "Release", roots: ["ses_master", "ses_root"] },
+  ]
+  const merged = collectOpsProjects(scoped, tasks, shells)
+  expect(merged[0]?.roots).toEqual(["ses_master", "ses_root"])
+  const projectOnly = filterSubagents(tasks, { projectID: "proj_ycoding", machineID: undefined, state: "all" }, createEmptyArchiveState())
+  expect(projectOnly.map(t => t.sessionID)).toEqual(["ses_arch", "ses_child_of_arch"])
+  const projectAndMachine = filterSubagents(tasks, { projectID: "proj_ycoding", machineID: "win_b", state: "all" }, createEmptyArchiveState())
+  expect(projectAndMachine.map(t => t.sessionID)).toEqual(["ses_child_of_arch"])
+  const projectMachineAndState = filterSubagents(tasks, { projectID: "proj_ycoding", machineID: "win_b", state: "stopped" }, createEmptyArchiveState())
+  expect(projectMachineAndState).toEqual([])
 })

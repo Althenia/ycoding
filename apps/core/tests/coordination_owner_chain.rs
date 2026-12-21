@@ -168,6 +168,7 @@ async fn chain(modes: [&str; 3]) -> Chain {
             name: "Owner chain".into(),
             master_session_id: master.clone(),
             member_session_ids: vec![member.clone()],
+            outcome: None,
         })
         .await
         .unwrap();
@@ -655,6 +656,7 @@ async fn a_restart_keeps_projects_active_and_a_user_pause_persists() {
             name: "Active".into(),
             master_session_id: master,
             member_session_ids: vec![member],
+            outcome: None,
         })
         .await
         .unwrap();
@@ -854,6 +856,7 @@ async fn status_world() -> StatusWorld {
             name: "Waiting".into(),
             master_session_id: master.clone(),
             member_session_ids: vec![alpha.clone()],
+            outcome: None,
         })
         .await
         .unwrap();
@@ -992,6 +995,7 @@ async fn continuity_keeps_identical_work_and_decision_keys_local_to_each_project
             name: "Separate".into(),
             master_session_id: other.clone(),
             member_session_ids: vec![],
+            outcome: None,
         })
         .await
         .unwrap();

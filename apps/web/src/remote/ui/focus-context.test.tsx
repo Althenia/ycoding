@@ -96,11 +96,14 @@ test("compaction turn inspection exposes aria-pressed, adjacent turn navigation 
   expect(css).toMatch(/animation:\s*none/)
 })
 
-test("unmeasured Context preserves the v3 graphical ring frame, plot grid, 5-category breakdown and metrics strip with explicit unavailable values", () => {
+test("unmeasured Context preserves the v3 neutral empty ring frame without numeric progress", () => {
   const html = render({ view: createSessionView("ses_a") })
   const visible = text(html)
-  expect(html).toContain("focus-ring")
-  expect(html).toContain("focus-context__ring-svg")
+  expect(html).not.toContain("focus-ring")
+  expect(html).not.toContain('role="progressbar"')
+  expect(html).not.toContain("focus-context__ring-arc")
+  expect(html).toContain("focus-context__ring-svg--empty")
+  expect(html).toContain('data-state="empty"')
   expect(html).toContain("focus-context__plot-svg")
   expect(visible).toContain("No context measurements yet.")
   expect(visible).toContain("— / —")
@@ -112,6 +115,32 @@ test("unmeasured Context preserves the v3 graphical ring frame, plot grid, 5-cat
   expect(visible).toContain("Compare subagents")
   expect(visible).not.toContain("0% used")
   expect(visible).not.toContain("$0.00")
+})
+
+test("stale Context shows a neutral empty ring without numeric progress or previous-model diagnostics", () => {
+  const previousModel = { providerID: "openai", id: "gpt-previous" }
+  const html = render({
+    view: {
+      ...screenshot,
+      model,
+      contextWindow: {
+        ...screenshot.contextWindow,
+        model: previousModel,
+        stepDiagnostics: { cacheRead: 90_000, cacheWrite: 10_000, hitRatio: 0.9, uncachedInput: 10_000, output: 1_200, reasoning: 0 },
+      },
+    },
+  })
+  const visible = text(html)
+  expect(html).not.toContain("focus-ring")
+  expect(html).not.toContain('role="progressbar"')
+  expect(html).not.toContain("focus-context__ring-arc")
+  expect(html).toContain("focus-context__ring-svg--empty")
+  expect(html).toContain('data-state="stale"')
+  expect(visible).toContain("The model changed after the last measurement")
+  expect(visible).toContain("This response did not include cache counts.")
+  expect(visible).not.toContain("90.0%")
+  expect(visible).not.toContain("Cache read")
+  expect(visible).not.toContain("411,812")
 })
 
 test("measured Context includes focus-ring class, v3 metrics strip, Compare subagents, chart animations and reduced-motion opt-out", async () => {
@@ -195,4 +224,108 @@ test("FocusContext preserves parentDetails, refetches child snapshot, and scroll
   expect(source).toContain("childQuery().refetch()")
   expect(source).toContain("scrollIntoView")
   expect(source).toContain("focus-context-group-tools")
+})
+
+test("measured ring arcs sum to the displayed used percentage instead of overflowing when breakdown exceeds used", () => {
+  const html = render({ view: screenshot })
+  const matches = [...html.matchAll(/class="focus-context__ring-arc"[^>]*stroke-dasharray="([^"\s]+) 100"/g)]
+  expect(matches.length).toBe(4)
+  const dashes = matches.map((match) => Number(match[1]))
+  const sumWithGaps = dashes.reduce((acc, value) => acc + value + 0.66, 0)
+  expect(sumWithGaps).toBeCloseTo((276_408 / 500_000) * 100, 1)
+  expect(sumWithGaps).toBeLessThan(56)
+})
+
+test("Context history renders compaction-metric turns even when raw contextHistory lacks used tokens", () => {
+  const html = render({
+    view: {
+      ...screenshot,
+      contextHistory: [{ at: 2_000, compaction: true as const, model: "openai/gpt-synthetic" }],
+      compactionHistory: {
+        data: [
+          {
+            jobID: "cmp_1",
+            trigger: "auto",
+            status: "completed" as const,
+            created: 2_000,
+            metrics: { excludedMessages: 4, excludedParts: 8, inputTokens: 240_000, retainedTokens: 136_000 },
+          },
+        ],
+        truncated: false,
+        completedBefore: 0,
+        completedCount: 1,
+        totalSavedTokens: 104_000,
+      },
+    },
+  })
+  const visible = text(html)
+  expect(visible).not.toContain("No context measurements yet.")
+  expect(visible).toContain("Compacted at turn 1 · −104k")
+  expect(visible).toContain("240k → 136k")
+})
+
+test("FocusContext passes real goal.text and renders child.gapNote plus exact token count tooltips", async () => {
+  const source = await Bun.file(`${import.meta.dir}/focus-context.tsx`).text()
+  expect(source).toContain("autonomy?.goal?.text")
+  expect(source).not.toContain("goalText = () => isChildSource() ? undefined : parentView()?.autonomy?.goal?.status")
+  expect(source).toContain("child.gapNote")
+  expect(source).toContain("buildRingArcs")
+  expect(source).toContain("arcDashLength")
+  const html = render({ view: screenshot })
+  expect(html).toContain('title="276,408 of 500,000 tokens"')
+  expect(html).toContain('title="223,592 tokens left"')
+  const css = await Bun.file(`${import.meta.dir}/focus-context.css`).text()
+  expect(css).toMatch(/\.focus-context__breakdown-part\s*\{[\s\S]*?display:\s*grid;/)
+  expect(css).toMatch(/\.focus-context__breakdown-part\s+\.focus-context__gap-note\s*\{[\s\S]*?grid-column:\s*1\s*\/\s*-1;/)
+})
+
+test("failed initial Session usage read shows alert without contradictory Reading Session usage fallback", () => {
+  const failedInitial = render({
+    view: screenshot,
+    connection: { kind: "connected", deviceName: "Studio" },
+    sessionUsage: {
+      sessionID: "ses_a",
+      unavailable: true,
+      failure: { code: "unavailable", message: "Usage preparation failed and is retrying" },
+    },
+  })
+  const initialVisible = text(failedInitial)
+  expect(initialVisible).toContain("The latest Session usage read failed: Usage preparation failed and is retrying. Refresh context to try again.")
+  expect(initialVisible).not.toContain("Reading Session usage")
+  expect(failedInitial).toContain('data-failure-code="unavailable"')
+  expect(failedInitial).toContain('title="Session usage read failed"')
+
+  const failedReread = render({
+    view: screenshot,
+    connection: { kind: "connected", deviceName: "Studio" },
+    sessionUsage: {
+      sessionID: "ses_a",
+      unavailable: true,
+      failure: { code: "timeout", message: "The request timed out." },
+      total: { cost: 1.25, costCoverage: { pricedRequests: 1, unpricedRequests: 0 }, tokens: 1234, usageReportedRequests: 2, logical: 2 },
+    },
+  })
+  const rereadVisible = text(failedReread)
+  expect(rereadVisible).toContain("The latest Session usage read failed: The request timed out. Showing the last confirmed values.")
+  expect(rereadVisible).not.toContain("Reading Session usage")
+  expect(failedReread).toContain('data-failure-code="timeout"')
+  expect(rereadVisible).toContain("$1.25")
+})
+
+test("Context dock orders measured ring, history, breakdown children, cache and cost sections", async () => {
+  const html = render({ view: screenshot })
+  const order = [
+    'aria-labelledby="focus-context-current"',
+    'aria-labelledby="focus-context-history"',
+    'aria-labelledby="focus-context-categories"',
+    'aria-labelledby="focus-context-cache"',
+    'aria-labelledby="focus-context-usage"',
+    'aria-labelledby="focus-context-children"',
+  ].map(marker => html.indexOf(marker))
+  for (const position of order) expect(position).toBeGreaterThan(-1)
+  for (let index = 1; index < order.length; index += 1) {
+    expect(order[index]!).toBeGreaterThan(order[index - 1]!)
+  }
+  const css = await Bun.file(`${import.meta.dir}/focus-context.css`).text()
+  expect(css).toContain(".focus-context__usage-alert")
 })

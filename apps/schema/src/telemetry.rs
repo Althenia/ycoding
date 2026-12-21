@@ -123,6 +123,7 @@ operations! {
     CoordinationMemberExecution => "coordination.memberExecution",
     SessionPendingRemove => "session.pending.remove",
     SessionPendingSteer => "session.pending.steer",
+    SessionPendingEdit => "session.pending.edit",
     SessionInteractionStatus => "session.interaction.status",
     SessionInteractionPreview => "session.interaction.preview",
     SessionInteractionStop => "session.interaction.stop",

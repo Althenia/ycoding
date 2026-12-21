@@ -21,3 +21,12 @@ test("the meeting menu offers return instead of another recording while active",
   expect(running).toContain("Voice &amp; audio")
   expect(running).toContain("Live Control")
 })
+
+test("Voice commands name the selected voice and keep call, settings and current meeting destinations separate", () => {
+  const html = renderToString(() => <ComposerShortcuts screen={36} meetingActive />)
+  expect(html).toContain("Voice conversation")
+  expect(html).toContain("Ask about meeting")
+  expect(html).not.toContain("Start a meeting")
+  expect(html).toContain("Voice &amp; audio")
+  expect(html).toContain("Direct")
+})

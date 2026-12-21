@@ -61,6 +61,22 @@ describe("remembered machine", () => {
     } finally { await test.stop() }
   })
 
+  test.each(["dev_1", "dev_2"])("a Session link choosing %s when the account arrives wins over remembered adoption", async deviceID => {
+    const test = await setup(two)
+    try {
+      test.storage.setItem("ycoding.remote.machine", "dev_1")
+      const store = test.open()
+      const stop = store.subscribe(() => {
+        if (store.state().owner && !store.state().activeDeviceID) store.connect(deviceID)
+      })
+      await store.load()
+      stop()
+      expect(store.state().activeDeviceID).toBe(deviceID)
+      await waitFor(() => store.state().connection.kind === "connected")
+      expect(store.state().generation).toBe(1)
+    } finally { await test.stop() }
+  })
+
   test("an explicit disconnect forgets the machine", async () => {
     const test = await setup(two)
     try {

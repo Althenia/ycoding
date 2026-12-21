@@ -30,6 +30,7 @@ export interface McpAppProps {
 const protocolVersion = "2026-01-26"
 const maxHtml = 256 * 1024
 const maxNodes = 4096
+const maxFrameRequests = 4096
 const maxDepth = 32
 const handshakeTimeout = 2_000
 const minHeight = 64
@@ -386,6 +387,7 @@ function AppFrame(props: {
       reply({ error: { code: -32601, message: `Unsupported method: ${method}` } })
     }
 
+    const received = new Set<string | number>()
     const receive = (event: MessageEvent<unknown>) => {
       if (!receiverActive || !element.isConnected || element.contentWindow !== source || event.source !== source || event.origin !== "null") return
       const message = event.data
@@ -426,6 +428,12 @@ function AppFrame(props: {
           } else if (message.method === "notifications/message" && !("id" in message)) {
             // Accepted MCP Apps log notification
           } else if (typeof message.id === "string" || typeof message.id === "number") {
+            if (received.has(message.id)) return
+            if (received.size >= maxFrameRequests) {
+              fail()
+              return
+            }
+            received.add(message.id)
             void handleRequest(message.id, message.method, params)
           }
         }

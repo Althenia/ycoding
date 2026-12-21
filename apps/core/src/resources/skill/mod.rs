@@ -298,6 +298,36 @@ pub fn scope(info: &Info, project: Option<&Path>, roots: &Roots) -> Option<Scope
     .any(|directory| contains(directory, location))
     .then_some(Scope::Global)
 }
+pub fn source(
+    info: &Info,
+    project: Option<&Path>,
+    roots: &Roots,
+) -> Option<ycoding_schema::skill::SourceKind> {
+    use ycoding_schema::skill::SourceKind;
+    if info.source == Some(SourceKind::Url) {
+        return Some(SourceKind::Url);
+    }
+    if info.source == Some(SourceKind::Builtin)
+        || info
+            .location
+            .as_lossless()
+            .as_str()
+            .is_some_and(|path| path.starts_with("/builtin/"))
+    {
+        return Some(SourceKind::Builtin);
+    }
+    match scope(info, project, roots) {
+        Some(Scope::Project) => Some(SourceKind::Project),
+        Some(Scope::Global) => Some(SourceKind::Global),
+        None => info.source.or_else(|| {
+            info.location
+                .as_lossless()
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .map(|_| SourceKind::Directory)
+        }),
+    }
+}
 pub fn available<'a>(skills: &'a [Info], agent: &ycoding_schema::agent::Info) -> Vec<&'a Info> {
     skills
         .iter()
@@ -468,6 +498,7 @@ pub fn from_frontmatter(filepath: &Path, data: &JsonValue, content: &str) -> Res
         conflicts,
         location: absolute_path(filepath)?,
         content: content.into(),
+        source: None,
     })
 }
 
@@ -558,5 +589,99 @@ mod tests {
             (1, 1),
             "warm read rebuilt the skill catalog"
         );
+    }
+
+    #[test]
+    fn skill_source_classifies_all_origins_while_preserving_prior_scope_eligibility() {
+        use ycoding_schema::{parse_json, skill::SourceKind};
+
+        let roots = Roots::development(Path::new("/fixture")).unwrap();
+        let project = Path::new("/fixture/repo");
+        let make = |location: &str, explicit: Option<SourceKind>| {
+            let mut skill = Info::decode(
+                &parse_json(&format!(
+                    r#"{{"id":"x","name":"x","location":"{location}","content":"x"}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            skill.source = explicit;
+            skill
+        };
+        let cases = [
+            (
+                "/builtin/ycoding/SKILL.md",
+                None,
+                None,
+                Some(SourceKind::Builtin),
+            ),
+            (
+                "/fixture/repo/.ycoding/skills/proj/SKILL.md",
+                None,
+                Some(Scope::Project),
+                Some(SourceKind::Project),
+            ),
+            (
+                "/fixture/.agents/skills/ga/SKILL.md",
+                None,
+                Some(Scope::Global),
+                Some(SourceKind::Global),
+            ),
+            (
+                "/fixture/.claude/skills/gc/SKILL.md",
+                None,
+                Some(Scope::Global),
+                Some(SourceKind::Global),
+            ),
+            (
+                "/fixture/config/ycoding/skills/gs/SKILL.md",
+                None,
+                Some(Scope::Global),
+                Some(SourceKind::Global),
+            ),
+            (
+                "/fixture/config/ycoding/.ycoding/skills/gy/SKILL.md",
+                None,
+                None,
+                Some(SourceKind::Directory),
+            ),
+            (
+                "/fixture/config/ycoding/repos/repo_1/skills/gr/SKILL.md",
+                None,
+                None,
+                Some(SourceKind::Directory),
+            ),
+            (
+                "/fixture/config/ycoding/skill/singular/SKILL.md",
+                None,
+                None,
+                Some(SourceKind::Directory),
+            ),
+            (
+                "/opt/extra-skills/ext/SKILL.md",
+                None,
+                None,
+                Some(SourceKind::Directory),
+            ),
+            (
+                "/fixture/cache/ycoding/skills/url/SKILL.md",
+                Some(SourceKind::Url),
+                None,
+                Some(SourceKind::Url),
+            ),
+        ];
+        for (location, explicit, expected_scope, expected_source) in cases {
+            let skill = make(location, explicit);
+            assert_eq!(
+                scope(&skill, Some(project), &roots),
+                expected_scope,
+                "{location}"
+            );
+            assert_eq!(
+                source(&skill, Some(project), &roots),
+                expected_source,
+                "{location}"
+            );
+        }
     }
 }

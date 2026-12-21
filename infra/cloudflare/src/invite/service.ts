@@ -31,14 +31,17 @@ function newAccessKey(): string {
   return result
 }
 
+export const maxInviteTtlSeconds = 365 * 24 * 60 * 60
+
 export function createInviteService(store: InviteStore, now: () => number = Date.now) {
   return {
-    async create(label: string | null, origin: string) {
+    async create(label: string | null, origin: string, expiresInSeconds?: number) {
       const id = `inv_${randomToken(12)}`
       const token = randomToken(32)
       const createdAt = now()
-      await store.create({ id, tokenHash: await sha256Hex(token), label, createdAt })
-      return { id, url: `${origin}/remote/invite#${token}`, label, createdAt }
+      const expiresAt = expiresInSeconds === undefined ? null : createdAt + expiresInSeconds * 1000
+      await store.create({ id, tokenHash: await sha256Hex(token), label, createdAt, expiresAt })
+      return { id, url: `${origin}/remote/invite#${token}`, label, createdAt, expiresAt }
     },
     list: () => store.list(),
     find: (id: string) => store.find(id),
@@ -48,9 +51,10 @@ export function createInviteService(store: InviteStore, now: () => number = Date
       const accessKey = newAccessKey()
       const cookieToken = randomToken(32)
       const createdAt = now()
-      const redeemed = await store.redeem(await sha256Hex(token), { userID, keyHash: await sha256Hex(accessKey),
+      const status = await store.redeem(await sha256Hex(token), { userID, keyHash: await sha256Hex(accessKey),
         sessionHash: await sha256Hex(cookieToken), now: createdAt, expiresAt: createdAt + browserSessionTtlMs })
-      return redeemed ? { accessKey: formatAccessKey(accessKey), cookieToken } : undefined
+      if (status !== "redeemed") return { status } as const
+      return { status: "redeemed", accessKey: formatAccessKey(accessKey), cookieToken } as const
     },
     async signIn(accessKey: unknown) {
       const normalized = normalizeAccessKey(accessKey)

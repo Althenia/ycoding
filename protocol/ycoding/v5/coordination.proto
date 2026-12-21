@@ -157,6 +157,7 @@ message Coordination_CreateInput {
   required LosslessString name = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/coordination.ts#Coordination.CreateInput" utf16_min: 1 utf16_max: 120 }];
   required LosslessString masterSessionID = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-id.ts#SessionID" }];
   required Coordination_CreateInput_memberSessionIDs memberSessionIDs = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/coordination.ts#Coordination.CreateInput" }];
+  optional LosslessString outcome = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/coordination.ts#Coordination.CreateInput" utf16_min: 1 utf16_max: 2000 }];
 }
 
 message Coordination_CreateInput_memberSessionIDs {
@@ -181,6 +182,7 @@ message Coordination_Info {
   required Coordination_Info_members members = 7;
   required Coordination_GroupSettings settings = 8;
   required Coordination_Info_time time = 9;
+  optional LosslessString outcome = 10 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/coordination.ts#Coordination.Info" utf16_min: 1 utf16_max: 2000 }];
 }
 
 message Coordination_Participant {

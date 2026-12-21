@@ -855,23 +855,23 @@ impl PillGeometry {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AnchorStore {
-    entries: BTreeMap<String, PillAnchor>,
+    entries: BTreeMap<String, Option<PillAnchor>>,
 }
 
 impl AnchorStore {
     pub fn get(&self, display_key: &str) -> Option<PillAnchor> {
-        self.entries
-            .get(display_key)
-            .copied()
-            .or_else(|| self.entries.values().next().copied())
+        match self.entries.get(display_key) {
+            Some(anchor) => *anchor,
+            None => self.entries.values().flatten().next().copied(),
+        }
     }
 
     pub fn set(&mut self, display_key: impl Into<String>, anchor: PillAnchor) {
-        self.entries.insert(display_key.into(), anchor);
+        self.entries.insert(display_key.into(), Some(anchor));
     }
 
     pub fn reset(&mut self, display_key: &str) {
-        self.entries.remove(display_key);
+        self.entries.insert(display_key.to_owned(), None);
     }
 }
 

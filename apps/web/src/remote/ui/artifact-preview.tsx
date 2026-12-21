@@ -173,6 +173,7 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
   const [selectedEntry, setSelectedEntry] = createSignal<ArtifactListEntry>()
   const [content, setContent] = createSignal<Content>()
   const [error, setError] = createSignal<ErrorState>()
+  const [mediaFailed, setMediaFailed] = createSignal(false)
   const [media, setMedia] = createSignal<string>()
   const [tabMedia, setTabMedia] = createSignal<string>()
   const [popup, setPopup] = createSignal<Window>()
@@ -231,6 +232,14 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
   const [hovered, setHovered] = createSignal<ArtifactListEntry>()
   const [thumbnail, setThumbnail] = createSignal<string>()
   let folderTop = 0
+  let returnPath: string | undefined
+  const backToFolder = () => {
+    returnPath = selectedEntry()?.path
+    setError(undefined)
+    setConfirm(false)
+    setMedia(undefined)
+    setSelectedEntry(undefined)
+  }
   createEffect(() => {
     const entry = hovered()
     const page = listing()
@@ -255,7 +264,7 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
   const failWith = (reason: unknown) => setError(classifyArtifactError(reason))
 
   const openNative = async () => {
-    if (opening()) return
+    if (opening() || selectedEntry() || !confirm() || !content()) return
     setOpening(true)
     const resolved = resolution()
     const pathToOpen = resolved?.resolvedPath ?? rawPath
@@ -272,7 +281,7 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
       event.stopPropagation()
       if (confirm()) { setConfirm(false); return }
       if (media()) { setMedia(undefined); return }
-      if (selectedEntry()) { setSelectedEntry(undefined); return }
+      if (selectedEntry()) { backToFolder(); return }
       if (subpath()) { setSubpath(parentSubpath(subpath())); return }
       props.close()
     }
@@ -309,6 +318,7 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
     setContent(undefined)
     setMedia(undefined)
     setError(undefined)
+    setMediaFailed(false)
     setConfirm(false)
     setSource(false)
     setZoom(false)
@@ -360,6 +370,10 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
     }, signal).then((page) => {
       if (signal.aborted) return
       setListingLoading(false)
+      if (page.artifactID !== resolved.artifactID || page.subpath !== currentSubpath) {
+        failWith(new Error("Artifact changed. Refresh the preview."))
+        return
+      }
       setListing({
         artifactID: page.artifactID,
         items: page.items,
@@ -523,17 +537,31 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
       <DataTable text={item.text!} separator={item.mime === "text/csv" ? "," : "\t"} />
     </Match>
     <Match when={item.text !== undefined}><pre tabindex="0">{item.text}</pre></Match>
-    <Match when={item.url && item.mime.startsWith("image/")}>
+    <Match when={item.url && item.mime.startsWith("image/") && !mediaFailed()}>
       <button type="button" class="artifact-preview__image" data-cursor={zoom() ? "action" : "zoom-in"} aria-label="Zoom image" aria-pressed={zoom()} on:click={() => setZoom(!zoom())}>
-        <img src={item.url} alt={item.name} onError={() => setError({ kind: "unsupported", message: "Cannot display this image. Download the original instead." })} />
+        <img src={item.url} alt={item.name} onError={() => {
+          setMediaFailed(true)
+          setError({ kind: "unsupported", message: "Cannot display this image. Download the original instead." })
+        }} />
       </button>
     </Match>
     <Match when={item.url && item.mime === "application/pdf"}><iframe title={item.name} src={item.url} /></Match>
-    <Match when={item.url && /^(audio|video)\//.test(item.mime)}><Player src={item.url!} type={item.mime} fail={(msg) => setError({ kind: "unsupported", message: msg })} /></Match>
+    <Match when={item.url && /^(audio|video)\//.test(item.mime) && !mediaFailed()}><Player src={item.url!} type={item.mime} fail={(msg) => {
+      setMediaFailed(true)
+      setError({ kind: "unsupported", message: msg })
+    }} /></Match>
   </Switch>
 
   const renderFolder = () => <div class="artifact-preview__folder" data-artifact-folder="true"
-    ref={element => queueMicrotask(() => { if (element.isConnected) element.scrollTop = folderTop })}
+    ref={element => queueMicrotask(() => {
+      if (!element.isConnected) return
+      element.scrollTop = folderTop
+      if (!returnPath) return
+      const row = Array.from(element.querySelectorAll<HTMLButtonElement>("[data-artifact-entry]")).find(item => item.dataset.artifactEntry === returnPath)
+      const fallback = element.querySelector<HTMLButtonElement>("[data-artifact-open-report]")
+      ;(row ?? fallback)?.focus({ preventScroll: true })
+      returnPath = undefined
+    })}
     onScroll={event => { folderTop = event.currentTarget.scrollTop }}>
     <div class="artifact-preview__toolbar">
       <nav class="artifact-preview__breadcrumbs" aria-label="Folder path">
@@ -647,7 +675,7 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
     <section class="artifact-preview" data-expanded={expanded()} aria-label={`Preview ${activeName()}`}>
       <header>
         <Show when={selectedEntry() && isFolderRoot()}>
-          <button type="button" class="button button--ghost" aria-label="Back to folder" title="Browse files" onClick={() => setSelectedEntry(undefined)}><Icon name="arrow-left" /><Show when={selectedEntry()?.kind === "report"}>Browse files</Show></button>
+          <button type="button" class="button button--ghost" aria-label="Back to folder" title="Browse files" onClick={backToFolder}><Icon name="arrow-left" /><Show when={selectedEntry()?.kind === "report"}>Browse files</Show></button>
         </Show>
         <div class="artifact-preview__title">
           <strong title={resolution()?.resolvedPath ?? rawPath}>{activeName()}</strong>
@@ -709,7 +737,7 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
       <Show when={!viewingFolder() && (isHtml() || target.changed || (content()?.text !== undefined && (content()?.mime === "text/html" || content()?.mime === "text/markdown" || content()?.mime === "text/csv" || content()?.mime === "text/tab-separated-values")))}><div class="artifact-preview__actions">
         <Show when={content()?.text !== undefined && (content()?.mime === "text/html" || content()?.mime === "text/markdown" || content()?.mime === "text/csv" || content()?.mime === "text/tab-separated-values")}><button type="button" class="button button--ghost" aria-pressed={source()} onClick={() => setSource(!source())}>{source() ? "Rendered" : "Source"}</button></Show>
         <Show when={target.changed}><button type="button" class="button button--ghost" onClick={() => { props.close(); window.dispatchEvent(new CustomEvent("ycoding:open-companion", { detail: "changes" })) }}>Changes</button></Show>
-        <Show when={isHtml() && (!resolution() || resolution()!.actions.includes("open_native"))}><button type="button" class="button button--ghost" onClick={() => setConfirm(true)}>Open on Session machine…</button></Show>
+        <Show when={isHtml() && !selectedEntry() && content() && (legacyMode() || resolution()?.actions.includes("open_native"))}><button type="button" class="button button--ghost" onClick={() => setConfirm(true)}>Open on Session machine…</button></Show>
       </div></Show>
     </section>
     <Show when={popup()} keyed>{tab => <Portal mount={tab.document.body}>

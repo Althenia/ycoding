@@ -57,6 +57,7 @@ pub fn sources(
             .ok_or(Error::Rejected("Missing bundled skill ID"))?;
             let path = format!("/builtin/{id}/SKILL.md");
             let mut skill = super::from_frontmatter(Path::new(&path), &data, &doc.content)?;
+            skill.source = Some(ycoding_schema::skill::SourceKind::Builtin);
             if id == "report" {
                 skill.content = report(skill.content, entries, directory, &env);
             }

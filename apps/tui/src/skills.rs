@@ -21,6 +21,23 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb { r, g, b }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CatalogConflicts {
+    pub skills: Vec<String>,
+    pub instructions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CatalogSkill {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub source: Option<String>,
+    pub scope: Option<String>,
+    pub autoinvoke: Option<bool>,
+    pub conflicts: CatalogConflicts,
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     dialog: Option<Dialog>,
@@ -33,6 +50,7 @@ struct Dialog {
     skills: Option<Vec<Value>>,
     error: Option<String>,
     scopes: Vec<(String, String)>,
+    catalog: Vec<CatalogSkill>,
     detail: Option<Detail>,
     resolving: bool,
     pending: bool,
@@ -42,6 +60,7 @@ struct Dialog {
 
 struct Detail {
     skill: Value,
+    catalog: Option<CatalogSkill>,
     expanded: bool,
     scroll: usize,
 }
@@ -59,6 +78,7 @@ pub(crate) struct Outcome {
     session: String,
     skills: Result<Vec<Value>, String>,
     scopes: Vec<(String, String)>,
+    catalog: Vec<CatalogSkill>,
     serial: u64,
     epoch: String,
     resolution: Option<&'static str>,
@@ -159,15 +179,19 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Option<Op> {
         }
         return None;
     };
-    let ordered = ordered(skills);
-    let options = options(&ordered, &state.scopes);
+    let merged = merged_skills(skills, &state.catalog);
+    let ordered = ordered(&merged);
+    let options = options(&ordered, &state.scopes, &state.catalog);
     let view = View::new(&options, &state.select.filter.text());
     let viewport = dialog::viewport(Layout::Page, size, &view);
     match state.select.bound_key(key, &app.keymap, &view, viewport) {
         dialog::Outcome::Close => app.skills.dialog = None,
         dialog::Outcome::Submit(index) => {
+            let skill = ordered[index].clone();
+            let catalog = catalog_for(&state.catalog, &skill).cloned();
             state.detail = Some(Detail {
-                skill: ordered[index].clone(),
+                skill,
+                catalog,
                 expanded: false,
                 scroll: 0,
             });
@@ -249,37 +273,103 @@ fn active(skill: &Value) -> bool {
     skill["state"] == "active"
 }
 
+fn available(skill: &Value) -> bool {
+    skill["state"] == "available"
+}
+
 fn text(value: &Value) -> &str {
     value.as_str().unwrap_or_default()
 }
 
+fn catalog_for<'a>(catalog: &'a [CatalogSkill], skill: &Value) -> Option<&'a CatalogSkill> {
+    let id = text(&skill["id"]);
+    catalog.iter().find(|item| item.id == id)
+}
+
+fn merged_skills(skills: &[Value], catalog: &[CatalogSkill]) -> Vec<Value> {
+    if catalog.is_empty() {
+        return skills.to_vec();
+    }
+    let mut merged = skills.to_vec();
+    for entry in catalog {
+        if !skills.iter().any(|skill| text(&skill["id"]) == entry.id) {
+            merged.push(json!({
+                "id": entry.id,
+                "name": entry.name,
+                "state": "available",
+                "conflicts": [],
+                "declarations": {"skills": [], "instructions": []},
+                "content": "",
+            }));
+        }
+    }
+    merged
+}
+
 fn ordered(skills: &[Value]) -> Vec<Value> {
-    let rank = |skill: &Value| match (active(skill), conflicted(skill)) {
-        (true, false) => 0,
-        (true, true) => 1,
-        _ => 2,
+    let rank = |skill: &Value| match (active(skill), conflicted(skill), available(skill)) {
+        (true, false, _) => 0,
+        (true, true, _) => 1,
+        (false, _, false) => 2,
+        (false, _, true) => 3,
     };
     let mut list = skills.to_vec();
     list.sort_by_key(rank);
     list
 }
 
-fn options(skills: &[Value], scopes: &[(String, String)]) -> Vec<SelectOption> {
+fn options(
+    skills: &[Value],
+    scopes: &[(String, String)],
+    catalog: &[CatalogSkill],
+) -> Vec<SelectOption> {
     skills
         .iter()
         .map(|skill| {
             let count = skill["conflicts"].as_array().map_or(0, Vec::len);
             let id = text(&skill["id"]);
+            let meta = catalog_for(catalog, skill);
+            let scope = meta.and_then(|item| item.scope.as_deref()).or_else(|| {
+                scopes
+                    .iter()
+                    .find(|(item, _)| item == id)
+                    .map(|(_, scope)| scope.as_str())
+            });
+            let source = meta.and_then(|item| item.source.as_deref());
+            let description = if count > 0 {
+                Some(format!("{} sources", count + 1))
+            } else {
+                match (source, scope) {
+                    (Some(src), Some(scp)) if src != scp => Some(format!("{src} · {scp}")),
+                    (Some(src), _) => Some(src.to_owned()),
+                    (None, Some(scp)) => Some(scp.to_owned()),
+                    (None, None) => None,
+                }
+            };
+            let keywords = match meta {
+                Some(item) => {
+                    let mut parts = vec![id.to_owned()];
+                    if let Some(src) = &item.source {
+                        parts.push(src.clone());
+                    }
+                    if let Some(scp) = &item.scope {
+                        parts.push(scp.clone());
+                    }
+                    if let Some(desc) = &item.description {
+                        parts.push(desc.clone());
+                    }
+                    parts.extend(item.conflicts.skills.iter().cloned());
+                    parts.extend(item.conflicts.instructions.iter().cloned());
+                    if available(skill) {
+                        parts.push("available installed".into());
+                    }
+                    parts.join(" ")
+                }
+                None => id.into(),
+            };
             SelectOption {
                 title: text(&skill["name"]).into(),
-                description: if count > 0 {
-                    Some(format!("{} sources", count + 1))
-                } else {
-                    scopes
-                        .iter()
-                        .find(|(item, _)| item == id)
-                        .map(|(_, scope)| scope.clone())
-                },
+                description,
                 category: if count > 0 {
                     "Conflict"
                 } else if active(skill) {
@@ -288,7 +378,7 @@ fn options(skills: &[Value], scopes: &[(String, String)]) -> Vec<SelectOption> {
                     "Available"
                 }
                 .into(),
-                keywords: id.into(),
+                keywords,
                 footer: String::new(),
                 current: false,
             }
@@ -340,6 +430,7 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
                             .into(),
                     ),
                     scopes: Vec::new(),
+                    catalog: Vec::new(),
                     resolution: None,
                 };
             }
@@ -361,6 +452,14 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
     let directory = crate::settings::Settings::path_from(|name| std::env::var_os(name))
         .and_then(|file| file.parent().map(Path::to_path_buf));
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    let (scopes, catalog) = match inventory {
+        Ok(value) => {
+            let scopes = scopes(&value, home.as_deref(), directory.as_deref());
+            let catalog = decode_catalog(&value, &scopes);
+            (scopes, catalog)
+        }
+        Err(_) => (Vec::new(), Vec::new()),
+    };
     Outcome {
         session: op.session,
         serial: op.serial,
@@ -374,14 +473,84 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
                     .map(std::mem::take)
                     .ok_or_else(|| "Invalid session skills".to_owned())
             }),
-        scopes: inventory
-            .map(|value| scopes(&value, home.as_deref(), directory.as_deref()))
-            .unwrap_or_default(),
+        scopes,
+        catalog,
     }
 }
 
 fn resolution_request(session: &str, [winner, loser]: &[String; 2]) -> Value {
     json!({"params":{"sessionID":session},"payload":{"winner":winner,"loser":loser}})
+}
+
+fn normalize_skill_source(raw: &str) -> Option<String> {
+    match raw {
+        "builtin" | "project" | "global" | "directory" | "url" => Some(raw.to_owned()),
+        _ => None,
+    }
+}
+
+fn normalize_skill_scope(value: &Value) -> Option<String> {
+    match value.as_str() {
+        Some("project") => Some("project".into()),
+        Some("global") => Some("global".into()),
+        _ => None,
+    }
+}
+
+fn string_list(value: &Value) -> Vec<String> {
+    let items = value.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mut out = Vec::new();
+    for item in items {
+        let candidate = item
+            .as_str()
+            .or_else(|| field(item, "id"))
+            .or_else(|| field(item, "name"));
+        if let Some(label) = candidate.and_then(wire::logical_identifier)
+            && !out.contains(&label)
+        {
+            out.push(label);
+        }
+    }
+    out
+}
+
+fn decode_catalog(value: &Value, fallback_scopes: &[(String, String)]) -> Vec<CatalogSkill> {
+    let items = value["data"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mut out = Vec::with_capacity(items.len());
+    for skill in items {
+        let Some(id) = field(skill, "id").and_then(wire::logical_identifier) else {
+            continue;
+        };
+        let name = field(skill, "name")
+            .map(|value| terminal::safe(value.trim()))
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| id.clone());
+        let description = field(skill, "description")
+            .map(|text| terminal::safe(&text.split_whitespace().collect::<Vec<_>>().join(" ")))
+            .filter(|text| !text.is_empty());
+        let source = field(skill, "source").and_then(normalize_skill_source);
+        let scope = normalize_skill_scope(&skill["scope"]).or_else(|| {
+            fallback_scopes
+                .iter()
+                .find(|(item, _)| item == &id)
+                .map(|(_, scope)| scope.clone())
+        });
+        let autoinvoke = skill["autoinvoke"].as_bool();
+        let conflicts = CatalogConflicts {
+            skills: string_list(&skill["conflicts"]["skills"]),
+            instructions: string_list(&skill["conflicts"]["instructions"]),
+        };
+        out.push(CatalogSkill {
+            id,
+            name,
+            description,
+            source,
+            scope,
+            autoinvoke,
+            conflicts,
+        });
+    }
+    out
 }
 
 fn scopes(value: &Value, home: Option<&Path>, config: Option<&Path>) -> Vec<(String, String)> {
@@ -396,6 +565,10 @@ fn scopes(value: &Value, home: Option<&Path>, config: Option<&Path>) -> Vec<(Str
         .into_iter()
         .flatten()
         .filter_map(|skill| {
+            let id = field(skill, "id")?;
+            if let Some(scope) = normalize_skill_scope(&skill["scope"]) {
+                return Some((id.to_owned(), scope));
+            }
             let location = Path::new(field(skill, "location")?);
             let scope = if project.is_some_and(|project| location.starts_with(project)) {
                 "project"
@@ -404,7 +577,7 @@ fn scopes(value: &Value, home: Option<&Path>, config: Option<&Path>) -> Vec<(Str
             } else {
                 return None;
             };
-            Some((field(skill, "id")?.to_owned(), scope.to_owned()))
+            Some((id.to_owned(), scope.to_owned()))
         })
         .collect()
 }
@@ -434,6 +607,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
         }
     }
     state.scopes = outcome.scopes;
+    state.catalog = outcome.catalog;
     if let Some(message) = outcome.resolution {
         crate::actions::toast(app, crate::actions::Variant::Info, None, message, 3000);
     }
@@ -446,6 +620,7 @@ pub(crate) fn settle(app: &mut App, skills: Vec<Value>, scopes: Vec<(String, Str
         session: app.id.clone().unwrap_or_default(),
         skills: Ok(skills),
         scopes,
+        catalog: Vec::new(),
         serial: app.skills.serial,
         epoch: app.backend_epoch().to_owned(),
         resolution: None,
@@ -487,8 +662,9 @@ fn panel(state: &Dialog, size: (usize, usize)) -> Panel {
             return locked("Session skills", lines, size);
         }
     };
-    let ordered = ordered(skills);
-    let options = options(&ordered, &state.scopes);
+    let merged = merged_skills(skills, &state.catalog);
+    let ordered = ordered(&merged);
+    let options = options(&ordered, &state.scopes, &state.catalog);
     let view = View::new(&options, &state.select.filter.text());
     let mut panel = dialog::select_panel(
         "Session skills",
@@ -504,7 +680,7 @@ fn panel(state: &Dialog, size: (usize, usize)) -> Panel {
         vec![(6, "space toggle".into(), style(HINT, dialog::PANEL, false))],
     );
     if view.order.is_empty() {
-        let message = if skills.is_empty() {
+        let message = if merged.is_empty() {
             "No loaded skills in this session"
         } else {
             "No skills found"
@@ -545,21 +721,58 @@ fn panel(state: &Dialog, size: (usize, usize)) -> Panel {
     let mut panel = panel.paged(size);
     if let (Some(left), Some(&index)) = (pane, view.order.get(state.select.selected)) {
         let room = width.saturating_sub(left + 6 + INSET_RIGHT).max(1);
-        let rows = detail_rows(&ordered[index], &options[index], room);
+        let rows = detail_rows(
+            &ordered[index],
+            &options[index],
+            catalog_for(&state.catalog, &ordered[index]),
+            room,
+        );
         dialog::detail_pane(&mut panel, left, LIST_TOP, rows);
     }
     panel
 }
 
+fn combined_conflicts(skill: &Value, catalog: Option<&CatalogSkill>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut push_unique = |kind: &str, name: String| {
+        if !out.iter().any(|(k, n)| k == kind && n == &name) {
+            out.push((kind.to_owned(), name));
+        }
+    };
+    for conflict in skill["conflicts"].as_array().into_iter().flatten() {
+        let kind = text(&conflict["type"]);
+        let candidate = field(conflict, "name").or_else(|| field(conflict, "id"));
+        if let Some(label) = candidate.and_then(wire::logical_identifier) {
+            push_unique(if kind.is_empty() { "conflict" } else { kind }, label);
+        }
+    }
+    if let Some(meta) = catalog {
+        for item in &meta.conflicts.skills {
+            push_unique("skill", item.clone());
+        }
+        for item in &meta.conflicts.instructions {
+            push_unique("instruction", item.clone());
+        }
+    }
+    out
+}
+
 /// The detail pane beside the skill list: the focused skill's state, source, activation,
 /// conflicts and the start of its content.
-fn detail_rows(skill: &Value, option: &SelectOption, room: usize) -> Vec<dialog::PaneRow> {
+fn detail_rows(
+    skill: &Value,
+    option: &SelectOption,
+    catalog: Option<&CatalogSkill>,
+    room: usize,
+) -> Vec<dialog::PaneRow> {
     let label = style(crate::chrome::LABEL, dialog::PANEL, false);
     let plain = |text: String| (14, text, style(TEXT, dialog::PANEL, false));
     let (state, ink) = if conflicted(skill) {
         ("! Needs choice".to_owned(), WARNING)
     } else if active(skill) {
         ("✓ Active".to_owned(), SUCCESS)
+    } else if available(skill) {
+        ("○ Not activated".to_owned(), SUBDUED)
     } else {
         match skill["inactiveReason"].as_str() {
             Some(reason) => (format!("○ Inactive · {reason}"), SUBDUED),
@@ -578,7 +791,31 @@ fn detail_rows(skill: &Value, option: &SelectOption, room: usize) -> Vec<dialog:
             (14, state, style(ink, dialog::PANEL, false)),
         ],
     ];
-    if let Some(source) = &option.description {
+    if let Some(meta) = catalog {
+        if let Some(source) = &meta.source {
+            rows.push(vec![
+                (0, "Source".into(), label),
+                plain(terminal::safe(source)),
+            ]);
+        } else if let Some(source) = &option.description {
+            rows.push(vec![
+                (0, "Source".into(), label),
+                plain(terminal::safe(source)),
+            ]);
+        }
+        if let Some(scope) = &meta.scope {
+            rows.push(vec![
+                (0, "Scope".into(), label),
+                plain(terminal::safe(scope)),
+            ]);
+        }
+        if let Some(autoinvoke) = meta.autoinvoke {
+            rows.push(vec![
+                (0, "Auto-invoke".into(), label),
+                plain(if autoinvoke { "enabled" } else { "disabled" }.into()),
+            ]);
+        }
+    } else if let Some(source) = &option.description {
         rows.push(vec![
             (0, "Source".into(), label),
             plain(terminal::safe(source)),
@@ -590,21 +827,36 @@ fn detail_rows(skill: &Value, option: &SelectOption, room: usize) -> Vec<dialog:
             plain(format!("by {by}")),
         ]);
     }
-    let conflicts = skill["conflicts"].as_array().cloned().unwrap_or_default();
-    if !conflicts.is_empty() {
-        rows.push(Vec::new());
-        rows.push(vec![(0, "Conflicts".into(), label)]);
-        rows.extend(conflicts.iter().map(|conflict| {
-            vec![(
-                0,
-                format!(
-                    "{} {}",
-                    text(&conflict["type"]),
-                    terminal::safe(text(&conflict["id"]))
-                ),
-                style(WARNING, dialog::PANEL, false),
-            )]
-        }));
+    if catalog.is_some() {
+        let conflicts = combined_conflicts(skill, catalog);
+        if !conflicts.is_empty() {
+            rows.push(Vec::new());
+            rows.push(vec![(0, "Conflicts".into(), label)]);
+            rows.extend(conflicts.into_iter().map(|(kind, id)| {
+                vec![(
+                    0,
+                    format!("{kind} {id}"),
+                    style(WARNING, dialog::PANEL, false),
+                )]
+            }));
+        }
+    } else {
+        let conflicts = skill["conflicts"].as_array().cloned().unwrap_or_default();
+        if !conflicts.is_empty() {
+            rows.push(Vec::new());
+            rows.push(vec![(0, "Conflicts".into(), label)]);
+            rows.extend(conflicts.iter().map(|conflict| {
+                vec![(
+                    0,
+                    format!(
+                        "{} {}",
+                        text(&conflict["type"]),
+                        terminal::safe(text(&conflict["id"]))
+                    ),
+                    style(WARNING, dialog::PANEL, false),
+                )]
+            }));
+        }
     }
     let content = text(&skill["content"]);
     if !content.is_empty() {
@@ -615,6 +867,15 @@ fn detail_rows(skill: &Value, option: &SelectOption, room: usize) -> Vec<dialog:
                 .lines()
                 .flat_map(|line| crate::rail::words(&terminal::safe(line), room))
                 .take(12)
+                .map(|line| vec![(0, line, style(SUBDUED, dialog::PANEL, false))]),
+        );
+    } else if let Some(desc) = catalog.and_then(|meta| meta.description.as_deref()) {
+        rows.push(Vec::new());
+        rows.push(vec![(0, "Description".into(), label)]);
+        rows.extend(
+            crate::rail::words(desc, room)
+                .into_iter()
+                .take(6)
                 .map(|line| vec![(0, line, style(SUBDUED, dialog::PANEL, false))]),
         );
     }
@@ -670,6 +931,8 @@ fn option_row(
         ("Needs choice", WARNING)
     } else if active(skill) {
         ("Active", dialog::INFO)
+    } else if available(skill) {
+        ("Available", SUBDUED)
     } else {
         ("Inactive", SUBDUED)
     };
@@ -802,45 +1065,102 @@ fn details(detail: &Detail, size: (usize, usize)) -> Panel {
         } else {
             "ACTIVE"
         }
+    } else if available(skill) {
+        "INSTALLED - NOT ACTIVATED"
     } else if skill["inactiveReason"] == "compacted" {
         "INACTIVE - COMPACTED"
     } else {
         "INACTIVE - AGENT SWITCH"
     };
-    let boundary = skill["inactiveReason"]
-        .as_str()
-        .map_or("current".to_owned(), |reason| reason.replacen('_', " ", 1));
-    let declarations = format!(
-        "{{\"skills\":{},\"instructions\":{}}}",
-        serde_json::to_string(&skill["declarations"]["skills"]).unwrap_or_default(),
-        serde_json::to_string(&skill["declarations"]["instructions"]).unwrap_or_default(),
-    );
-    let mut body = vec![
-        (label.to_owned(), plain),
-        (format!("Source: {}", text(&skill["activatedBy"])), subdued),
-        (
+    let mut body = vec![(label.to_owned(), plain)];
+    if let Some(meta) = &detail.catalog {
+        if let Some(source) = &meta.source {
+            body.push((format!("Source: {source}"), subdued));
+        }
+        if let Some(scope) = &meta.scope {
+            body.push((format!("Scope: {scope}"), subdued));
+        } else if !available(skill) {
+            body.push(("Scope: Session".to_owned(), subdued));
+        }
+        if let Some(autoinvoke) = meta.autoinvoke {
+            body.push((
+                format!(
+                    "Auto-invoke: {}",
+                    if autoinvoke { "enabled" } else { "disabled" }
+                ),
+                subdued,
+            ));
+        }
+        let conflicts = combined_conflicts(skill, Some(meta));
+        if !conflicts.is_empty() {
+            body.push(("Conflicts".to_owned(), subdued));
+            body.extend(
+                conflicts
+                    .into_iter()
+                    .map(|(kind, name)| (format!("  {kind}: {name}"), subdued)),
+            );
+        }
+        if available(skill) {
+            body.push((
+                "Activation: Not activated in this session".to_owned(),
+                subdued,
+            ));
+            if let Some(desc) = &meta.description {
+                body.push((format!("Description: {desc}"), subdued));
+            }
+        } else {
+            let boundary = skill["inactiveReason"]
+                .as_str()
+                .map_or("current".to_owned(), |reason| reason.replacen('_', " ", 1));
+            let declarations = format!(
+                "{{\"skills\":{},\"instructions\":{}}}",
+                serde_json::to_string(&skill["declarations"]["skills"]).unwrap_or_default(),
+                serde_json::to_string(&skill["declarations"]["instructions"]).unwrap_or_default(),
+            );
+            body.push((
+                format!("Activated by: {}", text(&skill["activatedBy"])),
+                subdued,
+            ));
+            body.push((
+                format!("Message: {}", text(&skill["activationMessageID"])),
+                subdued,
+            ));
+            body.push((format!("Latest boundary: {boundary}"), subdued));
+            body.push((format!("Declarations: {declarations}"), subdued));
+        }
+    } else {
+        let boundary = skill["inactiveReason"]
+            .as_str()
+            .map_or("current".to_owned(), |reason| reason.replacen('_', " ", 1));
+        let declarations = format!(
+            "{{\"skills\":{},\"instructions\":{}}}",
+            serde_json::to_string(&skill["declarations"]["skills"]).unwrap_or_default(),
+            serde_json::to_string(&skill["declarations"]["instructions"]).unwrap_or_default(),
+        );
+        body.push((format!("Source: {}", text(&skill["activatedBy"])), subdued));
+        body.push((
             format!("Message: {}", text(&skill["activationMessageID"])),
             subdued,
-        ),
-        ("Scope: Session".to_owned(), subdued),
-        (format!("Latest boundary: {boundary}"), subdued),
-    ];
-    if conflicted(skill) {
-        body.push(("Conflicts".to_owned(), subdued));
-        body.extend(
-            skill["conflicts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|item| {
-                    (
-                        format!("  {}: {}", text(&item["type"]), text(&item["name"])),
-                        subdued,
-                    )
-                }),
-        );
+        ));
+        body.push(("Scope: Session".to_owned(), subdued));
+        body.push((format!("Latest boundary: {boundary}"), subdued));
+        if conflicted(skill) {
+            body.push(("Conflicts".to_owned(), subdued));
+            body.extend(
+                skill["conflicts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|item| {
+                        (
+                            format!("  {}: {}", text(&item["type"]), text(&item["name"])),
+                            subdued,
+                        )
+                    }),
+            );
+        }
+        body.push((format!("Declarations: {declarations}"), subdued));
     }
-    body.push((format!("Declarations: {declarations}"), subdued));
     let content = text(&skill["content"]);
     if !content.is_empty() {
         body.push((String::new(), subdued));
@@ -918,6 +1238,7 @@ mod tests {
                 session: "ses_palette_keyboard".into(),
                 skills: Ok(list),
                 scopes: Vec::new(),
+                catalog: Vec::new(),
                 serial: 1,
                 epoch: String::new(),
                 resolution: None,
@@ -979,6 +1300,7 @@ mod tests {
                 session: "ses_palette_keyboard".into(),
                 skills: Err("session.skills was not available".into()),
                 scopes: Vec::new(),
+                catalog: Vec::new(),
                 serial: 1,
                 epoch: String::new(),
                 resolution: None,
@@ -1029,6 +1351,7 @@ mod tests {
                 session: "ses_palette_keyboard".into(),
                 skills,
                 scopes: Vec::new(),
+                catalog: Vec::new(),
                 serial,
                 epoch: String::new(),
                 resolution: None,
@@ -1116,5 +1439,239 @@ mod tests {
                 ("c".to_owned(), "global".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn skills_scopes_and_render_prefer_backend_scope_over_host_path() {
+        let size = (110, 50);
+        let value = json!({
+            "location": {"project": {"directory": "/work/app"}},
+            "data": [
+                {
+                    "id": "remote-audit",
+                    "scope": "project",
+                    "location": "/outside/cache/remote-audit/SKILL.md"
+                }
+            ]
+        });
+        let resolved = scopes(&value, None, None);
+        assert_eq!(
+            resolved,
+            [("remote-audit".to_owned(), "project".to_owned())]
+        );
+
+        let mut app = sample();
+        palette(&mut app, "Session skills", size);
+        settle(
+            &mut app,
+            vec![json!({
+                "id": "remote-audit",
+                "name": "remote-audit",
+                "activatedBy": "tool",
+                "activationMessageID": "msg_assistant_1",
+                "content": "Audit remote change.",
+                "conflicts": [],
+                "declarations": {"skills": [], "instructions": []},
+                "state": "active"
+            })],
+            resolved,
+        );
+        let rendered = crate::testing::grid(&crate::view::frame(&app, size))
+            .rows()
+            .join("\n");
+        assert!(rendered.contains("remote-audit"), "{rendered}");
+        assert!(rendered.contains("project"), "{rendered}");
+        assert!(!rendered.contains("/outside/cache"), "{rendered}");
+    }
+
+    #[test]
+    fn skills_inspection_merges_catalog_source_scope_activation_and_conflicts() {
+        let wide_size = (114, 50);
+        let narrow_size = (110, 50);
+        let mut app = sample();
+        palette(&mut app, "Session skills", wide_size);
+        let catalog_payload = json!({
+            "location": {"project": {"directory": "/Users/alice/secret-repo"}},
+            "data": [
+                {
+                    "id": "review",
+                    "name": "review",
+                    "description": "Audit code changes",
+                    "source": "project",
+                    "scope": "project",
+                    "autoinvoke": true,
+                    "location": "/Users/alice/secret-repo/.ycoding/skills/review/SKILL.md",
+                    "conflicts": {"skills": ["legacy-review"], "instructions": ["local-guide"]}
+                },
+                {
+                    "id": "builtin-help",
+                    "name": "builtin-help",
+                    "description": "Built-in guidance",
+                    "source": "builtin",
+                    "scope": "global",
+                    "autoinvoke": false,
+                    "location": "/Users/alice/.ycoding/builtin/help/SKILL.md",
+                    "conflicts": {"skills": [], "instructions": []}
+                }
+            ]
+        });
+        let resolved_scopes = scopes(&catalog_payload, None, None);
+        let catalog = decode_catalog(&catalog_payload, &resolved_scopes);
+        apply(
+            &mut app,
+            Outcome {
+                session: "ses_palette_keyboard".into(),
+                skills: Ok(vec![json!({
+                    "id": "review",
+                    "name": "review",
+                    "activatedBy": "tool",
+                    "activationMessageID": "msg_assistant_1",
+                    "content": "Review the change.",
+                    "conflicts": [{"type": "instruction", "id": "local-guide", "name": "local-guide"}],
+                    "declarations": {"skills": [], "instructions": []},
+                    "state": "active"
+                })]),
+                scopes: resolved_scopes,
+                catalog,
+                serial: 1,
+                epoch: String::new(),
+                resolution: None,
+            },
+        );
+
+        let wide = crate::testing::grid(&crate::view::frame(&app, wide_size))
+            .rows()
+            .join("\n");
+        assert!(wide.contains("review"), "{wide}");
+        assert!(wide.contains("builtin-help"), "{wide}");
+        assert!(wide.contains("Source"), "{wide}");
+        assert!(wide.contains("project"), "{wide}");
+        assert!(wide.contains("Scope"), "{wide}");
+        assert!(wide.contains("Auto-invoke"), "{wide}");
+        assert!(wide.contains("legacy-review"), "{wide}");
+        assert!(!wide.contains("/Users/alice"), "{wide}");
+        assert!(!wide.contains("SKILL.md"), "{wide}");
+
+        let narrow_list = crate::testing::grid(&crate::view::frame(&app, narrow_size))
+            .rows()
+            .join("\n");
+        assert!(narrow_list.contains("review"), "{narrow_list}");
+        assert!(narrow_list.contains("builtin-help"), "{narrow_list}");
+        assert!(!narrow_list.contains("Auto-invoke"), "{narrow_list}");
+
+        app.press(Key::Enter, narrow_size);
+        let narrow_detail = crate::testing::grid(&crate::view::frame(&app, narrow_size))
+            .rows()
+            .join("\n");
+        assert!(
+            narrow_detail.contains("Session skill: review"),
+            "{narrow_detail}"
+        );
+        assert!(narrow_detail.contains("Source: project"), "{narrow_detail}");
+        assert!(narrow_detail.contains("Scope: project"), "{narrow_detail}");
+        assert!(
+            narrow_detail.contains("Auto-invoke: enabled"),
+            "{narrow_detail}"
+        );
+        assert!(narrow_detail.contains("local-guide"), "{narrow_detail}");
+        assert!(!narrow_detail.contains("/Users/alice"), "{narrow_detail}");
+
+        let detail = crate::testing::grid(&crate::view::frame(&app, (80, 24)))
+            .rows()
+            .join("\n");
+        assert!(detail.contains("Session skill: review"), "{detail}");
+        assert!(detail.contains("Source: project"), "{detail}");
+        assert!(detail.contains("Scope: project"), "{detail}");
+        assert!(detail.contains("Auto-invoke: enabled"), "{detail}");
+        assert!(detail.contains("local-guide"), "{detail}");
+        assert!(!detail.contains("/Users/alice"), "{detail}");
+    }
+
+    #[test]
+    fn skills_inspection_searches_installed_unactivated_skills_and_protects_paths() {
+        let wide_size = (114, 50);
+        let narrow_size = (110, 50);
+        let mut app = sample();
+        palette(&mut app, "Session skills", wide_size);
+        let catalog_payload = json!({
+            "location": {"project": {"directory": "/Users/bob/private-work"}},
+            "data": [
+                {
+                    "id": "url-audit",
+                    "name": "url-audit",
+                    "description": "Remote compliance checklist",
+                    "source": "url",
+                    "scope": "global",
+                    "autoinvoke": false,
+                    "location": "/Users/bob/.cache/skills/url-audit/SKILL.md",
+                    "conflicts": {
+                        "skills": ["other.audit", "rel/secret", "bad\\path", "sk-live-secret"],
+                        "instructions": ["/Users/bob/secret.md", "bad\nctrl"]
+                    }
+                }
+            ]
+        });
+        let resolved_scopes = scopes(&catalog_payload, None, None);
+        let catalog = decode_catalog(&catalog_payload, &resolved_scopes);
+        apply(
+            &mut app,
+            Outcome {
+                session: "ses_palette_keyboard".into(),
+                skills: Ok(Vec::new()),
+                scopes: resolved_scopes,
+                catalog,
+                serial: 1,
+                epoch: String::new(),
+                resolution: None,
+            },
+        );
+
+        for ch in "compliance".chars() {
+            app.press(Key::Char(ch), wide_size);
+        }
+        let filtered = crate::testing::grid(&crate::view::frame(&app, wide_size))
+            .rows()
+            .join("\n");
+        assert!(filtered.contains("url-audit"), "{filtered}");
+        assert!(filtered.contains("url"), "{filtered}");
+        assert!(filtered.contains("global"), "{filtered}");
+        assert!(filtered.contains("Not activated"), "{filtered}");
+        assert!(filtered.contains("other.audit"), "{filtered}");
+        assert!(!filtered.contains("/Users/bob"), "{filtered}");
+        assert!(!filtered.contains("secret.md"), "{filtered}");
+        assert!(!filtered.contains("rel/secret"), "{filtered}");
+        assert!(!filtered.contains("sk-live-secret"), "{filtered}");
+
+        let narrow_list = crate::testing::grid(&crate::view::frame(&app, narrow_size))
+            .rows()
+            .join("\n");
+        assert!(narrow_list.contains("url-audit"), "{narrow_list}");
+        assert!(!narrow_list.contains("Not activated"), "{narrow_list}");
+        assert!(!narrow_list.contains("/Users/bob"), "{narrow_list}");
+
+        app.press(Key::Enter, narrow_size);
+        let narrow_detail = crate::testing::grid(&crate::view::frame(&app, narrow_size))
+            .rows()
+            .join("\n");
+        assert!(
+            narrow_detail.contains("INSTALLED - NOT ACTIVATED"),
+            "{narrow_detail}"
+        );
+        assert!(narrow_detail.contains("Source: url"), "{narrow_detail}");
+        assert!(narrow_detail.contains("Scope: global"), "{narrow_detail}");
+        assert!(
+            narrow_detail.contains("Auto-invoke: disabled"),
+            "{narrow_detail}"
+        );
+        assert!(!narrow_detail.contains("/Users/bob"), "{narrow_detail}");
+
+        let detail = crate::testing::grid(&crate::view::frame(&app, (80, 24)))
+            .rows()
+            .join("\n");
+        assert!(detail.contains("INSTALLED - NOT ACTIVATED"), "{detail}");
+        assert!(detail.contains("Source: url"), "{detail}");
+        assert!(detail.contains("Scope: global"), "{detail}");
+        assert!(detail.contains("Auto-invoke: disabled"), "{detail}");
+        assert!(!detail.contains("/Users/bob"), "{detail}");
     }
 }

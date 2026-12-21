@@ -171,7 +171,7 @@ test("provider allowances, spend, chart and breakdown reflow without overflow ac
           expect(await page.evaluate(`document.querySelectorAll('.usage-distribution table, .usage-distribution__table-toggle').length`)).toBe(0)
           expect(await page.evaluate(`document.querySelector('.usage-head p')?.textContent ?? ''`)).toContain("Studio Mac")
           expect(await page.evaluate(`document.querySelectorAll('.usage-tile svg').length`)).toBe(1)
-          await page.evaluate(`document.querySelector('.usage-chart__head button')?.click()`)
+          await page.evaluate(`document.querySelector('.usage-chart__head [aria-controls="usage-daily-table"]')?.click()`)
           expect(await page.evaluate(`document.querySelectorAll('#usage-daily-table tbody tr').length`)).toBe(30)
           await selectSessionGroup(page)
           await wait(page, `document.querySelector('#usage-breakdown-panel tbody tr')?.textContent?.includes('Session') === true`)
@@ -914,6 +914,122 @@ test("live generations do not poll, and explicit Refresh updates the live figure
     await page.evaluate(`document.querySelector('.usage-refresh').click()`)
     await wait(page, `document.querySelector('[data-figure="live"]').innerText.includes('Idle')`)
     expect(await page.evaluate(`window.usageRequests().map(item => [item.operation, item.input.refresh])`)).toEqual([["usage.dashboard", true], ["usage.dashboard", true]])
+  } finally { await page.close() }
+}, 30_000)
+
+test("scoped Usage presents period totals and Activity before Generation, with the provider legend on Monthly", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.setViewport(1363, 900)
+    await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html#screen/117`)
+    await wait(page, `!!document.querySelector('.usage-chart__bar')`)
+    expect(await page.evaluate(`[...document.querySelectorAll('.usage-spend .usage-tile h3')].map(title => title.textContent)`)).toEqual(["Total spend", "Recorded steps"])
+    expect(await page.evaluate(`document.querySelector('.usage-spend .usage-tile:last-child strong').textContent`)).toBe("189")
+    expect(await page.evaluate(`document.querySelector('.usage-spend .usage-tile:first-child').textContent`)).toContain("164 of 189 requests priced")
+    expect(await page.evaluate(`document.querySelector('.usage-chart').getBoundingClientRect().top < innerHeight && document.querySelector('.usage-generation').getBoundingClientRect().top > document.querySelector('.usage-visuals').getBoundingClientRect().bottom - 1`)).toBe(true)
+    await page.evaluate(`document.querySelector('[aria-label="Usage range"] button').click()`)
+    expect(await page.evaluate(`document.querySelector('.usage-spend .usage-tile:last-child strong').textContent`)).toBe("30")
+    await page.evaluate(`[...document.querySelectorAll('[aria-label="Usage views"] button')].find(button => button.textContent === 'Monthly').click()`)
+    await wait(page, `!!document.querySelector('.usage-breakdown tbody tr')`)
+    expect(await page.evaluate(`document.querySelectorAll('.usage-distribution__legend li').length`)).toBe(2)
+    expect(await page.evaluate(`document.querySelector('.usage-chart') === null`)).toBe(true)
+    await page.evaluate(`document.querySelector('[aria-label="Distribution metric"] button:last-child').click()`)
+    expect(await page.evaluate(`document.querySelectorAll('.usage-distribution__legend li').length`)).toBe(3)
+  } finally { await page.close() }
+}, 30_000)
+
+test("the overview opens on seven token days and keeps the chosen period across metrics, tables and report navigation", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html#screen/117`)
+    await wait(page, `!!document.querySelector('.usage-chart__bar')`)
+    const metric = `[aria-label="Activity metric"] [aria-pressed="true"]`
+    const period = `[aria-label="Usage range"] [aria-pressed="true"]`
+    expect(await page.evaluate(`document.querySelector('${metric}')?.textContent`)).toBe("Tokens")
+    expect(await page.evaluate(`document.querySelector('${period}')?.textContent`)).toBe("7 days")
+    expect(await page.evaluate(`document.querySelectorAll('.usage-chart__bar').length`)).toBe(7)
+    await page.evaluate(`document.querySelector('[aria-controls="usage-daily-table"]').click()`)
+    for (const [label, count] of [["Today", 1], ["30 days", 30], ["7 days", 7]] as const) {
+      await page.evaluate(`[...document.querySelectorAll('[aria-label="Usage range"] button')].find(button => button.textContent === '${label}').click()`)
+      expect(await page.evaluate(`document.querySelectorAll('.usage-chart__bar').length`)).toBe(count)
+      expect(await page.evaluate(`document.querySelectorAll('#usage-daily-table tbody tr').length`)).toBe(count)
+      expect(await page.evaluate(`document.querySelector('.usage-chart__bar--today').getAttribute('aria-label')`)).toContain("31 requests")
+    }
+    await page.evaluate(`document.querySelector('[aria-label="Activity metric"] button:last-child').click()`)
+    await page.evaluate(`document.querySelector('.usage-chart__bar:first-of-type').focus()`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    expect(await page.evaluate(`document.querySelector('.usage-chart__readout').textContent`)).toContain("25 requests")
+    await page.evaluate(`document.querySelector('.usage-overview-links button:last-child').click()`)
+    await wait(page, `!!document.querySelector('.usage-breakdown tbody tr')`)
+    expect(await page.evaluate(`document.querySelector('.usage-breakdown__head').textContent`)).toContain("Last 7 days")
+    await page.evaluate(`document.querySelector('[aria-label="Usage views"] button:first-child').click()`)
+    expect(await page.evaluate(`document.querySelector('${metric}')?.textContent`)).toBe("Requests")
+    expect(await page.evaluate(`document.querySelector('.usage-chart__readout').textContent`)).toContain("25 requests")
+  } finally { await page.close() }
+}, 30_000)
+
+test("activity chart switches Cost, Tokens and Requests and selects bars across widths", async () => {
+  for (const width of [320, 375, 950, 1363]) {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(width, 900)
+      await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html`)
+      await wait(page, `document.querySelectorAll('.usage-chart__bar').length === 30`)
+      await page.evaluate(`document.querySelector('.usage-chart')?.scrollIntoView({ block: 'center' })`)
+      const switchAndRead = async (label: string) => {
+        await page.evaluate(`[...document.querySelectorAll('[aria-label="Activity metric"] button')].find(button => button.textContent?.trim() === ${JSON.stringify(label)})?.click()`)
+        await wait(page, `[...document.querySelectorAll('[aria-label="Activity metric"] button')].find(button => button.textContent?.trim() === ${JSON.stringify(label)})?.getAttribute('aria-pressed') === 'true'`)
+        return await page.evaluate(`(() => {
+          const chart = document.querySelector('.usage-chart');
+          const readout = chart?.querySelector('.usage-chart__readout')?.textContent?.trim() ?? '';
+          const heading = chart?.querySelector('.usage-chart__head h3')?.textContent?.trim() ?? '';
+          const heights = [...(chart?.querySelectorAll('.usage-chart__bar') ?? [])].map(node => node.getAttribute('height'));
+          const overflow = document.documentElement.scrollWidth > document.documentElement.clientWidth;
+          return { readout, heading, heights, overflow };
+        })()`, (value) => {
+          const result = decodeRecord(value)
+          return { readout: decodeString(result.readout), heading: decodeString(result.heading), heights: decodeArray(decodeString)(result.heights), overflow: decodeBoolean(result.overflow) }
+        })
+      }
+      const cost = await switchAndRead("Cost")
+      const tokens = await switchAndRead("Tokens")
+      const requests = await switchAndRead("Requests")
+      expect(cost.heights).not.toEqual(tokens.heights)
+      expect(tokens.heights).not.toEqual(requests.heights)
+      expect(cost.overflow).toBe(false)
+      expect(tokens.overflow).toBe(false)
+      expect(requests.overflow).toBe(false)
+      expect(cost.readout).toMatch(/\$/)
+      expect(tokens.readout).toContain("tokens")
+      expect(requests.readout).toContain("requests")
+      expect(cost.heading).toContain("Daily spend")
+      expect(tokens.heading).toContain("Daily tokens")
+      expect(requests.heading).toContain("Daily requests")
+      await page.evaluate(`document.querySelector('.usage-chart__bar:first-of-type')?.dispatchEvent(new MouseEvent('click', { bubbles: true }))`)
+      const selected = await page.evaluate(`(() => {
+        const bar = document.querySelector('.usage-chart__bar:first-of-type');
+        const readout = document.querySelector('.usage-chart__readout')?.textContent?.trim() ?? '';
+        return { pressed: bar?.getAttribute('aria-pressed'), readout };
+      })()`, (value) => {
+        const result = decodeRecord(value)
+        return { pressed: decodeString(result.pressed), readout: decodeString(result.readout) }
+      })
+      expect(selected.pressed).toBe("true")
+      expect(selected.readout).toMatch(/\d{4}-\d{2}-\d{2}/)
+    } finally { await page.close() }
+  }
+}, 60_000)
+
+test("active provider quotas render before unsupported providers with no windows", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?quota=pending`)
+    await wait(page, `document.querySelectorAll('.usage-provider').length >= 3`)
+    const order = await page.evaluate(`[...document.querySelectorAll('.usage-provider')].map(node => ({ id: node.getAttribute('data-provider-id'), status: node.querySelector('.usage-status')?.className ?? '' }))`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { id: decodeString(record["id"]), status: decodeString(record["status"]) } }))
+    const firstUnsupported = order.findIndex((item) => item.status.includes("usage-status--unsupported"))
+    const lastActive = order.findLastIndex((item) => !item.status.includes("usage-status--unsupported"))
+    expect(firstUnsupported).toBeGreaterThan(-1)
+    expect(lastActive).toBeLessThan(firstUnsupported)
   } finally { await page.close() }
 }, 30_000)
 

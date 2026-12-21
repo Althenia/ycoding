@@ -59,8 +59,14 @@ impl Service {
 #[derive(Clone, Default)]
 pub(in crate::session) struct TaskIndex {
     fingerprints: CowBTreeMap<LosslessString, LosslessString>,
-    by_id: CowBTreeMap<LosslessString, Arc<Task>>,
+    by_id: CowBTreeMap<LosslessString, IndexedTask>,
     by_parent: CowBTreeMap<LosslessString, Children>,
+}
+
+#[derive(Clone)]
+struct IndexedTask {
+    task: Arc<Task>,
+    listed: bool,
 }
 
 #[derive(Clone, Default)]
@@ -73,7 +79,7 @@ struct Children {
 
 impl TaskIndex {
     pub(in crate::session) fn get(&self, id: &LosslessString) -> Option<&Task> {
-        self.by_id.get(id).map(Arc::as_ref)
+        self.by_id.get(id).map(|entry| entry.task.as_ref())
     }
 
     pub(super) fn children(&self, parent: &session::Id) -> impl Iterator<Item = &Task> {
@@ -88,7 +94,11 @@ impl TaskIndex {
 
     pub(in crate::session) fn remove(&mut self, id: &LosslessString) {
         self.fingerprints.remove(id);
-        if let Some(old) = self.by_id.remove(id) {
+        if let Some(IndexedTask {
+            task: old,
+            listed: true,
+        }) = self.by_id.remove(id)
+        {
             let parent = old.parent_id.as_lossless();
             let children = self.by_parent.get_mut(parent).expect("indexed parent");
             children.entries.remove(&order_key(&old));
@@ -108,7 +118,13 @@ impl TaskIndex {
         let mut task = task_from_row(row)?;
         apply_session(&mut task, entry.map(Arc::as_ref))?;
         review_fold::present_indexed(items, &mut task);
-        if self.get(&row.session_id) == Some(&task) {
+        let listed =
+            entry.is_none_or(|entry| !entry.archived) || !super::view::is_terminal(&task.state);
+        if self
+            .by_id
+            .get(&row.session_id)
+            .is_some_and(|old| old.listed == listed && *old.task == task)
+        {
             return Ok(());
         }
         self.remove(&row.session_id);
@@ -122,7 +138,16 @@ impl TaskIndex {
             );
         }
         let task = Arc::new(task);
-        self.by_id.insert(row.session_id.clone(), task.clone());
+        self.by_id.insert(
+            row.session_id.clone(),
+            IndexedTask {
+                task: task.clone(),
+                listed,
+            },
+        );
+        if !listed {
+            return Ok(());
+        }
         if !self.by_parent.contains_key(&row.parent_id) {
             self.by_parent
                 .insert(row.parent_id.clone(), Children::default());

@@ -157,6 +157,21 @@
 }
 
 .yc-notification-group ul { margin: 0; padding: 0; list-style: none; }
+.yc-notification-session-group { border-block-start: var(--yc-border-width) solid var(--yc-line-divider); }
+.yc-notification-session-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--yc-space-2);
+  padding: var(--yc-space-2) var(--yc-space-4) 0;
+  color: var(--yc-ink-secondary);
+  font: var(--yc-weight-medium) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
+}
+.yc-notification__status {
+  margin-inline-start: var(--yc-space-2);
+  color: var(--yc-ink-secondary);
+  font: var(--yc-weight-medium) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
+}
 
 .yc-notification {
   --yc-notification-tone: var(--yc-ink);

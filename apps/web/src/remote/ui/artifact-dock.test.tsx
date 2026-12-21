@@ -228,7 +228,7 @@ test("ArtifactDock renders dock body without outer header/nav/close and never fa
   expect(emptyHtml).toContain("No artifact links in this Session yet.")
   expect(emptyHtml).toContain("Local previews")
   expect(emptyHtml).toContain("Open file")
-  expect(emptyHtml).toContain("Files stay in this tab. Closing or reloading clears them.")
+  expect(emptyHtml).toContain("Files stay with this Session while this tab is open. Removing a file, closing the tab or reloading clears them.")
   expect(emptyHtml).toContain('type="file"')
 })
 
@@ -371,6 +371,78 @@ test("artifact-dock.css uses app tokens, reduced motion, and forced-colors with 
   expect(css).toContain("@media (prefers-reduced-motion: reduce)")
   expect(css).toContain("@media (forced-colors: active)")
   expect(css.match(/#[0-9a-fA-F]{3,8}\b/g)).toBeNull()
+})
+
+test("artifact-dock.css avoids redundant outer padding and matches v3 screen 20 row and heading metrics", () => {
+  const css = readFileSync(join(import.meta.dir, "artifact-dock.css"), "utf8")
+  expect(css).toMatch(/\.artifact-dock\s*\{[^}]*padding:\s*0\s*;/s)
+  expect(css).toMatch(/\.artifact-dock__heading\s*\{[^}]*font:\s*610\s+17px\/1\.2/s)
+  expect(css).not.toMatch(/\.artifact-dock__heading\s*\{[^}]*text-transform:\s*uppercase/s)
+  expect(css).toMatch(/\.artifact-dock__row\s*\{[^}]*min-block-size:\s*max\(42px,/s)
+  expect(css).toMatch(/\.artifact-dock__open-btn\s*\{[^}]*min-block-size:\s*max\(40px,/s)
+})
+
+test("artifact-preview.css covers offline alert tone and forced-colors accessibility without private hex colors", () => {
+  const css = readFileSync(join(import.meta.dir, "artifact-preview.css"), "utf8")
+  expect(css).toContain("@media (forced-colors: active)")
+  expect(css).toContain('data-error-kind="offline"')
+  expect(css.match(/#[0-9a-fA-F]{3,8}\b/g)).toBeNull()
+})
+
+test("artifact-dock.tsx checks binary NUL bytes for all text preview kinds and keeps truncated content clean", () => {
+  const source = readFileSync(join(import.meta.dir, "artifact-dock.tsx"), "utf8")
+  expect(source).not.toContain('if (kind === "text" && hasBinaryNulByte(')
+  expect(source).not.toContain("Showing the first 512 KB.` : content")
+})
+
+test("session-scoped local file retention survives panel remount, isolates devices/sessions, assigns unique IDs, and holds no object URLs", async () => {
+  const model = await import("./artifact-dock-model")
+  const owner = model.createLocalFileRetention()
+  const keyA = model.localFileScopeKey("dev_1", "ses_a")!
+  const keyB = model.localFileScopeKey("dev_1", "ses_b")!
+  const keyOtherDevice = model.localFileScopeKey("dev_2", "ses_a")!
+  expect(model.localFileScopeKey(undefined, "ses_a")).toBeUndefined()
+  expect(model.localFileScopeKey("dev_1", undefined)).toBeUndefined()
+  expect(keyA).not.toBe(keyB)
+  expect(keyA).not.toBe(keyOtherDevice)
+
+  const first = new File(["alpha"], "alpha.txt", { type: "text/plain" })
+  const second = new File(["beta"], "beta.md", { type: "text/markdown" })
+  const added1 = owner.add(keyA, [first])
+  expect(added1).toHaveLength(1)
+  expect(owner.get(keyA).map((item) => item.file.name)).toEqual(["alpha.txt"])
+  expect(owner.get(keyB)).toEqual([])
+  expect(owner.get(keyOtherDevice)).toEqual([])
+
+  const added2 = owner.add(keyA, [second])
+  expect(added2[0]?.id).not.toBe(added1[0]?.id)
+  expect(owner.get(keyA).map((item) => item.file.name)).toEqual(["alpha.txt", "beta.md"])
+
+  owner.remove(keyA, added1[0]!.id)
+  expect(owner.get(keyA).map((item) => item.file.name)).toEqual(["beta.md"])
+  expect(owner.get(keyA).every((item) => !("url" in item) && !("previewUrl" in item))).toBe(true)
+
+  expect(model.localFilesForOwner({}, keyA)).toEqual([])
+  expect(model.localFileLifetimeNote(true)).toBe("Files stay with this Session while this tab is open. Removing a file, closing the tab or reloading clears them.")
+  expect(model.localFileLifetimeNote(false)).toBe("Files stay here while this panel is open. Closing this panel or reloading clears them.")
+})
+
+test("ArtifactDock states accurate session-scoped or panel-scoped local file lifetime copy", async () => {
+  cachedDock = await import("./artifact-dock")
+  const withSession = renderDock({
+    activeDeviceID: "dev_1",
+    activeSessionID: "ses_1",
+    view: sampleView,
+  })
+  expect(withSession).toContain("Files stay with this Session while this tab is open. Removing a file, closing the tab or reloading clears them.")
+  expect(withSession).not.toContain("Files stay in this tab. Closing or reloading clears them.")
+
+  const withoutSession = renderDock({
+    activeDeviceID: "dev_1",
+    activeSessionID: undefined,
+    view: undefined,
+  })
+  expect(withoutSession).toContain("Files stay here while this panel is open. Closing this panel or reloading clears them.")
 })
 
 test("local preview disposal inside a Solid reactive root revokes URLs cleanly", async () => {

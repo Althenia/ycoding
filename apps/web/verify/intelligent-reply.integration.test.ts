@@ -151,6 +151,21 @@ test("a typed reply without a submitted chip inherits nothing from an earlier an
   } finally { await page.close() }
 }, 120_000)
 
+test("a queued answer loses its source before dispatch and stays held without a prompt request", async () => {
+  const page = await open()
+  try {
+    await touchSource(page)
+    await attach(page, ["part"])
+    await typeDraft(page, "Keep this question")
+    const submit = el(".composer-resident:not([inert]) .mini-composer__send:not(:disabled)")
+    await until(page, `!!${submit}`, "send enabled while source is current")
+    await page.evaluate(`${submit}.click(); window.remoteComposerState('prediction')`)
+    await until(page, `${text(".composer__held-preview")}?.includes('Keep this question') === true`, "stale question held")
+    expect(await submitted(page)).toEqual([])
+    expect(await read(page, ".composer__held-switch [role=status]")).toContain("Recorded evidence changed")
+  } finally { await page.close() }
+}, 120_000)
+
 test("a chip attached while the prompt is unacknowledged survives its acceptance and is not bound to it", async () => {
   const page = await open(1440, 900, "focus", "&promptOutcome=hold")
   try {

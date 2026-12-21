@@ -68,7 +68,7 @@ describe("remote product-state scenarios", () => {
       expect(projects).toMatchObject({ view: "projects", account: "ok", connection: "open" })
       expect(projects.sessions.map((session) => session.id)).toEqual(["ses_lead", "ses_docs", "ses_tests", "ses_spare", "ses_api", "ses_audit", "ses_available"])
       projects.sessions.forEach((session) => expect(session).not.toHaveProperty("parentID"))
-      expect(projects.expectedText).toEqual(["Projects", "Release train", "Docs sweep", ...(viewport < 768 ? [] : ["Open Master conversation"])])
+      expect(projects.expectedText).toEqual(["Projects", "Release train", "Docs sweep", "Project Home", "Release lead", "Spare research session", "TEAM & PROCESSES"])
     }
   })
 

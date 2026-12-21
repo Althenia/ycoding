@@ -23,6 +23,7 @@ pub struct VoiceOptions {
     pub speed_percent: Option<u16>,
     pub preview: bool,
     pub profile: Option<String>,
+    pub route_token: Option<String>,
     pub live_generation: Option<String>,
     pub live_intent: Option<u64>,
     pub check: bool,
@@ -136,7 +137,14 @@ impl VoiceOptions {
             && self.live_intent.is_none_or(|intent| intent >= 1)
             && !(self.live() && self.preview)
             && !(self.check && (self.live() || self.preview));
-        if !live_consistent || self.profile.as_deref().is_some_and(str::is_empty) {
+        let valid_token = self.route_token.as_deref().is_none_or(|token| {
+            self.profile.is_none()
+                && token.len() == 64
+                && token
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        });
+        if !valid_token || !live_consistent || self.profile.as_deref().is_some_and(str::is_empty) {
             return Err(VoiceError::Invalid);
         }
         let route = route(provider);

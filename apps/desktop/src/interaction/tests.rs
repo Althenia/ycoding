@@ -418,6 +418,7 @@ fn interaction_owner_excludes_archived_standalone_and_team_views() {
         origin: None,
         activity: 0,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,
@@ -948,4 +949,38 @@ async fn stop_reaches_active_generation_during_post_mutation_refresh() {
         "R01: Stop must reach active generation during refresh right after an action succeeds"
     );
     pending.abort();
+}
+
+#[test]
+fn mac_takeover_with_revoked_access_rejects_resume_and_steering_but_keeps_stop() {
+    let generation = Generation(GENERATION.into());
+    let mut flow = Flow::new(owner(), true);
+    let status = assert_status(flow.next());
+    flow.finish(
+        status,
+        Output::Status(Ok((
+            Status::Paused {
+                platform: Platform::Macos,
+                generation: generation.clone(),
+                label: "Editor".into(),
+                reason: PauseReason::UserTakeover,
+            },
+            None,
+        ))),
+    );
+    flow.finish(
+        Call::Capabilities,
+        Output::Capabilities(Some(crate::live_control::Report::parse(
+            &json!({"capabilities":{"accessibility":"missing"}}),
+        ))),
+    );
+    flow.command(Command::Resume(generation.clone()));
+    flow.command(Command::Steer {
+        generation: generation.clone(),
+        text: "Continue".into(),
+        spoken: false,
+    });
+    assert!(flow.next().is_none());
+    flow.command(Command::Stop(generation.clone()));
+    assert!(matches!(flow.next(), Some(Call::Mutation(Command::Stop(sent))) if sent == generation));
 }

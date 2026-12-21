@@ -1,4 +1,4 @@
-import { isActiveSubagent, type TeamActionOutcome, type TeamShell, type TeamSubagent } from "./team-model"
+import { canCancelSubagent, isActiveSubagent, shellExecution, taskExecution, type TeamPanelData, type TeamActionOutcome, type TeamShell, type TeamSubagent } from "./team-model"
 
 export type OpsView = "projects" | "team" | "subagents" | "shells" | "running"
 export type OpsStateFilter = "all" | "running" | "stopped"
@@ -10,6 +10,7 @@ export type OpsScreenTarget = {
 }
 
 export type OpsProjectRef = {
+  readonly roots?: readonly string[]
   readonly id: string
   readonly name: string
   readonly directory?: string
@@ -37,7 +38,24 @@ export const defaultOpsFilters: OpsFilters = {
 
 export const clearOpsFilters = (): OpsFilters => defaultOpsFilters
 
+export function hasActiveOpsFilters(filters: OpsFilters): boolean {
+  return filters.projectID !== undefined || filters.machineID !== undefined || filters.state !== "all"
+}
+
+export function groupShellsByOwner(
+  shells: readonly TeamShell[],
+): readonly { readonly ownerID: string; readonly shells: readonly TeamShell[] }[] {
+  const map = new Map<string, TeamShell[]>()
+  for (const shell of shells) {
+    const existing = map.get(shell.ownerID)
+    if (existing) existing.push(shell)
+    else map.set(shell.ownerID, [shell])
+  }
+  return [...map.entries()].map(([ownerID, items]) => ({ ownerID, shells: items }))
+}
+
 export type RemovedOpsGroup = {
+  readonly executions?: readonly string[]
   readonly label: string
   readonly taskIDs: readonly string[]
   readonly shellIDs: readonly string[]
@@ -169,17 +187,6 @@ export function createProjectScreenListener(onScreen: (target: ProjectScreenTarg
   return () => window.removeEventListener("ycoding-screen", handler)
 }
 
-export function createOpsScreenListener(onScreen: (target: OpsScreenTarget) => void): () => void {
-  if (typeof window === "undefined") return () => {}
-  const handler = (event: Event) => {
-    if (!(event instanceof CustomEvent)) return
-    const target = parseOpsScreenEvent(event.detail)
-    if (target) onScreen(target)
-  }
-  window.addEventListener("ycoding-screen", handler)
-  return () => window.removeEventListener("ycoding-screen", handler)
-}
-
 export const isTaskRunning = (task: TeamSubagent): boolean => isActiveSubagent(task.state)
 export const isShellRunning = (shell: TeamShell): boolean => shell.status === "running"
 
@@ -192,13 +199,21 @@ const matchesMachine = (itemMachineID: string | undefined, machineID: string | u
 const matchesState = (running: boolean, filter: OpsStateFilter): boolean =>
   filter === "all" || (filter === "running" ? running : !running)
 
+function isRemoved(archive: OpsArchiveState, row: TeamSubagent | TeamShell) {
+  const task = "sessionID" in row
+  if (task ? !archive.removedTaskIDs.has(row.sessionID) : !archive.removedShellIDs.has(row.id)) return false
+  const execution = task ? taskExecution(row) : shellExecution(row)
+  return archive.undoStack.some(group => group.executions ? group.executions.includes(execution) && !(task ? isTaskRunning(row) : isShellRunning(row))
+    : task ? group.taskIDs.includes(row.sessionID) : group.shellIDs.includes(row.id))
+}
+
 export function filterSubagents(
   tasks: readonly TeamSubagent[],
   filters: OpsFilters,
   archive: OpsArchiveState,
 ): readonly TeamSubagent[] {
   return tasks.filter((task) => {
-    if (archive.removedTaskIDs.has(task.sessionID)) return false
+    if (isRemoved(archive, task)) return false
     if (task.projectID !== undefined && archive.archivedProjectIDs.has(task.projectID)) return false
     if (!matchesProject(task.projectID, filters.projectID)) return false
     if (!matchesMachine(task.machineID, filters.machineID)) return false
@@ -212,7 +227,7 @@ export function filterShells(
   archive: OpsArchiveState,
 ): readonly TeamShell[] {
   return shells.filter((shell) => {
-    if (archive.removedShellIDs.has(shell.id)) return false
+    if (isRemoved(archive, shell)) return false
     if (shell.projectID !== undefined && archive.archivedProjectIDs.has(shell.projectID)) return false
     if (!matchesProject(shell.projectID, filters.projectID)) return false
     if (!matchesMachine(shell.machineID, filters.machineID)) return false
@@ -230,6 +245,7 @@ export type TeamTreeNode = {
 export type TeamTree = {
   readonly rootID: string
   readonly rootShells: readonly TeamShell[]
+  readonly otherShells: readonly TeamShell[]
   readonly nodes: readonly TeamTreeNode[]
 }
 
@@ -240,10 +256,7 @@ export function buildTeamTree(input: {
   readonly filters: OpsFilters
   readonly archive: OpsArchiveState
 }): TeamTree {
-  const visibleTasks = input.tasks.filter((task) => {
-    if (input.archive.removedTaskIDs.has(task.sessionID)) return false
-    return task.projectID === undefined || !input.archive.archivedProjectIDs.has(task.projectID)
-  })
+  const visibleTasks = filterSubagents(input.tasks, defaultOpsFilters, input.archive)
   const matchingTaskIDs = new Set(filterSubagents(visibleTasks, input.filters, input.archive).map((task) => task.sessionID))
   const matchingShells = filterShells(input.shells, input.filters, input.archive)
   const taskIDs = new Set(visibleTasks.map((task) => task.sessionID))
@@ -272,8 +285,9 @@ export function buildTeamTree(input: {
   const nodes = topLevel
     .map((task) => buildNode(task, new Set([input.rootID])))
     .filter((node): node is TeamTreeNode => node !== undefined)
-  const rootShells = matchingShells.filter((shell) => shell.ownerID === input.rootID || !taskIDs.has(shell.ownerID))
-  return { rootID: input.rootID, rootShells, nodes }
+  const rootShells = shellsByOwner.get(input.rootID) ?? []
+  const otherShells = matchingShells.filter(shell => shell.ownerID !== input.rootID && !taskIDs.has(shell.ownerID))
+  return { rootID: input.rootID, rootShells, otherShells, nodes }
 }
 
 export function collectOwnedSubtree(
@@ -283,7 +297,8 @@ export function collectOwnedSubtree(
 ): { readonly taskIDs: readonly string[]; readonly shellIDs: readonly string[] } {
   if (rootTaskID.trim().length === 0) return { taskIDs: [], shellIDs: [] }
   const rootTask = tasks.find((task) => task.sessionID === rootTaskID)
-  const rootProjectID = rootTask?.projectID
+  if (!rootTask) return { taskIDs: [], shellIDs: [] }
+  const rootProjectID = rootTask.projectID
   const seen = new Set<string>([rootTaskID])
   const queue: string[] = [rootTaskID]
   while (queue.length > 0) {
@@ -307,54 +322,25 @@ export function collectOwnedSubtree(
   return { taskIDs, shellIDs }
 }
 
-export function projectScopedTargets(
-  projectID: string,
-  projectSessionIDs: readonly string[],
-  tasks: readonly TeamSubagent[],
-  shells: readonly TeamShell[],
-): { readonly taskIDs: readonly string[]; readonly shellIDs: readonly string[] } {
-  if (projectID.trim().length === 0) return { taskIDs: [], shellIDs: [] }
-  const foreignSessions = new Set<string>()
-  for (const task of tasks) {
-    if (task.projectID !== undefined && task.projectID !== projectID) {
-      foreignSessions.add(task.sessionID)
-    }
+export async function stopOwnedWork(
+  target: TeamSubagent,
+  data: Pick<TeamPanelData, "tasks" | "shells">,
+  cancel: (task: TeamSubagent) => Promise<TeamActionOutcome>,
+  kill: (shell: TeamShell) => Promise<TeamActionOutcome>,
+): Promise<TeamActionOutcome> {
+  const current = data.tasks.find(item => item.sessionID === target.sessionID)
+  if (!current || current.revision !== target.revision || !canCancelSubagent(current.state) || current.state !== target.state || taskExecution(current) !== taskExecution(target)) {
+    return { status: "failed", message: "The task changed. Select it again." }
   }
-  const ownedSessions = new Set<string>(
-    projectSessionIDs.filter((id) => id.trim().length > 0 && !foreignSessions.has(id)),
-  )
-  const taskIDs = new Set<string>()
-  let expanded = true
-  while (expanded) {
-    expanded = false
-    for (const task of tasks) {
-      if (taskIDs.has(task.sessionID)) continue
-      if (task.projectID !== undefined && task.projectID !== projectID) continue
-      if (foreignSessions.has(task.sessionID)) continue
-      const sameProject = task.projectID === projectID
-      const ownedByProject =
-        task.projectID === undefined &&
-        !foreignSessions.has(task.parentID) &&
-        (ownedSessions.has(task.parentID) || ownedSessions.has(task.sessionID))
-      const childOfProjectTask =
-        !foreignSessions.has(task.parentID) &&
-        ownedSessions.has(task.parentID) &&
-        (task.projectID === undefined || task.projectID === projectID)
-      if (sameProject || ownedByProject || childOfProjectTask) {
-        taskIDs.add(task.sessionID)
-        ownedSessions.add(task.sessionID)
-        expanded = true
-      }
-    }
-  }
-  const shellIDs = shells
-    .filter((shell) => {
-      if (shell.projectID !== undefined && shell.projectID !== projectID) return false
-      if (shell.projectID === projectID) return true
-      return !foreignSessions.has(shell.ownerID) && ownedSessions.has(shell.ownerID)
-    })
-    .map((shell) => shell.id)
-  return { taskIDs: [...taskIDs], shellIDs }
+  const subtree = collectOwnedSubtree(target.sessionID, data.tasks, data.shells)
+  const run = async (id: string, send: () => Promise<TeamActionOutcome>) => ({ id, outcome: await send().catch((cause: unknown): TeamActionOutcome => ({
+    status: "unknown", message: cause instanceof Error ? cause.message : "No receipt received.",
+  })) })
+  const results = await Promise.all([
+    ...data.shells.filter(shell => subtree.shellIDs.includes(shell.id) && isShellRunning(shell)).map(shell => run(shell.id, () => kill(shell))),
+    ...data.tasks.filter(task => subtree.taskIDs.includes(task.sessionID) && canCancelSubagent(task.state)).map(task => run(task.sessionID, () => cancel(task))),
+  ])
+  return summarizeBatchOutcomes("Stop subtree", results)
 }
 
 export function summarizeBatchOutcomes(
@@ -388,17 +374,16 @@ export function restoreLastRemovedGroup(
   const last = state.undoStack.at(-1)
   if (!last) return { state }
   if (scope !== undefined && !sameOpsScope(last, scope.deviceID, scope.rootID)) return { state }
-  const removedTaskIDs = new Set(state.removedTaskIDs)
-  const removedShellIDs = new Set(state.removedShellIDs)
-  for (const id of last.taskIDs) removedTaskIDs.delete(id)
-  for (const id of last.shellIDs) removedShellIDs.delete(id)
+  const undoStack = state.undoStack.slice(0, -1)
+  const removedTaskIDs = new Set(undoStack.flatMap(group => group.taskIDs))
+  const removedShellIDs = new Set(undoStack.flatMap(group => group.shellIDs))
   return {
     restored: last,
     state: {
       ...state,
       removedTaskIDs,
       removedShellIDs,
-      undoStack: state.undoStack.slice(0, -1),
+      undoStack,
     },
   }
 }
@@ -478,7 +463,7 @@ export function shellOutputNotice(input: {
   if (input.error) return { kind: "unavailable", message: input.error }
   if (input.loading && !input.hasLoaded) return { kind: "loading", message: "Loading output…" }
   if (!input.loading && !input.hasLoaded) return { kind: "idle", message: "Output not loaded yet." }
-  if (!input.loading && input.hasLoaded && input.text.length === 0) return { kind: "empty", message: "No output reported." }
+  if (input.hasLoaded && input.text.length === 0) return { kind: "empty", message: "No output reported." }
   return undefined
 }
 
@@ -522,6 +507,99 @@ export function validateOpsRestoreGroup(
 export function shellPidMatches(expectedPid: number | undefined, currentPid: number | undefined): boolean {
   if (expectedPid === undefined) return true
   return currentPid !== undefined && expectedPid === currentPid
+}
+
+export function nextShellDetailAfterRestart(
+  current: { readonly kind: "agent" | "shell"; readonly id: string } | undefined,
+  restartedFromID: string,
+  outcome: TeamActionOutcome,
+): string | undefined {
+  if (outcome.status !== "ok") return undefined
+  if (current?.kind !== "shell" || current.id !== restartedFromID) return undefined
+  const nextID = outcome.shellID
+  return typeof nextID === "string" && nextID.length > 0 && nextID !== restartedFromID ? nextID : undefined
+}
+
+export function shouldPollOpsShells(input: {
+  readonly connected: boolean
+  readonly visible: boolean
+  readonly active: boolean
+  readonly hasRunningShells: boolean
+  readonly pollWhileIdle?: boolean
+}): boolean {
+  return input.connected && input.visible && input.active && (input.hasRunningShells || input.pollWhileIdle === true)
+}
+
+export function isDocumentCurrentlyVisible(): boolean {
+  return typeof document === "undefined" || document.visibilityState !== "hidden"
+}
+
+export function isElementCurrentlyVisible(element: { readonly closest: (selector: string) => unknown } | undefined): boolean {
+  if (!isDocumentCurrentlyVisible()) return false
+  if (!element) return true
+  return element.closest("[hidden], [inert], [aria-hidden='true']") === null
+}
+
+export function startOpsShellRefreshLoop(input: {
+  readonly refresh: () => Promise<void>
+  readonly isVisible: () => boolean
+  readonly intervalMs?: number
+  readonly immediate?: boolean
+  readonly schedule?: (callback: () => void, ms: number) => () => void
+}): () => void {
+  const intervalMs = input.intervalMs ?? 2000
+  const schedule = input.schedule ?? ((callback: () => void, ms: number) => {
+    const id = setTimeout(callback, ms)
+    return () => clearTimeout(id)
+  })
+  let stopped = false
+  let inFlight = false
+  let cancelTimer: (() => void) | undefined
+
+  const clearTimer = () => {
+    if (cancelTimer === undefined) return
+    const cancel = cancelTimer
+    cancelTimer = undefined
+    cancel()
+  }
+
+  const arm = () => {
+    if (stopped || cancelTimer !== undefined || !input.isVisible()) return
+    cancelTimer = schedule(() => {
+      cancelTimer = undefined
+      run()
+    }, intervalMs)
+  }
+
+  const run = () => {
+    if (stopped || inFlight) return
+    if (!input.isVisible()) {
+      clearTimer()
+      return
+    }
+    inFlight = true
+    void input.refresh().catch(() => {}).finally(() => {
+      inFlight = false
+      if (!stopped && input.isVisible()) arm()
+    })
+  }
+
+  if (!input.isVisible()) return () => {}
+  if (input.immediate === false) arm()
+  if (input.immediate !== false) run()
+
+  return () => {
+    stopped = true
+    clearTimer()
+  }
+}
+
+export function resolveOpsProjectID(
+  projects: readonly OpsProjectRef[],
+  rootID: string,
+  itemProjectID: string | undefined,
+): string | undefined {
+  return projects.find((item) => item.roots?.includes(rootID))?.id ?? itemProjectID
 }
 
 export function projectNameOf(projects: readonly OpsProjectRef[], projectID: string | undefined): string | undefined {

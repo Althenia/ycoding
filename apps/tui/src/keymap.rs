@@ -18,7 +18,7 @@ pub(crate) const INTERACTION_CORRECT: char = 'c';
 
 const DEFAULTS: &[(&str, &str)] = &[
     ("command_list", "ctrl+p"),
-    ("help_show", "<leader>?"),
+    ("help_show", "<leader>?,f1"),
     ("sidebar_toggle", "<leader>b"),
     ("panel_sessions", "f6"),
     ("panel_evidence", "f7"),
@@ -254,6 +254,7 @@ const DEFAULTS: &[(&str, &str)] = &[
 ];
 
 const COMMANDS: &[(&str, Command)] = &[
+    ("command_list", Command::Commands),
     ("help_show", Command::Help),
     ("sidebar_toggle", Command::Sidebar),
     ("session_new", Command::New),
@@ -657,6 +658,32 @@ impl Keymap {
             .map_or(&[], |(_, sequences)| sequences.as_slice())
     }
 
+    pub(crate) fn keys_pane_hints(&self) -> Vec<(&'static KeysHint, Option<String>)> {
+        KEYS_PANE_HINTS
+            .iter()
+            .map(|hint| {
+                let accelerator = hint
+                    .command
+                    .map(|name| self.display(name))
+                    .filter(|display| !display.is_empty())
+                    .filter(|display| display != &hint.key.to_string());
+                (hint, accelerator)
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keys_pane_action(&self, key: &Key) -> Option<KeysAction> {
+        let Key::Char(ch) = key else {
+            return None;
+        };
+        let needle = ch.to_ascii_lowercase();
+        KEYS_PANE_HINTS
+            .iter()
+            .find(|hint| hint.key == needle)
+            .map(|hint| hint.action)
+    }
+
     pub(crate) fn led(&self, text: &str) -> String {
         let Some(rest) = text.strip_prefix("⌃x ") else {
             return text.to_owned();
@@ -673,6 +700,161 @@ pub(crate) fn command(name: &str) -> Option<Command> {
         .find(|(item, _)| *item == name)
         .map(|(_, command)| *command)
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KeysAction {
+    Board,
+    Focus,
+    Timeline,
+    Sessions,
+    Projects,
+    Team,
+    Subagents,
+    Shells,
+    Context,
+    Usage,
+    Inbox,
+    Meetings,
+    Voice,
+    Settings,
+    Dots,
+    Monitor,
+    Scrap,
+    ToggleImages,
+    Screens,
+    Companion,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct KeysHint {
+    pub key: char,
+    pub label: &'static str,
+    pub action: KeysAction,
+    pub command: Option<&'static str>,
+}
+
+pub(crate) const KEYS_PANE_HINTS: &[KeysHint] = &[
+    KeysHint {
+        key: '1',
+        label: "Board",
+        action: KeysAction::Board,
+        command: Some("view_board"),
+    },
+    KeysHint {
+        key: '2',
+        label: "Focus",
+        action: KeysAction::Focus,
+        command: Some("view_focus"),
+    },
+    KeysHint {
+        key: '3',
+        label: "Timeline",
+        action: KeysAction::Timeline,
+        command: Some("view_timeline"),
+    },
+    KeysHint {
+        key: 's',
+        label: "Sessions",
+        action: KeysAction::Sessions,
+        command: Some("session_list"),
+    },
+    KeysHint {
+        key: 'p',
+        label: "Projects",
+        action: KeysAction::Projects,
+        command: None,
+    },
+    KeysHint {
+        key: 't',
+        label: "Team",
+        action: KeysAction::Team,
+        command: None,
+    },
+    KeysHint {
+        key: 'a',
+        label: "Subagents",
+        action: KeysAction::Subagents,
+        command: None,
+    },
+    KeysHint {
+        key: 'x',
+        label: "Shells",
+        action: KeysAction::Shells,
+        command: None,
+    },
+    KeysHint {
+        key: 'c',
+        label: "Context",
+        action: KeysAction::Context,
+        command: None,
+    },
+    KeysHint {
+        key: 'u',
+        label: "Usage",
+        action: KeysAction::Usage,
+        command: None,
+    },
+    KeysHint {
+        key: 'i',
+        label: "Decision inbox",
+        action: KeysAction::Inbox,
+        command: None,
+    },
+    KeysHint {
+        key: 'm',
+        label: "Meetings",
+        action: KeysAction::Meetings,
+        command: None,
+    },
+    KeysHint {
+        key: 'v',
+        label: "Voice & audio",
+        action: KeysAction::Voice,
+        command: None,
+    },
+    KeysHint {
+        key: ',',
+        label: "Settings",
+        action: KeysAction::Settings,
+        command: None,
+    },
+    KeysHint {
+        key: 'd',
+        label: "Dot threads",
+        action: KeysAction::Dots,
+        command: Some("dot_thread_list"),
+    },
+    KeysHint {
+        key: 'r',
+        label: "Runtime monitor",
+        action: KeysAction::Monitor,
+        command: Some("debug_view"),
+    },
+    KeysHint {
+        key: 'b',
+        label: "Scrap",
+        action: KeysAction::Scrap,
+        command: None,
+    },
+    KeysHint {
+        key: 'g',
+        label: "Toggle image mode",
+        action: KeysAction::ToggleImages,
+        command: None,
+    },
+    KeysHint {
+        key: '/',
+        label: "All screens",
+        action: KeysAction::Screens,
+        command: None,
+    },
+    KeysHint {
+        key: 'w',
+        label: "Web & Desktop",
+        action: KeysAction::Companion,
+        command: None,
+    },
+];
 
 pub(crate) fn footer(app: &App, command: Command, fallback: &str) -> String {
     let Some((name, _)) = COMMANDS.iter().find(|(_, item)| *item == command) else {
@@ -896,7 +1078,8 @@ fn show(stroke: &Stroke) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::Keymap;
+    use super::{Keymap, KeysAction, command};
+    use crate::palette::Command;
     use crate::terminal::{Key, Mods, chord};
     use serde_json::json;
 
@@ -1094,6 +1277,10 @@ mod tests {
         assert_eq!(keys.commands(true, &Key::Char('a')), ["agent_list"]);
         assert!(keys.commands(true, &Key::Char('z')).is_empty());
         assert_eq!(keys.commands(true, &Key::Char('?')), ["help_show"]);
+        assert_eq!(
+            keys.commands(false, &Key::Function(1, false)),
+            ["help_show"]
+        );
         assert_eq!(keys.commands(true, &Key::Char('n')), ["session_new"]);
         assert_eq!(keys.display("mcp_list"), "");
     }
@@ -1105,5 +1292,55 @@ mod tests {
         assert_eq!(keys.display("session_child_first"), "↓");
         assert_eq!(keys.display("session_list"), "");
         assert_eq!(keys.led("⌃x r"), "");
+    }
+
+    #[test]
+    fn keys_pane_hints_are_context_only_and_preserve_overrides() {
+        let keys = Keymap::new(&json!({
+            "dot_thread_list": "<leader>y",
+        }));
+        for ch in ['d', 'r', 'b', 'g'] {
+            assert!(keys.commands(false, &Key::Char(ch)).is_empty());
+        }
+        assert_eq!(
+            keys.keys_pane_action(&Key::Char('d')),
+            Some(KeysAction::Dots)
+        );
+        assert_eq!(
+            keys.keys_pane_action(&Key::Char('D')),
+            Some(KeysAction::Dots)
+        );
+        assert_eq!(
+            keys.keys_pane_action(&Key::Char('r')),
+            Some(KeysAction::Monitor)
+        );
+        assert_eq!(
+            keys.keys_pane_action(&Key::Char('b')),
+            Some(KeysAction::Scrap)
+        );
+        assert_eq!(
+            keys.keys_pane_action(&Key::Char('g')),
+            Some(KeysAction::ToggleImages)
+        );
+        let hints = keys.keys_pane_hints();
+        let dot = hints.iter().find(|(hint, _)| hint.key == 'd').unwrap();
+        assert_eq!(dot.0.key, 'd');
+        assert_eq!(dot.1.as_deref(), Some("⌃x y"));
+        let monitor = hints.iter().find(|(hint, _)| hint.key == 'r').unwrap();
+        assert_eq!(monitor.0.key, 'r');
+        assert_eq!(monitor.1, None);
+        for action in [KeysAction::Projects, KeysAction::Subagents] {
+            let entry = hints
+                .iter()
+                .find(|(hint, _)| hint.action == action)
+                .unwrap();
+            assert_eq!(entry.0.command, None);
+            assert_eq!(entry.1, None);
+        }
+    }
+
+    #[test]
+    fn command_list_is_registered_for_commands_modal() {
+        assert_eq!(command("command_list"), Some(Command::Commands));
     }
 }

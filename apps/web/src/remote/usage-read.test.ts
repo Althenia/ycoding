@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { accountedTask } from "../../test/usage-fixture"
-import { readPromptCosts, readSessionUsage, readTaskCosts, readUsageCost, readUsageForecast } from "./usage-read"
+import { readPromptCosts, readSessionUsage, readSessionUsageResult, readTaskCosts, readUsageCost, readUsageForecast } from "./usage-read"
 import { accountingPresentation, unitCostLines } from "./ui/usage-accounting"
 
 test("frozen accounting reads preserve zero and partial pricing and reject false complete totals", () => {
@@ -51,4 +51,33 @@ test("a Session usage report total keeps its cost coverage and rejects descendan
   expect(readSessionUsage({ data: report({ total: { ...total, cost: -1 } }) })).toBeUndefined()
   expect(readSessionUsage({ data: report({ total: { ...total, costCoverage: { pricedRequests: 1.5, unpricedRequests: 0 } } }) })).toBeUndefined()
   expect(readSessionUsage({ data: {} })).toBeUndefined()
+})
+
+test("readSessionUsageResult classifies decode failures with safe typed codes and no raw payload", () => {
+  const tokens = { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } }
+  const total = { logical: 2, physical: 2, helpers: 0, continued: 0, fallback: 0, tokens, cost: 0.14, costProvenance: "recorded", costCoverage: { pricedRequests: 1, unpricedRequests: 1 } }
+  const report = (patch: Record<string, unknown> = {}) => ({ group: "model", rows: [], rowCount: 1, scope: "session", total, secret: "sk-must-not-leak", ...patch })
+
+  expect(readSessionUsageResult({ data: report() })).toEqual({
+    status: "ok",
+    total: { cost: 0.14, costCoverage: { pricedRequests: 1, unpricedRequests: 1 }, tokens: 3, logical: 2 },
+  })
+  const wrongScope = readSessionUsageResult({ data: report({ scope: "subtree" }) })
+  expect(wrongScope.status).toBe("invalid")
+  if (wrongScope.status === "invalid") {
+    expect(wrongScope.failure.code).toBe("unexpected_scope")
+    expect(wrongScope.failure.message).not.toContain("sk-must-not-leak")
+  }
+  const missing = readSessionUsageResult({ data: { secret: "sk-must-not-leak" } })
+  expect(missing.status).toBe("invalid")
+  if (missing.status === "invalid") {
+    expect(missing.failure.code).toBe("missing_data")
+    expect(missing.failure.message).not.toContain("sk-must-not-leak")
+  }
+  const badCost = readSessionUsageResult({ data: report({ total: { ...total, cost: -1 } }) })
+  expect(badCost.status).toBe("invalid")
+  if (badCost.status === "invalid") {
+    expect(badCost.failure.code).toBe("invalid_metrics")
+    expect(badCost.failure.message).not.toContain("sk-must-not-leak")
+  }
 })

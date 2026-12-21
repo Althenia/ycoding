@@ -21,8 +21,13 @@ export function ComposerToolbar(props: { readonly compact?: boolean; readonly ch
   onMount(() => {
     fitFooter(items, () => {
       bar.dataset.measuring = "true"
+      for (const tier of ["counts", "meters"]) {
+        if (items.scrollWidth <= items.clientWidth) break
+        items.dataset.fit = items.dataset.fit ? `${items.dataset.fit} ${tier}` : tier
+      }
       const next = items.scrollWidth > items.clientWidth
       delete bar.dataset.measuring
+      if (next) delete items.dataset.fit
       if (next === narrow()) return
       const was = compact()
       const restore = next ? panel.contains(document.activeElement) : document.activeElement === trigger

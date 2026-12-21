@@ -475,6 +475,7 @@ impl DotProjects {
                         name,
                         master_session_id: master_session.id.clone(),
                         member_session_ids: members,
+                        outcome: None,
                     })
                     .await
                     .map_err(coordination_failure)?;

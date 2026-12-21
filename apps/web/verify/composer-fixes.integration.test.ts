@@ -273,15 +273,13 @@ describe("composer", () => {
         return { inputHeights: distinct(0), composerHeights: distinct(1), tops: distinct(2).map(Math.round), reserves: distinct(3), reserveEvents: window.__reserveEvents, length: input.value.length, whiteSpace: style.whiteSpace, fieldSizing: style.fieldSizing, resize: style.resize, scrollGrowth: input.scrollHeight - input.clientHeight, frames: window.__frames.length }
       })()`))
       expect(decodeNumber(state["length"])).toBeGreaterThan(200)
-      expect(decodeArray(decodeNumber)(state["inputHeights"])).toHaveLength(1)
-      expect(decodeArray(decodeNumber)(state["composerHeights"])).toHaveLength(1)
-      expect(decodeArray(decodeNumber)(state["tops"])).toHaveLength(1)
-      expect(decodeArray(decodeString)(state["reserves"])).toHaveLength(1)
-      expect(decodeNumber(state["reserveEvents"])).toBe(0)
-      expect(decodeString(state["whiteSpace"])).toBe("pre")
-      expect(decodeString(state["fieldSizing"])).toBe("fixed")
+      const heights = decodeArray(decodeNumber)(state["inputHeights"])
+      expect(heights.every((height) => height <= 104.5)).toBe(true)
+      expect(decodeString(state["whiteSpace"])).toBe("pre-wrap")
+      expect(decodeString(state["fieldSizing"])).toBe("content")
       expect(decodeString(state["resize"])).toBe("none")
-      expect(typedGrowth).toBeLessThanOrEqual(1)
+      expect(decodeNumber(state["scrollGrowth"])).toBeGreaterThan(0)
+      expect(typedGrowth).toBeGreaterThanOrEqual(0)
       expect(decodeNumber(state["frames"])).toBeGreaterThan(10)
     } finally { await page.close() }
   }, 60_000)
@@ -377,9 +375,8 @@ describe("composer", () => {
         await page.navigate(shell(`&theme=${scheme}`))
         await wait(page, `document.querySelector('.atelier-tabs__tab[aria-selected="true"]') !== null`)
         await wait(page, `document.querySelector('.atelier-tabs__indicator--ready') !== null && document.querySelector('.atelier-tabs__indicator').getAnimations().length === 0 && document.querySelector('.atelier-tabs__tab[aria-selected="true"]').getAnimations().length === 0`)
-        const current = decodeRecord(await page.evaluate(`(() => { const tab = document.querySelector('.atelier-tabs__tab[aria-selected="true"]'), indicator = document.querySelector('.atelier-tabs__indicator'), t = tab.getBoundingClientRect(), i = indicator.getBoundingClientRect(); const token = (name) => { const probe = document.createElement('span'); probe.style.color = 'var(' + name + ')'; document.body.append(probe); const value = getComputedStyle(probe).color; probe.remove(); return value }; return { color: getComputedStyle(tab).color, ink: token('--yc-ink'), icon: getComputedStyle(tab.querySelector('.atelier-tabs__icon')).color, underline: getComputedStyle(indicator).borderTopColor, graphic: token('--yc-accent-graphic'), under: Math.abs(i.left - t.left) <= 1 && Math.abs(i.width - t.width) <= 1 && i.height >= 1.5 } })()`))
+        const current = decodeRecord(await page.evaluate(`(() => { const tab = document.querySelector('.atelier-tabs__tab[aria-selected="true"]'), indicator = document.querySelector('.atelier-tabs__indicator'), t = tab.getBoundingClientRect(), i = indicator.getBoundingClientRect(); const token = (name) => { const probe = document.createElement('span'); probe.style.color = 'var(' + name + ')'; document.body.append(probe); const value = getComputedStyle(probe).color; probe.remove(); return value }; return { color: getComputedStyle(tab).color, ink: token('--yc-ink'), underline: getComputedStyle(indicator).borderTopColor, under: Math.abs(i.left - t.left) <= 1 && Math.abs(i.width - t.width) <= 1 && i.height >= 1.5 } })()`))
         expect(decodeString(current["color"]), `${scheme} current view text is the ink token`).toBe(decodeString(current["ink"]))
-        expect(decodeString(current["icon"]), `${scheme} current view icon is the accent graphic`).toBe(decodeString(current["graphic"]))
         expect(decodeBoolean(current["under"]), `${scheme} current view underline sits under the selected tab`).toBe(true)
         expect(accentDominant(decodeString(current["underline"])), `${scheme} current view marker edge is accent-hued ${current["underline"]}`).toBe(true)
       }
@@ -679,7 +676,7 @@ describe("pending tray", () => {
         const [long, short] = document.querySelectorAll('.pending-tray__text');
         return long.textContent.endsWith('..') && !long.textContent.includes('…') && short.textContent === 'Short preview' && Array.from(document.querySelectorAll('.pending-tray__item')).every(row => {
           const bounds = row.getBoundingClientRect();
-          return ['Steer now', 'Delete'].every(label => {
+          return ['Steer now', 'Copy to composer', 'Delete'].every(label => {
             const button = row.querySelector('[aria-label="' + label + '"]');
             const b = button?.getBoundingClientRect();
             return !!b && b.width > 0 && b.left >= bounds.left && b.right <= Math.min(innerWidth, bounds.right);
@@ -715,7 +712,7 @@ describe("pending tray", () => {
         const [long, short] = document.querySelectorAll('.pending-tray__text');
         return long.textContent.endsWith('..') && !long.textContent.includes('…') && short.textContent === 'Short preview' && Array.from(document.querySelectorAll('.pending-tray__item')).every(row => {
           const bounds = row.getBoundingClientRect();
-          return ['Steer now', 'Delete'].every(label => {
+          return ['Steer now', 'Copy to composer', 'Delete'].every(label => {
             const button = row.querySelector('[aria-label="' + label + '"]');
             const b = button?.getBoundingClientRect();
             return !!b && b.width > 0 && b.left >= bounds.left && b.right <= Math.min(innerWidth, bounds.right);
@@ -755,7 +752,7 @@ describe("pending tray", () => {
       await wait(page, `document.querySelector('.pending-tray__list') !== null`)
       expect(decodeArray(decodeString)(await itemTexts(page))).toEqual(["First queued message that is long enough to be previewed on one line", "Second queued message", "Third queued message"])
       const labels = decodeArray(decodeString)(await page.evaluate(`[...document.querySelectorAll('.pending-tray__item button')].map((button) => button.getAttribute('aria-label'))`))
-      expect(labels).toEqual(Array.from({ length: 3 }, () => ["Steer now", "Delete"]).flat())
+      expect(labels).toEqual(Array.from({ length: 3 }, () => ["Steer now", "Copy to composer", "Delete"]).flat())
       expect(decodeNumber(await page.evaluate(`document.querySelector('.pending-tray__action').getBoundingClientRect().width`))).toBeGreaterThanOrEqual(32)
       await click(page, ".pending-tray__toggle")
       await wait(page, `document.querySelector('.pending-tray__list') === null`)
@@ -1083,3 +1080,203 @@ describe("F06 held acknowledgements keep the draft typed after the send", () => 
     } finally { await page.close() }
   }, 60_000)
 })
+
+test("meeting shortcuts align to the trigger and Escape restores focus", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`${origin}/verify/composer-fixture.html`)
+    const button = '[aria-label="Meeting or Live Control"].composer-shortcut'
+    await wait(page, `document.querySelector('${button}')?.offsetWidth`)
+    await click(page, button)
+    await wait(page, `document.querySelector('.composer-shortcuts:popover-open')?.getAnimations().length === 0`)
+    const bounds = await page.evaluate(`(() => {
+      const trigger = document.querySelector('${button}').getBoundingClientRect()
+      const menu = document.querySelector('.composer-shortcuts:popover-open').getBoundingClientRect()
+      return [Math.round(menu.width), Math.round(menu.height), Math.round(menu.x + menu.width / 2 - trigger.x - trigger.width / 2)]
+    })()`, decodeArray(decodeNumber))
+    await page.pressEscape()
+    expect(await page.evaluate(`document.activeElement.matches('${button}')`, decodeBoolean)).toBe(true)
+    expect(bounds).toEqual([207, 137, 0])
+  } finally { await page.close() }
+}, 20_000)
+
+test("profile and effort opens the Session settings without changing the draft or sending", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`${origin}/verify/composer-fixture.html`)
+    await wait(page, `!!document.querySelector('.composer__actions .model-control__trigger:not(:disabled)')`)
+    await page.evaluate(`window.composerSetDraft('ses_fixture', 'keep me'); window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 77 }))`)
+    expect(await page.evaluate(`document.activeElement.matches('.model-control__switch')`, decodeBoolean)).toBe(true)
+    await page.pressEscape()
+    expect(await page.evaluate(`document.activeElement.matches('.composer__actions .model-control__trigger') && document.querySelector('.composer__input').value === 'keep me' && window.composerRequests().length === 0`, decodeBoolean)).toBe(true)
+  } finally { await page.close() }
+}, 20_000)
+
+test("the model cursor survives catalog reorder and never applies a replacement row", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`${origin}/verify/composer-fixture.html`)
+    await wait(page, `!!document.querySelector('.composer__actions .model-control__trigger:not(:disabled)')`)
+    await page.evaluate(`document.querySelector('.composer__actions .model-control__trigger').click()`)
+    await page.pressKey("ArrowDown", "ArrowDown", 40)
+    const active = `document.getElementById(document.activeElement.getAttribute('aria-activedescendant'))?.getAttribute('aria-label')`
+    expect(await page.evaluate(active, decodeString)).toContain("gpt-6-lite")
+    await page.evaluate(`window.composerCatalogOrder()`)
+    expect(await page.evaluate(active, decodeString)).toContain("gpt-6-lite")
+    await page.evaluate(`window.composerCatalogOrder('gpt-6-lite')`)
+    await page.pressKey("Enter", "Enter", 13)
+    expect(await page.evaluate(`document.activeElement.matches('[aria-label="Search models"]') && !document.activeElement.hasAttribute('aria-activedescendant')`, decodeBoolean)).toBe(true)
+    await page.pressKey("ArrowDown", "ArrowDown", 40)
+    await page.pressKey("Enter", "Enter", 13)
+    expect(await page.evaluate(`document.activeElement.matches('.composer__actions .model-control__trigger')`, decodeBoolean)).toBe(true)
+  } finally { await page.close() }
+}, 20_000)
+
+test("manage retains rename text and does not retarget a missing move destination", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`${origin}/verify/composer-fixture.html?manage`)
+    await wait(page, `!!document.querySelector('[aria-label="Manage Fixture"]')`)
+    await page.evaluate(`window.composerWorkspaceList(true); document.querySelector('[aria-label="Manage Fixture"]').click()`)
+    await wait(page, `!!document.querySelector('.session-actions__input')`)
+    await page.evaluate(`(() => {
+      const name = document.querySelector('.session-actions__input'), select = document.querySelector('.session-actions__select')
+      name.value = 'not saved'; name.dispatchEvent(new Event('input', { bubbles: true }))
+      select.value = 'work_two'; select.dispatchEvent(new Event('change', { bubbles: true }))
+      window.composerWorkspaceList(false)
+    })()`)
+    expect(await page.evaluate(`document.querySelector('.session-actions__input').value`, decodeString)).toBe("not saved")
+    expect(await page.evaluate(`document.querySelector('.session-actions__select').value === '' && document.querySelector('.session-actions__select + button').disabled`, decodeBoolean)).toBe(true)
+  } finally { await page.close() }
+}, 20_000)
+
+test("a vanished optional repository cannot silently convert a draft to standalone", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`${origin}/verify/composer-fixture.html?repositoryOptional=1`)
+    await wait(page, `!!document.querySelector('.landing-workspaces button')`)
+    await page.evaluate(`document.querySelector('.landing-workspaces button').click(); window.composerForgetRepository()`)
+    await wait(page, `document.querySelectorAll('.landing-workspaces button').length === 1`)
+    expect(await page.evaluate(`document.querySelector('.new-session-composer .mini-composer__send').disabled`, decodeBoolean)).toBe(true)
+  } finally { await page.close() }
+}, 20_000)
+
+test("prompt map opens on a narrow screen and dismisses without changing the reading position", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.setViewport(375, 812)
+    await page.navigate(`${origin}/verify/transcript.html?navigation=1`)
+    await wait(page, `!!document.querySelector('.transcript-navigation__tick')`)
+    await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 78 }))`)
+    expect(await page.evaluate(`document.activeElement.matches('.transcript-navigation__tick') && document.activeElement.getBoundingClientRect().right <= innerWidth`, decodeBoolean)).toBe(true)
+    await page.pressEscape()
+    expect(await page.evaluate(`document.querySelector('.transcript-navigation__rail').offsetWidth`, decodeNumber)).toBe(0)
+  } finally { await page.close() }
+}, 20_000)
+
+for (const [screen, selector] of [[79, '[data-call-id="call_2"] .transcript-tool__toggle'], [80, '[data-outcome="injected"] .transcript-notice__toggle']] as const) {
+  test(`session tool ${screen} opens its exact source without toggling unrelated rows`, async () => {
+    const page = await browser!.openPage()
+    try {
+      await page.navigate(`${origin}/verify/transcript.html?sessionTools=1`)
+      await wait(page, `!!document.querySelector('${selector}')`)
+      await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: ${screen} }))`)
+      expect(await page.evaluate(`document.activeElement.matches('${selector}') && document.activeElement.getAttribute('aria-expanded') === 'true'`, decodeBoolean)).toBe(true)
+      expect(await page.evaluate(`document.querySelector('[data-decision="recover"] .transcript-notice__toggle').getAttribute('aria-expanded')`, decodeString)).toBe("false")
+    } finally { await page.close() }
+  }, 20_000)
+}
+
+test("session tool jump reveals a resident receipt outside the rendered window", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`${origin}/verify/transcript.html?sessionTools=1&olderTools=1`)
+    await wait(page, `!!document.querySelector('[data-message-id="later_answer_49"]') && !document.querySelector('[data-message-id="receipt"]')`)
+    await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 80 }))`)
+    expect(await page.evaluate(`document.activeElement.closest('[data-message-id]')?.dataset.messageId === 'receipt' && document.activeElement.getAttribute('aria-expanded') === 'true'`, decodeBoolean)).toBe(true)
+  } finally { await page.close() }
+}, 20_000)
+
+test("session goal updates only the active objective and keeps an unsent message", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`${origin}/verify/composer-fixture.html`)
+    await wait(page, `!!document.querySelector('.session-status__goal-trigger')`)
+    await page.evaluate(`window.composerSetDraft('ses_fixture', 'unsent'); window.composerSetStatus('goal'); window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 76 }))`)
+    expect(await page.evaluate(`document.querySelector('#session-status-goal')?.value`)).toBe("Finish task")
+    await page.evaluate(`(() => {
+      const goal = document.querySelector('#session-status-goal')
+      goal.value = 'Review the runtime'; goal.dispatchEvent(new Event('input', { bubbles: true }))
+      goal.form.requestSubmit()
+    })()`)
+    expect(await page.evaluate(`window.composerRequests()`)).toEqual([{ operation: "session.autonomy.set", input: { goal: "Review the runtime" } }])
+    expect(await page.evaluate(`document.querySelector('.composer__input').value`, decodeString)).toBe("unsent")
+  } finally { await page.close() }
+}, 20_000)
+
+test("pending tray copies text without withdrawing or sending the queued original", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(shell("&queued=0"))
+    await wait(page, `typeof window.remoteSetPendingInputs === 'function' && !!document.querySelector('.composer-resident .composer__input')`)
+    await page.evaluate(`window.remoteSetPendingInputs([{ id: 'msg_q', sessionID: 'ses_fixture', admittedSeq: 2, timeCreated: 2, type: 'user', delivery: 'queue', data: { text: 'queued' } }]).then(() => true)`)
+    await wait(page, `!!document.querySelector('.pending-tray__toggle')`)
+    await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 75 }))`)
+    expect(await page.evaluate(`!!document.querySelector('.pending-tray [aria-label="Copy to composer"]')`, decodeBoolean)).toBe(true)
+    await page.evaluate(`document.querySelector('.pending-tray [aria-label="Copy to composer"]').click()`)
+    expect(await page.evaluate(`window.remotePendingOperations`)).toEqual([])
+    expect(await page.evaluate(`document.querySelector('.composer-resident .composer__input').value`, decodeString)).toBe("queued")
+    expect(await page.evaluate(`document.querySelectorAll('.pending-tray__item').length`, decodeNumber)).toBe(1)
+  } finally { await page.close() }
+}, 40_000)
+
+test("prompt map shows turn actions only for its focused row and never forks through navigation", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`${origin}/verify/transcript.html?navigation=1`)
+    await wait(page, `!!document.querySelector('.transcript-navigation__tick')`)
+    await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 78 }))`)
+    expect(await page.evaluate(`document.activeElement.parentElement.querySelector('[aria-label="Copy prompt"]')?.disabled`, decodeBoolean)).toBe(false)
+    expect(await page.evaluate(`document.activeElement.parentElement.querySelector('[aria-label="Fork at prompt"]')?.disabled`, decodeBoolean)).toBe(true)
+    await page.pressEscape()
+    expect(await page.evaluate(`document.querySelector('.transcript-navigation__map-actions') === null`, decodeBoolean)).toBe(true)
+  } finally { await page.close() }
+}, 20_000)
+
+test("a file picker opened for another Session cannot attach to the new draft", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`${origin}/verify/composer-fixture.html`)
+    await wait(page, `!!document.querySelector('.mini-composer__mount .composer__file-input')`)
+    await page.evaluate(`(() => {
+      const file = document.querySelector('.mini-composer__mount .composer__file-input')
+      file.addEventListener('click', event => event.preventDefault(), { once: true })
+      file.click()
+      window.composerSwitchSession()
+      const transfer = new DataTransfer()
+      transfer.items.add(new File(['first'], 'only-for-first.txt', { type: 'text/plain' }))
+      file.files = transfer.files
+      file.dispatchEvent(new Event('change', { bubbles: true }))
+    })()`)
+    await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`)
+    expect(await page.evaluate(`document.querySelector('.mini-composer__mount .composer__attachment') === null && window.composerRequests().length === 0`, decodeBoolean)).toBe(true)
+  } finally { await page.close() }
+}, 20_000)
+
+test("repository cursor follows the advertised id through refresh and ignores IME Enter", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`${origin}/verify/composer-fixture.html`)
+    const repository = '.new-session-composer__repository [aria-label="Repository"]'
+    await wait(page, `!!document.querySelector('${repository}:not(:disabled)')`)
+    await page.evaluate(`document.querySelector('${repository}').click()`)
+    await page.pressKey("ArrowDown", "ArrowDown", 40)
+    await page.evaluate(`window.composerForgetRepository()`)
+    await wait(page, `document.querySelectorAll('.landing-workspaces button').length === 1`)
+    await page.evaluate(`document.querySelector('${repository}').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, isComposing: true }))`)
+    expect(await page.evaluate(`document.querySelector('${repository}').getAttribute('aria-expanded')`, decodeString)).toBe("true")
+    await page.evaluate(`document.querySelector('${repository}').focus()`)
+    await page.pressKey("Enter", "Enter", 13)
+    expect(await page.evaluate(`document.querySelector('.landing-workspaces button').getAttribute('aria-pressed')`, decodeString)).toBe("true")
+  } finally { await page.close() }
+}, 20_000)

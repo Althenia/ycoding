@@ -4,7 +4,8 @@ import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
 import { reviewItemsInScope } from "../projection"
 import { onScreenEvent } from "./intelligent/screen-events"
-import { ReviewItemCard, reviewSummary } from "./review-box"
+import { formatElapsed } from "./team-model"
+import { ReviewItemCard, reviewClock, reviewSummary } from "./review-box"
 
 const kinds = { permission: "Permission", question: "Question", guardrail: "Guardrail", subagent_question: "Subagent question", recovery: "Recovery" }
 
@@ -15,6 +16,7 @@ export function FocusReview(props: { readonly onOpenSession: (sessionID: string)
     const view = remote.state().view
     return view ? reviewItemsInScope(view) : []
   }
+  const now = reviewClock(() => items().length > 0)
   const scope = createMemo(() => JSON.stringify([remote.state().activeDeviceID, remote.state().activeSessionID, remote.state().generation]))
   const [selected, select] = createSignal<string | undefined>(props.defaultSelected)
   let list: HTMLDivElement | undefined
@@ -51,7 +53,7 @@ export function FocusReview(props: { readonly onOpenSession: (sessionID: string)
       const open = () => selected() === id
       const body = createUniqueId()
       const mutation = () => remote.state().mutations.find(entry => entry.id === `review_${id}`)?.state
-      const status = () => mutation() === "unknown" ? "Unconfirmed · Awaiting result" : mutation() === "sending" ? "Sending decision…" : mutation() === "failed" ? "Not sent" : "Waiting"
+      const status = () => mutation() === "unknown" ? "Unconfirmed · Awaiting result" : mutation() === "sending" ? "Sending decision…" : mutation() === "failed" ? "Not sent" : `Waiting ${formatElapsed(item().created, now())}`
       return <section class="focus-row">
         <button type="button" data-review-row={id} aria-expanded={open()} aria-controls={body} onClick={() => select(open() ? undefined : id)}>
           <Icon name={open() ? "chevron-down" : "chevron-right"} size={14} />
@@ -61,7 +63,7 @@ export function FocusReview(props: { readonly onOpenSession: (sessionID: string)
         </button>
         <Collapsible id={body} open={open()}>
           <fieldset disabled={review()?.status !== "ready" || mutation() === "sending" || mutation() === "unknown" || remote.state().live?.status === "recovering" || remote.state().live?.status === "unavailable"}>
-            <ReviewItemCard item={item} onOpenSession={props.onOpenSession} />
+            <ReviewItemCard item={item} liveItems={items} reviewStatus={() => review()?.status} onOpenSession={props.onOpenSession} />
           </fieldset>
         </Collapsible>
       </section>

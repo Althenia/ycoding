@@ -86,21 +86,41 @@ test("project rows come only from real project report rows and never fabricate p
   ])
 })
 
-test("UsageDock defaults to Tokens and 7 days, and supports Spend & quotas mode", () => {
-  const renderDock = (props: Parameters<typeof UsageDock>[0], state: Partial<RemoteStoreState> = {}) => {
-    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
-    Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
-    const store = createRemoteStore({ http: createRemoteHttp(), createTransport: () => { throw new Error("Must not connect") } })
-    try {
-      store.container.setState((current) => ({ ...current, ...state }))
-      return renderToString((): JSX.Element => <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}><UsageDock {...props} /></RemoteProvider>)
-    } finally {
-      store.dispose()
-      if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
-      else Reflect.deleteProperty(globalThis, "window")
-    }
+const renderDock = (props: Parameters<typeof UsageDock>[0], state: Partial<RemoteStoreState> = {}) => {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
+  const store = createRemoteStore({ http: createRemoteHttp(), createTransport: () => { throw new Error("Must not connect") } })
+  try {
+    store.container.setState((current) => ({ ...current, ...state }))
+    return renderToString((): JSX.Element => <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}><UsageDock {...props} /></RemoteProvider>)
+  } finally {
+    store.dispose()
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else Reflect.deleteProperty(globalThis, "window")
   }
+}
 
+
+test("expanded quota reports every account window, stale observation and reset without borrowing local spend", () => {
+  const provider = { providerID: "openai", label: "OpenAI", profile: "Work", source: "provider_api", stability: "stable", status: "stale", updatedAt: now - 180_000, message: "Timed out", windows: [
+    { id: "hour", label: "Hourly", unit: "percent", used: 15, resetAt: now + 3600_000 },
+    { id: "week", label: "Weekly credits", unit: "usd", remaining: 12.5, limit: 30 },
+    { id: "unlimited", label: "Chat", unit: "requests", unlimited: true, used: 1, limit: 1 },
+  ] } as const
+  const html = renderDock({ initialOpenQuota: true, now, timeZone: "UTC", providers: [provider, { ...provider, source: "local_session", label: "Local spend" }] })
+  for (const label of ["Work", "85% left", "Hourly", "Resets", "Weekly credits", "$12.50", "$30.00", "Unlimited", "stale", "Timed out", "Last success", "3m ago"]) expect(html).toContain(label)
+  expect(html).not.toContain("Local spend")
+  expect(html).not.toMatch(/\b0% left/)
+})
+
+test("a partially priced project and its period bar disclose missing prices", () => {
+  const report = { ...dailyReport, rows: [makeRow("2026-12-19", 50, 12, 4, 1, 2)] }
+  expect(usageDockProjectRows(report, "cost")[0]?.valueText).toContain("2 unpriced")
+  const html = renderDock({ dailyReport: report, now, initialMetric: "cost", timeZone: "UTC" })
+  expect(html).toMatch(/aria-label="Sat · \$4.00 \(2 unpriced\)"/)
+})
+
+test("UsageDock defaults to Tokens and 7 days, and supports Spend & quotas mode", () => {
   const tokensHtml = renderDock({ initialRange: "7d", initialMetric: "tokens" })
   expect(tokensHtml).toContain("All reports")
   expect(tokensHtml).toContain("7 days")
@@ -235,4 +255,9 @@ test("partial pricing tracks exact priced and unpriced request counts without am
     if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
     else Reflect.deleteProperty(globalThis, "window")
   }
+})
+
+test("a Global aggregate is not a project and a real project keeps its opaque key", () => {
+  const rows = [{ ...makeRow("global", 123, 100, 2), label: "Every workspace" }, { ...makeRow("opaque::team/7", 10, 20, 3), label: "Studio" }]
+  expect(usageDockProjectRows({ ...projectReport, rows }, "tokens").map(row => [row.key, row.label])).toEqual([["opaque::team/7", "Studio"]])
 })

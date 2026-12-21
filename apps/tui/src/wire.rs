@@ -108,6 +108,65 @@ pub(crate) fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str().filter(|value| !value.is_empty())
 }
 
+pub(crate) fn logical_identifier(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.encode_utf16().count() > 128
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || !trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const CREDENTIAL_PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_live_",
+        "sk_test_",
+        "pk_live_",
+        "pk_test_",
+        "rk_live_",
+        "rk_test_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "akia",
+        "asia",
+        "aiza",
+        "ya29.",
+        "hf_",
+        "npm_",
+        "pypi-",
+    ];
+    if CREDENTIAL_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        return None;
+    }
+    if trimmed.starts_with("eyJ") && trimmed.matches('.').count() == 2 {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

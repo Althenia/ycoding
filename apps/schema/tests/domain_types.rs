@@ -1563,3 +1563,46 @@ fn approval_events_carry_optional_execution_mode_and_reject_invalid_values() {
         .is_err()
     );
 }
+
+#[test]
+fn session_time_and_archived_event_support_optional_removed_marker() {
+    let legacy_time = r#"{"created":1,"updated":2,"archived":3}"#;
+    let decoded_legacy = session::Time::decode(&parse_json(legacy_time).unwrap()).unwrap();
+    assert_eq!(decoded_legacy.archived.map(|t| t.epoch_millis()), Some(3));
+    assert!(decoded_legacy.removed.is_none());
+    assert_eq!(stringify_json(&decoded_legacy.encode()), legacy_time);
+
+    let removed_time = r#"{"created":1,"updated":2,"archived":3,"removed":4}"#;
+    let decoded_removed = session::Time::decode(&parse_json(removed_time).unwrap()).unwrap();
+    assert_eq!(decoded_removed.archived.map(|t| t.epoch_millis()), Some(3));
+    assert_eq!(decoded_removed.removed.map(|t| t.epoch_millis()), Some(4));
+    assert_eq!(stringify_json(&decoded_removed.encode()), removed_time);
+
+    assert!(
+        session::Time::decode(
+            &parse_json(r#"{"created":1,"updated":2,"archived":3,"removed":"bad"}"#).unwrap()
+        )
+        .is_err()
+    );
+
+    for valid in [
+        r#"{"sessionID":"ses_1"}"#,
+        r#"{"sessionID":"ses_1","removed":true}"#,
+        r#"{"sessionID":"ses_1","removed":false}"#,
+    ] {
+        let parsed = parse_json(valid).unwrap();
+        let round = session_event::Archived::decode(&parsed).unwrap().encode();
+        assert_eq!(stringify_json(&round), valid);
+    }
+
+    for invalid in [
+        r#"{"sessionID":"ses_1","removed":"yes"}"#,
+        r#"{"sessionID":"ses_1","removed":1}"#,
+        r#"{"sessionID":"ses_1","removed":null}"#,
+    ] {
+        assert!(
+            session_event::Archived::decode(&parse_json(invalid).unwrap()).is_err(),
+            "expected rejection for {invalid}"
+        );
+    }
+}

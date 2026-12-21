@@ -110,7 +110,10 @@ pub(super) enum Event {
         message_id: String,
         action: ui::PendingInputAction,
     },
-    EditPendingInComposer(String),
+    CopyPending(ui::PendingInput),
+    EditPending(ui::PendingInput),
+    SavePending,
+    CancelPending,
     JumpTurn {
         message_id: String,
         view: crate::atelier::View,
@@ -120,7 +123,7 @@ pub(super) enum Event {
     InspectTurnTools(String),
     ToggleFailedTools,
     ClearToolTurnFilter,
-    SelectToolCall(String),
+    SelectToolCall(String, String),
     ToggleRecall(String),
     ToggleRecallWithheld(String),
     CopyText(String, &'static str),
@@ -136,6 +139,8 @@ pub(super) struct Editor {
     focus: FocusHandle,
     tab: Tab,
     input: Option<Input>,
+    pending_edit: Option<ui::PendingInput>,
+    pending_ticket: Option<u64>,
     text: String,
     command: Option<String>,
     assist: Option<bool>,
@@ -159,7 +164,7 @@ pub(super) struct Editor {
     move_directory: Option<String>,
     tool_filter_failed: bool,
     tool_turn_filter: Option<String>,
-    selected_tool_call: Option<String>,
+    selected_tool_call: Option<(String, String)>,
     expanded_recalls: Vec<String>,
     withheld_recalls: Vec<String>,
 }
@@ -192,6 +197,14 @@ impl Editor {
             .map_or_else(|| self.text.clone(), Input::text)
     }
 
+    fn field(&self) -> Option<&'static str> {
+        if self.pending_edit.is_some() {
+            Some("Edit queued message")
+        } else {
+            self.tab.field()
+        }
+    }
+
     fn parent(&self) -> Option<&str> {
         match &self.owner {
             Owner::Session(owner) if owner.btw => owner.parent_id.as_deref(),
@@ -200,7 +213,7 @@ impl Editor {
     }
 
     fn busy(&self) -> bool {
-        self.ticket.is_some() || self.editing_external
+        self.ticket.is_some() || self.pending_ticket.is_some() || self.editing_external
     }
 
     fn can_write(&self, state: &State, draft: &DraftEditor) -> bool {
@@ -316,6 +329,8 @@ impl Desktop {
             focus: cx.focus_handle(),
             tab,
             input: None,
+            pending_edit: None,
+            pending_ticket: None,
             text,
             command: from_composer.then(|| self.draft.text().into()),
             assist,
@@ -377,10 +392,10 @@ impl Desktop {
                 .tools
                 .as_ref()
                 .is_some_and(|editor| editor.current(&self.state) && !editor.busy());
-            let holds_unsent_draft = self
-                .tools
-                .as_ref()
-                .is_some_and(|editor| editor.tab.holds_draft() && !editor.text().trim().is_empty());
+            let holds_unsent_draft = self.tools.as_ref().is_some_and(|editor| {
+                editor.pending_edit.is_some()
+                    || editor.tab.holds_draft() && !editor.text().trim().is_empty()
+            });
             if !can_switch || holds_unsent_draft {
                 self.notice = Some(format!(
                     "Close or clear the open Session tool draft before switching to {}.",
@@ -419,6 +434,8 @@ impl Desktop {
             focus: cx.focus_handle(),
             tab,
             input: None,
+            pending_edit: None,
+            pending_ticket: None,
             text: initial_text,
             command: None,
             assist: None,
@@ -449,6 +466,50 @@ impl Desktop {
         self.tools = Some(editor);
         self.focus_tool_input(window, cx);
         self.load_tool_tab();
+    }
+
+    pub(super) fn open_pending_edit(
+        &mut self,
+        item: ui::PendingInput,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        if item.edit_revision.is_none()
+            || self.state.chat.pending_input_busy
+            || !pending::current(&self.state, &item)
+        {
+            self.notice =
+                Some("That pending message changed. Review the queue before editing.".into());
+            return;
+        }
+        if self.tools.is_none() {
+            self.open_session_screen(75, window, cx);
+        }
+        let Some(editor) = &mut self.tools else {
+            return;
+        };
+        if editor.tab != Tab::Pending
+            || editor.pending_edit.is_some()
+            || editor.busy()
+            || !editor.current(&self.state)
+        {
+            return;
+        }
+        editor.text.clone_from(&item.text);
+        editor.pending_edit = Some(item);
+        editor.error = None;
+        editor.notice = None;
+        self.focus_tool_input(window, cx);
+    }
+
+    fn finish_pending_edit(&mut self, window: &mut Window, cx: &mut App) {
+        let Some(editor) = &mut self.tools else {
+            return;
+        };
+        editor.pending_edit = None;
+        editor.text.clear();
+        editor.error = None;
+        self.focus_tool_input(window, cx);
     }
 
     fn switch_tool_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut App) {
@@ -483,7 +544,7 @@ impl Desktop {
             return;
         };
         editor.input = None;
-        if let Some(label) = editor.tab.field() {
+        if let Some(label) = editor.field() {
             let sender = self.sender.clone();
             match Input::new(
                 window,
@@ -683,6 +744,29 @@ impl Desktop {
             self.close_tools(window, cx);
             return;
         }
+        if let Some(ticket) = editor.pending_ticket {
+            let Some((token, result)) = &self.state.chat.pending_edit_result else {
+                return;
+            };
+            if *token != ticket {
+                return;
+            }
+            let Some(editor) = &mut self.tools else {
+                return;
+            };
+            editor.pending_ticket = None;
+            if let Err(error) = result {
+                editor.error = Some(error.clone());
+                if let Some(input) = &editor.input {
+                    input.set_editable(true);
+                    window.focus(&input.focus_handle(cx), cx);
+                }
+            } else {
+                editor.notice = Some("Pending message updated.".into());
+                self.finish_pending_edit(window, cx);
+            }
+            return;
+        }
         if editor.editing_external
             && let Some((_, outcome)) = editor.inspection(&self.state)
         {
@@ -842,6 +926,14 @@ impl Desktop {
             return;
         }
         if matches!(event, Event::Close) {
+            if let Some(editor) = &self.tools
+                && editor.pending_edit.is_some()
+            {
+                if !editor.busy() && !editor.input.as_ref().is_some_and(Input::is_composing) {
+                    self.finish_pending_edit(window, cx);
+                }
+                return;
+            }
             self.close_tools(window, cx);
             return;
         }
@@ -854,8 +946,17 @@ impl Desktop {
         {
             return;
         }
+        if editor.pending_edit.is_some()
+            && !matches!(
+                event,
+                Event::Changed | Event::SavePending | Event::CancelPending
+            )
+        {
+            return;
+        }
         let can_write = editor.can_write(&self.state, &self.draft);
         match event {
+            Event::Changed if editor.pending_edit.is_some() => editor.error = None,
             Event::Close | Event::Changed => {}
             Event::Tab(tab) if editor.tab != tab && tabs(editor).contains(&tab) => {
                 self.switch_tool_tab(tab, window, cx);
@@ -933,27 +1034,108 @@ impl Desktop {
                     });
                 }
             }
-            Event::EditPendingInComposer(text) if !self.draft.locked() => {
-                let warning = "Copied queued message to composer. Withdraw the queued item before sending to avoid duplicate delivery.";
-                if self.draft.text().trim().is_empty() {
-                    self.use_tool_draft(text, window, cx);
-                    self.notice = Some(warning.into());
+            Event::EditPending(item) => self.open_pending_edit(item, window, cx),
+            Event::CancelPending if editor.pending_edit.is_some() => {
+                self.finish_pending_edit(window, cx)
+            }
+            Event::CancelPending => {}
+            Event::SavePending => {
+                let (Some(item), Some(revision), Owner::Session(owner)) =
+                    (&editor.pending_edit, editor.revision, &editor.owner)
+                else {
+                    return;
+                };
+                let Some(expected_revision) = item.edit_revision else {
+                    return;
+                };
+                let text = editor.text();
+                if self.state.chat.pending_input_busy
+                    || editor.error.is_some()
+                    || editor.input.is_none()
+                    || text.trim().is_empty()
+                    || text == item.text
+                    || !pending::current(&self.state, item)
+                {
+                    return;
+                }
+                self.tool_sequence = self.tool_sequence.wrapping_add(1);
+                let token = self.tool_sequence;
+                let intent = Intent::ChangePendingInput {
+                    revision,
+                    session_id: owner.id.clone(),
+                    message_id: item.id.clone(),
+                    action: ui::PendingInputAction::Edit {
+                        expected_revision,
+                        text,
+                        token,
+                    },
+                };
+                match self.application.submit(intent) {
+                    Ok(()) => {
+                        editor.pending_ticket = Some(token);
+                        editor.error = None;
+                        if let Some(input) = &editor.input {
+                            input.set_editable(false);
+                        }
+                    }
+                    Err(error) => editor.error = Some(view::safe_text(error)),
+                }
+            }
+            Event::CopyPending(item) => {
+                let owner = editor.owner.clone();
+                let draft = self.draft.text().to_owned();
+                let copy = move |root: &mut Desktop,
+                                 window: &mut Window,
+                                 cx: &mut Context<Root>| {
+                    let Some(editor) = root.tools.as_mut() else {
+                        return;
+                    };
+                    if editor.owner != owner
+                        || editor.tab != Tab::Pending
+                        || !editor.current(&root.state)
+                    {
+                        return;
+                    }
+                    let current = matches!(pending::queue_state(&root.state), pending::QueueState::Ready {
+                        actionable_revision: Some(_), items,
+                    } if items.contains(&item));
+                    if !current
+                        || root.state.chat.pending_input_busy
+                        || root.draft.locked()
+                        || root.draft.text() != draft
+                    {
+                        editor.error =
+                            Some("The queue or draft changed. Review both before copying.".into());
+                        return;
+                    }
+                    root.use_tool_draft(item.text, window, cx);
+                    root.notice = Some("Copied to composer. The original is still queued.".into());
+                };
+                if self.draft.text().is_empty() {
+                    copy(self, window, cx);
                 } else {
                     self.prompt(
                         "Replace the composer draft?",
-                        warning,
-                        &["Cancel", "Use text"],
+                        "This copies the text only. The original stays queued.",
+                        &["Cancel", "Copy text"],
                         window,
                         cx,
-                        move |root, window, cx| {
-                            root.use_tool_draft(text, window, cx);
-                            root.notice = Some(warning.into());
-                        },
+                        copy,
                     );
                 }
             }
-            Event::EditPendingInComposer(_) => {}
             Event::JumpTurn { message_id, view } => {
+                if !view::displayable(&self.state.chat.transcript, &self.state.connection)
+                    .is_some_and(|messages| {
+                        messages
+                            .iter()
+                            .any(|message| message.from_user && message.id == message_id)
+                    })
+                {
+                    editor.error =
+                        Some("The chosen turn is no longer in the loaded history.".into());
+                    return;
+                }
                 let prior_view = self.atelier_view;
                 self.atelier_return = Some((prior_view, format!("prompt-map:{message_id}")));
                 if view == crate::atelier::View::Focus {
@@ -1001,8 +1183,8 @@ impl Desktop {
                 editor.tool_turn_filter = None;
                 editor.selected_tool_call = None;
             }
-            Event::SelectToolCall(id) => {
-                editor.selected_tool_call = Some(id);
+            Event::SelectToolCall(message_id, call_id) => {
+                editor.selected_tool_call = Some((message_id, call_id));
             }
             Event::ToggleRecall(id) => {
                 if let Some(pos) = editor.expanded_recalls.iter().position(|item| item == &id) {
@@ -1460,22 +1642,19 @@ impl Desktop {
                 |body, parent| body.child(format!("Target parent Session: {parent}")),
             )
             .when_some(editor.input.as_ref(), |body, input| {
-                body.child(panels::caps(
-                    editor.tab.field().unwrap_or_default(),
-                    palette,
-                ))
-                .child(
-                    panels::field_frame(input.view().into_any_element(), palette)
-                        .max_w_full()
-                        .when(
-                            matches!(editor.tab, Tab::Manage | Tab::PromptMap),
-                            |frame| frame.h(px(38.)),
-                        )
-                        .when(
-                            !matches!(editor.tab, Tab::Manage | Tab::PromptMap),
-                            |frame| frame.h(px(130.)).py_2(),
-                        ),
-                )
+                body.child(panels::caps(editor.field().unwrap_or_default(), palette))
+                    .child(
+                        panels::field_frame(input.view().into_any_element(), palette)
+                            .max_w_full()
+                            .when(
+                                matches!(editor.tab, Tab::Manage | Tab::PromptMap),
+                                |frame| frame.h(px(38.)),
+                            )
+                            .when(
+                                !matches!(editor.tab, Tab::Manage | Tab::PromptMap),
+                                |frame| frame.h(px(130.)).py_2(),
+                            ),
+                    )
             });
         let nonempty = editor.input.is_some() && !editor.text().trim().is_empty();
         match editor.tab {
@@ -1497,8 +1676,18 @@ impl Desktop {
                 ));
             }
             Tab::Pending => {
-                content =
-                    content.child(pending::render(&self.state, self.draft.locked(), &buttons));
+                if let Some(item) = &editor.pending_edit {
+                    let current = pending::current(&self.state, item);
+                    content = content.when(!current && !busy, |body| body.child("That message changed or left the queue. Copy your changes before closing."))
+                        .child(div().flex().gap_2().child(buttons.primary_action_id(
+                            "pending-save-edit".into(), if busy { "Saving…" } else { "Save changes" },
+                            current && !busy && editor.error.is_none() && !self.state.chat.pending_input_busy && nonempty && editor.text() != item.text,
+                            Event::SavePending,
+                        )).child(buttons.action_id("pending-cancel-edit".into(), "Cancel", !busy, Event::CancelPending)));
+                } else {
+                    content =
+                        content.child(pending::render(&self.state, self.draft.locked(), &buttons));
+                }
             }
             Tab::PromptMap => {
                 content = content.child(prompt_map::render(
@@ -1514,7 +1703,7 @@ impl Desktop {
                     &self.state,
                     editor.tool_filter_failed,
                     editor.tool_turn_filter.as_deref(),
-                    editor.selected_tool_call.as_deref(),
+                    editor.selected_tool_call.as_ref(),
                     &buttons,
                 ));
             }

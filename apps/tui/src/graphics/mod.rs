@@ -18,6 +18,7 @@ pub(crate) fn retire() {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Picture {
     Ready(store::Image),
+    Overlay(store::Image),
     Attachment(String),
     Missing(Arc<str>),
 }

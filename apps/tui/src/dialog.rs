@@ -1149,6 +1149,16 @@ fn lay(frame: &mut Frame, panel: Panel, backdrop: bool) {
             .checked_sub(panel.y)
             .and_then(|at| panel.lines.get(at))
         {
+            let start = panel.x.min(cells.len());
+            let end = panel.x.saturating_add(panel.width).min(cells.len());
+            if start > 0 && cells.get(start).is_some_and(|(_, text)| text.is_empty()) {
+                cells[start - 1].1 = " ".into();
+            }
+            if let Some((_, text)) = cells.get_mut(end)
+                && text.is_empty()
+            {
+                *text = " ".into();
+            }
             let over = terminal::cells(panel_line, panel.width);
             for (offset, cell) in over.into_iter().enumerate() {
                 if let Some(slot) = cells.get_mut(panel.x + offset) {
@@ -1193,6 +1203,544 @@ pub(crate) fn dim_by(mut style: ContentStyle, alpha: u16) -> ContentStyle {
     style.foreground_color = scale(style.foreground_color);
     style.background_color = scale(style.background_color);
     style
+}
+
+pub(crate) mod keys {
+    use super::{
+        INFO, INSET_RIGHT, PANEL, PANEL_WIDTH, Panel, SELECTED, SUBDUED, TEXT, bounded_height,
+        bounded_width, centered_origin, clip, row, style,
+    };
+    use crate::chrome::{ACTIVE, LABEL, small_caps};
+    use crate::keymap::{Keymap, KeysAction};
+    use crate::terminal::{self, Key, Line};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct Entry {
+        pub key: char,
+        pub accelerator: Option<String>,
+        pub label: &'static str,
+        pub category: &'static str,
+        pub action: KeysAction,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct State {
+        pub selected: usize,
+        pub offset: usize,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Outcome {
+        None,
+        Close,
+        Invoke(KeysAction),
+    }
+
+    fn category(action: KeysAction) -> &'static str {
+        match action {
+            KeysAction::Board | KeysAction::Focus | KeysAction::Timeline => "Views",
+            KeysAction::Sessions
+            | KeysAction::Projects
+            | KeysAction::Team
+            | KeysAction::Subagents
+            | KeysAction::Shells
+            | KeysAction::Context
+            | KeysAction::Usage
+            | KeysAction::Inbox
+            | KeysAction::Meetings
+            | KeysAction::Voice => "Workspace",
+            KeysAction::Settings
+            | KeysAction::Dots
+            | KeysAction::Monitor
+            | KeysAction::Scrap
+            | KeysAction::ToggleImages
+            | KeysAction::Screens
+            | KeysAction::Companion => "Terminal & System",
+        }
+    }
+
+    fn requires_session(action: KeysAction) -> bool {
+        matches!(
+            action,
+            KeysAction::Board | KeysAction::Focus | KeysAction::Timeline | KeysAction::Context
+        )
+    }
+
+    pub(crate) fn entries(keymap: &Keymap, in_session: bool) -> Vec<Entry> {
+        keymap
+            .keys_pane_hints()
+            .into_iter()
+            .filter(|(hint, _)| in_session || !requires_session(hint.action))
+            .map(|(hint, accelerator)| Entry {
+                key: hint.key,
+                accelerator,
+                label: hint.label,
+                category: category(hint.action),
+                action: hint.action,
+            })
+            .collect()
+    }
+
+    fn viewport_height(size: (usize, usize), rows: usize) -> usize {
+        let height = bounded_height(size.1, rows + 6);
+        height.saturating_sub(6).max(1)
+    }
+
+    pub(crate) fn key(
+        state: &mut State,
+        entries: &[Entry],
+        key: Key,
+        size: (usize, usize),
+    ) -> Outcome {
+        if entries.is_empty() {
+            return if matches!(key, Key::Escape) {
+                Outcome::Close
+            } else {
+                Outcome::None
+            };
+        }
+        let count = entries.len();
+        state.selected = state.selected.min(count - 1);
+        let page = viewport_height(size, count);
+        match key {
+            Key::Escape => return Outcome::Close,
+            Key::Enter => return Outcome::Invoke(entries[state.selected].action),
+            Key::Up => {
+                state.selected = if state.selected == 0 {
+                    count - 1
+                } else {
+                    state.selected - 1
+                };
+            }
+            Key::Down => {
+                state.selected = (state.selected + 1) % count;
+            }
+            Key::PageUp => state.selected = state.selected.saturating_sub(page),
+            Key::PageDown => state.selected = (state.selected + page).min(count - 1),
+            Key::Home => state.selected = 0,
+            Key::End => state.selected = count - 1,
+            Key::Char(ch) => {
+                let lower = ch.to_ascii_lowercase();
+                if let Some(entry) = entries.iter().find(|entry| entry.key == lower) {
+                    return Outcome::Invoke(entry.action);
+                }
+            }
+            _ => {}
+        }
+        if state.selected < state.offset {
+            state.offset = state.selected;
+        } else if state.selected >= state.offset + page {
+            state.offset = state.selected + 1 - page;
+        }
+        Outcome::None
+    }
+
+    #[derive(Clone, Copy)]
+    enum BodyRow {
+        Blank,
+        Category(&'static str),
+        Entry(usize),
+    }
+
+    pub(crate) fn panel(state: &State, entries: &[Entry], size: (usize, usize)) -> Panel {
+        let width = bounded_width(size.0, PANEL_WIDTH.min(72));
+        let mut body_rows = Vec::new();
+        let mut last_cat: Option<&'static str> = None;
+        for (index, entry) in entries.iter().enumerate() {
+            if last_cat != Some(entry.category) {
+                if last_cat.is_some() {
+                    body_rows.push(BodyRow::Blank);
+                }
+                body_rows.push(BodyRow::Category(entry.category));
+                last_cat = Some(entry.category);
+            }
+            body_rows.push(BodyRow::Entry(index));
+        }
+
+        let height = bounded_height(size.1, body_rows.len() + 6);
+        let (x, y) = centered_origin(size, width, height);
+        let blank = || row(width, Vec::new());
+        let mut lines = vec![blank()];
+        let content = width.saturating_sub(1);
+        lines.push(row(
+            width,
+            vec![
+                (3, "Shortcuts".into(), style(TEXT, PANEL, true)),
+                (
+                    content.saturating_sub(INSET_RIGHT + 3),
+                    "esc".into(),
+                    style(SUBDUED, PANEL, false),
+                ),
+            ],
+        ));
+        lines.push(blank());
+
+        let selected_row = body_rows
+            .iter()
+            .position(|row_spec| matches!(row_spec, BodyRow::Entry(idx) if *idx == state.selected))
+            .unwrap_or(0);
+        let viewport = height.saturating_sub(5).max(1);
+        let start = if selected_row >= viewport {
+            selected_row + 1 - viewport
+        } else {
+            0
+        };
+
+        for row_spec in body_rows.iter().skip(start).take(viewport) {
+            match *row_spec {
+                BodyRow::Blank => lines.push(blank()),
+                BodyRow::Category(category) => lines.push(row(
+                    width,
+                    vec![(3, small_caps(category), style(LABEL, PANEL, false))],
+                )),
+                BodyRow::Entry(index) => {
+                    let entry = &entries[index];
+                    let active = index == state.selected;
+                    let bg = if active { SELECTED } else { PANEL };
+                    let mut cells = Vec::new();
+                    if active {
+                        cells.push((1, "▌".into(), style(ACTIVE, bg, true)));
+                    }
+                    let quick = entry.key.to_string();
+                    let label_col = 8;
+                    let right_text = entry
+                        .accelerator
+                        .as_deref()
+                        .map(|accel| clip(accel, width.saturating_sub(label_col + 16)))
+                        .unwrap_or_default();
+                    let right_col = content
+                        .saturating_sub(INSET_RIGHT + terminal::cell_width(&right_text))
+                        .max(label_col + 2);
+                    cells.push((3, quick, style(INFO, bg, true)));
+                    cells.push((
+                        label_col,
+                        clip(entry.label, right_col.saturating_sub(label_col + 1)),
+                        style(TEXT, bg, active),
+                    ));
+                    if !right_text.is_empty() && right_col > label_col + 2 {
+                        cells.push((right_col, right_text, style(SUBDUED, bg, false)));
+                    }
+                    let mut line = row(width, cells);
+                    if active {
+                        let painted = terminal::cells(&line, width)
+                            .into_iter()
+                            .map(|(mut cell_style, ch)| {
+                                cell_style.background_color = Some(SELECTED);
+                                (cell_style, ch)
+                            })
+                            .collect();
+                        line = super::from_cells(&line, painted);
+                    }
+                    lines.push(line);
+                }
+            }
+        }
+
+        while lines.len() < height.saturating_sub(1) {
+            lines.push(blank());
+        }
+        lines.truncate(height.saturating_sub(1));
+        lines.push(row(
+            width,
+            vec![(
+                3,
+                clip(
+                    "↑↓ move · ↵ select · key invoke · esc close",
+                    width.saturating_sub(6),
+                ),
+                style(SUBDUED, PANEL, false),
+            )],
+        ));
+        if lines.is_empty() {
+            lines.push(Line::new("", terminal::Ink::Normal));
+        }
+
+        Panel {
+            x,
+            y,
+            width,
+            lines,
+            cursor: None,
+        }
+    }
+}
+
+pub(crate) mod scrap {
+    use super::{
+        INSET_RIGHT, PANEL, PANEL_WIDTH, Panel, SUBDUED, TEXT, bounded_height, bounded_width,
+        centered_origin, clip, row, style,
+    };
+    use crate::chrome::{LABEL, PLACEHOLDER};
+    use crate::terminal::{self, Key};
+    #[cfg(test)]
+    use crate::terminal::{Frame, Ink, Line};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct State {
+        workspace: String,
+        lines: Vec<String>,
+        row: usize,
+        col: usize,
+        scroll: usize,
+        dirty: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Outcome {
+        None,
+        Changed,
+        Close,
+    }
+
+    fn char_len(text: &str) -> usize {
+        text.chars().count()
+    }
+
+    fn byte_index(text: &str, char_col: usize) -> usize {
+        text.char_indices()
+            .nth(char_col)
+            .map_or(text.len(), |(idx, _)| idx)
+    }
+
+    impl State {
+        pub(crate) fn open(workspace: impl Into<String>, initial: &str) -> Self {
+            let lines: Vec<String> = if initial.is_empty() {
+                vec![String::new()]
+            } else {
+                initial.split('\n').map(str::to_owned).collect()
+            };
+            let row = lines.len().saturating_sub(1);
+            let col = char_len(&lines[row]);
+            Self {
+                workspace: workspace.into(),
+                lines,
+                row,
+                col,
+                scroll: 0,
+                dirty: false,
+            }
+        }
+
+        pub(crate) fn workspace(&self) -> &str {
+            &self.workspace
+        }
+
+        pub(crate) fn text(&self) -> String {
+            self.lines.join("\n")
+        }
+
+        pub(crate) fn dirty(&self) -> bool {
+            self.dirty
+        }
+
+        pub(crate) fn mark_saved(&mut self) {
+            self.dirty = false;
+        }
+
+        pub(crate) fn key(&mut self, key: Key, size: (usize, usize)) -> Outcome {
+            let mut changed = false;
+            match key {
+                Key::Escape => return Outcome::Close,
+                Key::Char(ch) => {
+                    let line = &mut self.lines[self.row];
+                    let idx = byte_index(line, self.col);
+                    line.insert(idx, ch);
+                    self.col += 1;
+                    changed = true;
+                }
+                Key::Enter | Key::Newline => {
+                    let idx = byte_index(&self.lines[self.row], self.col);
+                    let tail = self.lines[self.row].split_off(idx);
+                    self.row += 1;
+                    self.lines.insert(self.row, tail);
+                    self.col = 0;
+                    changed = true;
+                }
+                Key::Backspace => {
+                    if self.col > 0 {
+                        let line = &mut self.lines[self.row];
+                        let start = byte_index(line, self.col - 1);
+                        let end = byte_index(line, self.col);
+                        line.replace_range(start..end, "");
+                        self.col -= 1;
+                        changed = true;
+                    } else if self.row > 0 {
+                        let tail = self.lines.remove(self.row);
+                        self.row -= 1;
+                        self.col = char_len(&self.lines[self.row]);
+                        self.lines[self.row].push_str(&tail);
+                        changed = true;
+                    }
+                }
+                Key::Delete => {
+                    let len = char_len(&self.lines[self.row]);
+                    if self.col < len {
+                        let line = &mut self.lines[self.row];
+                        let start = byte_index(line, self.col);
+                        let end = byte_index(line, self.col + 1);
+                        line.replace_range(start..end, "");
+                        changed = true;
+                    } else if self.row + 1 < self.lines.len() {
+                        let next = self.lines.remove(self.row + 1);
+                        self.lines[self.row].push_str(&next);
+                        changed = true;
+                    }
+                }
+                Key::Left => {
+                    if self.col > 0 {
+                        self.col -= 1;
+                    } else if self.row > 0 {
+                        self.row -= 1;
+                        self.col = char_len(&self.lines[self.row]);
+                    }
+                }
+                Key::Right => {
+                    let len = char_len(&self.lines[self.row]);
+                    if self.col < len {
+                        self.col += 1;
+                    } else if self.row + 1 < self.lines.len() {
+                        self.row += 1;
+                        self.col = 0;
+                    }
+                }
+                Key::Up => {
+                    if self.row > 0 {
+                        self.row -= 1;
+                        self.col = self.col.min(char_len(&self.lines[self.row]));
+                    }
+                }
+                Key::Down => {
+                    if self.row + 1 < self.lines.len() {
+                        self.row += 1;
+                        self.col = self.col.min(char_len(&self.lines[self.row]));
+                    }
+                }
+                Key::Home => self.col = 0,
+                Key::End => self.col = char_len(&self.lines[self.row]),
+                Key::Paste(text) => {
+                    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                    if !normalized.is_empty() {
+                        let parts: Vec<&str> = normalized.split('\n').collect();
+                        let idx = byte_index(&self.lines[self.row], self.col);
+                        let tail = self.lines[self.row].split_off(idx);
+                        self.lines[self.row].push_str(parts[0]);
+                        if parts.len() == 1 {
+                            self.col += char_len(parts[0]);
+                            self.lines[self.row].push_str(&tail);
+                        } else {
+                            for part in &parts[1..parts.len() - 1] {
+                                self.row += 1;
+                                self.lines.insert(self.row, (*part).to_owned());
+                            }
+                            let last = parts[parts.len() - 1];
+                            self.row += 1;
+                            self.lines.insert(self.row, format!("{last}{tail}"));
+                            self.col = char_len(last);
+                        }
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+            let viewport = bounded_height(size.1, size.1).saturating_sub(6).max(1);
+            if self.row < self.scroll {
+                self.scroll = self.row;
+            } else if self.row >= self.scroll + viewport {
+                self.scroll = self.row + 1 - viewport;
+            }
+            if changed {
+                self.dirty = true;
+                Outcome::Changed
+            } else {
+                Outcome::None
+            }
+        }
+
+        pub(crate) fn panel(&self, size: (usize, usize)) -> Panel {
+            let width = bounded_width(size.0, PANEL_WIDTH.min(86));
+            let height = bounded_height(size.1, 18);
+            let (x, y) = centered_origin(size, width, height);
+            let blank = || row(width, Vec::new());
+            let content = width.saturating_sub(1);
+            let inner = width.saturating_sub(6).max(1);
+
+            let mut lines = vec![blank()];
+            lines.push(row(
+                width,
+                vec![
+                    (3, "Scrap".into(), style(TEXT, PANEL, true)),
+                    (
+                        content.saturating_sub(INSET_RIGHT + 3),
+                        "esc".into(),
+                        style(SUBDUED, PANEL, false),
+                    ),
+                ],
+            ));
+            lines.push(row(
+                width,
+                vec![(3, clip(&self.workspace, inner), style(LABEL, PANEL, false))],
+            ));
+            lines.push(blank());
+
+            let body_top = lines.len();
+            let viewport = height.saturating_sub(body_top + 2).max(1);
+            let is_empty = self.lines.len() == 1 && self.lines[0].is_empty();
+            if is_empty {
+                lines.push(row(
+                    width,
+                    vec![(
+                        3,
+                        clip("Scratch notes…", inner),
+                        style(PLACEHOLDER, PANEL, false),
+                    )],
+                ));
+            } else {
+                for line in self.lines.iter().skip(self.scroll).take(viewport) {
+                    lines.push(row(
+                        width,
+                        vec![(3, clip(line, inner), style(TEXT, PANEL, false))],
+                    ));
+                }
+            }
+
+            while lines.len() < height.saturating_sub(1) {
+                lines.push(blank());
+            }
+            lines.truncate(height.saturating_sub(1));
+            lines.push(row(
+                width,
+                vec![(
+                    3,
+                    clip("↑↓←→ edit · esc close (draft saved)", inner),
+                    style(SUBDUED, PANEL, false),
+                )],
+            ));
+
+            let cursor_y = y + body_top + self.row.saturating_sub(self.scroll);
+            let prefix = &self.lines[self.row][..byte_index(&self.lines[self.row], self.col)];
+            let cursor_x = x + 3 + terminal::cell_width(prefix).min(inner.saturating_sub(1));
+
+            Panel {
+                x,
+                y,
+                width,
+                lines,
+                cursor: Some((cursor_x, cursor_y.min(y + height.saturating_sub(2)))),
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn frame(&self, size: (usize, usize)) -> Frame {
+            let (width, height) = size;
+            let mut frame = Frame {
+                width,
+                lines: vec![Line::new("", Ink::Normal); height],
+                cursor: None,
+            };
+            super::overlay(&mut frame, self.panel(size));
+            frame
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1545,5 +2093,159 @@ mod tests {
             failures.extend(crate::testing::compare(name, &expected, &actual));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn keyboard_help_navigates_and_invokes_selected_or_quick_key() {
+        let keymap = Keymap::new(&serde_json::json!({
+            "dot_thread_list": "<leader>y",
+        }));
+        let entries = super::keys::entries(&keymap, true);
+        let hints = keymap.keys_pane_hints();
+        assert_eq!(entries.len(), hints.len());
+        let unique_keys: std::collections::HashSet<char> =
+            entries.iter().map(|entry| entry.key).collect();
+        assert_eq!(unique_keys.len(), entries.len());
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.action == crate::keymap::KeysAction::Board)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.action == crate::keymap::KeysAction::Monitor)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.action == crate::keymap::KeysAction::Scrap)
+        );
+        let dots = entries
+            .iter()
+            .find(|entry| entry.action == crate::keymap::KeysAction::Dots)
+            .expect("Dot threads entry");
+        assert_eq!(dots.key, 'd');
+        assert_eq!(dots.accelerator.as_deref(), Some("⌃x y"));
+        let usage = entries
+            .iter()
+            .find(|entry| entry.action == crate::keymap::KeysAction::Usage)
+            .expect("Usage entry");
+        assert_eq!(usage.key, 'u');
+        assert_eq!(usage.accelerator, None);
+
+        let sessionless = super::keys::entries(&keymap, false);
+        assert!(sessionless.iter().all(|entry| !matches!(
+            entry.action,
+            crate::keymap::KeysAction::Board
+                | crate::keymap::KeysAction::Focus
+                | crate::keymap::KeysAction::Timeline
+                | crate::keymap::KeysAction::Context
+        )));
+        assert!(
+            sessionless
+                .iter()
+                .any(|entry| entry.action == crate::keymap::KeysAction::Usage)
+        );
+
+        let size = (90, 30);
+        let mut state = super::keys::State::default();
+        assert_eq!(
+            super::keys::key(&mut state, &entries, Key::Down, size),
+            super::keys::Outcome::None
+        );
+        assert_eq!(state.selected, 1);
+        assert_eq!(
+            super::keys::key(&mut state, &entries, Key::Enter, size),
+            super::keys::Outcome::Invoke(entries[1].action)
+        );
+        assert_eq!(
+            super::keys::key(&mut state, &entries, Key::Char('u'), size),
+            super::keys::Outcome::Invoke(crate::keymap::KeysAction::Usage)
+        );
+        assert_eq!(
+            super::keys::key(&mut state, &entries, Key::Escape, size),
+            super::keys::Outcome::Close
+        );
+
+        let panel = super::keys::panel(&state, &entries, size);
+        let text = panel
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Shortcuts"));
+        assert!(text.contains("▌"));
+        assert!(text.contains("↑↓ move · ↵ select · key invoke · esc close"));
+    }
+
+    #[test]
+    fn scrap_supports_typing_dismiss_and_workspace_draft_recovery() {
+        let size = (80, 24);
+        let mut scrap = super::scrap::State::open("/workspace/alpha", "");
+        let empty_panel = scrap.panel(size);
+        let empty_text = empty_panel
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(empty_text.contains("Scrap"));
+        assert!(empty_text.contains("/workspace/alpha"));
+        assert!(empty_text.contains("Scratch notes…"));
+        assert!(!empty_text.contains("~/code/ycoding"));
+
+        for ch in "hello".chars() {
+            assert_eq!(
+                scrap.key(Key::Char(ch), size),
+                super::scrap::Outcome::Changed
+            );
+        }
+        assert_eq!(scrap.key(Key::Enter, size), super::scrap::Outcome::Changed);
+        assert_eq!(
+            scrap.key(Key::Paste("line 2\nสวัสดี".into()), size),
+            super::scrap::Outcome::Changed
+        );
+        assert_eq!(scrap.text(), "hello\nline 2\nสวัสดี");
+        assert!(scrap.dirty());
+        assert_eq!(scrap.key(Key::Escape, size), super::scrap::Outcome::Close);
+
+        let saved = scrap.text();
+        let reopened = super::scrap::State::open("/workspace/alpha", &saved);
+        assert_eq!(reopened.text(), "hello\nline 2\nสวัสดี");
+        let frame = reopened.frame(size);
+        assert!(frame.cursor.is_some());
+        let rendered = frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("hello"));
+        assert!(rendered.contains("line 2"));
+    }
+
+    #[test]
+    fn overlay_neutralizes_wide_graphemes_straddling_modal_edges() {
+        let mut frame = Frame {
+            width: 20,
+            lines: vec![Line::new("あいうえおかきくけこ", Ink::Normal)],
+            cursor: None,
+        };
+        let panel = Panel {
+            x: 3,
+            y: 0,
+            width: 10,
+            lines: vec![row(10, vec![(1, "Modal".into(), style(TEXT, PANEL, true))])],
+            cursor: None,
+        };
+        overlay(&mut frame, panel);
+        assert_eq!(terminal::cell_width(&frame.lines[0].text), 20);
+        let cells = terminal::cells(&frame.lines[0], 20);
+        assert_eq!(cells[2].1, " ");
+        assert_eq!(cells[13].1, " ");
+        let modal: String = cells[4..9].iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(modal, "Modal");
     }
 }

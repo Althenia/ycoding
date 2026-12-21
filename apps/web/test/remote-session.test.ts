@@ -250,6 +250,7 @@ async function fakeConnectionHarness(options: {
         close: () => {},
         setPriority: () => {},
         status: () => ({ kind: "open" }),
+        hasMatchingContract: () => true,
         request: async (operation, input) => {
           socket.requests.push(operation)
           if (operation === "session.autonomy.get" && options.autonomy !== undefined) return { status: "ok", value: { data: options.autonomy } }
@@ -2459,6 +2460,7 @@ describe("remote store integration", () => {
           close: () => {},
           setPriority: () => {},
           status: () => ({ kind: "open" }),
+          hasMatchingContract: () => true,
           request: async (operation, input) => {
             if (operation === "event.subscribe") return { status: "ok", value: { subscription_id: `sub_${input?.sessionID}` } }
             if (operation === "workspace.list") return { status: "ok", value: { data: [] } }
@@ -2893,6 +2895,43 @@ describe("remote store integration", () => {
       expect(test.store.state().view?.guardrailDecisions?.map((item) => item.requestID)).toEqual(["grq_graded", "grq_new"])
       expect(test.store.state().view?.guardrailDecisions?.every((item) => item.grades?.[0]?.evidence === "Targets verified.")).toBe(true)
     } finally { await test.stop() }
+  })
+
+  test("an acknowledged recovery retires before refresh and a stale list cannot restore it", async () => {
+    const item = { itemID: "rvw_recovery", sessionID: "ses_child", rootSessionID: "ses_a", sessionTitle: "Child", created: 1, reason: "restart", kind: "recovery",
+      origin: { messageID: "msg_1", callID: "call_1" }, payload: { type: "recovery", tools: [{ messageID: "msg_1", callID: "call_1", name: "shell" }] } }
+    const stale = Promise.withResolvers<void>()
+    const refresh = Promise.withResolvers<void>()
+    let reads = 0
+    const app = await harness({ handler: async (request) => {
+      if (request.operation === "session.review.list") {
+        const n = ++reads
+        if (n === 2) await stale.promise
+        if (n > 2) await refresh.promise
+        return { ok: true, value: { data: n > 2 ? [] : [item] } }
+      }
+      if (request.operation === "session.review.decide") return { ok: true, value: null }
+      return "default" as const
+    } })
+    try {
+      await app.store.load()
+      await waitFor(() => app.store.state().sessions.length > 0)
+      await app.store.selectSession("ses_a")
+      await app.runUntil(() => app.store.state().view?.review?.items.length === 1)
+      const earlier = app.store.reloadReview()
+      await app.runUntil(() => reads === 2)
+      expect(await app.store.decideReview(item.itemID, { kind: "recovery", choice: "stop" })).toBe(true)
+      expect(app.store.state().view?.review?.items).toEqual([])
+      stale.resolve()
+      await earlier
+      expect(await app.store.decideReview(item.itemID, { kind: "recovery", choice: "continue" })).toBe(false)
+      expect(app.relay.requests.filter(request => request.operation === "session.review.decide").map(request => request.input))
+        .toEqual([{ itemID: item.itemID, decision: { kind: "recovery", choice: "stop" } }])
+    } finally {
+      stale.resolve()
+      refresh.resolve()
+      await app.stop()
+    }
   })
 
   test("a restart recovery accepts only a human Continue or Stop, sent once, never dismissed and never to another kind", async () => {

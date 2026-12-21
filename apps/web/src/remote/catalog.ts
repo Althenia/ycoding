@@ -34,11 +34,25 @@ export function modelDisplayName(models: readonly ModelOption[], option: ModelOp
 
 type CommandOption = { readonly name: string; readonly description?: string }
 
+export type SkillSource = "builtin" | "project" | "global" | "directory" | "url"
+export type SkillScopeKind = "project" | "global"
+
 type SkillOption = {
   readonly id: string
   readonly name: string
   readonly description?: string
   readonly slash: boolean
+  readonly source?: SkillSource
+  readonly scope?: SkillScopeKind
+  readonly autoinvoke?: boolean
+}
+
+export type PluginKind = "builtin" | "extension"
+
+export type PluginOption = {
+  readonly id: string
+  readonly kind?: PluginKind
+  readonly tools?: readonly string[]
 }
 
 type ResourceOption = { readonly name: string; readonly uri: string; readonly description?: string }
@@ -63,6 +77,7 @@ export type CatalogView = {
   readonly commandStatus?: "ready" | "error"
   readonly commands: readonly CommandOption[]
   readonly skills: readonly SkillOption[]
+  readonly plugins?: readonly PluginOption[]
   readonly references: readonly ResourceOption[]
   readonly resources: readonly ResourceOption[]
 }
@@ -106,6 +121,7 @@ export function readCatalog(value: unknown): CatalogView | undefined {
     const entry = record(item)
     return entry && text(entry.name) && text(entry.uri) ? [{ name: text(entry.name)!, uri: text(entry.uri)!, ...optional(entry.description) }] : []
   })
+  const plugins = readPlugins(catalog.plugins)
   return {
     status: "ready",
     agents: agents.flatMap((item) => {
@@ -139,13 +155,58 @@ export function readCatalog(value: unknown): CatalogView | undefined {
     }),
     skills: skills.flatMap((item) => {
       const entry = record(item)
-      return entry && text(entry.id) && text(entry.name) && typeof entry.slash === "boolean"
-        ? [{ id: text(entry.id)!, name: text(entry.name)!, slash: entry.slash, ...optional(entry.description) }] : []
+      if (!entry || !text(entry.id) || !text(entry.name) || typeof entry.slash !== "boolean") return []
+      const source = readSkillSource(entry.source)
+      const scope = readSkillScope(entry.scope)
+      return [{
+        id: text(entry.id)!,
+        name: text(entry.name)!,
+        slash: entry.slash,
+        ...optional(entry.description),
+        ...(source === undefined ? {} : { source }),
+        ...(scope === undefined ? {} : { scope }),
+        ...(typeof entry.autoinvoke === "boolean" ? { autoinvoke: entry.autoinvoke } : {}),
+      }]
     }),
+    ...(plugins === undefined ? {} : { plugins }),
     references: resources(references),
     resources: resources(resourceItems),
     ...(readModelRef(catalog.defaultModel) === undefined ? {} : { defaultModel: readModelRef(catalog.defaultModel) }),
   }
+}
+
+function readSkillSource(value: unknown): SkillSource | undefined {
+  return value === "builtin" || value === "project" || value === "global" || value === "directory" || value === "url" ? value : undefined
+}
+
+function readSkillScope(value: unknown): SkillScopeKind | undefined {
+  return value === "project" || value === "global" ? value : undefined
+}
+
+function isLogicalPluginIdentifier(value: unknown): value is string {
+  if (typeof value !== "string") return false
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed !== value) return false
+  if (trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("://") || trimmed.includes("..")) return false
+  if (/^(?:file|https?|ftp|ssh|data):/i.test(trimmed) || /^[a-zA-Z]:/.test(trimmed)) return false
+  return true
+}
+
+function readPlugins(value: unknown): readonly PluginOption[] | undefined {
+  const raw = Array.isArray(value) ? value : record(value)?.items
+  if (!Array.isArray(raw)) return undefined
+  return raw.flatMap((item) => {
+    const entry = record(item)
+    if (!entry || !isLogicalPluginIdentifier(entry.id)) return []
+    const kind = entry.kind === "builtin" || entry.kind === "extension" ? entry.kind : undefined
+    const toolItems = Array.isArray(entry.tools) ? entry.tools : record(entry.tools)?.items
+    const tools = Array.isArray(toolItems) ? toolItems.filter(isLogicalPluginIdentifier) : undefined
+    return [{
+      id: entry.id,
+      ...(kind === undefined ? {} : { kind }),
+      ...(tools === undefined ? {} : { tools }),
+    }]
+  })
 }
 
 export function readFileFind(value: unknown): readonly FileOption[] | undefined {

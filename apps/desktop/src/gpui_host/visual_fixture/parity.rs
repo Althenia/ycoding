@@ -49,6 +49,8 @@ fn session(id: &str, parent: Option<&str>, title: &str, running: bool) -> ui::Se
         origin: None,
         activity: 2,
         archived: false,
+        removed: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,

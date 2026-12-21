@@ -42,6 +42,7 @@ pub struct SyntheticMessage {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct User {
+    pub edit_revision: Option<NonNegativeInt>,
     pub admitted_seq: NonNegativeInt,
     pub id: crate::session_message_id::Id,
     pub session_id: crate::session_id::SessionId,
@@ -184,6 +185,7 @@ impl DomainDecode for User {
         let object = ObjectDecoder::new(value, path)?;
         object.literal("type", &JsonValue::String("user".into()))?;
         Ok(Self {
+            edit_revision: object.optional("editRevision")?,
             admitted_seq: object.field("admittedSeq")?,
             id: object.field("id")?,
             session_id: object.field("sessionID")?,
@@ -203,6 +205,7 @@ impl DomainEncode for User {
             .field("type", "user")
             .field("data", &self.data)
             .field("delivery", &self.delivery)
+            .optional("editRevision", &self.edit_revision)
             .finish()
     }
 }

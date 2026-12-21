@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 100" preserveAspectRatio="none">
+<defs><radialGradient id="haze"><stop stop-color="#c6a2ff" stop-opacity=".6"/><stop offset="1" stop-color="#988bf4" stop-opacity="0"/></radialGradient></defs>
+<ellipse fill="url(#haze)" cx="200" cy="55" rx="99" ry="66"/><g shape-rendering="crispEdges">
+<rect x="12" y="3" width="1.5" height="1.5" fill="#c7ceff" opacity="0.25"/>
+<rect x="43" y="20" width="1.5" height="1.5" fill="#c7ceff" opacity="0.40"/>
+<rect x="74" y="31" width="1.5" height="1.5" fill="#c7ceff" opacity="0.55"/>
+<rect x="105" y="36" width="1.5" height="1.5" fill="#c7ceff" opacity="0.70"/>
+<rect x="136" y="35" width="1.5" height="1.5" fill="#c7ceff" opacity="0.85"/>
+<rect x="167" y="28" width="1.5" height="1.5" fill="#c7ceff" opacity="0.25"/>
+<rect x="198" y="15" width="1.5" height="1.5" fill="#c7ceff" opacity="0.40"/>
+<rect x="229" y="36" width="1.5" height="1.5" fill="#c7ceff" opacity="0.55"/>
+<rect x="260" y="11" width="1.5" height="1.5" fill="#c7ceff" opacity="0.70"/>
+<rect x="6" y="20" width="1.5" height="1.5" fill="#c7ceff" opacity="0.85"/>
+<rect x="37" y="23" width="1.5" height="1.5" fill="#c7ceff" opacity="0.25"/>
+<rect x="68" y="20" width="1.5" height="1.5" fill="#c7ceff" opacity="0.40"/>
+<rect x="99" y="11" width="1.5" height="1.5" fill="#c7ceff" opacity="0.55"/>
+<rect x="130" y="36" width="1.5" height="1.5" fill="#c7ceff" opacity="0.70"/>
+<rect x="161" y="15" width="1.5" height="1.5" fill="#c7ceff" opacity="0.85"/>
+<rect x="192" y="28" width="1.5" height="1.5" fill="#c7ceff" opacity="0.25"/>
+<rect x="223" y="35" width="1.5" height="1.5" fill="#c7ceff" opacity="0.40"/>
+<rect x="254" y="36" width="1.5" height="1.5" fill="#c7ceff" opacity="0.55"/>
+<rect x="0" y="31" width="1.5" height="1.5" fill="#c7ceff" opacity="0.70"/>
+<rect x="31" y="20" width="1.5" height="1.5" fill="#c7ceff" opacity="0.85"/>
+<rect x="62" y="3" width="1.5" height="1.5" fill="#c7ceff" opacity="0.25"/>
+<rect x="93" y="20" width="1.5" height="1.5" fill="#c7ceff" opacity="0.40"/>
+<rect x="124" y="31" width="1.5" height="1.5" fill="#c7ceff" opacity="0.55"/>
+<rect x="155" y="36" width="1.5" height="1.5" fill="#c7ceff" opacity="0.70"/>
+<rect x="186" y="35" width="1.5" height="1.5" fill="#c7ceff" opacity="0.85"/>
+<path fill="#ffd4a6" d="M192 22h12v2h5v3h3v4h3v5h2v11h-2v4h-34V36h2v-6h3v-4h3v-2h3Z" />
+<path stroke="#cc92a7" stroke-width="2" d="M181 39h37m-39 5h40m-38 5h34" />
+<path fill="#d59fb2" d="M186 51h27v4h-27z" />
+<path stroke="#9c94c8" stroke-width="2" d="M146 32h16m5 0h6m-71-9h26m-13-3h17m97 12h33m-25-3h12" />
+<path fill="#393d67" d="M0 68h12v-5h10v-4h10v-5h12v-5h10v4h10v4h16v4h12v-6h9v-5h10v-6h12v-6h9v-5h12v6h9v6h9v4h10v5h10v6h17v-6h7v-6h11v-5h9v-5h5v-5h13v5h11v6h8v6h8v5h10v6h13v-6h26v48H0Z"/>
+<path fill="#455f71" d="M0 58h10v-5h11v6h9v6h14v6h14v6h25v-5h13v-4h10v-4h10v-5h10v-5h12v4h16v5h9v4h13v6h32v-4h13v-6h13v-6h12v-5h12v-6h13v-4h15v-6h8v-5h17v76H0Z"/>
+<path fill="#22494f" d="M0 71h22v4h22v5h25v4h40v-5h21v-5h13v-5h17v-4h17v-4h14v-4h15v5h13v5h16v6h17v6h18v7h36v20H0Z"/>
+<path fill="#142930" d="M0 85h50v6h40v5h60v-3h23v-4h12v-3h21v-4h12v-4h22v-4h12v-4h9v-4h16v-4h9v-5h15v45H0Z"/>
+<path transform="translate(48 98) scale(1.00)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/>
+<path transform="translate(82 98) scale(1.33)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/>
+<path transform="translate(107 98) scale(1.66)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/>
+<path transform="translate(147 98) scale(1.00)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/>
+<path transform="translate(171 98) scale(1.33)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/>
+<path transform="translate(235 76.0) scale(1.66)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/>
+<path transform="translate(250 74.6) scale(1.00)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/>
+<path transform="translate(273 73.2) scale(1.33)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/>
+<path transform="translate(290 71.8) scale(1.66)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/>
+</g></svg>

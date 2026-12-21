@@ -24,6 +24,7 @@ async function quotaHarness(preferences = normalizeNotificationPreferences(undef
         close: () => {},
         setPriority: () => {},
         status: () => ({ kind: "open" }),
+        hasMatchingContract: () => true,
         request: async (operation) => {
           socket.requests.push(operation)
           if (operation === "notice.subscribe") return { status: "ok", value: { notices: [], total: 0, unavailable: false } }

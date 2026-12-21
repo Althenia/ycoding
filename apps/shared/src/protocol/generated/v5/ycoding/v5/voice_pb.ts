@@ -15,9 +15,66 @@ import type { Message } from "@bufbuild/protobuf"
 export const file_ycoding_v5_voice: GenFile =
   /*@__PURE__*/
   fileDesc(
-    "ChZ5Y29kaW5nL3Y1L3ZvaWNlLnByb3RvEgp5Y29kaW5nLnY1ItkCCgpWb2ljZVN0YXJ0Eh0KCnNlc3Npb25faWQYASACKAlCCcLzGAU4AUCAARIrCghwcm92aWRlchgCIAIoDjIZLnljb2RpbmcudjUuVm9pY2VQcm92aWRlchIXCgV2b2ljZRgDIAEoCUIIwvMYBDgBQEASKQoHcGVyc29uYRgEIAEoDjIYLnljb2RpbmcudjUuVm9pY2VQZXJzb25hEhgKBmxvY2FsZRgFIAEoCUIIwvMYBDgCQCMSJAoNc3BlZWRfcGVyY2VudBgGIAEoDUINwvMYCQoCNzUSAzEzMBIPCgdwcmV2aWV3GAcgASgIEhoKB3Byb2ZpbGUYCCABKAlCCcLzGAU4AUCAARIhCg9saXZlX2dlbmVyYXRpb24YCSABKAlCCMLzGAQ4JEAkEhwKC2xpdmVfaW50ZW50GAogASgEQgfC8xgDCgExEg0KBWNoZWNrGAsgASgIIjcKClZvaWNlQXVkaW8SCwoDcGNtGAEgAigMEhwKCW91dHB1dF9pZBgCIAEoCUIJwvMYBTgBQIABIkYKDlZvaWNlSW50ZXJydXB0EhwKCW91dHB1dF9pZBgBIAIoCUIJwvMYBTgBQIABEhYKDnBsYXllZF9zYW1wbGVzGAIgAigEIsMDCgtWb2ljZVBhY2tldBIeCgxjbGllbnRfZXBvY2gYASACKAlCCMLzGAQ4AUBAEhkKCHNlcXVlbmNlGAIgAigEQgfC8xgDCgExEiAKD2NvbnZlcnNhdGlvbl9pZBgDIAIoCUIHwvMYA0CAARInCgVzdGFydBgEIAEoCzIWLnljb2RpbmcudjUuVm9pY2VTdGFydEgAEiIKBXJlYWR5GAUgASgLMhEueWNvZGluZy52NS5FbXB0eUgAEicKBWF1ZGlvGAYgASgLMhYueWNvZGluZy52NS5Wb2ljZUF1ZGlvSAASDwoFbXV0ZWQYByABKAhIABIhCgRzdG9wGAggASgLMhEueWNvZGluZy52NS5FbXB0eUgAEi8KCWludGVycnVwdBgJIAEoCzIaLnljb2RpbmcudjUuVm9pY2VJbnRlcnJ1cHRIABIpCgZzdGF0dXMYCiABKA4yFy55Y29kaW5nLnY1LlZvaWNlU3RhdHVzSAASJwoFZXJyb3IYCyABKA4yFi55Y29kaW5nLnY1LlZvaWNlRXJyb3JIABIgCgNlbmQYDCABKAsyES55Y29kaW5nLnY1LkVtcHR5SABCBgoEYm9keSpUCg1Wb2ljZVByb3ZpZGVyEh4KGlZPSUNFX1BST1ZJREVSX0dFTUlOSV9MSVZFEAESIwofVk9JQ0VfUFJPVklERVJfT1BFTl9BSV9SRUFMVElNRRACKn0KC1ZvaWNlU3RhdHVzEhoKFlZPSUNFX1NUQVRVU19MSVNURU5JTkcQARIZChVWT0lDRV9TVEFUVVNfU1BFQUtJTkcQAhIZChVWT0lDRV9TVEFUVVNfVEhJTktJTkcQAxIcChhWT0lDRV9TVEFUVVNfSU5URVJSVVBURUQQBCrpAQoKVm9pY2VFcnJvchIbChdWT0lDRV9FUlJPUl9VTkFWQUlMQUJMRRABEhYKElZPSUNFX0VSUk9SX0RFTklFRBACEhcKE1ZPSUNFX0VSUk9SX0lOVkFMSUQQAxIaChZWT0lDRV9FUlJPUl9PVkVSTE9BREVEEAQSGAoUVk9JQ0VfRVJST1JfUFJPVklERVIQBRIbChdWT0lDRV9FUlJPUl9VTlNVUFBPUlRFRBAGEiAKHFZPSUNFX0VSUk9SX1BST0ZJTEVfUkVRVUlSRUQQBxIYChRWT0lDRV9FUlJPUl9ESVNBQkxFRBAIKloKDFZvaWNlUGVyc29uYRIYChRWT0lDRV9QRVJTT05BX0RJUkVDVBABEhcKE1ZPSUNFX1BFUlNPTkFfR1VJREUQAhIXChNWT0lDRV9QRVJTT05BX0NPQUNIEAM",
+    "ChZ5Y29kaW5nL3Y1L3ZvaWNlLnByb3RvEgp5Y29kaW5nLnY1Io0BChBWb2ljZVJvdXRlQ2hvaWNlEhoKCHByb3ZpZGVyGAEgAigJQgjC8xgEOAFAEBIYCgVsYWJlbBgCIAIoCUIJwvMYBTgBQIABEhgKBW1vZGVsGAMgAigJQgnC8xgFOAFAgAESFwoFdG9rZW4YBCACKAlCCMLzGAQ4QEBAEhAKCHNlbGVjdGVkGAUgAigIImAKC1ZvaWNlUm91dGVzEjUKB2Nob2ljZXMYASADKAsyHC55Y29kaW5nLnY1LlZvaWNlUm91dGVDaG9pY2VCBsLzGAJQIBIaCghyZXZpc2lvbhgCIAEoCUIIwvMYBDhAQEAi+AIKClZvaWNlU3RhcnQSHQoKc2Vzc2lvbl9pZBgBIAIoCUIJwvMYBTgBQIABEisKCHByb3ZpZGVyGAIgAigOMhkueWNvZGluZy52NS5Wb2ljZVByb3ZpZGVyEhcKBXZvaWNlGAMgASgJQgjC8xgEOAFAQBIpCgdwZXJzb25hGAQgASgOMhgueWNvZGluZy52NS5Wb2ljZVBlcnNvbmESGAoGbG9jYWxlGAUgASgJQgjC8xgEOAJAIxIkCg1zcGVlZF9wZXJjZW50GAYgASgNQg3C8xgJCgI3NRIDMTMwEg8KB3ByZXZpZXcYByABKAgSGgoHcHJvZmlsZRgIIAEoCUIJwvMYBTgBQIABEiEKD2xpdmVfZ2VuZXJhdGlvbhgJIAEoCUIIwvMYBDgkQCQSHAoLbGl2ZV9pbnRlbnQYCiABKARCB8LzGAMKATESDQoFY2hlY2sYCyABKAgSHQoLcm91dGVfdG9rZW4YDCABKAlCCMLzGAQ4QEBAIjcKClZvaWNlQXVkaW8SCwoDcGNtGAEgAigMEhwKCW91dHB1dF9pZBgCIAEoCUIJwvMYBTgBQIABIkYKDlZvaWNlSW50ZXJydXB0EhwKCW91dHB1dF9pZBgBIAIoCUIJwvMYBTgBQIABEhYKDnBsYXllZF9zYW1wbGVzGAIgAigEIsMDCgtWb2ljZVBhY2tldBIeCgxjbGllbnRfZXBvY2gYASACKAlCCMLzGAQ4AUBAEhkKCHNlcXVlbmNlGAIgAigEQgfC8xgDCgExEiAKD2NvbnZlcnNhdGlvbl9pZBgDIAIoCUIHwvMYA0CAARInCgVzdGFydBgEIAEoCzIWLnljb2RpbmcudjUuVm9pY2VTdGFydEgAEiIKBXJlYWR5GAUgASgLMhEueWNvZGluZy52NS5FbXB0eUgAEicKBWF1ZGlvGAYgASgLMhYueWNvZGluZy52NS5Wb2ljZUF1ZGlvSAASDwoFbXV0ZWQYByABKAhIABIhCgRzdG9wGAggASgLMhEueWNvZGluZy52NS5FbXB0eUgAEi8KCWludGVycnVwdBgJIAEoCzIaLnljb2RpbmcudjUuVm9pY2VJbnRlcnJ1cHRIABIpCgZzdGF0dXMYCiABKA4yFy55Y29kaW5nLnY1LlZvaWNlU3RhdHVzSAASJwoFZXJyb3IYCyABKA4yFi55Y29kaW5nLnY1LlZvaWNlRXJyb3JIABIgCgNlbmQYDCABKAsyES55Y29kaW5nLnY1LkVtcHR5SABCBgoEYm9keSpUCg1Wb2ljZVByb3ZpZGVyEh4KGlZPSUNFX1BST1ZJREVSX0dFTUlOSV9MSVZFEAESIwofVk9JQ0VfUFJPVklERVJfT1BFTl9BSV9SRUFMVElNRRACKn0KC1ZvaWNlU3RhdHVzEhoKFlZPSUNFX1NUQVRVU19MSVNURU5JTkcQARIZChVWT0lDRV9TVEFUVVNfU1BFQUtJTkcQAhIZChVWT0lDRV9TVEFUVVNfVEhJTktJTkcQAxIcChhWT0lDRV9TVEFUVVNfSU5URVJSVVBURUQQBCrpAQoKVm9pY2VFcnJvchIbChdWT0lDRV9FUlJPUl9VTkFWQUlMQUJMRRABEhYKElZPSUNFX0VSUk9SX0RFTklFRBACEhcKE1ZPSUNFX0VSUk9SX0lOVkFMSUQQAxIaChZWT0lDRV9FUlJPUl9PVkVSTE9BREVEEAQSGAoUVk9JQ0VfRVJST1JfUFJPVklERVIQBRIbChdWT0lDRV9FUlJPUl9VTlNVUFBPUlRFRBAGEiAKHFZPSUNFX0VSUk9SX1BST0ZJTEVfUkVRVUlSRUQQBxIYChRWT0lDRV9FUlJPUl9ESVNBQkxFRBAIKloKDFZvaWNlUGVyc29uYRIYChRWT0lDRV9QRVJTT05BX0RJUkVDVBABEhcKE1ZPSUNFX1BFUlNPTkFfR1VJREUQAhIXChNWT0lDRV9QRVJTT05BX0NPQUNIEAM",
     [file_ycoding_v5_foundation, file_ycoding_v5_operations],
   )
+
+/**
+ * @generated from message ycoding.v5.VoiceRouteChoice
+ */
+export type VoiceRouteChoice = Message<"ycoding.v5.VoiceRouteChoice"> & {
+  /**
+   * @generated from field: required string provider = 1;
+   */
+  provider: string
+
+  /**
+   * @generated from field: required string label = 2;
+   */
+  label: string
+
+  /**
+   * @generated from field: required string model = 3;
+   */
+  model: string
+
+  /**
+   * @generated from field: required string token = 4;
+   */
+  token: string
+
+  /**
+   * @generated from field: required bool selected = 5;
+   */
+  selected: boolean
+}
+
+/**
+ * Describes the message ycoding.v5.VoiceRouteChoice.
+ * Use `create(VoiceRouteChoiceSchema)` to create a new message.
+ */
+export const VoiceRouteChoiceSchema: GenMessage<VoiceRouteChoice> = /*@__PURE__*/ messageDesc(file_ycoding_v5_voice, 0)
+
+/**
+ * @generated from message ycoding.v5.VoiceRoutes
+ */
+export type VoiceRoutes = Message<"ycoding.v5.VoiceRoutes"> & {
+  /**
+   * @generated from field: repeated ycoding.v5.VoiceRouteChoice choices = 1;
+   */
+  choices: VoiceRouteChoice[]
+
+  /**
+   * @generated from field: optional string revision = 2;
+   */
+  revision: string
+}
+
+/**
+ * Describes the message ycoding.v5.VoiceRoutes.
+ * Use `create(VoiceRoutesSchema)` to create a new message.
+ */
+export const VoiceRoutesSchema: GenMessage<VoiceRoutes> = /*@__PURE__*/ messageDesc(file_ycoding_v5_voice, 1)
 
 /**
  * @generated from message ycoding.v5.VoiceStart
@@ -77,13 +134,18 @@ export type VoiceStart = Message<"ycoding.v5.VoiceStart"> & {
    * @generated from field: optional bool check = 11;
    */
   check: boolean
+
+  /**
+   * @generated from field: optional string route_token = 12;
+   */
+  routeToken: string
 }
 
 /**
  * Describes the message ycoding.v5.VoiceStart.
  * Use `create(VoiceStartSchema)` to create a new message.
  */
-export const VoiceStartSchema: GenMessage<VoiceStart> = /*@__PURE__*/ messageDesc(file_ycoding_v5_voice, 0)
+export const VoiceStartSchema: GenMessage<VoiceStart> = /*@__PURE__*/ messageDesc(file_ycoding_v5_voice, 2)
 
 /**
  * @generated from message ycoding.v5.VoiceAudio
@@ -104,7 +166,7 @@ export type VoiceAudio = Message<"ycoding.v5.VoiceAudio"> & {
  * Describes the message ycoding.v5.VoiceAudio.
  * Use `create(VoiceAudioSchema)` to create a new message.
  */
-export const VoiceAudioSchema: GenMessage<VoiceAudio> = /*@__PURE__*/ messageDesc(file_ycoding_v5_voice, 1)
+export const VoiceAudioSchema: GenMessage<VoiceAudio> = /*@__PURE__*/ messageDesc(file_ycoding_v5_voice, 3)
 
 /**
  * @generated from message ycoding.v5.VoiceInterrupt
@@ -125,7 +187,7 @@ export type VoiceInterrupt = Message<"ycoding.v5.VoiceInterrupt"> & {
  * Describes the message ycoding.v5.VoiceInterrupt.
  * Use `create(VoiceInterruptSchema)` to create a new message.
  */
-export const VoiceInterruptSchema: GenMessage<VoiceInterrupt> = /*@__PURE__*/ messageDesc(file_ycoding_v5_voice, 2)
+export const VoiceInterruptSchema: GenMessage<VoiceInterrupt> = /*@__PURE__*/ messageDesc(file_ycoding_v5_voice, 4)
 
 /**
  * @generated from message ycoding.v5.VoicePacket
@@ -220,7 +282,7 @@ export type VoicePacket = Message<"ycoding.v5.VoicePacket"> & {
  * Describes the message ycoding.v5.VoicePacket.
  * Use `create(VoicePacketSchema)` to create a new message.
  */
-export const VoicePacketSchema: GenMessage<VoicePacket> = /*@__PURE__*/ messageDesc(file_ycoding_v5_voice, 3)
+export const VoicePacketSchema: GenMessage<VoicePacket> = /*@__PURE__*/ messageDesc(file_ycoding_v5_voice, 5)
 
 /**
  * @generated from enum ycoding.v5.VoiceProvider

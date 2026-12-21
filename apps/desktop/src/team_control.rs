@@ -51,15 +51,19 @@ pub fn shell_action_allowed(
     observed_pid: Option<u64>,
     expected_pid: Option<u64>,
 ) -> bool {
-    if expected_pid.is_some() && expected_pid != observed_pid {
+    if expected_pid != observed_pid {
         return false;
     }
-    let running = matches!(status, "running" | "starting");
     match action {
-        ShellAction::Stop => running,
-        ShellAction::Restart => !running,
-        ShellAction::Remove => !running,
-        ShellAction::Restore => true,
+        ShellAction::Stop => {
+            crate::team::is_shell_running(status) && observed_pid.is_some_and(|pid| pid > 0)
+        }
+        ShellAction::Restart | ShellAction::Remove | ShellAction::Restore => {
+            matches!(
+                status,
+                "exited" | "timeout" | "memory-limit" | "killed" | "failed"
+            )
+        }
     }
 }
 
@@ -96,6 +100,307 @@ impl Outcome {
     }
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AgentArchives {
+    sequence: u64,
+    entries: BTreeMap<String, AgentArchive>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AgentArchive {
+    pub revision: u64,
+    pub master_id: String,
+    pub child_id: String,
+    pub created: Option<u64>,
+    pub title: String,
+    pub archived: bool,
+    pub phase: Phase,
+    pub ticket: u64,
+}
+
+impl AgentArchive {
+    pub fn removed(&self) -> bool {
+        match self.phase {
+            Phase::Confirmed => self.archived,
+            Phase::Requested | Phase::Failed(_) | Phase::NotConfirmed(_) => !self.archived,
+        }
+    }
+
+    pub fn restore(&self) -> crate::ui::Intent {
+        crate::ui::Intent::ArchiveTeamChild {
+            revision: self.revision,
+            master_id: self.master_id.clone(),
+            child_id: self.child_id.clone(),
+            created: self.created,
+            archived: false,
+        }
+    }
+}
+
+impl AgentArchives {
+    pub(crate) fn scoped(&self, revision: u64, team: &Team) -> impl Iterator<Item = &AgentArchive> {
+        self.entries.values().filter(move |entry| {
+            entry.revision == revision
+                && entry.master_id == team.session_id
+                && team
+                    .children
+                    .iter()
+                    .find(|c| c.session_id == entry.child_id)
+                    .is_none_or(|c| {
+                        c.created == entry.created
+                            && matches!(
+                                c.status.as_str(),
+                                "completed" | "cancelled" | "failed" | "lost"
+                            )
+                    })
+        })
+    }
+
+    pub(crate) fn begin(
+        state: &mut crate::ui::State,
+        intent: crate::ui::Intent,
+    ) -> Option<AgentArchive> {
+        let crate::ui::Intent::ArchiveTeamChild {
+            revision,
+            master_id,
+            child_id,
+            created,
+            archived,
+        } = intent
+        else {
+            return None;
+        };
+        let (team, current) = crate::team::current(state)?;
+        if revision != current
+            || team.session_id != master_id
+            || child_id == master_id
+            || team.shells.iter().any(|shell| {
+                shell.owner_session_id == child_id && crate::team::is_shell_running(&shell.status)
+            })
+        {
+            return None;
+        }
+        let previous = state
+            .team_archives
+            .scoped(revision, team)
+            .find(|entry| entry.child_id == child_id);
+        if previous
+            .is_some_and(|entry| matches!(entry.phase, Phase::Requested | Phase::NotConfirmed(_)))
+            || previous.is_some_and(AgentArchive::removed) == archived
+        {
+            return None;
+        }
+        let title = if archived {
+            let child = team.children.iter().find(|c| {
+                c.session_id == child_id
+                    && c.created == created
+                    && matches!(
+                        c.status.as_str(),
+                        "completed" | "cancelled" | "failed" | "lost"
+                    )
+            })?;
+            child.title.clone()
+        } else {
+            previous
+                .filter(|entry| entry.created == created)?
+                .title
+                .clone()
+        };
+        let controls = &mut state.team_archives;
+        controls.entries.retain(|_, e| e.revision == revision);
+        controls.sequence = controls.sequence.wrapping_add(1);
+        let entry = AgentArchive {
+            revision,
+            master_id,
+            child_id,
+            created,
+            title,
+            archived,
+            phase: Phase::Requested,
+            ticket: controls.sequence,
+        };
+        controls
+            .entries
+            .insert(entry.child_id.clone(), entry.clone());
+        Some(entry)
+    }
+
+    pub(crate) fn settle(
+        &mut self,
+        request: &AgentArchive,
+        result: Result<(), WorkspaceError>,
+    ) -> bool {
+        let Some(entry) = self
+            .entries
+            .get_mut(&request.child_id)
+            .filter(|e| **e == *request && e.phase == Phase::Requested)
+        else {
+            return false;
+        };
+        entry.phase = match Outcome::from_result(result.as_ref().map(|_| ())) {
+            Outcome::Confirmed => Phase::Confirmed,
+            Outcome::Failed(message) => Phase::Failed(message),
+            Outcome::NotConfirmed(message) => Phase::NotConfirmed(message),
+        };
+        true
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ShellControls {
+    sequence: u64,
+    results: BTreeMap<String, ShellResult>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ShellRequest {
+    pub revision: u64,
+    pub master_id: String,
+    pub shell_id: String,
+    pub owner_id: String,
+    pub action: ShellAction,
+    pub expected_pid: Option<u64>,
+    pub ticket: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ShellResult {
+    pub request: ShellRequest,
+    pub phase: Phase,
+    pub replacement: Option<String>,
+    pub removed: bool,
+}
+
+impl ShellResult {
+    pub fn permits(&self, action: ShellAction) -> bool {
+        if matches!(self.phase, Phase::Requested | Phase::NotConfirmed(_)) {
+            return false;
+        }
+        if action == ShellAction::Restore {
+            return self.removed;
+        }
+        let already_sent = self.phase == Phase::Confirmed
+            && self.request.action == action
+            && matches!(action, ShellAction::Stop | ShellAction::Restart);
+        !self.removed && !already_sent
+    }
+}
+
+impl ShellControls {
+    pub(crate) fn scoped(&self, revision: u64, master: &str) -> impl Iterator<Item = &ShellResult> {
+        self.results.values().filter(move |entry| {
+            entry.request.revision == revision && entry.request.master_id == master
+        })
+    }
+
+    pub(crate) fn result(&self, revision: u64, master: &str, shell: &str) -> Option<&ShellResult> {
+        self.results
+            .get(shell)
+            .filter(|entry| entry.request.revision == revision && entry.request.master_id == master)
+    }
+
+    pub(crate) fn begin(
+        state: &mut crate::ui::State,
+        intent: crate::ui::Intent,
+    ) -> Option<ShellRequest> {
+        let crate::ui::Intent::TeamShellControl {
+            revision,
+            master_id,
+            shell_id,
+            action,
+            expected_pid,
+        } = intent
+        else {
+            return None;
+        };
+        let (team, current) = crate::team::current(state)?;
+        if revision != current || master_id != team.session_id {
+            return None;
+        }
+        let previous = state
+            .team_shell_controls
+            .result(revision, &master_id, &shell_id);
+        if previous.is_some_and(|result| !result.permits(action)) {
+            return None;
+        }
+        let shell = team.shells.iter().find(|shell| shell.id == shell_id);
+        let removed = previous.is_some_and(|result| result.removed);
+        let owner_id = if action == ShellAction::Restore {
+            let receipt = previous?;
+            if !removed
+                || expected_pid.is_some()
+                || shell.is_some_and(|shell| {
+                    shell.owner_session_id != receipt.request.owner_id
+                        || crate::team::is_shell_running(&shell.status)
+                })
+            {
+                return None;
+            }
+            receipt.request.owner_id.clone()
+        } else {
+            let shell = shell?;
+            if !shell_action_allowed(&shell.status, action, shell.pid, expected_pid)
+                || shell.owner_session_id.is_empty()
+            {
+                return None;
+            }
+            shell.owner_session_id.clone()
+        };
+        let controls = &mut state.team_shell_controls;
+        controls.results.retain(|_, entry| {
+            entry.request.master_id == master_id && entry.request.revision == revision
+        });
+        controls.sequence = controls.sequence.wrapping_add(1);
+        let request = ShellRequest {
+            revision,
+            master_id,
+            shell_id,
+            owner_id,
+            action,
+            expected_pid,
+            ticket: controls.sequence,
+        };
+        controls.results.insert(
+            request.shell_id.clone(),
+            ShellResult {
+                request: request.clone(),
+                phase: Phase::Requested,
+                replacement: None,
+                removed,
+            },
+        );
+        Some(request)
+    }
+
+    pub(crate) fn settle(
+        &mut self,
+        request: &ShellRequest,
+        outcome: Result<Option<String>, WorkspaceError>,
+    ) -> bool {
+        let Some(entry) = self
+            .results
+            .get_mut(&request.shell_id)
+            .filter(|entry| entry.request == *request && entry.phase == Phase::Requested)
+        else {
+            return false;
+        };
+        match outcome {
+            Ok(replacement) => {
+                entry.phase = Phase::Confirmed;
+                entry.removed = request.action == ShellAction::Remove;
+                if request.action == ShellAction::Restart {
+                    entry.replacement = replacement;
+                }
+            }
+            Err(error @ WorkspaceError::NotConfirmed(_)) => {
+                entry.phase = Phase::NotConfirmed(error.to_string())
+            }
+            Err(error) => entry.phase = Phase::Failed(error.to_string()),
+        }
+        true
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
     CancelSubagent {
@@ -124,6 +429,7 @@ impl Command {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Entry {
+    shell: Option<crate::ui::TeamShell>,
     ticket: u64,
     phase: Phase,
 }
@@ -133,6 +439,13 @@ pub struct TeamControls {
     scope: Option<(u64, String)>,
     next: u64,
     entries: BTreeMap<Target, Entry>,
+}
+
+fn process<'a>(team: &'a Team, target: &Target) -> Option<&'a crate::ui::TeamShell> {
+    let Target::Shell(id) = target else {
+        return None;
+    };
+    team.shells.iter().find(|row| &row.id == id)
 }
 
 fn live(team: &Team, target: &Target) -> bool {
@@ -161,7 +474,9 @@ impl TeamControls {
 
     pub fn observe(&mut self, team: &Team, revision: u64) {
         self.enter(revision, &team.session_id);
-        self.entries.retain(|target, _| live(team, target));
+        self.entries.retain(|target, entry| {
+            live(team, target) && process(team, target) == entry.shell.as_ref()
+        });
     }
 
     pub fn can_request(&self, team: &Team, revision: u64, target: &Target) -> bool {
@@ -204,9 +519,11 @@ impl TeamControls {
                 ticket,
             },
         };
+        let shell = process(team, &target).cloned();
         self.entries.insert(
             target,
             Entry {
+                shell,
                 ticket,
                 phase: Phase::Requested,
             },
@@ -479,5 +796,42 @@ mod tests {
             None,
             None
         ));
+    }
+
+    #[test]
+    fn team_shell_actions_reject_unknown_state_missing_identity_and_late_receipts() {
+        assert!(!shell_action_allowed(
+            "running",
+            ShellAction::Stop,
+            Some(22),
+            None
+        ));
+        assert!(!shell_action_allowed(
+            "running",
+            ShellAction::Stop,
+            None,
+            None
+        ));
+        assert!(!shell_action_allowed(
+            "running",
+            ShellAction::Restore,
+            Some(22),
+            Some(22)
+        ));
+        assert!(!shell_action_allowed(
+            "unknown",
+            ShellAction::Restart,
+            Some(22),
+            Some(22)
+        ));
+        let mut data = team("ses_master", "running", "running");
+        data.shells[0].pid = Some(22);
+        let target = Target::Shell("sh_one".into());
+        let mut controls = TeamControls::default();
+        let old = controls.request(&data, 1, target.clone()).unwrap();
+        data.shells[0].owner_session_id = "ses_child".into();
+        controls.observe(&data, 1);
+        assert!(!controls.settle(&old, Outcome::Confirmed));
+        assert!(controls.can_request(&data, 1, &target));
     }
 }

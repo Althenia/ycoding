@@ -22,7 +22,7 @@ export function claimSessionToolJump(event: Event): boolean {
 export function sessionToolPrerequisite(screen: SessionToolScreen): string {
   if (screen === 73) return "Select a Session to pin, archive, restore, rename, fork, move (idle root Sessions to an advertised workspace) or delete it."
   if (screen === 74) return "Open a Session with side chats enabled to start or inspect a related thread."
-  if (screen === 75) return "No pending messages in this Session. Queue a message while a turn is running to promote, edit or withdraw it."
+  if (screen === 75) return "No pending messages in this Session. Queue a message while a turn is running to promote it, copy its text or withdraw it."
   if (screen === 76) return "Goal controls require an open Session with autonomy state."
   if (screen === 78) return "No user prompts in this Session yet. Send a prompt to use the prompt map."
   if (screen === 79) return "No tool calls are rendered in this Session yet. Run a turn that invokes a tool to inspect its details."
@@ -52,11 +52,11 @@ export function resolveTranscriptScreenTarget<T extends QueryableNode>(
     return { element, shouldClick: false }
   }
   if (screen === 79) {
-    const element = root.querySelector(".transcript-tool--failed .transcript-tool__toggle") ?? root.querySelector(".transcript-tool__toggle")
+    const element = root.querySelector(".transcript-tool--error .transcript-tool__toggle") ?? root.querySelector(".transcript-tool__toggle")
     if (!element) return undefined
     return { element, shouldClick: element.getAttribute("aria-expanded") === "false" }
   }
-  const element = root.querySelector(".transcript-recall .transcript-notice__toggle")
+  const element = root.querySelector(".transcript-recall[data-outcome] .transcript-notice__toggle")
   if (!element) return undefined
   return { element, shouldClick: element.getAttribute("aria-expanded") === "false" }
 }

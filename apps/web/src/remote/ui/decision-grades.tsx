@@ -25,11 +25,19 @@ export function GuardrailDecisionRows(props: { readonly decisions: readonly Guar
   return <Show when={props.decisions.length}><section class="guardrail-decisions" aria-label="Guardrail decisions">
     <For each={props.decisions.map((item) => item.requestID)}>{(id) => {
       const item = () => props.decisions.find((entry) => entry.requestID === id)!
+      const timestamp = () => new Date(item().created)
       return <article data-guardrail-request={id}><details class="transcript-notice">
-        <summary><Icon name="chevron-right" size={16} /><strong>Guardrail</strong><span class="transcript-notice__status">{item().reply === "reject" ? "rejected" : item().reply === "always" ? "approved always" : "approved once"}</span></summary>
+        <summary><Icon name="chevron-right" size={16} /><strong>Guardrail</strong><span class="transcript-notice__status">{item().closed ? `${item().closed} · did not run` : item().reply === "reject" ? "rejected" : item().reply === "always" ? "approved always" : "approved once"}</span></summary>
+        <p class="request__note"><Show when={Number.isFinite(timestamp().getTime())} fallback="Time unrecorded"><time datetime={timestamp().toISOString()}>{timestamp().toLocaleString()}</time></Show> · {item().decidedBy === "decision-model" ? "Automatic · decision model" : item().decidedBy === "coordinator" ? "Coordinator" : "Decision maker unrecorded"}</p>
+        <p class="request__note">Session <code>{item().sessionID}</code></p>
+        <Show when={item().source}>{source => <p class="request__note">Source <code>{sourceLabel(source())}</code></p>}</Show>
         <p class="request__note">Request <code>{id}</code><Show when={item().ruleIDs?.length}> · Rules: {item().ruleIDs?.join(", ")}</Show></p>
         <DecisionProvenance provenance={item()} />
       </details></article>
     }}</For>
   </section></Show>
+}
+
+function sourceLabel(source: NonNullable<GuardrailDecisionView["source"]>) {
+  return source.type === "external" ? `Invocation ${source.invocationID}` : `Message ${source.messageID} · Call ${source.callID}`
 }

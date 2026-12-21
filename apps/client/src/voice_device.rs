@@ -13,6 +13,7 @@ use ycoding_schema::voice::{FRAME_BYTES, FRAME_SAMPLES, VoiceCommand, VoiceEvent
 pub use ycoding_schema::voice::VoiceProvider as Provider;
 pub use ycoding_schema::voice::{VoiceOptions, VoicePersona};
 
+mod cue;
 #[cfg(any(target_os = "macos", test))]
 mod envelope;
 #[cfg(test)]
@@ -29,6 +30,7 @@ mod speech;
 #[cfg(test)]
 mod tests;
 
+pub use cue::{CUE_RATE, Cue, CueGate, CueKind, cue_samples, wav};
 pub use live::{LiveControl, LiveVoiceEvent, LiveVoiceSettings, SpeechInput, SpeechOutput};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

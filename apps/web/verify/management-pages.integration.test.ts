@@ -38,6 +38,11 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   browser = await launchBrowser(chrome, 1440, 900)
+  const warm = await browser.openPage()
+  try {
+    await warm.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/appearance`)
+    await until(warm, `!!document.querySelector('.preferences__themes')`, "settings fixture startup", 800)
+  } finally { await warm.close() }
 }, 30_000)
 
 afterAll(async () => {
@@ -114,6 +119,165 @@ test("all 11 management screens (101-111) render distinct subpages via #screen/N
   }
 }, 60_000)
 
+test("management overview (#101) and skills/plugins (#105/#106) preserve vertical geometry, stacked selection, loaded landscape, and zero narrow overflow", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.setViewport(1363, 936)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/overview`)
+    await until(page, `document.querySelector('[data-management-page="101"] [aria-label="Management tools"] button') !== null`, "overview manage list")
+
+    const overview = await page.evaluate(`(async () => {
+      const root = document.querySelector('[data-management-page="101"]')
+      const art = root.querySelector('.mg-band__landscape')
+      const artRect = art ? art.getBoundingClientRect() : null
+      const bg = art ? getComputedStyle(art).backgroundImage : ''
+      const urlMatch = bg.match(/url\\(["']?([^"')]+)["']?\\)/)
+      const bgOk = urlMatch ? (await fetch(urlMatch[1])).ok : false
+      const items = [...root.querySelectorAll('[aria-label="Management tools"] button')].map((el) => el.getBoundingClientRect())
+      const vertical = items.length >= 2 && items.every((r, i) => i === 0 || (r.top >= items[i - 1].bottom - 1 && Math.abs(r.left - items[0].left) <= 2))
+      return {
+        artWidth: artRect ? artRect.width : 0,
+        artHeight: artRect ? artRect.height : 0,
+        hasRidge: bg.includes('office-ridge'),
+        bgOk,
+        count: items.length,
+        vertical,
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      }
+    })()`, (value) => {
+      const row = decodeRecord(value)
+      return {
+        artWidth: decodeNumber(row.artWidth),
+        artHeight: decodeNumber(row.artHeight),
+        hasRidge: decodeBoolean(row.hasRidge),
+        bgOk: decodeBoolean(row.bgOk),
+        count: decodeNumber(row.count),
+        vertical: decodeBoolean(row.vertical),
+        overflow: decodeBoolean(row.overflow),
+      }
+    })
+    expect(overview.artWidth).toBeGreaterThan(200)
+    expect(overview.artHeight).toBeGreaterThanOrEqual(80)
+    expect(overview.hasRidge).toBe(true)
+    expect(overview.bgOk).toBe(true)
+    expect(overview.count).toBeGreaterThanOrEqual(2)
+    expect(overview.vertical).toBe(true)
+    expect(overview.overflow).toBe(false)
+
+    await page.setViewport(375, 812)
+    expect(await page.evaluate(`document.documentElement.scrollWidth > document.documentElement.clientWidth`, decodeBoolean)).toBe(false)
+
+    for (const [id, slug, listLabel, detailLabel] of [
+      [105, "skills", "Installed skills", "Selected skill details"],
+      [106, "plugins", "Installed plugins", "Selected plugin details"],
+    ] as const) {
+      await page.setViewport(1363, 936)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/${slug}`)
+      await until(page, `document.querySelector('[data-management-page="${id}"] [role="list"][aria-label="${listLabel}"] button') !== null`, `management page ${id} settled`)
+
+      const geom = await page.evaluate(`(() => {
+        const root = document.querySelector('[data-management-page="${id}"]')
+        const search = root.querySelector('input[type="search"]')
+        const rootRect = root.getBoundingClientRect()
+        const searchRect = search ? search.getBoundingClientRect() : null
+        const list = root.querySelector('[role="list"][aria-label="${listLabel}"]')
+        const detail = root.querySelector('section[aria-label="${detailLabel}"]')
+        const footer = root.querySelector('footer, .mg-footer')
+        const rows = list ? [...list.querySelectorAll('button')] : []
+        const rects = rows.map((el) => el.getBoundingClientRect())
+        const vertical = rects.every((r, i) => i === 0 || (r.top >= rects[i - 1].bottom - 1 && Math.abs(r.left - rects[0].left) <= 2))
+        const minRowH = rects.length > 0 ? Math.min(...rects.map((r) => r.height)) : 0
+        const listRect = list ? list.getBoundingClientRect() : null
+        const detailRect = detail ? detail.getBoundingClientRect() : null
+        const initialTitle = detail?.querySelector('h2')?.textContent?.trim() ?? ''
+        const initialDetailText = detail?.innerText ?? ''
+        const listText = list?.innerText ?? ''
+        let changedTitle = initialTitle
+        let secondPressed = false
+        if (rows.length >= 2) {
+          rows[1].click()
+          changedTitle = root.querySelector('section[aria-label="${detailLabel}"] h2')?.textContent?.trim() ?? ''
+          secondPressed = rows[1].getAttribute('aria-pressed') === 'true'
+          rows[0].click()
+        }
+        const detailButtons = detail ? [...detail.querySelectorAll('button')].map((b) => b.textContent?.trim() ?? '') : []
+        const noteText = [...root.querySelectorAll('.mg-note')].map((n) => n.textContent?.trim() ?? '').join(' ')
+        return {
+          fullWidthSearch: searchRect !== null && searchRect.width >= rootRect.width - 2,
+          rowCount: rows.length,
+          vertical,
+          minRowH,
+          stacked: listRect !== null && detailRect !== null && detailRect.top >= listRect.bottom - 1,
+          hasFooter: footer !== null,
+          selectionUpdated: rows.length >= 2 && changedTitle !== initialTitle && secondPressed,
+          initialDetailText,
+          listText,
+          detailButtons,
+          noteText,
+          overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        }
+      })()`, (value) => {
+        const row = decodeRecord(value)
+        return {
+          fullWidthSearch: decodeBoolean(row.fullWidthSearch),
+          rowCount: decodeNumber(row.rowCount),
+          vertical: decodeBoolean(row.vertical),
+          minRowH: decodeNumber(row.minRowH),
+          stacked: decodeBoolean(row.stacked),
+          hasFooter: decodeBoolean(row.hasFooter),
+          selectionUpdated: decodeBoolean(row.selectionUpdated),
+          initialDetailText: decodeString(row.initialDetailText),
+          listText: decodeString(row.listText),
+          detailButtons: decodeArray(decodeString)(row.detailButtons),
+          noteText: decodeString(row.noteText),
+          overflow: decodeBoolean(row.overflow),
+        }
+      })
+      expect(geom.fullWidthSearch).toBe(true)
+      expect(geom.rowCount).toBeGreaterThanOrEqual(2)
+      expect(geom.vertical).toBe(true)
+      expect(geom.minRowH).toBeGreaterThanOrEqual(56)
+      expect(geom.stacked).toBe(true)
+      expect(geom.hasFooter).toBe(false)
+      expect(geom.selectionUpdated).toBe(true)
+      expect(geom.overflow).toBe(false)
+
+      if (id === 105) {
+        expect(geom.initialDetailText).toContain("Project")
+        expect(geom.initialDetailText).toContain("Auto-invoke")
+        expect(geom.noteText).toContain("installed skills")
+        expect(geom.noteText).toContain("connected machine")
+        await until(page, `[...document.querySelectorAll('[data-management-page="105"] section[aria-label="Selected skill details"] button')].some((b) => b.textContent?.includes('Activate in Session'))`, "activate skill button")
+        await page.evaluate(`[...document.querySelectorAll('[data-management-page="105"] section[aria-label="Selected skill details"] button')].find((b) => b.textContent?.includes('Activate in Session'))?.click()`)
+        await until(page, `document.querySelector('[data-management-page="105"] section[aria-label="Selected skill details"]')?.innerText.includes('Active in Session') === true`, "skill activated in session")
+        const activated = await page.evaluate(`(window.requestLog ?? []).some((entry) => entry.operation === 'session.skill' && entry.input?.skill === 'frontend-workflow')`, decodeBoolean)
+        expect(activated).toBe(true)
+      } else {
+        expect(geom.listText).toContain("core-fs")
+        expect(geom.listText).toContain("team-lint")
+        expect(geom.listText).not.toContain("plan")
+        expect(geom.listText).not.toContain("review")
+        expect(geom.initialDetailText).toContain("Built-in")
+        expect(geom.initialDetailText).toContain("Read-only (managed on connected machine)")
+        expect(geom.initialDetailText).toContain("read_file")
+        expect(geom.detailButtons).toEqual([])
+        expect(geom.noteText).toContain("installed plugins")
+        expect(geom.noteText).toContain("connected machine")
+      }
+
+      await page.setViewport(375, 812)
+      expect(await page.evaluate(`document.documentElement.scrollWidth > document.documentElement.clientWidth`, decodeBoolean)).toBe(false)
+    }
+
+    const mutations = await page.evaluate(`(window.requestLog ?? []).map(entry => entry.operation).filter(op =>
+      ['provider.auth.key', 'provider.auth.begin', 'provider.auth.cancel', 'provider.auth.complete', 'provider.auth.refresh', 'dots.set', 'dots.attach', 'dots.detach'].includes(op)
+    )`, decodeArray(decodeString))
+    expect(mutations).toEqual([])
+  } finally {
+    await page.close()
+  }
+}, 45_000)
+
 test("management overview navigates, rail search finds management pages, and light/narrow layouts stay clean", async () => {
   const page = await browser.openPage()
   try {
@@ -122,7 +286,7 @@ test("management overview navigates, rail search finds management pages, and lig
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/overview`)
     await until(page, `document.querySelector('[data-management-page="101"]') !== null`, "overview light")
 
-    await page.evaluate(`[...document.querySelectorAll('[data-management-page="101"] .mg-card')].find(btn => btn.textContent?.includes('Browser targets'))?.click()`)
+    await page.evaluate(`[...document.querySelectorAll('[data-management-page="101"] [aria-label="Management tools"] button')].find(btn => btn.textContent?.includes('Browser targets'))?.click()`)
     await until(page, `document.querySelector('[data-management-page="108"]') !== null && location.hash === '#settings/browser'`, "navigation from overview to browser targets")
 
     await page.evaluate(`(() => {
@@ -207,3 +371,174 @@ test("Dots opens the exact session ID via shell onOpenSession, Diagnostics calls
     await relay.stop()
   }
 }, 45_000)
+
+test("provider search and filter survive account drilldown, and a direct screen jump drops the old Back target", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/providers`)
+    await until(page, `!!document.querySelector('[data-management-page="102"] .mg-search')`, "provider search")
+    await page.evaluate(`(() => {
+      const input = document.querySelector('.mg-search')
+      input.value = 'test query'
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      document.querySelector('.mg-filters button:last-child').click()
+      const accounts = [...document.querySelectorAll('.preferences__link')].find(b => b.textContent.includes('Provider accounts'))
+      accounts.focus()
+      accounts.click()
+    })()`)
+    await until(page, `!!document.querySelector('[data-management-page="103"]')`, "accounts")
+    await page.evaluate(`document.querySelector('.preferences__origin').click()`)
+    await until(page, `!!document.querySelector('.mg-search')`, "registry restored")
+    expect(await page.evaluate(`document.querySelector('.mg-search').value`, decodeString)).toBe("test query")
+    expect(await page.evaluate(`document.querySelector('.mg-filters [aria-pressed=true]').textContent`, decodeString)).toBe("Available")
+    expect(await page.evaluate(`document.activeElement.textContent.trim()`, decodeString)).toBe("Provider accounts")
+    await page.evaluate(`document.activeElement.click()`)
+    await until(page, `!!document.querySelector('[data-management-page="103"]')`, "second drilldown")
+    await page.evaluate(`location.hash = '#screen/110'`)
+    await until(page, `!!document.querySelector('[data-management-page="110"]')`, "direct diagnostics jump")
+    expect(await page.evaluate(`document.querySelector('.preferences__origin') === null`, decodeBoolean)).toBe(true)
+  } finally { await page.close() }
+}, 30_000)
+
+test("management switches from the suite detail track to All pages without changing Settings geometry", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.setViewport(1363, 936)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/overview`)
+    await until(page, `!!document.querySelector('[data-management-page="101"]')`, "overview")
+    const width = () => page.evaluate(`document.querySelector('.preferences__inner').offsetWidth`, decodeNumber)
+    expect(await width()).toBe(924)
+    expect(await page.evaluate(`document.querySelector('.preferences__heading').textContent.includes('Management')`, decodeBoolean)).toBe(true)
+    await page.setViewport(375, 812)
+    expect(await width()).toBe(339)
+    expect(await page.evaluate(`document.querySelector('.preferences__back').textContent.trim()`, decodeString)).toBe("All pages")
+    await page.evaluate(`document.querySelector('.preferences__back').click()`)
+    await until(page, `document.activeElement?.getAttribute('aria-current') === 'page'`, "selected page focused")
+    await page.evaluate(`document.querySelector('.preferences__rail nav button').click()`)
+    await until(page, `!!document.querySelector('.preferences__themes')`, "Appearance")
+    expect(await width()).toBe(333)
+    expect(await page.evaluate(`document.querySelector('.preferences__back').textContent.trim()`, decodeString)).toBe("All settings")
+  } finally { await page.close() }
+}, 30_000)
+
+test("Settings page changes animate once per destination and respect reduced motion", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/overview`)
+    await until(page, `!!document.querySelector('[data-management-page="101"]')`, "overview")
+    const duration = () => page.evaluate(`getComputedStyle(document.querySelector('.preferences__inner')).animationDuration`, decodeString)
+    expect(await duration()).toBe("0.26s")
+    await page.evaluate(`Promise.all(document.querySelector('.preferences__inner').getAnimations().map(a => a.finished)).then(() => true)`)
+    await page.evaluate(`window.entries = 0; document.addEventListener('animationstart', e => { if (e.target.matches('.preferences__inner')) window.entries++ }); location.hash = '#settings/updates'`)
+    await until(page, `window.entries === 1`, "one destination animation")
+    await page.setReducedMotion(true)
+    await page.evaluate(`location.hash = '#settings/appearance'`)
+    await until(page, `!!document.querySelector('.preferences__themes')`, "Appearance")
+    expect(await duration()).toBe("0s")
+    expect(await page.evaluate(`window.entries`, decodeNumber)).toBe(1)
+  } finally { await page.close() }
+}, 30_000)
+
+test("Enter on an exact management title takes precedence over partial Settings matches", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/appearance`)
+    await until(page, `!!document.querySelector('.preferences__rail input')`, "search")
+    const open = (query: string) => page.evaluate(`(() => {
+      const input = document.querySelector('.preferences__rail input')
+      input.value = ${JSON.stringify(query)}
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      return document.querySelector('.preferences__heading h1').textContent
+    })()`, decodeString)
+    expect(await open("skills")).toBe("Skills")
+    expect(await open("agents")).toBe("Agents & skills")
+    expect(await open("  UPDATES  ")).toBe("Updates")
+    expect(await open("machine")).toBe("Machine & pairing")
+  } finally { await page.close() }
+}, 30_000)
+
+test("Artifact viewer opens the Session shelf on Board and MCP app explains a missing completed result", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1#screen/99`)
+    await until(page, `!!document.querySelector('#session-companion-panel:not([inert]) [data-artifact-dock]')?.getClientRects().length`, "Session artifact shelf")
+    expect(await page.evaluate(`document.querySelector('.conversation-pane').dataset.sessionView`, decodeString)).toBe("board")
+    await page.evaluate(`location.hash = '#screen/100'`)
+    await until(page, `!!document.querySelector('dialog[open] [data-mcp-picker] [role=status]')`, "MCP prerequisite")
+    expect(await page.evaluate(`document.querySelector('[data-mcp-picker]').textContent`, decodeString)).toContain("completed tool result")
+    expect(await page.evaluate(`window.requestLog.filter(item => item.operation.startsWith('mcp.app.')).length`, decodeNumber)).toBe(0)
+    await page.evaluate(`location.hash = '#screen/101'`)
+    await until(page, `!!document.querySelector('[data-management-page="101"]') && !document.querySelector('[data-mcp-picker]')`, "management without stale picker")
+  } finally { await page.close() }
+}, 30_000)
+
+test("MCP app checks only the chosen completed result, retains its text and closes on navigation", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&mcpApp=1#screen/100`)
+    await until(page, `!!document.querySelector('dialog[open] [data-mcp-picker] [data-mcp-result="call_report"]')`, "completed result picker")
+    await page.evaluate(`document.querySelector('[data-mcp-result="call_report"]').click()`)
+    await until(page, `!!document.querySelector('[data-mcp-picker] .mcp-app-result')`, "chosen result")
+    expect(await page.evaluate(`window.requestLog.filter(item => item.operation.startsWith('mcp.app.')).length`, decodeNumber)).toBe(0)
+    expect(await page.evaluate(`document.querySelector('[data-mcp-picker]').textContent`, decodeString)).toContain("Canonical report result")
+    await page.evaluate(`document.querySelector('[data-mcp-picker] .mcp-app-result button').click()`)
+    await until(page, `!!document.querySelector('[data-mcp-picker] iframe[sandbox="allow-scripts"]:not([hidden])')`, "scoped MCP app")
+    expect(await page.evaluate(`window.requestLog.filter(item => item.operation === 'mcp.app.view').map(item => item.input)`)).toEqual([{ messageID: "msg_mcp_app", callID: "call_report" }])
+    await page.evaluate(`location.hash = '#screen/99'`)
+    await until(page, `!document.querySelector('[data-mcp-picker]') && !!document.querySelector('[data-artifact-dock]')`, "artifact shelf after MCP")
+  } finally { await page.close() }
+}, 30_000)
+
+test("signed-out page search clears first, restores detail focus second, and retains the access-key draft", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.setViewport(375, 812)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?account=signedout#screen/65`)
+    await until(page, `!!document.querySelector('#remote-access-key')`, "sign in")
+    await page.evaluate(`(() => {
+      const draft = document.querySelector('#remote-access-key')
+      draft.value = 'partial'
+      draft.dispatchEvent(new Event('input', {bubbles:true}))
+      document.querySelector('.sign-in__layout .preferences__back').click()
+      const search = document.querySelector('.sign-in__layout input[type=search]')
+      search.value = 'pair'
+      search.dispatchEvent(new Event('input', {bubbles:true}))
+    })()`)
+    await page.pressEscape()
+    expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`, decodeString)).toBe("Find a page")
+    await page.pressEscape()
+    expect(await page.evaluate(`document.activeElement.textContent`, decodeString)).toBe("Sign in")
+    expect(await page.evaluate(`document.querySelector('#remote-access-key').value`, decodeString)).toBe("partial")
+  } finally { await page.close() }
+}, 30_000)
+
+test("Team detail opens the coordination group named by the selected Project row", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=connected-evidence-1440&sessionView=board&parity=project`)
+    await until(page, `!!document.querySelector('.conversation-pane') && window.requestLog.some(r => r.operation === 'coordination.get')`, "selected Team")
+    await page.evaluate(`location.hash = 'screen/11'`)
+    const project = `[...document.querySelectorAll('[data-detail="agent"] .team-ops__inline-link')].find(button => button.textContent.trim() === 'Release train')`
+    await until(page, `!!${project}`, "selected Project row")
+    await page.evaluate(`${project}.click()`)
+    await until(page, `location.pathname === '/remote/projects'`, "project route")
+    expect(await page.evaluate(`new URL(location.href).searchParams.get('group_id')`, decodeString)).toBe("cgrp_release")
+  } finally { await page.close() }
+}, 30_000)
+
+test("voice conversation shows the active runtime provider and checks that route only once before audio", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.injectOnNewDocument(`Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async () => { throw new DOMException('No fixture microphone', 'NotFoundError') } })`)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=reading-room-1440&voiceFixture&voiceProvider=openai`)
+    await until(page, `!!document.querySelector('.composer__input:not(:disabled)') && window.remoteCapabilityReads() > 0`, "voice availability")
+    await page.evaluate(`location.hash = 'screen/112'`)
+    await until(page, `!!document.querySelector('.voice-conversation__primary')`, "voice conversation")
+    expect(await page.evaluate(`document.querySelector('.voice-conversation__route').textContent`, decodeString)).toContain("OpenAI Realtime")
+    await page.evaluate(`(() => { const start = document.querySelector('.voice-conversation__primary'); start.click(); start.click() })()`)
+    await until(page, `document.querySelector('.voice-conversation')?.dataset.state === 'error'`, "microphone unavailable")
+    expect(await page.evaluate(`voiceFixture.report().checks.map(r => r.provider)`)).toEqual(["openaiRealtime"])
+    expect(await page.evaluate(`voiceFixture.report().starts.length`, decodeNumber)).toBe(0)
+  } finally { await page.close() }
+}, 30_000)

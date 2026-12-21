@@ -1,0 +1,113 @@
+.changes-restore {
+  display: grid;
+  gap: var(--yc-space-3);
+  min-inline-size: 0;
+  color: var(--yc-ink);
+  font: var(--yc-weight-regular) var(--yc-size-sm)/var(--yc-leading-sm) var(--yc-font-app);
+}
+
+.changes-restore__head {
+  display: grid;
+  gap: var(--yc-space-1);
+  padding: var(--yc-space-3);
+  border: var(--yc-border-width) solid var(--yc-line-field);
+  border-radius: var(--yc-radius-card);
+  background: var(--yc-plane-recess);
+}
+
+.changes-restore__title {
+  margin: 0;
+  font: var(--yc-weight-semibold) var(--yc-size-md)/var(--yc-leading-md) var(--yc-font-app);
+}
+
+.changes-restore__desc {
+  margin: 0;
+  color: var(--yc-ink-secondary);
+  font: var(--yc-weight-regular) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-app);
+  overflow-wrap: anywhere;
+}
+
+.changes-restore__files {
+  display: grid;
+  gap: var(--yc-space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.changes-restore__file {
+  padding: var(--yc-space-2) var(--yc-space-3);
+  border: var(--yc-border-width) solid var(--yc-line-divider);
+  border-radius: var(--yc-radius-detail);
+  background: var(--yc-plane-sheet);
+  font: var(--yc-weight-regular) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono);
+  overflow-wrap: anywhere;
+}
+
+.changes-restore__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--yc-space-2);
+}
+
+.changes-restore__danger {
+  background: var(--yc-danger-solid);
+  color: var(--yc-ink-inverse);
+  border: 0;
+}
+
+.changes-restore__note {
+  margin: 0;
+  color: var(--yc-ink-secondary);
+  font: var(--yc-weight-regular) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-app);
+  overflow-wrap: anywhere;
+}
+
+.changes-restore__status {
+  margin: 0;
+  padding: var(--yc-space-2) var(--yc-space-3);
+  border-radius: var(--yc-radius-detail);
+  background: var(--yc-success-tonal);
+  color: var(--yc-success-ink);
+  font: var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-app);
+}
+
+.changes-restore__alert {
+  margin: 0;
+  padding: var(--yc-space-2) var(--yc-space-3);
+  border-radius: var(--yc-radius-detail);
+  background: var(--yc-danger-tonal);
+  color: var(--yc-danger-ink);
+  font: var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-app);
+}
+
+.changes-restore :is(button):focus-visible {
+  outline: 2px solid var(--yc-focus);
+  outline-offset: -2px;
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .changes-restore__actions button {
+    min-block-size: var(--yc-hit-min);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .changes-restore * {
+    transition: none;
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .changes-restore__head,
+  .changes-restore__file {
+    border: 1px solid CanvasText;
+  }
+
+  .changes-restore :is(button):focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}

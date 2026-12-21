@@ -552,6 +552,7 @@ fn seed(store: &Store, options: &Options) {
                     time_created: 1,
                     time_updated: 1,
                     time_archived: None,
+                    time_removed: None,
                     time_active: None,
                     time_pinned: None,
                     time_suspended: None, usage_pruned_through: None, origin: None, scope: "bound".into(),

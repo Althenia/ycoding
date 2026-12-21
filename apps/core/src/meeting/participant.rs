@@ -112,11 +112,19 @@ pub struct Snapshot {
     pub dropped_audio_ms: u64,
     pub latency_ms: Option<u64>,
     pub partial_transcript: Option<String>,
+    pub partial_segment_id: Option<String>,
+    pub partial_start_ms: Option<u64>,
     pub source: Option<CaptureSource>,
     pub include_mic: Option<bool>,
 }
 
 impl Snapshot {
+    fn clear_partial(&mut self) {
+        self.partial_transcript = None;
+        self.partial_segment_id = None;
+        self.partial_start_ms = None;
+    }
+
     fn can_speak(&self) -> bool {
         self.phase == Phase::Listening
             && self.speaking_enabled
@@ -157,6 +165,11 @@ pub struct Evidence {
 pub struct Segment {
     pub id: String,
     pub text: String,
+    pub original_text: Option<String>,
+    pub translated_text: Option<String>,
+    pub target_language: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
     pub source: String,
     pub start_ms: u64,
     pub end_ms: u64,
@@ -183,6 +196,7 @@ impl State {
     fn fence(&mut self) {
         self.generation += 1;
         self.pending = None;
+        self.snapshot.clear_partial();
         self.snapshot.speaking = false;
         self.snapshot.revision += 1;
     }
@@ -218,7 +232,6 @@ impl State {
                 self.paused = true;
                 self.snapshot.muted = true;
                 self.snapshot.reason = Some("Paused");
-                self.snapshot.partial_transcript = None;
             }
             Control::Resume => {
                 self.paused = false;
@@ -231,7 +244,6 @@ impl State {
                 self.retry_requested = true;
                 self.snapshot.phase = Phase::Reconnecting;
                 self.snapshot.reason = None;
-                self.snapshot.partial_transcript = None;
             }
             Control::Interrupt => (),
             Control::Mode(mode) => self.snapshot.mode = mode,
@@ -258,7 +270,6 @@ impl State {
                     Phase::Left
                 };
                 self.snapshot.speaking_enabled = false;
-                self.snapshot.partial_transcript = None;
             }
         }
         self.fence();
@@ -477,6 +488,8 @@ impl Coordinator {
             dropped_audio_ms: 0,
             latency_ms: None,
             partial_transcript: None,
+            partial_segment_id: None,
+            partial_start_ms: None,
             source: None,
             include_mic: None,
         };
@@ -805,6 +818,11 @@ pub async fn evidence_from_database(
             .map(|s| Segment {
                 id: field(&s, "id"),
                 text: field(&s, "text"),
+                original_text: s["originalText"].as_str().map(str::to_owned),
+                translated_text: s["translatedText"].as_str().map(str::to_owned),
+                target_language: s["targetLanguage"].as_str().map(str::to_owned),
+                provider: s["provider"].as_str().map(str::to_owned),
+                model: s["model"].as_str().map(str::to_owned),
                 source: {
                     let source = field(&s, "source");
                     if source.is_empty() {

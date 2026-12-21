@@ -891,7 +891,6 @@ pub(super) enum TeamOpsRoute {
     Shells,
     AgentDetail,
     ShellOutput,
-    Running,
     MachineFilter,
 }
 
@@ -904,7 +903,6 @@ impl TeamOpsRoute {
             10 => Some(Self::Shells),
             11 => Some(Self::AgentDetail),
             12 => Some(Self::ShellOutput),
-            13 => Some(Self::Running),
             39 => Some(Self::MachineFilter),
             _ => None,
         }
@@ -918,7 +916,6 @@ impl TeamOpsRoute {
             | Self::Shells
             | Self::AgentDetail
             | Self::ShellOutput
-            | Self::Running
             | Self::MachineFilter => Page::Team,
         }
     }
@@ -931,7 +928,6 @@ impl TeamOpsRoute {
             Self::Shells => Some("Shells"),
             Self::AgentDetail => Some("Subagents · detail"),
             Self::ShellOutput => Some("Shells · output"),
-            Self::Running => Some("Running"),
             Self::MachineFilter => Some("Tree · machine filter"),
         }
     }
@@ -1020,7 +1016,7 @@ impl ReviewStore {
 
     fn request_workspace(&mut self, id: usize) {
         self.pending_workspace =
-            matches!(id, 7..=13 | 39 | 73..=75 | 78..=80 | 82..=86).then_some(id);
+            matches!(id, 7..=12 | 39 | 73..=75 | 78..=80 | 82..=86).then_some(id);
     }
 
     pub(super) fn take_workspace(&mut self, state: &crate::ui::State) -> Option<usize> {
@@ -1031,7 +1027,14 @@ impl ReviewStore {
             (83..=86, Page::Projects) if !matches!(state.projects, Read::Loading) => {
                 self.pending_workspace.take()
             }
-            (8..=13 | 39, Page::Team) if !matches!(state.team, Read::Loading) => {
+            (8..=12 | 39, Page::Team) => {
+                if let Some(selected) = &state.chat.selected_session
+                    && !matches!(state.team, Read::Failed(_))
+                    && !crate::view::visible(&state.team, state.connection.revision())
+                        .is_some_and(|team| team.session_id == *selected)
+                {
+                    return None;
+                }
                 self.pending_workspace.take()
             }
             _ => None,
@@ -1112,6 +1115,36 @@ impl ReviewStore {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum AccessDestination {
+    Machine,
+    Account,
+    Invitation,
+    Pairing,
+    ConnectBeforePairing,
+    Recovery,
+}
+
+fn access_destination(id: usize, connected: bool) -> Option<AccessDestination> {
+    match id {
+        64 => Some(AccessDestination::Machine),
+        65 => Some(AccessDestination::Account),
+        66 => Some(AccessDestination::Invitation),
+        67 if connected => Some(AccessDestination::Pairing),
+        67 => Some(AccessDestination::ConnectBeforePairing),
+        68 => Some(AccessDestination::Recovery),
+        _ => None,
+    }
+}
+
+fn file_destination(id: usize) -> Option<crate::files::Screen> {
+    match id {
+        20 => Some(crate::files::Screen::ArtifactViewer),
+        22 => Some(crate::files::Screen::CompareRevisions),
+        _ => crate::files::Screen::from_id(u16::try_from(id).ok()?),
+    }
+}
+
 impl Desktop {
     fn close_screen_index(&mut self, window: &mut Window, cx: &mut App) {
         self.screen_index.index_open = false;
@@ -1130,14 +1163,28 @@ impl Desktop {
     ) {
         self.quick_panel = None;
         self.composer_menu = None;
-        if !matches!(id, 23..=27 | 42 | 47 | 113 | 114)
-            && self
-                .meeting
-                .as_ref()
-                .is_some_and(|panel| panel.review.is_none())
-            && self.state.meeting.room.is_none()
-        {
-            self.meeting_action(super::meeting::Action::Close, window, cx);
+        if super::meeting::Screen::from_id(id).is_some() {
+            self.open_meeting_screen(id, window, cx);
+            return;
+        }
+        if let Some(main) = self.main_window {
+            let review = self.screen_index.review_at.take().is_some();
+            if main
+                .update(cx, |root, window, cx| {
+                    if let Some(desktop) = &mut root.0 {
+                        desktop.screen_index.review_at = review.then_some(id);
+                        desktop.open_screen_destination(id, window, cx);
+                        if !super::offscreen_fixture(cx) {
+                            super::activate_interactive_window(window, cx);
+                        }
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                self.notice = Some("The main window has closed.".into());
+            }
+            return;
         }
         if !matches!(id, 28..=30 | 46 | 112)
             && self.voice.lab.as_ref().is_some_and(|host| {
@@ -1149,7 +1196,7 @@ impl Desktop {
         if !matches!(id, 31..=33 | 43 | 48 | 115 | 116) {
             self.live.open_surface = None;
         }
-        if !matches!(id, 96..=100) {
+        if file_destination(id).is_none() {
             self.files_panel.active = None;
         }
         if self.pane == Pane::Models && id != 35 {
@@ -1171,6 +1218,42 @@ impl Desktop {
             self.clear_pairing_disclosure();
             self.reset_service_form();
             self.system_opener = None;
+        }
+        if let Some(destination) =
+            access_destination(id, self.state.connection.revision().is_some())
+        {
+            match destination {
+                AccessDestination::Machine => self.open_settings_page(59, window, cx),
+                AccessDestination::Account => {
+                    self.open_settings_page(63, window, cx);
+                    self.notice = Some("Sign in to YCoding Remote in your browser. Desktop connects to the selected backend.".into());
+                }
+                AccessDestination::Invitation => {
+                    self.open_settings_page(63, window, cx);
+                    self.notice = Some("Open the private invitation link in your browser to review the issuer and destination before accepting.".into());
+                }
+                AccessDestination::Pairing => self.open_management_screen(109, window, cx),
+                AccessDestination::ConnectBeforePairing => {
+                    self.open_settings_page(59, window, cx);
+                    self.notice = Some("Connect to a backend, then open Remote & pairing.".into());
+                }
+                AccessDestination::Recovery => {
+                    self.open_settings_page(59, window, cx);
+                    if !self.state.chat.outbox.is_empty() || !self.sent_requests.is_empty() {
+                        self.notice = Some(
+                            "Check the Session for pending requests and receipts before retrying."
+                                .into(),
+                        );
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(screen) = file_destination(id) {
+            self.open_files_screen(screen, id == 22, window, cx);
+            cx.notify();
+            return;
         }
         if let Some(route) = TeamOpsRoute::for_screen(id) {
             self.dispatch(Intent::Show(route.page()));
@@ -1203,57 +1286,24 @@ impl Desktop {
             cx.notify();
             return;
         }
+        if let Some(action) = companion_action_for_screen(id) {
+            if self.state.page != Page::Chat {
+                self.dispatch(Intent::Show(Page::Chat));
+            }
+            self.pane = Pane::Transcript;
+            self.handle_companion(action, window, cx);
+            cx.notify();
+            return;
+        }
         match id {
-            14 | 15 | 40 | 41 => {
-                if self.state.page != Page::Chat {
-                    self.dispatch(Intent::Show(Page::Chat));
-                }
-                self.pane = Pane::Transcript;
-                self.handle_companion(super::companion::Action::OpenContextScreen(id), window, cx);
-            }
-            16 | 17 => {
-                if self.state.page != Page::Chat {
-                    self.dispatch(Intent::Show(Page::Chat));
-                }
-                self.pane = Pane::Transcript;
-                self.handle_companion(super::companion::Action::OpenUsageScreen(id), window, cx);
-            }
             117..=129 => {
                 self.dispatch(Intent::Show(Page::Usage));
                 if let Some(view) = crate::usage::View::for_screen(id) {
                     self.write(Intent::Usage(crate::usage::Control::Select(view)));
                 }
             }
-            18..=20 | 45 => {
+            18 | 19 | 45 => {
                 self.open_intelligent_screen(id, window, cx);
-            }
-            96..=100 => {
-                self.open_files_screen(id as u16, window, cx);
-            }
-            21 => {
-                if self.state.page != Page::Chat {
-                    self.dispatch(Intent::Show(Page::Chat));
-                }
-                self.pane = Pane::Transcript;
-                self.handle_companion(
-                    super::companion::Action::Show(crate::companion::Tab::Changes),
-                    window,
-                    cx,
-                );
-            }
-            22 | 88 => {
-                if self.state.page != Page::Chat {
-                    self.dispatch(Intent::Show(Page::Chat));
-                }
-                self.pane = Pane::Transcript;
-                self.handle_companion(
-                    super::companion::Action::Show(crate::companion::Tab::Review),
-                    window,
-                    cx,
-                );
-            }
-            23..=27 | 42 | 47 | 113 | 114 => {
-                self.open_meeting_screen(id, window, cx);
             }
             28..=30 | 46 | 112 => self.open_voice_screen(id, window, cx),
             31..=33 | 43 | 48 => {
@@ -1268,23 +1318,6 @@ impl Desktop {
             }
             49..=63 => {
                 self.open_settings_page(id, window, cx);
-            }
-            64 => {
-                self.dispatch(Intent::Show(Page::Chat));
-                self.set_atelier_view(crate::atelier::View::Focus);
-                self.pane = Pane::Transcript;
-            }
-            65 => {
-                self.open_settings_page(63, window, cx);
-            }
-            66 => {
-                self.open_settings_page(50, window, cx);
-            }
-            67 => {
-                self.open_settings_page(59, window, cx);
-            }
-            68 => {
-                self.open_settings_page(62, window, cx);
             }
             69 | 133 => {
                 if !self.palette.is_open() {
@@ -1961,9 +1994,78 @@ impl Desktop {
     }
 }
 
+fn companion_action_for_screen(id: usize) -> Option<super::companion::Action> {
+    match id {
+        14 | 15 | 40 | 41 => Some(super::companion::Action::OpenContextScreen(id)),
+        16 | 17 => Some(super::companion::Action::OpenUsageScreen(id)),
+        21 => Some(super::companion::Action::Show(
+            crate::companion::Tab::Changes,
+        )),
+        88 => Some(super::companion::Action::Show(
+            crate::companion::Tab::Review,
+        )),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn access_routes_open_backend_controls_and_require_a_connection_for_pairing() {
+        for connected in [true, false] {
+            assert_eq!(
+                access_destination(64, connected),
+                Some(AccessDestination::Machine)
+            );
+            assert_eq!(
+                access_destination(65, connected),
+                Some(AccessDestination::Account)
+            );
+            assert_eq!(
+                access_destination(66, connected),
+                Some(AccessDestination::Invitation)
+            );
+            assert_eq!(
+                access_destination(68, connected),
+                Some(AccessDestination::Recovery)
+            );
+            assert_eq!(access_destination(69, connected), None);
+        }
+        assert_eq!(
+            access_destination(67, true),
+            Some(AccessDestination::Pairing)
+        );
+        assert_eq!(
+            access_destination(67, false),
+            Some(AccessDestination::ConnectBeforePairing)
+        );
+    }
+
+    #[test]
+    fn file_destinations_open_inspection_only_and_leave_approvals_separate() {
+        use crate::files::Screen;
+        for (id, expected) in [
+            (20, Screen::ArtifactViewer),
+            (22, Screen::CompareRevisions),
+            (99, Screen::ArtifactViewer),
+            (97, Screen::CompareRevisions),
+        ] {
+            let screen = file_destination(id).unwrap();
+            assert_eq!(screen, expected);
+            let reads = crate::gpui_host::files::jump_commands(
+                screen,
+                5,
+                "ses_owner",
+                &crate::ui::State::default(),
+            );
+            assert!(reads.iter().all(|command| !command.is_mutation()));
+        }
+        for id in [18, 19, 21, 45, 88] {
+            assert_eq!(file_destination(id), None);
+        }
+    }
 
     #[test]
     fn catalog_contains_all_135_unique_screens_across_19_groups() {
@@ -2163,6 +2265,43 @@ mod tests {
     }
 
     #[test]
+    fn shell_detail_waits_for_the_selected_session_on_the_current_connection() {
+        use crate::ui::{AtRevision, ConnectionPhase, Read, State, Team};
+        let mut store = ReviewStore::load(PathBuf::new(), "own".into());
+        let mut state = State {
+            page: Page::Team,
+            ..Default::default()
+        };
+        state.connection.phase = ConnectionPhase::Ready {
+            revision: 3,
+            version: "v5".into(),
+            pid: 10,
+        };
+        state.chat.selected_session = Some("ses_current".into());
+        store.request_workspace(12);
+        assert_eq!(store.take_workspace(&state), None);
+        for (revision, id) in [(3, "ses_other"), (2, "ses_current"), (3, "ses_current")] {
+            state.team = Read::Ready(AtRevision {
+                revision,
+                value: Team {
+                    session_id: id.into(),
+                    ..Default::default()
+                },
+            });
+            let expected = if revision == 3 && id == "ses_current" {
+                Some(12)
+            } else {
+                None
+            };
+            assert_eq!(store.take_workspace(&state), expected);
+        }
+        assert_eq!(store.take_workspace(&state), None);
+        store.request_workspace(11);
+        state.team = Read::Failed("Unavailable".into());
+        assert_eq!(store.take_workspace(&state), Some(11));
+    }
+
+    #[test]
     fn team_ops_routes_match_team_hooks_contract() {
         let expected = [
             (7, TeamOpsRoute::Projects, Page::Projects, None),
@@ -2181,7 +2320,6 @@ mod tests {
                 Page::Team,
                 Some("Shells · output"),
             ),
-            (13, TeamOpsRoute::Running, Page::Team, Some("Running")),
             (
                 39,
                 TeamOpsRoute::MachineFilter,
@@ -2194,7 +2332,7 @@ mod tests {
             assert_eq!(route.page(), page);
             assert_eq!(route.subview_label(), label);
         }
-        for non_team in [0, 1, 6, 14, 38, 40, 48, 49, 135] {
+        for non_team in [0, 1, 6, 13, 14, 38, 40, 48, 49, 135] {
             assert_eq!(TeamOpsRoute::for_screen(non_team), None);
         }
     }
@@ -2224,6 +2362,41 @@ mod tests {
                 crate::gpui_host::management_console::Page::from_screen(other),
                 None
             );
+        }
+    }
+
+    #[test]
+    fn screen_index_companion_opens_wait_for_chat_transition_and_keep_close_gated() {
+        use super::super::companion::{Action, PendingOpen};
+        for id in [14, 15, 40, 41, 16, 17, 21, 88] {
+            let mut pending = PendingOpen::default();
+            let action = companion_action_for_screen(id).expect("companion screen action");
+            assert!(!pending.defer_if_awaiting(action.clone()));
+            assert!(pending.action().is_none());
+
+            pending.begin_page_intent(Page::Chat, Page::Usage);
+            assert!(pending.defer_if_awaiting(action));
+            assert!(!pending.defer_if_awaiting(Action::Close));
+
+            let resumed = pending.take_on_chat().expect("queued open on chat arrival");
+            match (id, resumed) {
+                (14 | 15 | 40 | 41, Action::OpenContextScreen(got)) => assert_eq!(got, id),
+                (16 | 17, Action::OpenUsageScreen(got)) => assert_eq!(got, id),
+                (21, Action::Show(crate::companion::Tab::Changes)) => {}
+                (88, Action::Show(crate::companion::Tab::Review)) => {}
+                (id, other) => panic!("unexpected action for screen {id}: {}", other_name(&other)),
+            }
+            assert!(pending.take_on_chat().is_none());
+        }
+        assert!(companion_action_for_screen(117).is_none());
+    }
+
+    fn other_name(action: &super::super::companion::Action) -> &'static str {
+        match action {
+            super::super::companion::Action::Show(_) => "Show",
+            super::super::companion::Action::OpenContextScreen(_) => "OpenContextScreen",
+            super::super::companion::Action::OpenUsageScreen(_) => "OpenUsageScreen",
+            _ => "Other",
         }
     }
 }

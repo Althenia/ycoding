@@ -1,6 +1,6 @@
-import { createSignal, createUniqueId, For, onCleanup, onMount, Show, type JSX } from "solid-js"
+import { createSignal, createUniqueId, For, onCleanup, onMount, Show } from "solid-js"
 import { Icon, type IconName } from "../../ui/icon"
-import { voicePreferences, voiceSummaries } from "../voice-preference"
+import { personas, voiceChatPlan, voiceConnection, voicePreferences, voiceReadiness, voiceSummaries } from "../voice-preference"
 
 const triggers = {
   34: ["plus", "Add to conversation"],
@@ -35,8 +35,14 @@ export function ComposerShortcuts(props: {
   const destinations = (): readonly Destination[] => {
     if (props.screen === 38) return tools
     if (props.screen === 34) return [[20, "file", "Artifacts"], [19, "usage", "Rollout scenarios"], [18, "package", "3D assembly"], [7, "folder", "Projects"]]
-    if (props.screen === 36) return [[18, "microphone", "Explore an assembly"], [31, "microphone", "Open Live Control"], props.meetingActive ? [26, "microphone", "Ask about meeting"] : [23, "microphone", "Start a meeting"], [28, "audio-lines", "Voice & audio"]]
+    if (props.screen === 36) return [[18, "microphone", "Explore an assembly"], [31, "microphone", "Open Live Control"], props.meetingActive ? [26, "microphone", "Ask about meeting"] : [23, "microphone", "Start a meeting"], [56, "audio-lines", "Voice & audio"], [112, "microphone", "Voice conversation"]]
     return [props.meetingActive ? [24, "audio-lines", "Open live meeting"] : [23, "audio-lines", "Start a meeting"], [31, "crosshair", "Live Control"], [28, "settings", "Voice & audio"]]
+  }
+  const voiceNote = () => {
+    const prefs = voicePreferences()
+    const plan = voiceChatPlan(prefs, voiceConnection()?.machine, voiceReadiness())
+    const effective = plan.kind === "cloud" ? { ...prefs, chat: plan.provider } : prefs
+    return `${voiceSummaries(effective).chat} · ${personas.find(item => item.id === prefs.persona)!.label}`
   }
   let button!: HTMLButtonElement
   let menu!: HTMLDivElement
@@ -48,13 +54,13 @@ export function ComposerShortcuts(props: {
     const top = viewport?.offsetTop ?? 0
     const width = viewport?.width ?? window.innerWidth
     const height = viewport?.height ?? window.innerHeight
-    const above = box.top - top - 18
-    const below = height + top - box.bottom - 18
+    const above = box.top - top - 15
+    const below = height + top - box.bottom - 17
     menu.style.maxHeight = `${Math.max(0, above, below)}px`
-    menu.style.left = `${Math.max(left + 9, Math.min(box.left, left + width - menu.offsetWidth - 9))}px`
-    menu.style.top = `${above >= menu.offsetHeight || above >= below ? box.top - menu.offsetHeight - 6 : box.bottom + 6}px`
+    menu.style.left = `${Math.max(left + 9, Math.min(box.left + (box.width - menu.offsetWidth) / 2, left + width - menu.offsetWidth - 9))}px`
+    menu.style.top = `${below >= menu.offsetHeight || below > above ? box.bottom + 8 : box.top - menu.offsetHeight - 7}px`
   }
-  const items = () => Array.from(menu.querySelectorAll("button:not(:disabled)")) as HTMLButtonElement[]
+  const items = () => Array.from(menu.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"))
   const open = () => {
     menu.showPopover()
     place()
@@ -64,7 +70,7 @@ export function ComposerShortcuts(props: {
     menu.hidePopover()
     button.focus({ preventScroll: true })
   }
-  const keyboard: JSX.EventHandler<HTMLDivElement, KeyboardEvent> = event => {
+  const keyboard = (event: KeyboardEvent) => {
     if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return
     const list = items()
     const current = list.findIndex(item => item === document.activeElement)
@@ -91,30 +97,37 @@ export function ComposerShortcuts(props: {
         window.addEventListener("resize", place)
         window.addEventListener("scroll", place, true)
         window.visualViewport?.addEventListener("resize", place)
+        window.visualViewport?.addEventListener("scroll", place)
       } else detach()
     }
     const detach = () => {
       window.removeEventListener("resize", place)
       window.removeEventListener("scroll", place, true)
       window.visualViewport?.removeEventListener("resize", place)
+      window.visualViewport?.removeEventListener("scroll", place)
     }
+    const escapeMenu = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && menu.matches(":popover-open") && menu.contains(document.activeElement)) keyboard(event)
+    }
+    window.addEventListener("keydown", escapeMenu, true)
     menu.addEventListener("toggle", toggle)
     window.addEventListener("ycoding-screen", screen)
     onCleanup(() => {
       detach()
+      window.removeEventListener("keydown", escapeMenu, true)
       menu.removeEventListener("toggle", toggle)
       window.removeEventListener("ycoding-screen", screen)
     })
   })
   return <>
-    <button ref={button} type="button" class="composer-shortcut" data-tooltip={trigger[1]} aria-label={trigger[1]} aria-controls={id} aria-haspopup="menu" aria-expanded={expanded()} onClick={() => menu.matches(":popover-open") ? close() : open()} onKeyDown={event => {
+    <button ref={button} type="button" class="composer-shortcut" data-tooltip={expanded() ? undefined : trigger[1]} aria-label={trigger[1]} aria-controls={id} aria-haspopup="menu" aria-expanded={expanded()} onClick={() => menu.matches(":popover-open") ? close() : open()} onKeyDown={event => {
       if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return
       event.preventDefault()
       open()
       if (event.key === "ArrowUp") items().at(-1)?.focus()
     }}><Icon name={trigger[0]} size={18} /></button>
     <div ref={menu} id={id} popover="auto" role="menu" aria-label={trigger[1]} class="composer-shortcuts" onKeyDown={keyboard}>
-      <Show when={props.screen === 36}><div class="composer-shortcuts__note">{voiceSummaries(voicePreferences()).chat} · {voicePreferences().persona}</div></Show>
+      <Show when={props.screen === 36}><div class="composer-shortcuts__note">{voiceNote()}</div></Show>
       <Show when={props.screen === 34}>
         <button type="button" tabindex="-1" role="menuitem" disabled={props.disabled} onClick={() => { close(); props.attach?.() }}><Icon name="paperclip" />Attach a file</button>
       </Show>

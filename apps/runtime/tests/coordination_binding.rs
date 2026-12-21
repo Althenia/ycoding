@@ -152,6 +152,7 @@ impl Fixture {
             name: "Binding".into(),
             master_session_id: session::Id::new("ses_bind_master").unwrap(),
             member_session_ids: vec![session::Id::new("ses_bind_member").unwrap()],
+            outcome: None,
         };
         self.core.coordination.create(input).await.unwrap().id
     }
@@ -636,6 +637,7 @@ fn production_worker_catches_up_durable_events_committed_while_stopped_from_curs
                     name: "CrashRecovery".into(),
                     master_session_id: session::Id::new("ses_bind_master").unwrap(),
                     member_session_ids: vec![session::Id::new("ses_bind_member").unwrap()],
+                    outcome: None,
                 })
                 .await
                 .unwrap();

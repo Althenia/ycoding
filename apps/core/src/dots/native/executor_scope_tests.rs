@@ -10,9 +10,9 @@ use crate::{
     },
     resources::{config, credential},
 };
-use std::collections::BTreeMap;
 use futures_channel::oneshot;
 use futures_util::FutureExt;
+use std::collections::BTreeMap;
 use ycoding_schema::{location, model, parse_json};
 
 #[derive(Default)]
@@ -347,7 +347,7 @@ impl Fixture {
                 autonomy: Some(parse_json(r#"{"mode":"normal","permissions":"manual","guardrails":"manual","answers":"manual","goal":{"text":"Synthetic goal","iteration":0,"noProgress":0,"maxNoProgress":3,"status":"completed"}}"#).unwrap()),
                 autonomy_revision: 0, orchestration_revision: 0, agent: Some("test".into()),
                 model: None, profile_binding: None, daybreak: None, time_created: 1,
-                time_updated: 1, time_archived: None, time_active: None, time_pinned: None,
+                time_updated: 1, time_archived: None, time_removed: None, time_active: None, time_pinned: None,
                 time_suspended: None, usage_pruned_through: None, origin: None, scope: "bound".into(),
             })?;
             Ok(())

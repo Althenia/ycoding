@@ -134,11 +134,16 @@ fn fixture(catalog: Catalog, refresh: CatalogTask) -> CatalogServices {
         plugins: vec![
             plugin::Info {
                 id: "ycoding.agent".into(),
+                kind: None,
+                tools: None,
             },
             plugin::Info {
                 id: "trusted-process".into(),
+                kind: None,
+                tools: None,
             },
         ],
+        activation: None,
         ready: task(Ok(())),
         refresh,
     }
@@ -1261,4 +1266,197 @@ async fn stateless_generation_reaches_real_provider_adapter_and_returns_typed_te
         provider.await.unwrap();
         drop(client); server.shutdown().await.unwrap();
     }).await;
+}
+
+#[compio::test]
+async fn skill_and_plugin_lists_expose_typed_metadata_sanitize_non_logical_names_and_reflect_updates()
+ {
+    use ycoding_core::ycoding_schema::skill::SourceKind;
+
+    bounded(async {
+        let mut catalogs = fixture(base_catalog(), task(Ok(())));
+        {
+            let mut skills = catalogs.skills.lock().await;
+            let mut extra = ycoding_core::ycoding_schema::skill::Info::decode(
+                &parse_json(
+                    r#"{"id":"extra-dir","name":"Extra","slash":false,"autoinvoke":true,"location":"/opt/extra-skills/extra/SKILL.md","content":"extra"}"#,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            extra.source = None;
+            skills.source(Source::Embedded(
+                ycoding_core::ycoding_schema::skill::EmbeddedSource { skill: extra },
+            ));
+            let mut pulled = ycoding_core::ycoding_schema::skill::Info::decode(
+                &parse_json(
+                    r#"{"id":"remote-url","name":"Remote","slash":true,"autoinvoke":false,"location":"/cache/skills/remote-url/SKILL.md","content":"url"}"#,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            pulled.source = Some(SourceKind::Url);
+            skills.source(Source::Embedded(
+                ycoding_core::ycoding_schema::skill::EmbeddedSource { skill: pulled },
+            ));
+        }
+        catalogs.plugins = vec![
+            plugin::Info {
+                id: "ycoding.tool.read".into(),
+                kind: Some(plugin::Kind::Builtin),
+                tools: Some(vec!["read".into()]),
+            },
+            plugin::Info {
+                id: "ycoding.agent".into(),
+                kind: Some(plugin::Kind::Builtin),
+                tools: Some(vec![]),
+            },
+            plugin::Info {
+                id: "company.policy".into(),
+                kind: Some(plugin::Kind::Extension),
+                tools: Some(vec![
+                    "company_lookup".into(),
+                    "/usr/bin/secret".into(),
+                    "bad tool".into(),
+                    "company_lookup".into(),
+                ]),
+            },
+            plugin::Info {
+                id: "ext.pending".into(),
+                kind: Some(plugin::Kind::Extension),
+                tools: None,
+            },
+            plugin::Info {
+                id: "legacy.unreported".into(),
+                kind: None,
+                tools: None,
+            },
+            plugin::Info {
+                id: "/Users/alice/secret.bin".into(),
+                kind: Some(plugin::Kind::Extension),
+                tools: Some(vec!["secret_tool".into()]),
+            },
+            plugin::Info {
+                id: "./probe.mjs".into(),
+                kind: Some(plugin::Kind::Extension),
+                tools: Some(vec![]),
+            },
+            plugin::Info {
+                id: "https://user:pass@host/p?token=secret".into(),
+                kind: Some(plugin::Kind::Extension),
+                tools: Some(vec![]),
+            },
+        ];
+        let server = start(settings(catalogs, None), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+
+        let skills: v5::SkillListResult = ask(
+            &mut client,
+            "skill.list",
+            location_scope("/project"),
+            v5::SkillListRequest {
+                query: query("/project", None),
+            },
+        )
+        .await;
+        let skill_meta = skills
+            .data
+            .items
+            .iter()
+            .map(|item| (units(&item.id), (item.scope, item.source, item.autoinvoke)))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            skill_meta.get("first"),
+            Some(&(
+                Some(v5::ConfigurationScope::ConfigurationscopeProject as i32),
+                Some(v5::SkillSource::Project as i32),
+                Some(false),
+            ))
+        );
+        assert_eq!(
+            skill_meta.get("global"),
+            Some(&(
+                Some(v5::ConfigurationScope::ConfigurationscopeGlobal as i32),
+                Some(v5::SkillSource::Global as i32),
+                Some(false),
+            ))
+        );
+        assert_eq!(
+            skill_meta.get("builtin"),
+            Some(&(
+                None,
+                Some(v5::SkillSource::Builtin as i32),
+                Some(false),
+            ))
+        );
+        assert_eq!(
+            skill_meta.get("extra-dir"),
+            Some(&(
+                None,
+                Some(v5::SkillSource::Directory as i32),
+                Some(true),
+            ))
+        );
+        assert_eq!(
+            skill_meta.get("remote-url"),
+            Some(&(
+                None,
+                Some(v5::SkillSource::Url as i32),
+                Some(false),
+            ))
+        );
+
+        let plugins: v5::PluginListResult = ask(
+            &mut client,
+            "plugin.list",
+            location_scope("/project"),
+            v5::PluginListRequest {
+                query: query("/project", None),
+            },
+        )
+        .await;
+        let projected = plugins
+            .data
+            .items
+            .iter()
+            .map(|item| {
+                (
+                    units(&item.id),
+                    item.kind,
+                    item.tools
+                        .as_ref()
+                        .map(|list| list.items.iter().map(units).collect::<Vec<_>>()),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            projected,
+            vec![
+                (
+                    "ycoding.tool.read".into(),
+                    Some(v5::PluginKind::Builtin as i32),
+                    Some(vec!["read".into()]),
+                ),
+                (
+                    "ycoding.agent".into(),
+                    Some(v5::PluginKind::Builtin as i32),
+                    Some(vec![]),
+                ),
+                (
+                    "company.policy".into(),
+                    Some(v5::PluginKind::Extension as i32),
+                    Some(vec!["company_lookup".into()]),
+                ),
+                (
+                    "ext.pending".into(),
+                    Some(v5::PluginKind::Extension as i32),
+                    None,
+                ),
+                ("legacy.unreported".into(), None, None),
+            ]
+        );
+        drop(client);
+        server.shutdown().await.unwrap();
+    })
+    .await;
 }

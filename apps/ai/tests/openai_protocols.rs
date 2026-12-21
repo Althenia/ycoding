@@ -618,6 +618,7 @@ fn openai_chat_and_responses_refusals_settle_as_content_filter() {
         result.finish_reason,
         ycoding_ai::llm::FinishReason::ContentFilter
     );
+    assert_eq!(result.text().as_str(), Some("I can't help with that."));
     let plain = response(
         &mut OpenAIChat::parser(&chat),
         &[
@@ -639,6 +640,7 @@ fn openai_chat_and_responses_refusals_settle_as_content_filter() {
         ],
     ] {
         let result = response(&mut OpenAIResponses::parser(&responses), &frames).unwrap();
+        assert_eq!(result.text().as_str(), Some("I can't"));
         assert_eq!(
             result.finish_reason,
             ycoding_ai::llm::FinishReason::ContentFilter,
@@ -891,6 +893,74 @@ mod responses_parity {
     }
 
     #[test]
+    fn unconfirmed_output_withholds_the_entire_local_batch_and_preserves_usage() {
+        let request = Request::new(Route::openai_responses().model("fixture"));
+        let done = r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"first","name":"lookup","arguments":"{}"}}"#;
+        let completed = r#"{"type":"response.completed","response":{"usage":{"output_tokens":7}}}"#;
+        for partial in [
+            r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"next","name":"lookup","arguments":""}}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc","call_id":"next","name":"lookup","status":"incomplete","arguments":"{}"}}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"function_call","call_id":"next","name":"lookup"}}"#,
+            r#"{"type":"response.output_item.done","item":{"type":"message","id":"msg","status":"incomplete","content":[{"type":"output_text","text":"Partial"}]}}"#,
+        ] {
+            let result = response(
+                &mut OpenAIResponses::parser(&request),
+                &[done, partial, completed],
+            )
+            .unwrap();
+            assert_eq!(result.finish_reason, FinishReason::Incomplete, "{partial}");
+            assert_eq!(result.usage.unwrap().output_tokens, Some(7.0));
+            assert!(
+                !result.events.iter().any(|event| matches!(
+                    event,
+                    Event::ToolCall(_) | Event::ToolInputError { .. }
+                ))
+            );
+        }
+        let result = response(
+            &mut OpenAIResponses::parser(&request),
+            &[done, done, completed],
+        )
+        .unwrap();
+        assert_eq!(result.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(
+            result
+                .events
+                .iter()
+                .filter(|event| matches!(event, Event::ToolCall(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn contradictory_final_calls_and_error_envelopes_never_authorize_dispatch() {
+        let request = Request::new(Route::openai_responses().model("fixture"));
+        let done = r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc","call_id":"first","name":"lookup","arguments":"{}"}}"#;
+        for terminal in [
+            r#"{"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc","call_id":"other","name":"lookup","arguments":"{}"}]}}"#,
+            r#"{"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc","call_id":"first","name":"lookup","arguments":"{\"q\":1}"}]}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","error":{"code":"server_error","message":"failure"}}}"#,
+        ] {
+            let mut parser = OpenAIResponses::parser(&request);
+            assert!(
+                !parser
+                    .push(&parse_json(done).unwrap())
+                    .unwrap()
+                    .iter()
+                    .any(|event| matches!(event, Event::ToolCall(_)))
+            );
+            assert_eq!(
+                parser
+                    .push(&parse_json(terminal).unwrap())
+                    .unwrap_err()
+                    .reason,
+                Reason::InvalidProviderOutput
+            );
+        }
+    }
+
+    #[test]
     fn does_not_synthesize_a_call_from_unfinished_or_absent_arguments() {
         let request = Request::new(Route::openai_responses().model("fixture"));
         let result = response(&mut OpenAIResponses::parser(&request), &[
@@ -899,7 +969,7 @@ mod responses_parity {
             r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_b","call_id":"call_b","name":"lookup"}}"#,
             r#"{"type":"response.completed","response":{"output":[{"type":"function_call","id":"fc_a","call_id":"call_a","name":"lookup","arguments":"{}","status":"incomplete"}]}}"#,
         ]).unwrap();
-        assert_eq!(result.finish_reason, FinishReason::Stop);
+        assert_eq!(result.finish_reason, FinishReason::Incomplete);
         assert!(
             !result
                 .events

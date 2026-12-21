@@ -39,7 +39,7 @@ sources:
   resource: repo:///docs/runtime.md#conversational-voice
 generated:
   by: agent:ycoding
-  at: '2026-12-15T10:59:31Z'
+  at: '2026-12-20T01:36:30Z'
 verified: []
 ---
 
@@ -54,7 +54,7 @@ A YCoding client sends `session.prompt` with text, attachments and a delivery of
 
 The connector’s status control and `session.status` use the same bounded root sets from one published Session index revision. Live request kinds and open reviews determine attention without loading Locations or enumerating idle Sessions.[^arch-doc]
 
-`session.artifact.resolve` and `session.artifact.list` locate files and page directories on the producing runtime. `session.artifact.read` returns revision-bound ranges up to 1 MiB. Task evidence requires recorded ownership and a scoped grant; a managed worktree resolves only while the Session's own repository registers it; any other path outside the Session directory needs the Session's `external_directory` permission; paths in messages grant nothing. Unix traversal refuses symlinks.[^artifact-ranges]
+`session.artifact.resolve` and `session.artifact.list` locate files and page directories on the producing runtime. `session.artifact.read` returns revision-bound ranges up to 1 MiB. Task evidence requires recorded ownership and a scoped grant; a managed worktree resolves only while its owning Session’s repository registers it; any other path outside the owning Session’s directory needs the owning Session’s `external_directory` permission; paths in messages grant nothing. Unix traversal refuses symlinks.[^artifact-ranges]
 
 `session.subagent.list` reports the active count for all direct children of the requested parent, not just the current page. Web and Desktop report running shells separately, qualifying incomplete owner coverage or a truncated list without treating missing data as zero.[^spec-session]
 
@@ -101,6 +101,8 @@ The terminal Session picker coalesces pending ancestor reads in one refresh and 
 
 Session history retains missing directories without offering them as active workspaces. The remote connector checks recorded ownership for archive, unarchive and removal even when the working directory is gone. Removal of a previously deleted Session acknowledges its deletion marker without repeating the operation; unknown IDs are rejected.[^runtime-remote]
 
+A Web Session link selects its own machine before opening the requested dock. The Sessions panel keeps stale inventory read-only and offers Retry. The Session library across Web, Desktop, and TUI keeps Recent, Archived, and Removed distinct alongside search and Manage actions (TUI `Switch session` labels `time.removed` as `Removed` and `time.archived`-only as `Archived`, offering `Archive` and `Remove from workspace`): regular `session.archive` sets `time.archived`, while reversible workspace removal passes optional wire `payload: { removed: true }` (`session_archive_Request.payload` field `2`, no `input` alias; JS high-level `request.input` unchanged; `session.archived.2` optional `removed: true`, `Session.Info.time.removed` field `6`); old peers without `removed` treat it as a regular archive. `session.unarchive` (Undo removal / Restore) clears both timestamps without restarting work, ignoring stale events and keeping existing Session auth scope. Permanent deletion (`session.remove`) is a separate confirmed action that writes a tombstone, always wins, and cannot be undone. Archive, removal, and restore persist across reload, retry, vanished directories, and reconnect, and invalidate remote inventory after view catch-up even for unopened Sessions. Cancellable background roster reads share the remaining frame budget without delaying admission of active Team reads behind them.[^runtime-remote]
+
 The Web client keeps confirmed workspace and Session rows when an inventory read fails; an inventory service failure does not mark the connected machine offline.[^runtime-remote]
 
 The TUI reads Location Forms by directory and workspace independently of Session decisions. A failed read preserves the last confirmed list read-only, and a successful refresh clears the Forms error without changing Session status.[^runtime-forms]
@@ -134,7 +136,6 @@ Voice uses authenticated tracks outside ordinary operation dispatch. The relay c
 - [Cue and Recall](./cue-recall.md)
 
 [^meeting-wire]: repo:///specs/wire-operation-inventory.md#meeting-participant
-[^runtime-voice]: repo:///docs/runtime.md#conversational-voice
 [^arch-doc]: repo:///docs/architecture.md
 [^spec-session]: repo:///specs/session.md
 [^artifact-ranges]: repo:///docs/runtime.md#transcript-history
@@ -146,3 +147,4 @@ Voice uses authenticated tracks outside ordinary operation dispatch. The relay c
 [^runtime-forms]: repo:///docs/runtime.md#question-and-form-lifetime
 [^spec-restart]: repo:///specs/session-restart-continuation.md
 [^spec-instructions]: repo:///specs/instruction-sync-proposal.md
+[^runtime-voice]: repo:///docs/runtime.md#conversational-voice

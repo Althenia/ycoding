@@ -44,6 +44,7 @@ fn row(id: &str) -> tables::Session {
         time_created: 1,
         time_updated: 1,
         time_archived: None,
+        time_removed: None,
         time_active: None,
         time_pinned: None,
         time_suspended: None,
@@ -111,6 +112,7 @@ fn input(master: &str, members: &[&str]) -> c::CreateInput {
             .iter()
             .map(|id| session::Id::new(*id).unwrap())
             .collect(),
+        outcome: None,
     }
 }
 fn update(revision: i64) -> c::UpdateInput {
@@ -478,6 +480,175 @@ async fn archived_retention_is_not_new_admission_and_foreign_directory_projects_
             .unwrap()
             .is_some()
     );
+}
+
+#[compio::test]
+async fn project_outcome_persists_across_reopen_rejects_invalid_and_stays_inert() {
+    let dir = std::env::temp_dir().join(format!(
+        "ycoding-core-coord-outcome-reopen-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("core.redb");
+    let store = Store::initialize(
+        &db,
+        Options::core(),
+        native::catalog(DatabaseKind::Core),
+        Metadata::new([31; 16], 1),
+    )
+    .unwrap();
+    store
+        .submit(|tx| {
+            project::ProjectTable::insert(
+                tx,
+                &project::Project {
+                    id: "prj_coord".into(),
+                    worktree: "/synthetic".into(),
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                    sandboxes: vec![],
+                    commands: None,
+                },
+            )?;
+            for id in [
+                "ses_master",
+                "ses_member",
+                "ses_other",
+                "ses_supervisor",
+                "ses_grandchild",
+            ] {
+                let mut r = row(id);
+                if id == "ses_supervisor" {
+                    r.parent_id = Some("ses_master".into());
+                }
+                if id == "ses_grandchild" {
+                    r.parent_id = Some("ses_supervisor".into());
+                }
+                tables::SessionTable::insert(tx, &r)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let feed = Feed::attach(&store.client());
+    let service = Service::new(store.client(), feed.clone());
+    let watermark = feed.watermark();
+
+    for invalid in [
+        "".to_owned(),
+        " \t\r\n".to_owned(),
+        "\u{00a0}\u{3000}\u{feff}".to_owned(),
+        "x".repeat(2001),
+        format!("{}x", "😀".repeat(1000)),
+    ] {
+        let mut bad = input("ses_master", &["ses_member"]);
+        bad.outcome = Some(invalid.into());
+        assert_eq!(
+            service.create(bad).await.unwrap_err().reason(),
+            Some("Coordination.InvalidInputError")
+        );
+    }
+    assert_eq!(feed.watermark(), watermark);
+    assert!(service.list().unwrap().is_empty());
+
+    let mut ineligible = input("ses_master", &["ses_supervisor"]);
+    ineligible.outcome = Some("Must roll back atomically".into());
+    assert_eq!(
+        service.create(ineligible).await.unwrap_err().reason(),
+        Some("Coordination.IneligibleSessionError")
+    );
+    assert_eq!(feed.watermark(), watermark);
+    assert!(service.list().unwrap().is_empty());
+
+    let outcome: LosslessString = format!("Ship #82 {}", "😀".repeat(995)).into();
+    let mut with_outcome = input("ses_master", &["ses_member"]);
+    with_outcome.outcome = Some(outcome.clone());
+    let created = service.create(with_outcome).await.unwrap();
+    assert_eq!(created.outcome, Some(outcome.clone()));
+    assert!(!created.active);
+    assert_eq!(
+        service.get(&created.id).unwrap().outcome,
+        Some(outcome.clone())
+    );
+
+    let mut rename = update(0);
+    rename.name = Some("Renamed".into());
+    let updated = service.update(&created.id, rename).await.unwrap();
+    assert_eq!(updated.outcome, Some(outcome.clone()));
+
+    let unset = service.create(input("ses_other", &[])).await.unwrap();
+    assert_eq!(unset.outcome, None);
+    assert_eq!(service.get(&unset.id).unwrap().outcome, None);
+
+    let snapshot = store.snapshot().unwrap();
+    assert!(
+        snapshot
+            .scan::<tables::PendingTable>(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded, 4)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        snapshot
+            .scan::<tables::MessageTable>(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded, 4)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        snapshot
+            .get::<ycoding_store::resources::KvTable>(&key(ycoding_store::coordination::work_name(
+                created.id.as_lossless()
+            )
+            .as_str()
+            .unwrap()))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        snapshot
+            .get::<ycoding_store::resources::KvTable>(&key(
+                ycoding_store::coordination::context_name(created.id.as_lossless())
+                    .as_str()
+                    .unwrap()
+            ))
+            .unwrap()
+            .is_none()
+    );
+    for id in ["ses_master", "ses_member"] {
+        let session = snapshot
+            .get::<tables::SessionTable>(&key(id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.permission, None);
+        assert_eq!(session.autonomy, None);
+        assert_eq!(session.orchestration_revision, 0);
+    }
+    drop(snapshot);
+    drop(service);
+    drop(feed);
+    store.shutdown().unwrap();
+
+    let reopened_store =
+        Store::open(&db, Options::core(), native::catalog(DatabaseKind::Core)).unwrap();
+    let reopened = Service::new(
+        reopened_store.client(),
+        Feed::attach(&reopened_store.client()),
+    );
+    assert_eq!(reopened.get(&created.id).unwrap().outcome, Some(outcome));
+    assert_eq!(reopened.get(&unset.id).unwrap().outcome, None);
+    drop(reopened);
+    reopened_store.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

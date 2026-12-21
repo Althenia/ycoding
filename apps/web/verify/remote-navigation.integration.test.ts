@@ -186,39 +186,39 @@ describe("remote navigation", () => {
     const report = `(() => {
       const visible = (element) => element instanceof HTMLElement && getComputedStyle(element).display !== "none" && element.getBoundingClientRect().width > 0
       const row = [...document.querySelectorAll('.sessions-table__row')].find((candidate) => candidate.querySelector('.sessions-table__name')?.textContent.trim() === '${title}')
-      const card = [...document.querySelectorAll('.running-sessions__item')].find((candidate) => candidate.querySelector('.running-sessions__title')?.textContent === '${title}')
+      const chip = row?.querySelector('.sessions-table__status .chip') ?? null
       return {
-        chips: row ? [...row.querySelectorAll('.sessions-table__status .chip')].map((chip) => chip.textContent.trim()) : null,
+        chips: row ? [...row.querySelectorAll('.sessions-table__status .chip')].map((entry) => entry.textContent.trim()) : null,
         rowDot: row?.querySelector('.attention-dot') != null,
-        card: card?.querySelector('.running-sessions__status')?.textContent.trim() ?? null,
-        cardColor: card ? getComputedStyle(card.querySelector('.running-sessions__status')).color : null,
+        chipColor: chip ? getComputedStyle(chip).color : null,
         navDot: visible(document.querySelector('.top-bar__switcher .attention-dot')),
         navLabel: document.querySelector('.top-bar__switcher')?.getAttribute('aria-label') ?? null,
         overflow: document.documentElement.scrollWidth > innerWidth,
       }
     })()`
+    const decodeReport = (value: unknown) => { const record = decodeRecord(value); return { ...record, chips: (decodeNullable(decodeArray(decodeString)))(record["chips"]), rowDot: (decodeBoolean)(record["rowDot"]), chipColor: (decodeNullable(decodeString))(record["chipColor"]), navDot: (decodeBoolean)(record["navDot"]), navLabel: (decodeNullable(decodeString))(record["navLabel"]), overflow: (decodeBoolean)(record["overflow"]) } }
     const filter = (name: string) => `[...document.querySelectorAll('.session-filters__option')].filter((button) => button.getClientRects().length > 0).find((button) => button.textContent.trim().replace(/\\s*\\(?\\d+\\)?$/, '') === '${name}').click()`
     try {
       for (const theme of themes) {
         for (const [width, height] of [[390, 844], [1440, 900]] as const) {
           await page.setViewport(width, height)
           await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&noSelection=1&theme=${theme}`)
-          await until(page, `window.remoteStatus && document.querySelectorAll(".sessions-table__name").length > 0 && document.querySelectorAll(".running-sessions__item").length > 0`)
+          await until(page, `window.remoteStatus && document.querySelectorAll(".sessions-table__name").length > 0`)
           await page.evaluate(`window.remoteStatus([], ["ses_fixture"])`)
-          await until(page, `(${report}).card === 'Waiting for you'`)
-          const waiting = await page.evaluate(report, (value: unknown) => { const record = decodeRecord(value); return { ...record, chips: (decodeNullable(decodeArray(decodeString)))(record["chips"]), rowDot: (decodeBoolean)(record["rowDot"]), card: (decodeNullable(decodeString))(record["card"]), cardColor: (decodeNullable(decodeString))(record["cardColor"]), navDot: (decodeBoolean)(record["navDot"]), navLabel: (decodeNullable(decodeString))(record["navLabel"]), overflow: (decodeBoolean)(record["overflow"]) } })
+          await until(page, `(${report}).chips?.[0] === 'Waiting for you'`)
+          const waiting = await page.evaluate(report, decodeReport)
           expect(waiting.chips).toEqual(["Waiting for you"])
           expect(waiting.rowDot).toBe(true)
           expect(waiting.navDot).toBe(true)
 
           await page.evaluate(`window.remoteStatus([], ["ses_fixture"], [], ["ses_fixture"])`)
-          await until(page, `(${report}).card === 'Background result lost' && (${report}).chips?.[0] === 'Background result lost'`)
-          const lost = await page.evaluate(report, (value: unknown) => { const record = decodeRecord(value); return { ...record, chips: (decodeNullable(decodeArray(decodeString)))(record["chips"]), rowDot: (decodeBoolean)(record["rowDot"]), card: (decodeNullable(decodeString))(record["card"]), cardColor: (decodeNullable(decodeString))(record["cardColor"]), navDot: (decodeBoolean)(record["navDot"]), navLabel: (decodeNullable(decodeString))(record["navLabel"]), overflow: (decodeBoolean)(record["overflow"]) } })
+          await until(page, `(${report}).chips?.[0] === 'Background result lost'`)
+          const lost = await page.evaluate(report, decodeReport)
           expect(lost.chips).toEqual(["Background result lost"])
           expect(lost.rowDot).toBe(false)
           expect(lost.navDot).toBe(false)
           expect(lost.navLabel).not.toMatch(/waiting/)
-          expect(lost.cardColor).toBe(waiting.cardColor)
+          expect(lost.chipColor).toBe(waiting.chipColor)
           expect(lost.overflow).toBe(false)
           await capture(page, `lost-session-${width}-${theme}`)
 
@@ -230,19 +230,18 @@ describe("remote navigation", () => {
 
           await page.evaluate(`window.remoteStatus(['ses_fixture'], ["ses_fixture"], [], ["ses_fixture"])`)
           await until(page, `(${report}).chips?.[0] === 'Background result lost' && (${report}).chips?.[1] === undefined`)
-          const running = await page.evaluate(report, (value: unknown) => { const record = decodeRecord(value); return { ...record, chips: (decodeNullable(decodeArray(decodeString)))(record["chips"]), rowDot: (decodeBoolean)(record["rowDot"]), card: (decodeNullable(decodeString))(record["card"]), cardColor: (decodeNullable(decodeString))(record["cardColor"]), navDot: (decodeBoolean)(record["navDot"]), navLabel: (decodeNullable(decodeString))(record["navLabel"]), overflow: (decodeBoolean)(record["overflow"]) } })
-          expect(running.card).toBe("Background result lost")
+          const running = await page.evaluate(report, decodeReport)
+          expect(running.chips).toEqual(["Background result lost"])
           expect(running.rowDot).toBe(false)
 
           await page.evaluate(`window.remoteStatus([], ["ses_fixture"], ["ses_fixture"])`)
           await until(page, `(${report}).chips?.[0] === 'Failed'`)
-          expect((await page.evaluate(report, (value: unknown) => { const record = decodeRecord(value); return { ...record, chips: (decodeNullable(decodeArray(decodeString)))(record["chips"]), rowDot: (decodeBoolean)(record["rowDot"]), card: (decodeNullable(decodeString))(record["card"]), cardColor: (decodeNullable(decodeString))(record["cardColor"]), navDot: (decodeBoolean)(record["navDot"]), navLabel: (decodeNullable(decodeString))(record["navLabel"]), overflow: (decodeBoolean)(record["overflow"]) } })).card).not.toBe("Background result lost")
+          expect((await page.evaluate(report, decodeReport)).chips).not.toContain("Background result lost")
 
           await page.evaluate(`window.remoteStatus([], [])`)
           await until(page, `!(${report}).chips?.length || (${report}).chips?.[0] === 'Idle'`)
-          const cleared = await page.evaluate(report, (value: unknown) => { const record = decodeRecord(value); return { ...record, chips: (decodeNullable(decodeArray(decodeString)))(record["chips"]), rowDot: (decodeBoolean)(record["rowDot"]), card: (decodeNullable(decodeString))(record["card"]), cardColor: (decodeNullable(decodeString))(record["cardColor"]), navDot: (decodeBoolean)(record["navDot"]), navLabel: (decodeNullable(decodeString))(record["navLabel"]), overflow: (decodeBoolean)(record["overflow"]) } })
+          const cleared = await page.evaluate(report, decodeReport)
           expect(cleared.chips).not.toContain("Background result lost")
-          expect(cleared.card).not.toBe("Background result lost")
           expect(cleared.rowDot).toBe(false)
         }
       }

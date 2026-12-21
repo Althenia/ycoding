@@ -29,20 +29,21 @@ Session	Export session transcript		⌃x x	/export
 Session	Export attachment			
 Session	Inspect Session terminal			
 Session	Toggle subagent picker		↓, ⌃x ↓	
-Session	Swarm		⌃x w	/swarm
+Session	Swarm		⌃x w	/swarm /team
 Session	Open editor		⌃x e	/editor
 Session	Open BTW side chat			/btw
 Session	Suggest next message			/suggest
 Session	Generate prompt	Draft a prompt from a rough intent		/prompt
-Session	Shell output			
+Session	Shell output			/shells
 Session	Captured changes			
 Session	Retry captured changes			
-Session	Pending prompts		⌃x q	
+Session	Pending prompts		⌃x q	/pending /queue
 Session	Pending decisions		⌃x r	
 Session	Move session	Move to another project dir		/move
 Session	Connect Chrome			
 Session	Isolated browser			
-Session	Open context breakdown			
+Session	Voice conversation			/voice
+Session	Open context breakdown			/context
 Session	Session memory			
 Autonomy	Goal: off (toggle on)			
 Autonomy	Autonomous			
@@ -67,13 +68,14 @@ Integration	Connect integration			/connect
 Integration	Refresh models and providers			
 System	Open settings			/settings
 System	Telemetry: off	Toggle telemetry on this machine		
-System	View status		⌃x s	/status
+System	View status		⌃x s	/status /monitor
 System	Pair device			/pair
 System	View debug info			/debug
 System	Switch theme		⌃x t	/themes
 System	Switch to light mode	Toggle between dark and light		
 System	Lock theme mode	Keep the current mode instead of following the terminal theme		
 System	Help			/help
+System	Commands		⌃p	/commands
 System	Open documentation	Open the YCoding documentation in your browser		/docs
 System	Exit the app		⌃c, ⌃d, ⌃x q	/exit /quit /q
 System	Toggle debug panel			
@@ -87,7 +89,7 @@ System	Disable diff wrapping	Toggle diff line wrapping
 System	Disable paste summary	Toggle compact summaries of pasted text		
 Prompt	Skills			/skills
 VCS	Open diff viewer			/diff
-Debug	Open scrap screen			
+Debug	Open scrap screen			/scrap
 Services	Dots connection			/dots
 Dots	Dot threads		⌃x k	/dot-threads /dots-threads /dot
 Machine	Keep machine awake		● off · lid not provided	/keep-awake

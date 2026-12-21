@@ -215,3 +215,63 @@ fn skill_scope_treats_a_project_directory_without_utf8_as_a_plain_path() {
         Some(Scope::Project)
     );
 }
+
+#[compio::test]
+async fn skill_source_metadata_and_preserved_scope_without_widening_eligibility() {
+    use ycoding_schema::{DomainEncode, JsonValue};
+
+    let base = std::env::temp_dir().join(format!(
+        "ycoding-skill-source-oracle-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let base = fs::canonicalize(base).unwrap();
+    let roots = Roots::development(&base).unwrap();
+    let project = base.join("work/repo");
+    fs::create_dir_all(&project).unwrap();
+    write_skill(&project.join(".ycoding/skills"), "proj-skill");
+    write_skill(&roots.config.join("skills"), "global-skill");
+    write_skill(&roots.config.join(".ycoding/skills"), "config-nested");
+    write_skill(&roots.repos.join("repo_1/skills"), "repo-config-skill");
+    let entries = [
+        Entry::Directory(roots.config.clone()),
+        Entry::Directory(roots.config.join(".ycoding")),
+        Entry::Directory(roots.repos.join("repo_1")),
+        Entry::Directory(project.join(".ycoding")),
+    ];
+    let mut service =
+        skill::Service::from_entries(&entries, &project, &roots.home, &roots.cache).unwrap();
+    let discovered = service.list().await.unwrap();
+    let by_id = discovered
+        .iter()
+        .map(|info| (info.id.to_utf8().unwrap(), info))
+        .collect::<BTreeMap<_, _>>();
+
+    assert_eq!(
+        skill::scope(by_id["proj-skill"], Some(&project), &roots),
+        Some(Scope::Project)
+    );
+    assert_eq!(
+        skill::scope(by_id["global-skill"], Some(&project), &roots),
+        Some(Scope::Global)
+    );
+    assert_eq!(
+        skill::scope(by_id["config-nested"], Some(&project), &roots),
+        None
+    );
+    assert_eq!(
+        skill::scope(by_id["repo-config-skill"], Some(&project), &roots),
+        None
+    );
+    assert_eq!(skill::scope(by_id["ycoding"], Some(&project), &roots), None);
+
+    let JsonValue::Object(builtin_json) = by_id["ycoding"].encode() else {
+        panic!("expected skill JSON object");
+    };
+    assert_eq!(
+        builtin_json.get(&"source".into()),
+        Some(&JsonValue::String("builtin".into()))
+    );
+    fs::remove_dir_all(base).unwrap();
+}

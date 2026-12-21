@@ -108,6 +108,9 @@ async fn live_provider_transcribes_chunks_via_gemini_4_live_translate() {
         .unwrap();
     assert_eq!(transcripts.len(), 1);
     assert_eq!(transcripts[0].text, "Ship on Friday");
+    let translation = transcripts[0].translation.as_ref().unwrap();
+    assert_eq!(translation.original.as_deref(), Some("ปล่อยวันศุกร์"));
+    assert_eq!(translation.target_language, "en");
     assert_eq!(transcripts[0].start_ms, 1000.0);
     assert!(transcripts[0].end_ms > 1000.0);
     provider.dispose().await;
@@ -186,6 +189,7 @@ async fn live_provider_transcribes_chunks_via_openai_gpt_live() {
         .unwrap();
     assert_eq!(transcripts.len(), 1);
     assert_eq!(transcripts[0].text, "Approve the database migration");
+    assert!(transcripts[0].translation.is_none());
     provider.dispose().await;
     let _ = timeout(Duration::from_secs(5), server).await;
 }

@@ -1049,13 +1049,18 @@ pub(crate) fn synthetic_data(data: &JsonValue) -> R<v5::SessionPendingSyntheticD
     })
 }
 
-pub fn pending(record: &Pending) -> R<v5::SessionPendingInfo> {
+pub fn pending(record: &Pending, include_edit_revision: bool) -> R<v5::SessionPendingInfo> {
     use v5::session_pending_info::Kind;
     let delivery = delivery(record.delivery.as_ref().and_then(LosslessString::as_str))?;
     let admitted_seq =
         u64::try_from(record.admitted_seq).map_err(|_| Unrepresentable("admittedSeq"))?;
     let kind = match record.type_.as_str() {
         Some("user") => Kind::Value1(v5::SessionPendingUser {
+            edit_revision: if include_edit_revision {
+                ycoding_core::session::pending::edit_revision(record)
+            } else {
+                None
+            },
             admitted_seq,
             id: wire(&record.id),
             session_id: wire(&record.session_id),

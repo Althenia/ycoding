@@ -7,11 +7,12 @@ import { formatPartDuration } from "../projection"
 import { scenarioEntries } from "../scenario-sync"
 import { boardDetail, type BoardChanges } from "./board-model"
 import { answerBlocks, answerProse } from "./intelligent/answer"
+import { updateBlock } from "./intelligent/block-state"
 import { hasTypedAnswer, openWorkingGroup } from "./intelligent/answer-workspace"
 import { AnswerLive } from "./intelligent/continuity"
 import { savedResult } from "./intelligent/intelligent-block"
 import { savedList } from "./intelligent/scenario-saved"
-import type { PromptUnit, UnitStatus } from "./prompt-units"
+import { responseReason, type PromptUnit, type UnitStatus } from "./prompt-units"
 import { liveStatusLine, stepsLabel } from "./unit-status"
 import "./session-board-lanes.css"
 
@@ -27,6 +28,7 @@ type ChangedFile = BoardChanges["files"][number]
 type SavedScenarioRow = {
   readonly unitID: string
   readonly blockTitle: string
+  readonly scope: string
   readonly entryID: string
   readonly label: string
   readonly summary: string
@@ -46,12 +48,14 @@ export function SessionBoardLanes(props: {
   readonly onOpenSession?: (sessionID: string) => void
   readonly onAttempt?: (eventID: string, messageID: string) => void
   readonly onLoadOlder: () => void
+  readonly onPreview?: (selector: string) => void
   readonly onJumpPending: () => void
   readonly onJumpWorkflow: () => void
 }): JSX.Element {
   const remote = useRemote()
   const detail = createMemo(() => boardDetail(props.zoom))
   const latest = createMemo(() => props.units.at(-1))
+  const prompts = createMemo(() => new Map(props.units.map(unit => [unit.id, unit])))
 
   const latestFiles = createMemo((): readonly ChangedFile[] => {
     const unit = latest()
@@ -78,6 +82,7 @@ export function SessionBoardLanes(props: {
         savedList(scenarioEntries(index, { messageID: final.messageID, part: final.ordinal, blockID: block.id })).map((entry) => ({
           unitID: unit.id,
           blockTitle: block.spec.title,
+          scope: block.scope,
           entryID: entry.id,
           label: entry.label,
           summary: savedResult(entry),
@@ -108,9 +113,8 @@ export function SessionBoardLanes(props: {
   })
 
   const latestProse = createMemo(() => {
-    const final = latest()?.final
-    if (!final) return ""
-    return answerProse(final.text).trim()
+    const answer = latest()?.partial ?? latest()?.final
+    return answer ? answerProse(answer.text).trim() : ""
   })
 
   return (
@@ -154,28 +158,31 @@ export function SessionBoardLanes(props: {
         <section class="session-board__lane session-board__lane--conversation" data-board-lane="conversation" aria-label="Conversation">
           <h3 class="session-board__lane-title">Conversation</h3>
           <ol class="session-board__prompts">
-            <For each={props.units}>
-              {(unit) => (
-                <li>
-                  <button
-                    type="button"
-                    class="session-board__prompt-btn"
-                    data-latest={unit.id === latest()?.id ? "" : undefined}
-                    onClick={() => props.onOpenUnit(unit.id, unit.promptID)}
-                  >
-                    <span class="session-board__prompt-text">{unit.prompt ?? "Continued work"}</span>
-                    <span class="session-board__prompt-meta">
-                      <span class="session-board__status" data-status={unit.status}>
-                        <span class="session-board__status-dot" aria-hidden="true" />
-                        {statusWord[unit.status]}
+            <For each={[...prompts().keys()]}>
+              {(id) => {
+                const unit = () => prompts().get(id)!
+                return (
+                  <li>
+                    <button
+                      type="button"
+                      class="session-board__prompt-btn"
+                      data-latest={unit().id === latest()?.id ? "" : undefined}
+                      onClick={() => props.onOpenUnit(unit().id, unit().promptID)}
+                    >
+                      <span class="session-board__prompt-text">{unit().prompt ?? "Continued work"}</span>
+                      <span class="session-board__prompt-meta">
+                        <span class="session-board__status" data-status={unit().status}>
+                          <span class="session-board__status-dot" aria-hidden="true" />
+                          {statusWord[unit().status]}
+                        </span>
+                        <Show when={unit().attachments.length > 0}>
+                          <span>{unit().attachments.length === 1 ? "1 attachment" : `${unit().attachments.length} attachments`}</span>
+                        </Show>
                       </span>
-                      <Show when={unit.attachments.length > 0}>
-                        <span>{unit.attachments.length === 1 ? "1 attachment" : `${unit.attachments.length} attachments`}</span>
-                      </Show>
-                    </span>
-                  </button>
-                </li>
-              )}
+                    </button>
+                  </li>
+                )
+              }}
             </For>
           </ol>
         </section>
@@ -199,32 +206,16 @@ export function SessionBoardLanes(props: {
                   </p>
                 </div>
 
-                <Show
-                  when={unit().status === "running"}
-                  fallback={
-                    <>
-                      <Show when={unit().final && hasTypedAnswer(unit().final!.text) ? unit().final : undefined}>
-                        {(final) => (
-                          <AnswerLive messageID={final().messageID} ordinal={final().ordinal} text={final().text} />
-                        )}
-                      </Show>
-                      <Show
-                        when={latestProse().length > 0}
-                        fallback={
-                          <Show when={!hasTypedAnswer(unit().final?.text)}>
-                            <p class="session-board__prose">{unit().error ?? "No answer reported"}</p>
-                          </Show>
-                        }
-                      >
-                        <p class="session-board__prose">{latestProse()}</p>
-                      </Show>
-                    </>
-                  }
-                >
+                <Show when={unit().status === "running"}>
                   <p class="session-board__prose" data-live="" role="status">
                     {liveStatusLine(unit(), props.now ? props.now() : Date.now())}
                   </p>
                 </Show>
+                <Show when={unit().final && hasTypedAnswer(unit().final!.text) ? unit().final : undefined}>
+                  {(final) => <AnswerLive messageID={final().messageID} ordinal={final().ordinal} text={final().text} />}
+                </Show>
+                <Show when={latestProse()}>{(prose) => <p class="session-board__prose">{prose()}</p>}</Show>
+                <Show when={responseReason(unit())}>{(reason) => <p class="session-board__prose" role="status">{reason()}</p>}</Show>
 
                 <Show when={unit().recent.length > 0}>
                   <ul class="session-board__tools">
@@ -330,7 +321,13 @@ export function SessionBoardLanes(props: {
                         <button
                           type="button"
                           class="session-board__saved-btn"
-                          onClick={() => openWorkingGroup(entry.unitID)}
+                          data-scenario={entry.entryID}
+                          data-scope={entry.scope}
+                          onClick={() => {
+                            props.onPreview?.(`[data-scope="${CSS.escape(entry.scope)}"][data-scenario="${CSS.escape(entry.entryID)}"]`)
+                            updateBlock(entry.scope, { viewing: entry.entryID })
+                            openWorkingGroup(entry.unitID)
+                          }}
                         >
                           <strong>{entry.label}</strong>
                           <span class="session-board__saved-meta">
@@ -391,7 +388,10 @@ export function SessionBoardLanes(props: {
                 type="button"
                 class="button button--ghost button--small session-board__prompt-view-btn"
                 data-action="open-prompt-view"
-                onClick={() => openWorkingGroup(unitID())}
+                onClick={() => {
+                  props.onPreview?.(".session-board__prompt-view-btn")
+                  openWorkingGroup(unitID())
+                }}
               >
                 Open prompt view
               </button>

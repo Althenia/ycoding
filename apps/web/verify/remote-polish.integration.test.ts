@@ -176,38 +176,31 @@ describe("Sessions page", () => {
     }
   }, 90_000)
 
-  test("reserves no pager row without overflow and keeps the pager inside the row at 44px targets", async () => {
+  test("keeps the Sessions library unified filter bar and action controls free of overflow with 44px targets", async () => {
     for (const theme of themes) {
-      const single = await open("view=sessions", 1440, 900, theme, "Stream remote output safely")
-      try {
-        const gap = await single.evaluate(`(() => { const running = document.querySelector('.running-sessions'); return { pager: document.querySelectorAll('.running-sessions__pagination').length, trailing: running.getBoundingClientRect().bottom - running.querySelector('.running-sessions__list').getBoundingClientRect().bottom } })()`, decodeRecord)
-        expect(gap["pager"], JSON.stringify({ theme, gap })).toBe(0)
-        expect(decodeNumber(gap["trailing"]), JSON.stringify({ theme, gap })).toBeLessThanOrEqual(1)
-      } finally { await single.close() }
-      for (const [width, height] of [[390, 844], [768, 1024]] as const) {
-        const many = await open("view=sessions&inventoryCount=120", width, height, theme, "Sessions")
+      for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]] as const) {
+        const page = await open("view=sessions&inventoryCount=120", width, height, theme, "Sessions")
         try {
-          await until(many, `document.querySelectorAll('.running-sessions__list li').length > 1`)
-          await until(many, `!!document.querySelector('.running-sessions__pagination')`)
-          const state = await many.evaluate(`(() => {
-            const scroller = document.querySelector('.workspace__scroll'), pager = document.querySelector('.running-sessions__pagination'), running = document.querySelector('.running-sessions').getBoundingClientRect();
-            const controls = [...pager.querySelectorAll('button')].map(button => { const box = button.getBoundingClientRect(); return { width: box.width, height: box.height, end: box.right, name: button.getAttribute('aria-label') } });
-            const position = pager.querySelector('.running-sessions__position')?.textContent.trim();
-            return { scrollOverflow: scroller.scrollWidth - scroller.clientWidth, pageOverflow: document.documentElement.scrollWidth - innerWidth, controls, position, cards: document.querySelectorAll('.running-sessions__list li').length, runningEnd: running.right, dots: pager.querySelectorAll('button[aria-current]').length };
+          await until(page, `document.querySelectorAll('.sessions-table__row').length > 0`)
+          const state = await page.evaluate(`(() => {
+            const scroller = document.querySelector('.workspace__scroll');
+            const controls = [...document.querySelectorAll('.sessions-table__row:first-of-type .sessions-table__pin button')].map(button => { const box = button.getBoundingClientRect(); return { width: box.width, height: box.height, end: box.right, name: button.getAttribute('aria-label') } });
+            const row = document.querySelector('.sessions-table__row').getBoundingClientRect();
+            return { scrollOverflow: scroller.scrollWidth - scroller.clientWidth, pageOverflow: document.documentElement.scrollWidth - innerWidth, controls, rowEnd: row.right, carousels: document.querySelectorAll('.running-sessions').length, filterGroups: document.querySelectorAll('.sessions-page .session-filters').length };
           })()`, decodeRecord)
           const detail = JSON.stringify({ theme, width, state })
           expect(decodeNumber(state["scrollOverflow"]), detail).toBeLessThanOrEqual(0)
           expect(decodeNumber(state["pageOverflow"]), detail).toBeLessThanOrEqual(0)
-          expect(decodeNumber(state["dots"]), detail).toBe(0)
-          expect(decodeString(state["position"]), detail).toBe(`1 of ${decodeNumber(state["cards"])}`)
+          expect(decodeNumber(state["carousels"]), detail).toBe(0)
+          expect(decodeNumber(state["filterGroups"]), detail).toBe(1)
           const controls = decodeArray(decodeRecord)(state["controls"])
-          expect(controls.map((control) => control["name"]), detail).toEqual(["Previous Session", "Next Session"])
+          expect(controls.length, detail).toBeGreaterThanOrEqual(2)
           for (const control of controls) {
             expect(decodeNumber(control["width"]), detail).toBeGreaterThanOrEqual(44)
             expect(decodeNumber(control["height"]), detail).toBeGreaterThanOrEqual(44)
-            expect(decodeNumber(control["end"]), detail).toBeLessThanOrEqual(decodeNumber(state["runningEnd"]) + 1)
+            expect(decodeNumber(control["end"]), detail).toBeLessThanOrEqual(decodeNumber(state["rowEnd"]) + 1)
           }
-        } finally { await many.close() }
+        } finally { await page.close() }
       }
     }
   }, 120_000)

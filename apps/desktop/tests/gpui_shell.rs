@@ -52,6 +52,7 @@ fn conversation_routes_pending_actions_to_the_controller(cx: &mut TestAppContext
         origin: None,
         activity: 0,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,
@@ -61,6 +62,7 @@ fn conversation_routes_pending_actions_to_the_controller(cx: &mut TestAppContext
     state.chat.pending_inputs = ui::Read::Ready(ui::AtRevision {
         revision: 7,
         value: vec![ui::PendingInput {
+            edit_revision: None,
             id: "msg_example".into(),
             text: "Pending".into(),
             delivery: ui::PendingDelivery::Queue,
@@ -106,6 +108,7 @@ fn conversation_keeps_pending_inputs_read_only_across_the_reconnect_gap(cx: &mut
                 origin: None,
                 activity: 1,
                 archived: false,
+                removed: false,
                 pinned: false,
                 ordinary: true,
                 status_known: true,
@@ -124,6 +127,7 @@ fn conversation_keeps_pending_inputs_read_only_across_the_reconnect_gap(cx: &mut
         origin: None,
         activity: 1,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,
@@ -133,6 +137,7 @@ fn conversation_keeps_pending_inputs_read_only_across_the_reconnect_gap(cx: &mut
     state.chat.pending_inputs = ui::Read::Ready(ui::AtRevision {
         revision: 7,
         value: vec![ui::PendingInput {
+            edit_revision: None,
             id: "msg_example".into(),
             text: "Pending".into(),
             delivery: ui::PendingDelivery::Queue,

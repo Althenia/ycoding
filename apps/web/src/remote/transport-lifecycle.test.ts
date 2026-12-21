@@ -23,6 +23,136 @@ async function subscribe(f: Fixture, sessionID: string) {
   return { sessionID, input: { subscription_id: id } }
 }
 
+test.each(["tracks", "legacy"] as const)("%s repeated Project roster refreshes leave room to stop a shell and open a sibling Session", async mode => {
+  const f = transportFixture({ mode, handler(request, dispatch, peer) {
+    if (request.operation === "event.subscribe") peer.result(dispatch, { subscription_id: `sub-${dispatch.requestID}` })
+    if (request.operation === "event.unsubscribe") peer.result(dispatch, { data: {} })
+    if (request.operation === "session.team.shell.control" && request.sessionID === "ses_project" && request.input?.action === "stop" && request.input.shellID === "sh_work")
+      peer.result(dispatch, {})
+    if (request.operation === "session.snapshot" && request.sessionID) peer.result(dispatch, fixtureSnapshot(request.sessionID))
+    if (request.operation === "session.team.shell.list") peer.result(dispatch, { data: [], truncated: false })
+    if (request.operation === "session.subagent.list") peer.result(dispatch, { data: { data: [], cursor: {}, summary: { total: 0, active: 0, running: 0, waiting: 0 } } })
+    if (request.operation === "session.scenario.list") peer.result(dispatch, { data: { blocks: [], truncated: false } })
+  } })
+  const socket = f.sockets[0]!
+  const background = new AbortController()
+  const roster = ["session.team.shell.list", "session.subagent.list"]
+  try {
+    const active = await subscribe(f, "ses_current")
+    expect((await f.transport.request("session.snapshot", { sessionID: active.sessionID })).status).toBe("ok")
+    await fillWindow(f, WireLimit.CLIENT_RATE - WireLimit.PENDING_REQUESTS)
+    const refreshes = Array.from({ length: 12 }, (_, index) => roster.map(operation =>
+      f.transport.request(operation, { sessionID: `ses_member_${index}`, signal: background.signal }))).flat()
+    f.advance(1_000)
+    const verify = f.transport.request("session.team.shell.list", { sessionID: "ses_project" })
+    expect(socket.requests().at(-1)).toMatchObject({ operation: "session.team.shell.list", sessionID: "ses_project" })
+    expect((await verify).status).toBe("ok")
+    const stop = f.transport.request("session.team.shell.control", { sessionID: "ses_project", input: { shellID: "sh_work", action: "stop" } })
+    expect(socket.requests().filter(row => row.operation === "session.team.shell.control")).toHaveLength(1)
+    expect((await stop).status).toBe("ok")
+    const sessionID = "ses_sibling"
+    const subscription = subscribe(f, sessionID)
+    const release = f.transport.request("event.unsubscribe", active)
+    const selected = ["session.snapshot", "session.scenario.list", ...roster]
+    const selection = new AbortController()
+    const reads = selected.map(operation => f.transport.request(operation, { sessionID, signal: selection.signal, timeoutMs: 5_000 }))
+    expect(socket.requests().filter(row => row.sessionID === sessionID && row.operation !== "event.subscribe").map(row => row.operation)).toEqual(selected)
+    background.abort()
+    f.advance(5_000)
+    expect((await Promise.all(reads)).map(result => result.status)).toEqual(selected.map(() => "ok"))
+    expect((await subscription).sessionID).toBe(sessionID)
+    expect((await release).status).toBe("ok")
+    const sent = socket.requests().filter(row => row.sessionID?.startsWith("ses_member_") && roster.includes(row.operation))
+    const results = await Promise.all(refreshes)
+    expect(results.filter(result => result.status === "ok")).toHaveLength(sent.length)
+    expect(results.filter(result => result.status === "unavailable" && result.reason === "cancelled")).toHaveLength(refreshes.length - sent.length)
+    expect(socket.sent.filter(frame => frame.ledger === LedgerClass.NORMAL).length).toBeLessThanOrEqual(WireLimit.CLIENT_RATE - 3)
+    const count = socket.requests().length
+    f.advance(15_000)
+    expect(socket.requests()).toHaveLength(count)
+    expect(socket.failures).toEqual([])
+    expect(socket.closes).toEqual([])
+  } finally { f.transport.close() }
+})
+
+test("under rate pressure a fresh off-screen roster still reaches the peer, while an obsolete read costs no handoff", async () => {
+  const f = transportFixture({ mode: "tracks" })
+  const socket = f.sockets[0]!
+  const obsolete = new AbortController()
+  try {
+    await subscribe(f, "ses_active")
+    await fillWindow(f, 96)
+    const start = socket.dispatches.length
+    const stale = f.transport.request("session.subagent.list", { sessionID: "ses_old", signal: obsolete.signal })
+    const fresh = f.transport.request("session.team.shell.list", { sessionID: "ses_new", signal: new AbortController().signal, timeoutMs: 5_000 })
+    obsolete.abort()
+    expect(await stale).toEqual({ status: "unavailable", reason: "cancelled" })
+    expect(socket.cancelled.size).toBe(0)
+    f.advance(4_999)
+    expect(socket.requests().slice(start)).toEqual([expect.objectContaining({ operation: "session.team.shell.list", sessionID: "ses_new" })])
+    socket.result(socket.dispatches[start]!, { data: [], truncated: false })
+    expect((await fresh).status).toBe("ok")
+    f.advance(10_000)
+    expect(socket.dispatches.length).toBe(start + 1)
+  } finally { f.transport.close() }
+})
+
+test("a paced Project read spends its own deadline without taking the final RPC slot or cancelling a sibling", async () => {
+  const timings: unknown[] = []
+  const f = transportFixture({ mode: "tracks", maxInFlight: 1, handlers: { onRequestTiming: sample => timings.push(sample) } })
+  const socket = f.sockets[0]!
+  const stop = new AbortController()
+  try {
+    await fillWindow(f, WireLimit.CLIENT_RATE - 5)
+    const before = socket.dispatches.length
+    timings.length = 0
+    const roster = f.transport.request("session.team.shell.list", { sessionID: "ses_other", signal: new AbortController().signal, timeoutMs: 40 })
+    const interrupt = f.transport.request("session.interrupt", { sessionID: "ses_active", signal: stop.signal })
+    expect(socket.requests().slice(before)).toEqual([expect.objectContaining({ operation: "session.interrupt", sessionID: "ses_active" })])
+    f.advance(40)
+    expect(await roster).toMatchObject({ status: "failed", error: { code: "timeout" } })
+    expect(timings).toEqual([expect.objectContaining({ operation: "session.team.shell.list", outcome: "failed", queueMs: 40, totalMs: 40 })])
+    expect(socket.cancelled.size).toBe(0)
+    stop.abort()
+    expect((await interrupt).status).toBe("unknown")
+    expect([...socket.cancelled]).toEqual([socket.dispatches[before]!.requestID])
+    f.advance(WireLimit.RATE_WINDOW_MS - 40)
+    const read = f.transport.request("session.team.shell.list", { sessionID: "ses_active" })
+    expect(socket.requests().slice(before + 1)).toEqual([expect.objectContaining({ operation: "session.team.shell.list", sessionID: "ses_active" })])
+    socket.result(socket.dispatches.at(-1)!, { data: [], truncated: false })
+    expect((await read).status).toBe("ok")
+    expect(socket.closes).toEqual([])
+  } finally { f.transport.close() }
+})
+
+test.each(["tracks", "legacy"] as const)("%s a bounded inventory waiter keeps its deadline and releases cancelled work before slot handoff", async mode => {
+  const f = transportFixture({ mode, maxInFlight: 1 })
+  const peer = f.sockets[0]!
+  const inventory = { input: { order: "active", status: "running", limit: 10 }, waitForSlot: true } as const
+  const result = { data: { data: [], cursor: {} } }
+  try {
+    const blocker = f.transport.request("session.list")
+    const old = new AbortController()
+    const stale = f.transport.request("session.list", { ...inventory, signal: old.signal })
+    expect(await f.transport.request("session.list", inventory)).toEqual({ status: "unavailable", reason: "in-flight-limit" })
+    old.abort()
+    expect(await stale).toEqual({ status: "unavailable", reason: "cancelled" })
+    const expired = f.transport.request("session.list", { ...inventory, timeoutMs: 40 })
+    f.advance(40)
+    expect(await expired).toMatchObject({ status: "failed", error: { code: "timeout" } })
+    expect(await f.transport.request("session.interrupt", { sessionID: "ses_a", waitForSlot: true })).toEqual({ status: "unavailable", reason: "in-flight-limit" })
+    const current = f.transport.request("session.list", inventory)
+    expect(peer.dispatches).toHaveLength(1)
+    expect(peer.cancelled.size).toBe(0)
+    peer.result(peer.dispatches[0]!, result)
+    expect((await blocker).status).toBe("ok")
+    expect(peer.requests().slice(1)).toEqual([expect.objectContaining({ operation: "session.list", input: expect.objectContaining(inventory.input) })])
+    peer.result(peer.dispatches[1]!, result)
+    expect((await current).status).toBe("ok")
+    expect(peer.failures).toEqual([])
+  } finally { f.transport.close() }
+})
+
 test.each([32, 1])("accepted log leaves the last of %i RPC slots available for withdrawal and sibling traffic", async (slots) => {
   const f = transportFixture({
     mode: "legacy", ...(slots === 1 ? { maxInFlight: 1 } : {}),

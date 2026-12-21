@@ -1,15 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Div, FontWeight, Role, SharedString, Stateful, Window, div, prelude::*, px,
-    rgb,
+    AnimationExt as _, AnyElement, App, Bounds, Div, FontWeight, Role, SharedString, Stateful,
+    Window, div, prelude::*, px, rgb, rgba,
 };
 use serde::{Deserialize, Serialize};
 
-use super::{motion, shell};
-use crate::presentation::{ShellPalette, tokens};
+use super::{Action, Desktop, Root, icons, motion, screen_index, settings_pages, shell};
+use crate::gpui_view::{SceneProbe, action_button_with_body};
+use crate::presentation::ShellPalette;
 use crate::ui::{self, Intent, Read};
 
 pub(super) const MAX_OFFICE_ACTORS: usize = 16;
@@ -99,7 +102,12 @@ pub(super) struct OfficeStore {
     pub selected_room: Option<OfficeRoom>,
     pub selected_project_id: Option<String>,
     pub selected_actor_id: Option<String>,
-    pub settings_open: bool,
+    map_open: bool,
+    list_open: bool,
+    scope: String,
+    rail: gpui::ScrollHandle,
+    body: gpui::ScrollHandle,
+    focus: Option<gpui::FocusHandle>,
     pub last_error: Option<String>,
     pub pending_preferences: Option<OfficePreferences>,
     path: PathBuf,
@@ -127,7 +135,12 @@ impl OfficeStore {
             selected_room: None,
             selected_project_id: None,
             selected_actor_id: None,
-            settings_open: false,
+            map_open: false,
+            list_open: false,
+            scope: String::new(),
+            rail: gpui::ScrollHandle::new(),
+            body: gpui::ScrollHandle::new(),
+            focus: None,
             last_error,
             pending_preferences: None,
             path,
@@ -144,6 +157,12 @@ impl OfficeStore {
 
     pub(super) fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
+        if !visible {
+            self.map_open = false;
+            self.selected_room = None;
+            self.list_open = false;
+            self.focus = None;
+        }
     }
 
     pub(super) fn is_rendering(&self) -> bool {
@@ -180,19 +199,32 @@ impl OfficeStore {
     }
 
     pub(super) fn select_room(&mut self, room: Option<OfficeRoom>) {
+        self.map_open = true;
         self.selected_room = room;
+        if room.is_some() {
+            self.selected_actor_id = None;
+        }
     }
 
     pub(super) fn select_project(&mut self, project_id: Option<String>) {
         self.selected_project_id = project_id;
+        self.selected_room = None;
+        self.selected_actor_id = None;
     }
 
     pub(super) fn select_actor(&mut self, actor_id: Option<String>) {
         self.selected_actor_id = actor_id;
     }
 
-    pub(super) fn toggle_settings(&mut self) {
-        self.settings_open = !self.settings_open;
+    fn sync_scope(&mut self, scope: &str) {
+        if !scope.is_empty() && self.scope != scope {
+            if !self.scope.is_empty() {
+                self.selected_actor_id = None;
+                self.selected_room = None;
+                self.body.set_offset(gpui::point(px(0.), px(0.)));
+            }
+            scope.clone_into(&mut self.scope);
+        }
     }
 }
 
@@ -299,6 +331,15 @@ pub(super) struct OfficeActor {
     pub selected: bool,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum OfficeDataState {
+    #[default]
+    Unavailable,
+    Loading,
+    Ready,
+    Failed(String),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct OfficeSnapshot {
     pub scope: String,
@@ -308,6 +349,13 @@ pub(super) struct OfficeSnapshot {
     pub total_members: usize,
     pub overflow: usize,
     pub active_revision: Option<u64>,
+    pub connection_status: Option<OfficeStatus>,
+    pub team_state: OfficeDataState,
+    current_team: bool,
+    current_projects: bool,
+    next_team: Option<(String, String)>,
+    requests: usize,
+    pub project_filter_missing: bool,
 }
 
 pub(super) fn hash_session_id(session_id: &str) -> u32 {
@@ -402,10 +450,18 @@ pub(super) fn project_office_scoped(
     let connection_override = status_from_connection(&state.connection.phase);
     let active_revision = state.connection.revision();
 
-    let project_groups: &[ui::ProjectGroup] = match &state.projects {
-        Read::Ready(at) => &at.value,
-        _ => &[],
-    };
+    let projects_at = crate::view::displayable_at(&state.projects, &state.connection);
+    let current_projects = projects_at.is_some_and(|(_, revision)| revision.is_some())
+        && state.project_home.catalog_error.is_none();
+    let project_groups: &[ui::ProjectGroup] =
+        projects_at.map_or(&[], |(groups, _)| groups.as_slice());
+    let current_team = crate::team::current(state);
+    let next_team = current_team.and_then(|(team, _)| {
+        if matches!(team.paging, Read::Loading) {
+            return None;
+        }
+        Some((team.session_id.clone(), team.next.clone()?))
+    });
     let projects: Vec<OfficeProjectRef> = project_groups
         .iter()
         .map(|group| OfficeProjectRef {
@@ -444,6 +500,19 @@ pub(super) fn project_office_scoped(
                 crate::project_home::selected_group(state, project_groups)
             }
         });
+    let project_filter_missing =
+        project_filter.is_some_and(|id| !project_groups.iter().any(|group| group.id == id));
+    let team_state = match &state.team {
+        Read::Ready(at) if current_team.is_some() => match &at.value.paging {
+            Read::Failed(error) => OfficeDataState::Failed(crate::view::safe_text(error)),
+            Read::Loading => OfficeDataState::Loading,
+            _ => OfficeDataState::Ready,
+        },
+        Read::Ready(_) => OfficeDataState::Loading,
+        Read::Loading => OfficeDataState::Loading,
+        Read::Failed(error) => OfficeDataState::Failed(crate::view::safe_text(error)),
+        Read::Unavailable => OfficeDataState::Unavailable,
+    };
     let scoped_project_id = project_filter.map(str::to_owned);
     let matches_project = |session_id: &str| -> bool {
         match project_filter {
@@ -462,6 +531,13 @@ pub(super) fn project_office_scoped(
         .chat
         .session
         .as_ref()
+        .filter(|session| {
+            state
+                .chat
+                .selected_session
+                .as_ref()
+                .is_none_or(|id| id == &session.id)
+        })
         .map(|session| (session.id.as_str(), session.title.as_str()))
         .or_else(|| {
             state
@@ -475,7 +551,14 @@ pub(super) fn project_office_scoped(
         root_id = session_id.to_owned();
         seen_sessions.insert(session_id.to_owned());
         let status = connection_override.unwrap_or_else(|| {
-            if state
+            if !state
+                .chat
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id == session_id && session.status_known)
+            {
+                OfficeStatus::Unknown
+            } else if state
                 .chat
                 .session
                 .as_ref()
@@ -518,6 +601,11 @@ pub(super) fn project_office_scoped(
     if let Some((team, _)) = crate::view::displayable_at(&state.team, &state.connection)
         && (project_filter.is_none() || matches_project(&team.session_id))
         && (root_id.is_empty() || team.session_id == root_id)
+        && state
+            .chat
+            .selected_session
+            .as_ref()
+            .is_none_or(|session| session == &team.session_id)
     {
         if root_id.is_empty() {
             root_id = team.session_id.clone();
@@ -558,12 +646,8 @@ pub(super) fn project_office_scoped(
                 kind: OfficeActorKind::Task,
                 name: real_name,
                 alias: String::new(),
-                role: child
-                    .agent
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Subagent")
-                    .to_owned(),
+                role: real_name_candidate(child.agent.as_deref())
+                    .unwrap_or_else(|| "Subagent".into()),
                 title: crate::view::safe_text(if child.title.is_empty() {
                     "Subagent task"
                 } else {
@@ -598,11 +682,7 @@ pub(super) fn project_office_scoped(
                 parent_session_id: (!is_master).then(|| project.master.session_id.clone()),
                 project_id: Some(project.id.clone()),
                 project_name: Some(crate::view::safe_text(&project.name)),
-                kind: if is_master {
-                    OfficeActorKind::Session
-                } else {
-                    OfficeActorKind::Task
-                },
+                kind: OfficeActorKind::Session,
                 name: real_name,
                 alias: String::new(),
                 role: if is_master { "Master" } else { "Member" }.to_owned(),
@@ -639,6 +719,13 @@ pub(super) fn project_office_scoped(
         total_members,
         overflow,
         active_revision,
+        connection_status: connection_override,
+        team_state,
+        current_team: current_team.is_some(),
+        current_projects,
+        next_team,
+        requests: crate::view::dockable_requests(state).len(),
+        project_filter_missing,
     }
 }
 
@@ -647,7 +734,20 @@ pub(super) enum OfficeAction {
     SelectRoom(Option<OfficeRoom>),
     SelectProject(Option<String>),
     SelectActor(String),
-    ToggleSettings,
+    ToggleMap,
+    Navigate(usize),
+    Pages,
+    Search,
+    Open {
+        scope: String,
+        revision: u64,
+        session_id: String,
+        parent: Option<String>,
+    },
+    Index,
+    Close,
+    Requests,
+    OpenTeamTree,
     SetStartView(OfficeStartView),
     ToggleLabels,
     ToggleFollowSelected,
@@ -663,7 +763,18 @@ pub(super) fn apply_action(store: &mut OfficeStore, action: OfficeAction) {
         OfficeAction::SelectRoom(room) => store.select_room(room),
         OfficeAction::SelectProject(project_id) => store.select_project(project_id),
         OfficeAction::SelectActor(id) => store.select_actor(Some(id)),
-        OfficeAction::ToggleSettings => store.toggle_settings(),
+        OfficeAction::ToggleMap => {
+            store.map_open = !store.map_open;
+            store.selected_room = None;
+        }
+        OfficeAction::Pages => store.list_open = true,
+        OfficeAction::Navigate(_)
+        | OfficeAction::Open { .. }
+        | OfficeAction::Search
+        | OfficeAction::Index
+        | OfficeAction::Requests
+        | OfficeAction::Close => store.list_open = false,
+        OfficeAction::OpenTeamTree => store.set_visible(false),
         OfficeAction::SetStartView(view) => {
             let mut next = store.preferences.clone();
             next.start_view = view;
@@ -713,18 +824,419 @@ pub(super) fn apply_action(store: &mut OfficeStore, action: OfficeAction) {
     }
 }
 
+const OFFICE_BOT_MASKS: [[&str; 12]; 3] = [
+    [
+        "............",
+        ".....##.....",
+        ".....##.....",
+        "..########..",
+        "..########..",
+        ".##..##..##.",
+        ".##..##..##.",
+        ".##########.",
+        ".####..####.",
+        ".##########.",
+        "...######...",
+        "............",
+    ],
+    [
+        "............",
+        "...##..##...",
+        "...##..##...",
+        "..########..",
+        ".##########.",
+        ".##..##..##.",
+        ".##..##..##.",
+        ".##########.",
+        ".##########.",
+        "...##..##...",
+        "...##..##...",
+        "............",
+    ],
+    [
+        "............",
+        ".##......##.",
+        ".##......##.",
+        ".##########.",
+        ".##########.",
+        "###..##..###",
+        "###..##..###",
+        "############",
+        "############",
+        "..########..",
+        "....####....",
+        "............",
+    ],
+];
+
+const OFFICE_MOUNTAIN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 100" width="300" height="100" preserveAspectRatio="none"><rect width="300" height="100" fill="#191c2c"/><defs><radialGradient id="haze"><stop stop-color="#c6a2ff" stop-opacity="0.6"/><stop offset="1" stop-color="#988bf4" stop-opacity="0"/></radialGradient></defs><ellipse fill="url(#haze)" cx="200" cy="55" rx="99" ry="66"/><g shape-rendering="crispEdges"><rect x="12" y="3" width="1.5" height="1.5" fill="#c7ceff" opacity="0.25"/><rect x="43" y="20" width="1.5" height="1.5" fill="#c7ceff" opacity="0.4"/><rect x="74" y="31" width="1.5" height="1.5" fill="#c7ceff" opacity="0.55"/><rect x="105" y="36" width="1.5" height="1.5" fill="#c7ceff" opacity="0.7"/><rect x="136" y="35" width="1.5" height="1.5" fill="#c7ceff" opacity="0.85"/><rect x="167" y="28" width="1.5" height="1.5" fill="#c7ceff" opacity="0.25"/><rect x="198" y="15" width="1.5" height="1.5" fill="#c7ceff" opacity="0.4"/><rect x="229" y="36" width="1.5" height="1.5" fill="#c7ceff" opacity="0.55"/><rect x="260" y="11" width="1.5" height="1.5" fill="#c7ceff" opacity="0.7"/><rect x="6" y="20" width="1.5" height="1.5" fill="#c7ceff" opacity="0.85"/><rect x="37" y="23" width="1.5" height="1.5" fill="#c7ceff" opacity="0.25"/><rect x="68" y="20" width="1.5" height="1.5" fill="#c7ceff" opacity="0.4"/><rect x="99" y="11" width="1.5" height="1.5" fill="#c7ceff" opacity="0.55"/><rect x="130" y="36" width="1.5" height="1.5" fill="#c7ceff" opacity="0.7"/><rect x="161" y="15" width="1.5" height="1.5" fill="#c7ceff" opacity="0.85"/><rect x="192" y="28" width="1.5" height="1.5" fill="#c7ceff" opacity="0.25"/><rect x="223" y="35" width="1.5" height="1.5" fill="#c7ceff" opacity="0.4"/><rect x="254" y="36" width="1.5" height="1.5" fill="#c7ceff" opacity="0.55"/><rect x="0" y="31" width="1.5" height="1.5" fill="#c7ceff" opacity="0.7"/><rect x="31" y="20" width="1.5" height="1.5" fill="#c7ceff" opacity="0.85"/><rect x="62" y="3" width="1.5" height="1.5" fill="#c7ceff" opacity="0.25"/><rect x="93" y="20" width="1.5" height="1.5" fill="#c7ceff" opacity="0.4"/><rect x="124" y="31" width="1.5" height="1.5" fill="#c7ceff" opacity="0.55"/><rect x="155" y="36" width="1.5" height="1.5" fill="#c7ceff" opacity="0.7"/><rect x="186" y="35" width="1.5" height="1.5" fill="#c7ceff" opacity="0.85"/><path fill="#ffd4a6" d="M192 22h12v2h5v3h3v4h3v5h2v11h-2v4h-34V36h2v-6h3v-4h3v-2h3Z"/><path stroke="#cc92a7" stroke-width="2" fill="none" d="M181 39h37m-39 5h40m-38 5h34"/><path fill="#d59fb2" d="M186 51h27v4h-27z"/><path stroke="#9c94c8" stroke-width="2" fill="none" d="M146 32h16m5 0h6m-71-9h26m-13-3h17m97 12h33m-25-3h12"/><path fill="#393d67" d="M0 68h12v-5h10v-4h10v-5h12v-5h10v4h10v4h16v4h12v-6h9v-5h10v-6h12v-6h9v-5h12v6h9v6h9v4h10v5h10v6h17v-6h7v-6h11v-5h9v-5h5v-5h13v5h11v6h8v6h8v5h10v6h13v-6h26v48H0Z"/><path fill="#455f71" d="M0 58h10v-5h11v6h9v6h14v6h14v6h25v-5h13v-4h10v-4h10v-5h10v-5h12v4h16v5h9v4h13v6h32v-4h13v-6h13v-6h12v-5h12v-6h13v-4h15v-6h8v-5h17v76H0Z"/><path fill="#22494f" d="M0 71h22v4h22v5h25v4h40v-5h21v-5h13v-5h17v-4h17v-4h14v-4h15v5h13v5h16v6h17v6h18v7h36v20H0Z"/><path fill="#142930" d="M0 85h50v6h40v5h60v-3h23v-4h12v-3h21v-4h12v-4h22v-4h12v-4h9v-4h16v-4h9v-5h15v45H0Z"/><path transform="translate(48 98) scale(1.0)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/><path transform="translate(82 98) scale(1.33)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/><path transform="translate(107 98) scale(1.66)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/><path transform="translate(147 98) scale(1.0)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/><path transform="translate(171 98) scale(1.33)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/><path transform="translate(235 76.0) scale(1.66)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/><path transform="translate(250 74.6) scale(1.0)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/><path transform="translate(273 73.2) scale(1.33)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/><path transform="translate(290 71.8) scale(1.66)" fill="#102329" d="M0 5v-24h2v5h2v5h2v4h2v4h-6v6H0v-6h-6v-4h2v-4h2v-5h2z"/></g></svg>"##;
+
+fn office_mountain() -> &'static Arc<gpui::Image> {
+    static IMAGE: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
+        Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Svg,
+            OFFICE_MOUNTAIN_SVG.to_vec(),
+        ))
+    });
+    &IMAGE
+}
+
+struct OfficeFloorMetrics {
+    floor_pad_x: f32,
+    floor_gap: f32,
+    bot_size: f32,
+}
+
+fn office_floor_metrics(width: f32) -> OfficeFloorMetrics {
+    if width <= 540. {
+        OfficeFloorMetrics {
+            floor_pad_x: 6.,
+            floor_gap: 4.,
+            bot_size: 34.,
+        }
+    } else {
+        OfficeFloorMetrics {
+            floor_pad_x: 18.,
+            floor_gap: 12.,
+            bot_size: 49.4,
+        }
+    }
+}
+
+fn pixel_bot(variant: usize, size: f32, dot_color: u32) -> Div {
+    let tone = [0x73e3bd, 0xbca7ff, 0xffb478][variant % 3];
+    let mask = OFFICE_BOT_MASKS[variant % OFFICE_BOT_MASKS.len()];
+    let show_mouth = variant.is_multiple_of(OFFICE_BOT_MASKS.len());
+    div()
+        .relative()
+        .flex_none()
+        .size(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(size * 0.31))
+        .bg(rgb(0x12141d))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(size * 0.31))
+                .bg(shell::alpha(tone, 0.1))
+                .border_1()
+                .border_color(shell::alpha(tone, 0.19)),
+        )
+        .child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let unit_w = f32::from(bounds.size.width) / 12.;
+                    let unit_h = f32::from(bounds.size.height) / 12.;
+                    for (row, line) in mask.iter().enumerate() {
+                        for (col, ch) in line.bytes().enumerate() {
+                            if ch == b'#' {
+                                let origin = gpui::point(
+                                    bounds.origin.x + px(col as f32 * unit_w),
+                                    bounds.origin.y + px(row as f32 * unit_h),
+                                );
+                                window.paint_quad(gpui::fill(
+                                    Bounds {
+                                        origin,
+                                        size: gpui::size(px(unit_w + 0.25), px(unit_h + 0.25)),
+                                    },
+                                    rgb(tone),
+                                ));
+                            }
+                        }
+                    }
+                    let mut eye = |x: f32, y: f32, w: f32, h: f32| {
+                        let origin = gpui::point(
+                            bounds.origin.x + px(x * unit_w),
+                            bounds.origin.y + px(y * unit_h),
+                        );
+                        window.paint_quad(gpui::fill(
+                            Bounds {
+                                origin,
+                                size: gpui::size(px(w * unit_w), px(h * unit_h)),
+                            },
+                            rgb(0x1c1d26),
+                        ));
+                    };
+                    eye(3., 5., 2., 2.);
+                    eye(7., 5., 2., 2.);
+                    if show_mouth {
+                        eye(5., 8., 2., 1.);
+                    }
+                },
+            )
+            .size(px(size * 0.605)),
+        )
+        .child(
+            div()
+                .absolute()
+                .right(px(-2.))
+                .bottom(px(-2.))
+                .size(px(size * 0.265))
+                .rounded_full()
+                .border_2()
+                .border_color(rgb(0x242639))
+                .bg(rgb(dot_color)),
+        )
+}
+
+fn desk_graphic() -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .w(gpui::relative(0.8))
+        .h(px(24.))
+        .rounded(px(2.))
+        .bg(rgb(0x926461))
+        .border_t(px(4.))
+        .border_color(rgb(0xdfac8c))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(-7.))
+                .h(px(7.))
+                .bg(rgb(0x292132)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(gpui::relative(0.5))
+                .ml(px(-23.))
+                .bottom(px(14.))
+                .w(px(54.))
+                .h(px(39.))
+                .bg(rgb(0x202338))
+                .border_4()
+                .border_color(rgb(0x4d4a68))
+                .children((0..4).map(|row| {
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(4. + row as f32 * 8.))
+                        .h(px(1.))
+                        .bg(rgb(0x73e3bd))
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(-4.))
+                        .bottom(px(-7.))
+                        .h(px(3.))
+                        .w(px(54.))
+                        .bg(rgb(0x141524)),
+                ),
+        )
+}
+
+fn floor_backdrop() -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    window.paint_quad(gpui::fill(bounds, rgb(0x242639)));
+                    let tile = 23.;
+                    let cols = (f32::from(bounds.size.width) / tile).ceil() as i32;
+                    let rows = (f32::from(bounds.size.height) / tile).ceil() as i32;
+                    for row in 0..rows {
+                        for col in 0..cols {
+                            if (row + col) % 2 == 0 {
+                                let origin = gpui::point(
+                                    bounds.origin.x + px(col as f32 * tile),
+                                    bounds.origin.y + px(row as f32 * tile),
+                                );
+                                let w = (bounds.right() - origin.x).min(px(tile));
+                                let h = (bounds.bottom() - origin.y).min(px(tile));
+                                if w > px(0.) && h > px(0.) {
+                                    window.paint_quad(gpui::fill(
+                                        Bounds {
+                                            origin,
+                                            size: gpui::size(w, h),
+                                        },
+                                        rgb(0x30334b),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .child(
+            div()
+                .id("office-mountain-backdrop")
+                .debug_selector(|| "office-mountain-backdrop".to_owned())
+                .scene_probe("office-mountain-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(112.))
+                .border_b(px(5.))
+                .border_color(rgb(0x474760))
+                .bg(rgb(0x191c2c))
+                .child(
+                    gpui::img(office_mountain().clone())
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Fill),
+                )
+                .child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        |bounds, (), window, _| {
+                            let width = f32::from(bounds.size.width);
+                            let tile = 23.;
+                            for col in 0..(width / tile).ceil() as usize {
+                                let x = col as f32 * tile;
+                                let from = 1. - x / width;
+                                let to = (1. - (x + tile) / width).max(0.);
+                                for row in 0..5 {
+                                    let color = if (col + row).is_multiple_of(2) {
+                                        0x30334b
+                                    } else {
+                                        0x242639
+                                    };
+                                    let y = row as f32 * tile;
+                                    let quad = Bounds::new(
+                                        bounds.origin + gpui::point(px(x), px(y)),
+                                        gpui::size(px(tile.min(width - x)), px(tile.min(107. - y))),
+                                    );
+                                    window.paint_quad(gpui::fill(
+                                        quad,
+                                        gpui::linear_gradient(
+                                            90.,
+                                            gpui::linear_color_stop(shell::alpha(color, from), 0.),
+                                            gpui::linear_color_stop(shell::alpha(color, to), 1.),
+                                        ),
+                                    ));
+                                }
+                            }
+                        },
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(gpui::relative(0.5))
+                    .h(px(107.)),
+                ),
+        )
+}
+
+fn status_banner_text(snapshot: &OfficeSnapshot) -> Option<(String, bool)> {
+    if snapshot.project_filter_missing {
+        return Some(("Selected project is no longer available.".to_owned(), true));
+    }
+    match snapshot.connection_status {
+        Some(OfficeStatus::Reconnecting) => {
+            return Some((
+                if snapshot.actors.is_empty() {
+                    "Reconnecting to runtime — live team positions will appear once connected."
+                        .to_owned()
+                } else {
+                    "Reconnecting — showing last reported positions.".to_owned()
+                },
+                false,
+            ));
+        }
+        Some(OfficeStatus::Offline) => {
+            return Some((
+                if snapshot.actors.is_empty() {
+                    "Offline — runtime disconnected.".to_owned()
+                } else {
+                    "Offline — last reported team positions are stale.".to_owned()
+                },
+                true,
+            ));
+        }
+        Some(OfficeStatus::Unknown) => {
+            return Some(("Waiting for live runtime connection.".to_owned(), false));
+        }
+        _ => {}
+    }
+    match &snapshot.team_state {
+        OfficeDataState::Loading => Some(("Loading live team roster…".to_owned(), false)),
+        OfficeDataState::Failed(error) => Some((format!("Team roster unavailable: {error}"), true)),
+        OfficeDataState::Ready | OfficeDataState::Unavailable => None,
+    }
+}
+
+fn empty_floor_message(snapshot: &OfficeSnapshot, selected_room: Option<OfficeRoom>) -> String {
+    if let Some(room) = selected_room {
+        return format!("No agents reported in {} right now.", room.label());
+    }
+    if snapshot.project_filter_missing {
+        return "Selected project is no longer available.".to_owned();
+    }
+    match snapshot.connection_status {
+        Some(OfficeStatus::Reconnecting) => return "Reconnecting to runtime…".to_owned(),
+        Some(OfficeStatus::Offline) => return "Offline — no live agents reachable.".to_owned(),
+        _ => {}
+    }
+    match snapshot.team_state {
+        OfficeDataState::Loading => "Loading live team roster…".to_owned(),
+        OfficeDataState::Failed(_) => "Team roster could not be loaded.".to_owned(),
+        OfficeDataState::Ready | OfficeDataState::Unavailable => {
+            "No active agents reported.".to_owned()
+        }
+    }
+}
+
+fn resolve_active_actor_id<'a>(
+    visible_actors: &[&'a OfficeActor],
+    selected_actor_id: Option<&str>,
+) -> Option<&'a str> {
+    if let Some(id) = selected_actor_id {
+        return visible_actors
+            .iter()
+            .find(|actor| actor.id == id)
+            .map(|actor| actor.id.as_str());
+    }
+    visible_actors
+        .iter()
+        .find(|actor| actor.selected)
+        .map(|actor| actor.id.as_str())
+        .or_else(|| visible_actors.first().map(|actor| actor.id.as_str()))
+}
+
 pub(super) fn render(
     snapshot: &OfficeSnapshot,
     store: &OfficeStore,
     palette: ShellPalette,
     on_action: Rc<dyn Fn(OfficeAction)>,
     on_intent: Rc<dyn Fn(Intent)>,
-    _window: &mut Window,
-    _cx: &mut App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     if !store.is_rendering() {
         return div().id("office-suspended").into_any_element();
     }
+    let width = f32::from(window.viewport_size().width);
+    let narrow = width <= 760.;
+    let pad_x = if narrow {
+        18.
+    } else {
+        (width * 0.051).clamp(22., 100.)
+    };
+    let content_width = (width - rail_width(width) - 2. * pad_x).clamp(0., 945.);
+    let metrics = office_floor_metrics(content_width);
+    let side_panel = store.map_open && width > 760.;
+    let animate = store.preferences.should_animate(
+        store.visible,
+        !crate::gpui_view::frame_motion() || cx.reduce_motion(),
+    );
+    let link = |action: OfficeAction| -> Rc<dyn Fn()> {
+        let send = on_action.clone();
+        Rc::new(move || send(action.clone()))
+    };
 
     let selected_room = store.selected_room;
     let room_chips = OfficeRoom::ALL.into_iter().map(|room| {
@@ -750,7 +1262,9 @@ pub(super) fn render(
         )
     });
 
-    let project_chips = (snapshot.projects.len() > 1).then(|| {
+    let project_chips = (store.map_open
+        && (!snapshot.projects.is_empty() || snapshot.active_project_id.is_some()))
+    .then(|| {
         let selected_project = snapshot.active_project_id.as_deref();
         let all_action = on_action.clone();
         let all_btn = chip_button(
@@ -783,68 +1297,85 @@ pub(super) fn render(
             }))
     });
 
-    let settings_btn = {
-        let action = on_action.clone();
-        chip_button(
-            "office-settings-toggle".to_owned(),
-            if store.settings_open {
-                "Close settings".to_owned()
-            } else {
-                "Office settings".to_owned()
-            },
-            store.settings_open,
-            palette,
-            Rc::new(move || action(OfficeAction::ToggleSettings)),
-        )
+    let rooms = store.map_open.then(|| {
+        div()
+            .id("office-rooms")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(9.))
+            .role(Role::Group)
+            .aria_label("Office rooms")
+            .children(room_chips)
+    });
+    let title_size = if width <= 500. {
+        25.
+    } else if narrow {
+        28.
+    } else {
+        (width * 0.024).clamp(27., 36.)
     };
-
-    let header = div()
+    let heading = div()
         .flex()
-        .flex_wrap()
         .items_center()
         .justify_between()
-        .gap_3()
-        .pb_3()
-        .border_b_1()
-        .border_color(rgb(palette.divider))
+        .mb(px(if narrow { 14. } else { 25. }))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px(tokens::LABEL.size))
+                        .font_family(crate::fonts::MONO_FAMILY)
+                        .text_size(px(if width <= 500. { 11. } else { 12. }))
+                        .line_height(px(23.))
                         .text_color(rgb(palette.tertiary_ink))
-                        .child("OFFICE FLOOR"),
+                        .child("PROJECT COORDINATION"),
                 )
                 .child(
                     div()
                         .id("office-floor-heading")
                         .role(Role::Heading)
                         .aria_level(1)
-                        .aria_label(format!(
-                            "Office floor, {} live agents",
-                            snapshot.actors.len()
-                        ))
-                        .text_size(px(22.))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .aria_label("Office floor")
+                        .text_size(px(title_size))
+                        .line_height(px(title_size * 1.2))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(palette.ink))
-                        .child(format!("{} live agents", snapshot.actors.len())),
+                        .child("Office floor"),
                 ),
         )
         .child(
-            div()
-                .id("office-rooms")
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .role(Role::Group)
-                .aria_label("Office rooms")
-                .children(room_chips)
-                .child(settings_btn),
+            action_button_with_body(
+                "office-commands".into(),
+                "⌘",
+                "Commands".into(),
+                None,
+                link(OfficeAction::Navigate(69)),
+            )
+            .size(px(36.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_0()
+            .text_size(px(19.))
+            .text_color(rgb(palette.secondary_ink))
+            .hover(move |style| style.bg(rgb(palette.hover))),
         );
+    let requests = (snapshot.requests > 0).then(|| {
+        chip_button(
+            "office-requests".into(),
+            if snapshot.requests == 1 {
+                "1 request needs your reply".into()
+            } else {
+                format!("{} requests need your reply", snapshot.requests)
+            },
+            false,
+            palette,
+            link(OfficeAction::Requests),
+        )
+    });
 
     let visible_actors: Vec<&OfficeActor> = snapshot
         .actors
@@ -852,246 +1383,412 @@ pub(super) fn render(
         .filter(|actor| selected_room.is_none_or(|room| actor.room == room))
         .collect();
 
-    let active_actor_id = store
-        .selected_actor_id
-        .as_deref()
-        .filter(|id| snapshot.actors.iter().any(|actor| actor.id == *id))
+    let active_actor_id =
+        resolve_active_actor_id(&visible_actors, store.selected_actor_id.as_deref());
+
+    let status_banner = status_banner_text(snapshot)
         .or_else(|| {
-            snapshot
-                .actors
-                .iter()
-                .find(|actor| actor.selected)
-                .map(|actor| actor.id.as_str())
+            (store.selected_actor_id.is_some() && active_actor_id.is_none()).then(|| {
+                (
+                    "The selected agent is no longer on this floor. Choose another desk.".into(),
+                    false,
+                )
+            })
         })
-        .or_else(|| snapshot.actors.first().map(|actor| actor.id.as_str()));
+        .map(|(message, is_alert)| {
+            let reset_project = snapshot.project_filter_missing.then(|| {
+                let action = on_action.clone();
+                chip_button(
+                    "office-reset-project".to_owned(),
+                    "All projects".to_owned(),
+                    false,
+                    palette,
+                    Rc::new(move || action(OfficeAction::SelectProject(None))),
+                )
+            });
+            div()
+                .id("office-status-banner")
+                .debug_selector(|| "office-status-banner".to_owned())
+                .scene_probe("office-status-banner")
+                .role(if is_alert { Role::Alert } else { Role::Status })
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(if is_alert {
+                    palette.warning_graphic
+                } else {
+                    palette.divider
+                }))
+                .bg(rgb(if is_alert {
+                    palette.warning_tonal
+                } else {
+                    palette.chrome
+                }))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(if is_alert {
+                            palette.warning_ink
+                        } else {
+                            palette.secondary_ink
+                        }))
+                        .child(message),
+                )
+                .children(reset_project)
+        });
 
     let desks = if visible_actors.is_empty() {
+        let recovery = if selected_room.is_some() {
+            let action = on_action.clone();
+            Some(chip_button(
+                "office-show-all-rooms".to_owned(),
+                "Show all rooms".to_owned(),
+                false,
+                palette,
+                Rc::new(move || action(OfficeAction::SelectRoom(None))),
+            ))
+        } else if snapshot.project_filter_missing {
+            let action = on_action.clone();
+            Some(chip_button(
+                "office-empty-all-projects".to_owned(),
+                "All projects".to_owned(),
+                false,
+                palette,
+                Rc::new(move || action(OfficeAction::SelectProject(None))),
+            ))
+        } else {
+            None
+        };
         div()
             .id("office-floor-empty")
+            .debug_selector(|| "office-floor-empty".to_owned())
+            .scene_probe("office-floor-empty")
             .role(Role::Group)
             .aria_label("Office desks")
-            .p_6()
-            .text_size(px(14.))
-            .text_color(rgb(palette.secondary_ink))
-            .child(if selected_room.is_some() {
-                "No agents reported in this room right now."
-            } else {
-                "No active agents reported."
-            })
-            .into_any_element()
-    } else {
-        div()
-            .id("office-floor-grid")
-            .role(Role::Group)
-            .aria_label("Office desks")
+            .relative()
+            .overflow_hidden()
+            .w_full()
+            .min_h(px(260.))
+            .pt(px(124.))
+            .pb(px(35.))
+            .px(px(metrics.floor_pad_x))
+            .rounded(px(18.))
             .flex()
-            .flex_wrap()
+            .flex_col()
+            .items_center()
+            .justify_center()
             .gap_3()
-            .p_5()
-            .bg(rgb(palette.recess))
-            .border_1()
-            .border_color(rgb(palette.divider))
-            .rounded(px(12.))
-            .children(visible_actors.iter().map(|actor| {
-                let is_selected = active_actor_id == Some(actor.id.as_str());
-                let select_id = actor.id.clone();
-                let action = on_action.clone();
-                let label = if store.preferences.labels {
-                    actor.name.clone()
-                } else {
-                    actor.role.clone()
-                };
-                let subtitle = if store.preferences.labels && actor.name != actor.alias {
-                    format!("{} · {}", actor.role, actor.alias)
-                } else {
-                    actor.title.clone()
-                };
+            .child(floor_backdrop())
+            .child(
                 div()
-                    .id(SharedString::from(format!(
-                        "office-desk-{}",
-                        actor.session_id
-                    )))
-                    .role(Role::Button)
-                    .aria_label(format!("{} in {}", actor.name, actor.room.label()))
-                    .w(px(192.))
-                    .p_3()
+                    .relative()
+                    .px_4()
+                    .py_3()
+                    .rounded(px(10.))
+                    .bg(rgba(0x14151dc8))
+                    .border_1()
+                    .border_color(rgb(0x474760))
                     .flex()
                     .flex_col()
+                    .items_center()
                     .gap_2()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(rgb(if is_selected {
-                        palette.accent_graphic
-                    } else {
-                        palette.divider
-                    }))
-                    .bg(rgb(if is_selected {
-                        palette.selected
-                    } else {
-                        palette.sheet
-                    }))
-                    .cursor_pointer()
-                    .hover(move |style| shell::raise(style, palette))
-                    .focus_visible(move |style| style.shadow(shell::glow(palette)))
-                    .on_click(move |_, _, _| action(OfficeAction::SelectActor(select_id.clone())))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child({
-                                let dot = div()
-                                    .size(px(8.))
-                                    .rounded_full()
-                                    .bg(rgb(actor.status.dot_color(palette)));
-                                if actor.status == OfficeStatus::Working
-                                    && store.preferences.should_animate(
-                                        store.visible,
-                                        !crate::gpui_view::frame_motion(),
-                                    )
-                                {
-                                    motion::pulse_sheet(
-                                        dot,
-                                        gpui::ElementId::Name(
-                                            format!("office-pulse-{}", actor.id).into(),
-                                        ),
-                                        |dot, phase| {
-                                            dot.opacity(0.55 + 0.45 * motion::breath(phase))
-                                        },
-                                    )
-                                } else {
-                                    dot.into_any_element()
-                                }
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(palette.tertiary_ink))
-                                    .child(actor.room.label()),
-                            ),
-                    )
                     .child(
                         div()
                             .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.ink))
-                            .truncate()
-                            .child(label),
+                            .text_color(rgb(0xf2f3f9))
+                            .child(empty_floor_message(snapshot, selected_room)),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.secondary_ink))
-                            .truncate()
-                            .child(subtitle),
+                    .children(recovery),
+            )
+            .into_any_element()
+    } else {
+        let focus: Rc<[gpui::FocusHandle]> = visible_actors
+            .iter()
+            .map(|actor| {
+                window
+                    .use_keyed_state(
+                        SharedString::from(format!("office-focus-{}", actor.id)),
+                        cx,
+                        |_, cx| cx.focus_handle().tab_stop(true),
                     )
-                    .when_some(actor.bubble.as_deref(), |card, bubble| {
-                        card.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.))
-                                .bg(rgb(palette.chrome))
-                                .text_size(px(11.))
-                                .text_color(rgb(palette.current_ink))
-                                .truncate()
-                                .child(bubble.to_owned()),
+                    .read(cx)
+                    .clone()
+            })
+            .collect();
+        let columns = if side_panel && content_width < 700. {
+            2
+        } else {
+            3
+        };
+        div()
+            .id("office-floor-grid")
+            .debug_selector(|| "office-floor-grid".to_owned())
+            .scene_probe("office-floor-grid")
+            .role(Role::Group)
+            .aria_label("Agent desks")
+            .relative()
+            .overflow_hidden()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .pt(px(105.))
+            .pb(px(35.))
+            .px(px(metrics.floor_pad_x))
+            .rounded(px(18.))
+            .child(floor_backdrop())
+            .child(
+                div()
+                    .relative()
+                    .grid()
+                    .grid_cols(columns as u16)
+                    .gap(px(metrics.floor_gap))
+                    .w_full()
+                    .children(visible_actors.iter().enumerate().map(|(index, actor)| {
+                        let selected = active_actor_id == Some(actor.id.as_str());
+                        let label = if store.preferences.labels {
+                            if store.map_open {
+                                actor.name.clone()
+                            } else {
+                                actor.role.clone()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let bot =
+                            pixel_bot(index, metrics.bot_size, actor.status.dot_color(palette));
+                        let bot = if animate && actor.status == OfficeStatus::Working {
+                            motion::cycle(
+                                SharedString::from(format!("office-float-{}", actor.id)).into(),
+                                Duration::from_secs(3),
+                                |phase| {
+                                    let offset = crate::presentation::ease(
+                                        [0.42, 0., 0.58, 1.],
+                                        1. - (2. * phase - 1.).abs(),
+                                    );
+                                    bot.top(px(-3. * offset))
+                                },
+                            )
+                        } else {
+                            bot.into_any_element()
+                        };
+                        let title =
+                            format!("{} · {} · {}", actor.role, actor.title, actor.status_text);
+                        let handles = focus.clone();
+                        let body = div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .w_full()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .h(px(74.))
+                                    .w_full()
+                                    .flex()
+                                    .justify_center()
+                                    .pt(px(6.5))
+                                    .child(bot),
+                            )
+                            .child(desk_graphic())
+                            .child(
+                                div()
+                                    .mt(px(18.))
+                                    .h(px(20.))
+                                    .max_w_full()
+                                    .line_height(px(20.))
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(label),
+                            );
+                        action_button_with_body(
+                            format!("office-desk-{}", actor.session_id),
+                            body,
+                            format!("{} in {}", actor.role, actor.room.label()),
+                            Some(selected),
+                            link(OfficeAction::SelectActor(actor.id.clone())),
                         )
-                    })
-            }))
+                        .track_focus(&focus[index])
+                        .aria_description(format!("{title} · {}", actor.session_id))
+                        .tooltip(icons::hint(&title, palette))
+                        .min_w_0()
+                        .h(px(166.))
+                        .pt(px(18.))
+                        .pb(px(10.))
+                        .px(px(2.))
+                        .overflow_hidden()
+                        .rounded(px(10.))
+                        .border_1()
+                        .shadow(Vec::new())
+                        .border_color(if selected {
+                            rgb(0x73e3bd).into()
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .bg(if selected { rgba(0x14151da0) } else { rgba(0) })
+                        .text_color(rgb(if selected { 0x73e3bd } else { 0xf2f2fa }))
+                        .hover(move |style| {
+                            style.bg(if selected {
+                                rgba(0x14151da0)
+                            } else {
+                                rgba(0x14151d80)
+                            })
+                        })
+                        .focus_visible(move |style| {
+                            style
+                                .border_color(rgb(0xffffff))
+                                .shadow(shell::glow(palette))
+                        })
+                        .on_key_down(move |event, window, cx| {
+                            if event.keystroke.modifiers.modified() {
+                                return;
+                            }
+                            let next = match event.keystroke.key.as_str() {
+                                "left" => index.saturating_sub(1),
+                                "right" => index + 1,
+                                "up" => index.saturating_sub(columns),
+                                "down" => index + columns,
+                                "home" => 0,
+                                "end" => handles.len() - 1,
+                                _ => return,
+                            };
+                            if let Some(handle) = handles.get(next) {
+                                window.focus(handle, cx);
+                            }
+                            cx.stop_propagation();
+                        })
+                    })),
+            )
             .into_any_element()
     };
 
     let selected_actor =
-        active_actor_id.and_then(|id| snapshot.actors.iter().find(|actor| actor.id == id));
-
+        active_actor_id.and_then(|id| visible_actors.iter().copied().find(|actor| actor.id == id));
     let inspector = selected_actor.map(|actor| {
-        let open_control = snapshot.active_revision.map(|revision| {
-            let intent = match (&actor.parent_session_id, actor.kind) {
-                (Some(master_id), OfficeActorKind::Task) => Intent::OpenTeamChild {
-                    revision,
-                    master_id: master_id.clone(),
-                    child_id: actor.session_id.clone(),
-                },
-                _ => Intent::SelectSession {
-                    revision,
-                    session_id: actor.session_id.clone(),
-                },
-            };
-            let send = on_intent.clone();
-            chip_button(
-                format!("office-open-{}", actor.session_id),
-                "Open matching task".to_owned(),
-                true,
-                palette,
-                Rc::new(move || send(intent.clone())),
-            )
-        });
-        let alias_line = (actor.name != actor.alias).then(|| {
+        let name = if store.map_open {
+            &actor.name
+        } else {
+            &actor.role
+        };
+        let label = format!(
+            "Open matching task · {} · {} · {}",
+            name,
+            actor.title,
+            actor.status.label()
+        );
+        let detail = |text: String| {
             div()
-                .text_size(px(11.))
-                .text_color(rgb(palette.tertiary_ink))
-                .child(format!("Alias: {}", actor.alias))
-        });
-        let project_line = actor.project_name.as_deref().map(|project| {
-            div()
-                .text_size(px(11.))
-                .text_color(rgb(palette.tertiary_ink))
-                .child(format!("Project: {project}"))
-        });
-        div()
-            .id("office-actor-inspector")
-            .role(Role::Group)
-            .aria_label("Selected agent")
-            .w(px(280.))
-            .flex_none()
-            .p_4()
+                .mt(px(3.))
+                .text_size(px(if content_width <= 540. { 13. } else { 14. }))
+                .line_height(px(20.))
+                .text_color(rgb(palette.secondary_ink))
+                .child(text)
+        };
+        let info = div()
             .flex()
             .flex_col()
-            .gap_2()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgb(palette.divider))
-            .bg(rgb(palette.sheet))
-            .shadow(shell::lifted(palette))
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(palette.tertiary_ink))
-                    .child(format!(
-                        "{} · {}",
-                        actor.role.to_uppercase(),
-                        actor.room.label()
-                    )),
-            )
+            .flex_1()
+            .min_w_0()
             .child(
                 div()
                     .text_size(px(16.))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .line_height(px(23.))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.ink))
-                    .child(actor.name.clone()),
+                    .child(name.clone()),
             )
-            .children(alias_line)
-            .children(project_line)
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(rgb(palette.secondary_ink))
-                    .child(actor.title.clone()),
+            .child(detail(actor.title.clone()))
+            .when(store.map_open, |info| {
+                info.child(detail(format!(
+                    "{} · {} · {}",
+                    actor.role,
+                    actor.room.label(),
+                    actor.status.label()
+                )))
+                .when(actor.name != actor.alias, |info| {
+                    info.child(detail(format!("Alias: {}", actor.alias)))
+                })
+                .when_some(actor.project_name.as_ref(), |info, project| {
+                    info.child(detail(format!("Project: {project}")))
+                })
+            })
+            .when_some(
+                actor
+                    .bubble
+                    .as_ref()
+                    .filter(|text| !store.map_open || text.as_str() != actor.status.label()),
+                |info, text| info.child(detail(text.clone())),
+            );
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(if content_width <= 540. { 9. } else { 14. }))
+            .w_full()
+            .min_w_0()
+            .min_h(px(67.))
+            .px(px(5.))
+            .py(px(13.))
+            .child(icons::icon(icons::Icon::Bot, 19., palette.accent_graphic))
+            .child(info)
+            .child(settings_pages::chevron_right(16., palette.secondary_ink));
+        let row = if let Some(intent) = task_intent(snapshot, actor) {
+            let send = on_intent.clone();
+            action_button_with_body(
+                format!("office-open-{}", actor.session_id),
+                row,
+                "Open matching task".into(),
+                None,
+                Rc::new(move || send(intent.clone())),
             )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(actor.status.dot_color(palette)))
-                    .child(actor.status_text.clone()),
-            )
-            .children(open_control)
+            .aria_description(format!("{label} · {}", actor.session_id))
+            .w_full()
+            .min_w_0()
+            .p_0()
+            .hover(move |style| style.bg(rgb(palette.hover)))
+            .into_any_element()
+        } else {
+            div()
+                .id("office-task-unavailable")
+                .role(Role::Group)
+                .aria_label(format!("{label}, unavailable"))
+                .opacity(0.62)
+                .child(row)
+                .into_any_element()
+        };
+        div()
+            .id("office-actor-inspector")
+            .debug_selector(|| "office-actor-inspector".to_owned())
+            .scene_probe("office-actor-inspector")
+            .role(Role::Group)
+            .aria_label("Selected agent")
+            .when(!side_panel, |panel| panel.w_full())
+            .when(side_panel, |panel| {
+                panel.w(px(if width <= 1000. { 248. } else { 280. }))
+            })
+            .flex_none()
+            .min_w_0()
+            .p(px(if side_panel {
+                16.
+            } else {
+                (content_width * 0.03).clamp(17., 29.)
+            }))
+            .rounded(px(18.))
+            .border_1()
+            .border_color(rgb(palette.divider))
+            .bg(gpui::linear_gradient(
+                125.,
+                gpui::linear_color_stop(rgb(palette.sheet), 0.),
+                gpui::linear_color_stop(rgb(palette.chrome), 1.),
+            ))
+            .child(row)
     });
-
-    let settings_panel = store
-        .settings_open
-        .then(|| render_settings(store, palette, on_action.clone()));
 
     let overflow_note = (snapshot.overflow > 0).then(|| {
         div()
@@ -1103,186 +1800,763 @@ pub(super) fn render(
             ))
     });
 
+    let footer_links = div()
+        .id("office-footer-links")
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(9.))
+        .child(chip_button(
+            "office-footer-settings".into(),
+            "Office settings".into(),
+            false,
+            palette,
+            link(OfficeAction::Navigate(53)),
+        ))
+        .child(chip_button(
+            "office-open-team-tree".into(),
+            "Team tree".into(),
+            false,
+            palette,
+            link(OfficeAction::OpenTeamTree),
+        ))
+        .when_some(
+            snapshot.next_team.clone().zip(snapshot.active_revision),
+            |row, ((master_id, cursor), revision)| {
+                let send = on_intent.clone();
+                row.child(chip_button(
+                    "office-load-team".into(),
+                    "Load more subagents".into(),
+                    false,
+                    palette,
+                    Rc::new(move || {
+                        send(Intent::MoreTeam {
+                            revision,
+                            master_id: master_id.clone(),
+                            cursor: cursor.clone(),
+                        })
+                    }),
+                ))
+            },
+        )
+        .when(store.map_open, |row| {
+            row.child(chip_button(
+                "office-open-projects".into(),
+                "Projects".into(),
+                false,
+                palette,
+                link(OfficeAction::Navigate(7)),
+            ))
+            .child(chip_button(
+                "office-open-settings".into(),
+                "All settings".into(),
+                false,
+                palette,
+                link(OfficeAction::Navigate(49)),
+            ))
+        })
+        .child(
+            chip_button(
+                "office-map".into(),
+                if store.map_open {
+                    "Office floor".into()
+                } else {
+                    "Map & rooms".into()
+                },
+                store.map_open,
+                palette,
+                link(OfficeAction::ToggleMap),
+            )
+            .ml_auto(),
+        );
+
+    let stage = div()
+        .flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(14.))
+        .when(!side_panel, |stage| stage.flex_col())
+        .when(side_panel, |stage| stage.items_start())
+        .child(
+            div()
+                .min_w_0()
+                .when(side_panel, |wrap| wrap.flex_1())
+                .when(!side_panel, |wrap| wrap.w_full())
+                .child(desks),
+        )
+        .children(inspector);
+    let inner = div()
+        .relative()
+        .w_full()
+        .max_w(px(945.))
+        .mx_auto()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .when(narrow, |body| {
+            body.child(
+                chip_button(
+                    "office-pages".into(),
+                    "All pages".into(),
+                    false,
+                    palette,
+                    link(OfficeAction::Pages),
+                )
+                .mb(px(18.))
+                .min_h(px(32.))
+                .justify_start()
+                .self_start()
+                .h(px(32.))
+                .py_0()
+                .px_0()
+                .bg(gpui::transparent_black())
+                .border_0(),
+            )
+        })
+        .child(heading)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .min_w_0()
+                .gap(px(14.))
+                .children(requests)
+                .children(rooms)
+                .children(project_chips)
+                .child(stage)
+                .children(status_banner)
+                .child(footer_links)
+                .children(overflow_note),
+        );
+    let inner = if animate {
+        inner
+            .with_animation(
+                "office-arrive",
+                gpui::Animation::new(Duration::from_millis(260))
+                    .with_easing(|time| crate::presentation::ease([0.2, 0.82, 0.26, 1.], time)),
+                |inner, delta| {
+                    if delta < 1. {
+                        motion::count();
+                    }
+                    inner
+                        .top(px(6. * (1. - delta)))
+                        .opacity(0.16 + 0.84 * delta)
+                },
+            )
+            .into_any_element()
+    } else {
+        inner.into_any_element()
+    };
     div()
         .id("office-workspace")
+        .debug_selector(|| "office-workspace".to_owned())
+        .scene_probe("office-workspace")
         .role(Role::Group)
         .aria_label("Office floor")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .gap_4()
-        .p_5()
-        .child(header)
-        .children(project_chips)
-        .children(settings_panel)
-        .child(
-            div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .items_start()
-                .gap_4()
-                .child(div().flex_1().min_w_0().child(desks))
-                .children(inspector),
-        )
-        .children(overflow_note)
+        .min_w_0()
+        .overflow_y_scroll()
+        .track_scroll(&store.body)
+        .pt(px(if narrow {
+            24.
+        } else {
+            (width * 0.04).clamp(26., 55.)
+        }))
+        .px(px(pad_x))
+        .pb(px(if narrow { 50. } else { 72. }))
+        .child(inner)
+        .on_key_down({
+            let scroll = store.body.clone();
+            move |event, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                let delta = match event.keystroke.key.as_str() {
+                    "pageup" => scroll.bounds().size.height,
+                    "pagedown" => -scroll.bounds().size.height,
+                    _ => return,
+                };
+                scroll.set_offset(gpui::point(
+                    px(0.),
+                    (scroll.offset().y + delta).clamp(-scroll.max_offset().y, px(0.)),
+                ));
+                window.refresh();
+                cx.stop_propagation();
+            }
+        })
         .into_any_element()
 }
 
-pub(super) fn render_settings(
-    store: &OfficeStore,
-    palette: ShellPalette,
-    on_action: Rc<dyn Fn(OfficeAction)>,
-) -> Stateful<Div> {
-    let prefs = &store.preferences;
-    let start_view = match prefs.start_view {
-        OfficeStartView::Conversation => OfficeStartView::Office,
-        OfficeStartView::Office => OfficeStartView::Conversation,
-    };
-    let toggle_start = on_action.clone();
-    let toggle_labels = on_action.clone();
-    let toggle_follow = on_action.clone();
-    let cycle_bubbles = on_action.clone();
-    let cycle_quality = on_action.clone();
-    let toggle_motion = on_action.clone();
-    let retry_save = on_action.clone();
-    let reset = on_action;
+const SEARCH: &str = "office-page-search";
 
-    let error_banner = store.last_error.as_deref().map(|message| {
-        let retry = retry_save.clone();
-        div()
-            .id("office-settings-error")
-            .role(Role::Alert)
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(palette.danger_graphic))
-            .bg(rgb(palette.danger_tonal))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.danger_ink))
-                    .child(message.to_owned()),
-            )
-            .when(store.pending_preferences.is_some(), |banner| {
-                banner.child(chip_button(
-                    "office-pref-retry".to_owned(),
-                    "Retry save".to_owned(),
-                    false,
-                    palette,
-                    Rc::new(move || retry(OfficeAction::RetrySave)),
-                ))
-            })
-    });
-
-    div()
-        .id("office-settings-panel")
-        .role(Role::Group)
-        .aria_label("Office settings")
-        .p_4()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .rounded(px(10.))
-        .border_1()
-        .border_color(rgb(palette.divider))
-        .bg(rgb(palette.chrome))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .child(chip_button(
-                    "office-pref-start-view".to_owned(),
-                    format!(
-                        "Start view: {}",
-                        match prefs.start_view {
-                            OfficeStartView::Conversation => "Conversation",
-                            OfficeStartView::Office => "Office",
-                        }
-                    ),
-                    prefs.start_view == OfficeStartView::Office,
-                    palette,
-                    Rc::new(move || toggle_start(OfficeAction::SetStartView(start_view))),
-                ))
-                .child(chip_button(
-                    "office-pref-labels".to_owned(),
-                    format!("Labels: {}", if prefs.labels { "On" } else { "Off" }),
-                    prefs.labels,
-                    palette,
-                    Rc::new(move || toggle_labels(OfficeAction::ToggleLabels)),
-                ))
-                .child(chip_button(
-                    "office-pref-follow".to_owned(),
-                    format!(
-                        "Follow selected: {}",
-                        if prefs.follow_selected { "On" } else { "Off" }
-                    ),
-                    prefs.follow_selected,
-                    palette,
-                    Rc::new(move || toggle_follow(OfficeAction::ToggleFollowSelected)),
-                ))
-                .child(chip_button(
-                    "office-pref-bubbles".to_owned(),
-                    format!(
-                        "Bubbles: {}",
-                        match prefs.bubbles {
-                            OfficeBubbles::Off => "Off",
-                            OfficeBubbles::Status => "Status",
-                            OfficeBubbles::Excerpt => "Completed text",
-                        }
-                    ),
-                    prefs.bubbles != OfficeBubbles::Off,
-                    palette,
-                    Rc::new(move || cycle_bubbles(OfficeAction::CycleBubbles)),
-                ))
-                .child(chip_button(
-                    "office-pref-quality".to_owned(),
-                    format!(
-                        "Quality: {}",
-                        match prefs.quality {
-                            OfficeQuality::Standard => "Standard",
-                            OfficeQuality::Battery => "Battery saver",
-                        }
-                    ),
-                    prefs.quality == OfficeQuality::Battery,
-                    palette,
-                    Rc::new(move || cycle_quality(OfficeAction::CycleQuality)),
-                ))
-                .child(chip_button(
-                    "office-pref-motion".to_owned(),
-                    format!(
-                        "Motion: {}",
-                        match prefs.motion {
-                            OfficeMotion::System => "System",
-                            OfficeMotion::Reduced => "Reduced",
-                        }
-                    ),
-                    prefs.motion == OfficeMotion::Reduced,
-                    palette,
-                    Rc::new(move || toggle_motion(OfficeAction::ToggleMotion)),
-                ))
-                .child(chip_button(
-                    "office-pref-reset".to_owned(),
-                    "Reset defaults".to_owned(),
-                    false,
-                    palette,
-                    Rc::new(move || reset(OfficeAction::ResetPreferences)),
-                )),
-        )
-        .children(error_banner)
+fn pages(query: &str) -> impl Iterator<Item = &'static screen_index::ScreenEntry> + use<> {
+    let query = query.trim().to_lowercase();
+    screen_index::GROUPS
+        .iter()
+        .flat_map(|group| group.items)
+        .filter(move |entry| {
+            (64..=129).contains(&entry.id)
+                && (entry.label.to_lowercase().contains(&query)
+                    || entry.group.to_lowercase().contains(&query)
+                    || entry.id.to_string().contains(&query))
+        })
 }
 
-fn office_chip_aria_label(label: &str) -> &str {
-    label
+impl Desktop {
+    fn office_snapshot(&self) -> OfficeSnapshot {
+        project_office_scoped(
+            &self.state,
+            &screen_index::review_scope(&self.state.settings),
+            &self.office_store.preferences,
+            self.office_store.selected_project_id.as_deref(),
+        )
+    }
+
+    pub(super) fn office_action(
+        &mut self,
+        action: OfficeAction,
+        window: &mut Window,
+        cx: &mut Context<Root>,
+    ) {
+        match action {
+            OfficeAction::Open {
+                scope,
+                revision,
+                session_id,
+                parent,
+            } => {
+                if self.state.page != ui::Page::Team || !self.office_store.is_rendering() {
+                    return;
+                }
+                let snapshot = self.office_snapshot();
+                let actors: Vec<_> = snapshot
+                    .actors
+                    .iter()
+                    .filter(|actor| {
+                        self.office_store
+                            .selected_room
+                            .is_none_or(|room| actor.room == room)
+                    })
+                    .collect();
+                let selected = resolve_active_actor_id(
+                    &actors,
+                    self.office_store.selected_actor_id.as_deref(),
+                );
+                let target = actors
+                    .iter()
+                    .find(|actor| {
+                        actor.session_id == session_id && Some(actor.id.as_str()) == selected
+                    })
+                    .and_then(|actor| task_intent(&snapshot, actor));
+                if snapshot.scope != scope
+                    || snapshot.active_revision != Some(revision)
+                    || target.as_ref().is_none_or(|intent| match intent {
+                        Intent::OpenTeamChild { master_id, .. } => {
+                            Some(master_id) != parent.as_ref()
+                        }
+                        Intent::SelectSession { .. } => parent.is_some(),
+                        _ => true,
+                    })
+                {
+                    self.notice = Some("The selected task changed. Choose a desk again.".into());
+                    return;
+                }
+                if let Some(intent) = target {
+                    self.handle(Action::Intent(intent), window, cx);
+                }
+            }
+            OfficeAction::OpenTeamTree => {
+                self.inputs.remove(SEARCH);
+                self.open_screen_destination(8, window, cx);
+            }
+            OfficeAction::Index => {
+                self.screen_index_action(screen_index::Action::OpenIndex, window, cx)
+            }
+            OfficeAction::Requests => {
+                if let Some(revision) = self.state.connection.revision()
+                    && let Some(request) = crate::view::dockable_requests(&self.state).first()
+                {
+                    self.open_request(crate::view::RequestKey::new(revision, request), window, cx);
+                }
+            }
+            OfficeAction::Navigate(id) => {
+                self.office_store.list_open = false;
+                self.inputs.remove(SEARCH);
+                if id == 87 {
+                    window.focus(self.office_store.focus.as_ref().unwrap_or(&self.focus), cx);
+                } else {
+                    self.open_screen_destination(id, window, cx);
+                }
+            }
+            OfficeAction::Search => {
+                if let Some(entry) = pages(&self.field_text(SEARCH)).next() {
+                    self.office_action(OfficeAction::Navigate(entry.id), window, cx);
+                }
+            }
+            OfficeAction::Pages => {
+                self.office_store.list_open = window.viewport_size().width <= px(760.);
+                if let Some(field) = self.inputs.get(SEARCH) {
+                    window.focus(&field.focus_handle(cx), cx);
+                }
+            }
+            OfficeAction::Close => {
+                if self.office_store.list_open
+                    || !self.field_text(SEARCH).is_empty()
+                    || self
+                        .inputs
+                        .get(SEARCH)
+                        .is_some_and(|input| input.focus_handle(cx).is_focused(window))
+                {
+                    self.office_store.list_open = false;
+                    self.inputs.remove(SEARCH);
+                    window.focus(self.office_store.focus.as_ref().unwrap_or(&self.focus), cx);
+                } else if self.office_store.map_open {
+                    apply_action(&mut self.office_store, OfficeAction::ToggleMap);
+                } else {
+                    self.handle(Action::Intent(Intent::Show(ui::Page::Chat)), window, cx);
+                }
+            }
+            other => apply_action(&mut self.office_store, other),
+        }
+    }
+
+    pub(super) fn office_body(
+        &mut self,
+        palette: ShellPalette,
+        submit: Rc<dyn Fn(Intent)>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let width = f32::from(window.viewport_size().width);
+        let narrow = width <= 760.;
+        let snapshot = self.office_snapshot();
+        self.office_store.sync_scope(&snapshot.scope);
+        if self.office_store.preferences.follow_selected
+            && self.office_store.selected_room.is_some()
+            && let Some(actor) = snapshot
+                .actors
+                .iter()
+                .find(|actor| Some(&actor.id) == self.office_store.selected_actor_id.as_ref())
+        {
+            self.office_store.selected_room = Some(actor.room);
+        }
+        let on_action = self.office_handler();
+        let send = on_action.clone();
+        let scope = snapshot.scope.clone();
+        let on_intent = Rc::new(move |intent: Intent| match intent {
+            Intent::OpenTeamChild {
+                revision,
+                master_id,
+                child_id,
+            } => send(OfficeAction::Open {
+                scope: scope.clone(),
+                revision,
+                session_id: child_id,
+                parent: Some(master_id),
+            }),
+            Intent::SelectSession {
+                revision,
+                session_id,
+            } => send(OfficeAction::Open {
+                scope: scope.clone(),
+                revision,
+                session_id,
+                parent: None,
+            }),
+            other => submit(other),
+        });
+        let focus = window
+            .use_keyed_state("office-body-focus", cx, |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                focus
+            })
+            .read(cx)
+            .clone();
+        self.office_store.focus = Some(focus.clone());
+        let rail = (!narrow || self.office_store.list_open)
+            .then(|| self.office_rail(width, palette, window, cx));
+        let body = (!narrow || !self.office_store.list_open).then(|| {
+            render(
+                &snapshot,
+                &self.office_store,
+                palette,
+                on_action.clone(),
+                on_intent,
+                window,
+                cx,
+            )
+        });
+        div()
+            .id("office-layout")
+            .track_focus(&focus)
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .bg(rgb(palette.canvas))
+            .children(rail)
+            .children(body)
+            .on_key_down(move |event, _, cx| {
+                if event.keystroke.modifiers.modified() || event.is_held {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "/" => on_action(OfficeAction::Pages),
+                    "escape" => on_action(OfficeAction::Close),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            })
+            .into_any_element()
+    }
+
+    fn office_rail(
+        &mut self,
+        width: f32,
+        palette: ShellPalette,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let sender = self.sender.clone();
+        if !self.inputs.contains_key(SEARCH) {
+            use crate::gpui_input::{Input, InputCommand, InputEvent};
+            let input = Input::attach(
+                window,
+                cx,
+                "Find a page",
+                false,
+                Rc::new(move |event| {
+                    let action = match event {
+                        InputEvent::Changed(_) => Action::Changed(SEARCH.into()),
+                        InputEvent::Command {
+                            command: InputCommand::Enter,
+                            ..
+                        } => Action::Office(OfficeAction::Search),
+                        InputEvent::Command {
+                            command: InputCommand::Escape,
+                            ..
+                        } => Action::Office(OfficeAction::Close),
+                        InputEvent::Command {
+                            command: InputCommand::Tab,
+                            ..
+                        } => Action::Traverse(false),
+                        InputEvent::Command {
+                            command: InputCommand::Backtab,
+                            ..
+                        } => Action::Traverse(true),
+                        _ => return false,
+                    };
+                    sender.try_send(action).is_ok()
+                }),
+            );
+            match input {
+                Ok(input) => {
+                    if self.office_store.list_open {
+                        window.focus(&input.focus_handle(cx), cx);
+                    }
+                    self.inputs
+                        .insert(SEARCH.into(), input.with_placeholder("Find a page"));
+                }
+                Err(error) => {
+                    return div()
+                        .id("office-search-error")
+                        .role(Role::Alert)
+                        .child(error)
+                        .into_any_element();
+                }
+            }
+        }
+        let search = self.field(SEARCH, "Find a page", "", None, window, cx);
+        let query = self.field_text(SEARCH);
+        if query.is_empty() {
+            let height = f32::from(window.viewport_size().height);
+            let rail = self.office_store.rail.clone();
+            let _ = window.use_keyed_state(("office-rail-center", height as usize), cx, |_, _| {
+                let chrome = if width <= 700. { 54. } else { 65. };
+                let review = if self.screen_index.review_at.is_some() {
+                    46.
+                } else {
+                    0.
+                };
+                let viewport = (height - chrome - review - 24. - 41. - 53. - 32.).max(0.);
+                let mut center = 19.5;
+                let mut group = None;
+                for item in pages("") {
+                    if group != Some(item.group) {
+                        center += 44.;
+                        group = Some(item.group);
+                    }
+                    if item.id == 87 {
+                        break;
+                    }
+                    center += 41.;
+                }
+                rail.set_offset(gpui::point(px(0.), px((viewport * 0.5 - center).min(0.))));
+            });
+        }
+        if !query.is_empty() {
+            let _ = window.use_keyed_state(
+                SharedString::from(format!("office-filter-{query}")),
+                cx,
+                |_, _| self.office_store.rail.scroll_to_top_of_item(0),
+            );
+        }
+        let mut nav = div()
+            .id("office-navigation")
+            .role(Role::Group)
+            .aria_label("Workspace pages")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.office_store.rail);
+        let mut group = None;
+        for item in pages(&query) {
+            if group != Some(item.group) {
+                group = Some(item.group);
+                nav = nav.child(
+                    div()
+                        .flex_none()
+                        .mt(px(18.))
+                        .mb(px(10.))
+                        .px(px(12.))
+                        .font_family(crate::fonts::MONO_FAMILY)
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(rgb(palette.secondary_ink))
+                        .child(item.group.to_uppercase()),
+                );
+            }
+            let selected = item.id == 87;
+            let color = if selected {
+                palette.current_ink
+            } else {
+                palette.secondary_ink
+            };
+            let icon = match item.id {
+                81..=83 => icons::Icon::Folder,
+                84 => icons::Icon::People,
+                85 => icons::Icon::Sliders,
+                86 => icons::Icon::Inspector,
+                87 => icons::Icon::Grid,
+                _ => screen_index::GROUPS
+                    .iter()
+                    .find(|group| group.title == item.group)
+                    .map_or(icons::Icon::Grid, |group| group.icon),
+            };
+            let send = self.office_handler();
+            nav = nav.child(
+                action_button_with_body(
+                    format!("office-page-{}", item.id),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(icons::icon(icon, 17., color))
+                        .child(item.label),
+                    item.label.into(),
+                    None,
+                    Rc::new(move || send(OfficeAction::Navigate(item.id))),
+                )
+                .aria_selected(selected)
+                .flex_none()
+                .flex()
+                .items_center()
+                .h(px(39.))
+                .mb(px(2.))
+                .px(px(12.))
+                .rounded(px(11.))
+                .text_size(px(14.5))
+                .text_color(rgb(color))
+                .when(selected, |button| {
+                    button
+                        .bg(rgb(palette.current))
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .hover(move |style| style.bg(rgb(palette.hover))),
+            );
+        }
+        if group.is_none() {
+            nav = nav.child("No matching pages.");
+        }
+        let index = self.office_handler();
+        div()
+            .id("office-rail")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .min_h_0()
+            .w(px(if width <= 760. {
+                width
+            } else {
+                rail_width(width)
+            }))
+            .bg(rgb(palette.chrome))
+            .border_r_1()
+            .border_color(rgb(palette.divider))
+            .pt(px(24.))
+            .px(px(if width <= 1000. { 10. } else { 15. }))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(px(41.))
+                    .gap(px(9.))
+                    .items_center()
+                    .mx(px(4.))
+                    .px(px(12.))
+                    .rounded(px(11.))
+                    .border_1()
+                    .border_color(rgb(palette.divider))
+                    .bg(rgb(palette.canvas))
+                    .child(icons::icon(icons::Icon::Search, 17., palette.secondary_ink))
+                    .child(div().flex_1().min_w_0().child(search))
+                    .child("/"),
+            )
+            .child(nav)
+            .child(
+                action_button_with_body(
+                    "office-index".into(),
+                    div()
+                        .flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(icons::icon(icons::Icon::Grid, 17., palette.secondary_ink))
+                        .child(div().flex_1().child("Screen index"))
+                        .child(settings_pages::chevron_right(16., palette.secondary_ink)),
+                    "Screen index".into(),
+                    None,
+                    Rc::new(move || index(OfficeAction::Index)),
+                )
+                .flex_none()
+                .h(px(53.))
+                .flex()
+                .items_center()
+                .px(px(12.))
+                .border_t_1()
+                .border_color(rgb(palette.divider))
+                .text_size(px(14.))
+                .hover(move |style| style.bg(rgb(palette.hover))),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn office_bar(&self, width: f32, palette: ShellPalette) -> AnyElement {
+        let button = |id: &'static str, label: &'static str, icon, action: Action| {
+            let tx = self.sender.clone();
+            action_button_with_body(
+                id.into(),
+                icons::icon(icon, 18., palette.secondary_ink),
+                label.into(),
+                None,
+                Rc::new(move || {
+                    let _ = tx.try_send(action.clone());
+                }),
+            )
+            .size(px(36.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_0()
+            .tooltip(icons::hint(label, palette))
+            .hover(move |style| style.bg(rgb(palette.hover)))
+        };
+        let tx = self.sender.clone();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(if width <= 700. { 54. } else { 65. }))
+            .px(px(if width <= 700. { 10. } else { 26. }))
+            .gap(px(7.))
+            .bg(rgb(palette.chrome))
+            .border_b_1()
+            .border_color(rgb(palette.divider))
+            .child(
+                action_button_with_body(
+                    "office-menu".into(),
+                    shell::wordmark(palette),
+                    "YCoding menu".into(),
+                    None,
+                    Rc::new(move || {
+                        let _ = tx.try_send(Action::ToggleSwitcher);
+                    }),
+                )
+                .p_0(),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(if width <= 700. { 12. } else { 16. }))
+                    .text_color(rgb(palette.secondary_ink))
+                    .when(width > 500., |title| {
+                        title.child(" /    Project coordination")
+                    }),
+            )
+            .child(button(
+                "office-open-index",
+                "Open screen index",
+                icons::Icon::Grid,
+                Action::ScreenIndex(screen_index::Action::OpenIndex),
+            ))
+            .child(button(
+                "office-settings",
+                "Settings",
+                icons::Icon::Sliders,
+                Action::SettingsPage(49),
+            ))
+            .child(
+                button(
+                    "office-close",
+                    "Close Office floor",
+                    icons::Icon::Close,
+                    Action::Intent(Intent::Show(ui::Page::Chat)),
+                )
+                .border_1()
+                .border_color(rgb(palette.divider)),
+            )
+            .into_any_element()
+    }
+}
+
+fn rail_width(width: f32) -> f32 {
+    if width <= 760. {
+        0.
+    } else {
+        (width * 0.22).clamp(240., 304.)
+    }
+}
+
+fn task_intent(snapshot: &OfficeSnapshot, actor: &OfficeActor) -> Option<Intent> {
+    let revision = snapshot.active_revision?;
+    if snapshot.active_project_id.is_some() && !snapshot.current_projects {
+        return None;
+    }
+    match actor.kind {
+        OfficeActorKind::Task if snapshot.current_team => Some(Intent::OpenTeamChild {
+            revision,
+            master_id: actor.parent_session_id.clone()?,
+            child_id: actor.session_id.clone(),
+        }),
+        OfficeActorKind::Session if actor.selected || snapshot.current_projects => {
+            Some(Intent::SelectSession {
+                revision,
+                session_id: actor.session_id.clone(),
+            })
+        }
+        _ => None,
+    }
 }
 
 fn chip_button(
@@ -1292,16 +2566,15 @@ fn chip_button(
     palette: ShellPalette,
     on_click: Rc<dyn Fn()>,
 ) -> Stateful<Div> {
-    let aria_label = office_chip_aria_label(&label).to_owned();
-    div()
-        .id(SharedString::from(id))
-        .role(Role::Button)
-        .aria_label(aria_label)
-        .h(px(30.))
-        .px_3()
+    action_button_with_body(id, label.clone(), label, active.then_some(true), on_click)
+        .min_h(px(39.))
+        .max_w_full()
+        .px(px(14.))
+        .py(px(7.))
         .flex()
         .items_center()
-        .rounded(px(8.))
+        .justify_center()
+        .rounded(px(11.))
         .border_1()
         .border_color(rgb(if active {
             palette.accent_graphic
@@ -1309,22 +2582,19 @@ fn chip_button(
             palette.divider
         }))
         .bg(rgb(if active {
-            palette.selected
+            palette.current
         } else {
-            palette.sheet
+            palette.recess
         }))
-        .text_size(px(12.))
+        .text_size(px(14.))
+        .line_height(px(20.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(if active {
             palette.current_ink
         } else {
             palette.ink
         }))
-        .cursor_pointer()
         .hover(move |style| shell::raise(style, palette))
-        .focus_visible(move |style| style.shadow(shell::glow(palette)))
-        .on_click(move |_, _, _| on_click())
-        .child(label)
 }
 
 #[cfg(test)]
@@ -1511,6 +2781,7 @@ mod tests {
                 ui::ProjectGroup {
                     id: "cgrp_a".into(),
                     name: "Alpha".into(),
+                    outcome: None,
                     revision: 1,
                     active: true,
                     master: participant("ses_a_master", "Alpha Lead", "running"),
@@ -1519,6 +2790,7 @@ mod tests {
                 ui::ProjectGroup {
                     id: "cgrp_b".into(),
                     name: "Beta".into(),
+                    outcome: None,
                     revision: 1,
                     active: true,
                     master: participant("ses_b_master", "Beta Lead", "idle"),
@@ -1573,6 +2845,7 @@ mod tests {
             origin: None,
             activity: 1,
             archived: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known: true,
@@ -1630,22 +2903,258 @@ mod tests {
         assert_eq!(done.room, OfficeRoom::Lounge);
     }
 
+    fn ready_state_with_actor(session_id: &str, running: bool, waiting: bool) -> ui::State {
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 7,
+            version: "0.4.0".into(),
+            pid: 100,
+        };
+        state.chat.selected_session = Some(session_id.into());
+        state.chat.session = Some(ui::SessionRow {
+            id: session_id.into(),
+            title: "Build runner".into(),
+            directory: None,
+            parent_id: None,
+            origin: None,
+            activity: 1,
+            archived: false,
+            removed: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running,
+            waiting,
+        });
+        state
+    }
+
+    struct Floor {
+        state: ui::State,
+        store: Rc<std::cell::RefCell<OfficeStore>>,
+        intents: Rc<std::cell::RefCell<Vec<Intent>>>,
+    }
+
+    impl Render for Floor {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let store = self.store.borrow();
+            let snapshot = project_office_scoped(
+                &self.state,
+                "dev_1",
+                &store.preferences,
+                store.selected_project_id.as_deref(),
+            );
+            let actions = self.store.clone();
+            let intents = self.intents.clone();
+            render(
+                &snapshot,
+                &store,
+                crate::presentation::shell_palette("dark", true),
+                Rc::new(move |action| apply_action(&mut actions.borrow_mut(), action)),
+                Rc::new(move |intent| intents.borrow_mut().push(intent)),
+                window,
+                cx,
+            )
+        }
+    }
+
+    fn floor() -> Floor {
+        let mut state = ready_state_with_actor("ses_lead", true, false);
+        state.page = ui::Page::Team;
+        state.team = Read::Ready(ui::AtRevision {
+            revision: 7,
+            value: ui::Team {
+                session_id: "ses_lead".into(),
+                children: ["ses_one", "ses_two"]
+                    .into_iter()
+                    .map(|id| ui::TeamChild {
+                        session_id: id.into(),
+                        agent: Some("reviewer".into()),
+                        title: "Shared title".into(),
+                        status: "waiting".into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        });
+        Floor {
+            state,
+            store: Rc::new(std::cell::RefCell::new(OfficeStore {
+                visible: true,
+                ..OfficeStore::load(temp_path("desk"))
+            })),
+            intents: Default::default(),
+        }
+    }
+
     #[gpui::test]
-    fn office_room_and_settings_chips_expose_accessibility_labels(cx: &mut gpui::TestAppContext) {
-        let path = temp_path("a11y-chips");
+    fn office_v3_three_desks_keep_the_measured_stack_and_map_at_wide_width(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, cx) = cx.add_window_view(|_, _| floor());
+        for (width, height) in [(1363., 936.), (950., 816.), (760., 816.)] {
+            cx.simulate_resize(gpui::size(px(width), px(height)));
+            cx.run_until_parked();
+            let grid = cx.debug_bounds("office-floor-grid").unwrap();
+            let task = cx.debug_bounds("office-actor-inspector").unwrap();
+            let desk = cx.debug_bounds("office-desk-ses_two").unwrap();
+            assert!((grid.size.height - px(306.)).abs() <= px(1.), "{grid:?}");
+            assert!((desk.size.height - px(166.)).abs() <= px(1.));
+            assert!((task.top() - grid.bottom() - px(14.)).abs() <= px(1.));
+            assert_eq!(task.size.width, grid.size.width);
+            assert!(cx.debug_bounds("office-map").unwrap().bottom() <= px(height));
+        }
+    }
+
+    #[gpui::test]
+    fn office_v3_pointer_and_keyboard_select_exact_task_and_route_once(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let scene = floor();
+        let intents = scene.intents.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| scene);
+        cx.simulate_resize(gpui::size(px(1363.), px(936.)));
+        cx.run_until_parked();
+        let desk = cx.debug_bounds("office-desk-ses_one").unwrap();
+        cx.simulate_click(desk.center(), Default::default());
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("office-open-ses_one").is_some());
+        cx.simulate_keystrokes("right enter");
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(intents.borrow().is_empty());
+        let task = cx.debug_bounds("office-open-ses_two").unwrap();
+        cx.simulate_click(task.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            *intents.borrow(),
+            [Intent::OpenTeamChild {
+                revision: 7,
+                master_id: "ses_lead".into(),
+                child_id: "ses_two".into()
+            }]
+        );
+    }
+
+    #[gpui::test]
+    fn office_v3_project_member_is_not_a_team_child(cx: &mut gpui::TestAppContext) {
+        let mut scene = floor();
+        scene.state.projects = Read::Ready(ui::AtRevision {
+            revision: 7,
+            value: vec![ui::ProjectGroup {
+                id: "cgrp_a".into(),
+                name: "Ops".into(),
+                outcome: None,
+                revision: 2,
+                active: true,
+                master: participant("ses_other", "Lead", "running"),
+                members: vec![participant("ses_member", "Worker", "waiting")],
+            }],
+        });
+        scene
+            .store
+            .borrow_mut()
+            .select_project(Some("cgrp_a".into()));
+        scene
+            .store
+            .borrow_mut()
+            .select_actor(Some(actor_id("dev_1", "ses_member")));
+        let intents = scene.intents.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| scene);
+        cx.simulate_resize(gpui::size(px(1363.), px(936.)));
+        cx.run_until_parked();
+        let task = cx.debug_bounds("office-open-ses_member").unwrap();
+        cx.simulate_click(task.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            *intents.borrow(),
+            [Intent::SelectSession {
+                revision: 7,
+                session_id: "ses_member".into()
+            }]
+        );
+    }
+
+    #[gpui::test]
+    fn office_v3_reconnecting_roster_never_retargets_removed_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let mut scene = floor();
+        scene
+            .store
+            .borrow_mut()
+            .select_actor(Some(actor_id("dev_1", "ses_one")));
+        scene.state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 8,
+            version: "0.4.0".into(),
+            pid: 100,
+        };
+        let intents = scene.intents.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| scene);
+        cx.simulate_resize(gpui::size(px(1363.), px(936.)));
+        cx.run_until_parked();
+        let task = cx.debug_bounds("office-actor-inspector").unwrap();
+        cx.simulate_click(task.center(), Default::default());
+        assert!(intents.borrow().is_empty());
+        assert!(cx.debug_bounds("office-open-ses_one").is_none());
+        view.update(cx, |view, cx| {
+            let Read::Ready(team) = &mut view.state.team else {
+                unreachable!()
+            };
+            team.revision = 8;
+            team.value.children.remove(0);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("office-actor-inspector").is_none());
+        assert!(cx.debug_bounds("office-status-banner").is_some());
+        assert!(intents.borrow().is_empty());
+    }
+
+    #[gpui::test]
+    fn office_v3_map_filters_by_room_and_returns_to_selected_desk(cx: &mut gpui::TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, _| floor());
+        cx.simulate_resize(gpui::size(px(1363.), px(936.)));
+        cx.run_until_parked();
+        for id in [
+            "office-map",
+            "office-room-hall",
+            "office-desk-ses_two",
+            "office-map",
+        ] {
+            let control = cx
+                .debug_bounds(id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            cx.simulate_click(control.center(), Default::default());
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            if id == "office-room-hall" {
+                assert!(cx.debug_bounds("office-desk-ses_lead").is_none());
+            }
+        }
+        assert!(cx.debug_bounds("office-desk-ses_lead").is_some());
+        assert!(cx.debug_bounds("office-open-ses_two").is_some());
+        assert!(cx.debug_bounds("office-room-hall").is_none());
+    }
+    #[gpui::test]
+    fn office_floor_renders_v3_scenic_backdrop_and_team_tree_link(cx: &mut gpui::TestAppContext) {
+        let path = temp_path("v3-floor");
         let store = OfficeStore {
             visible: true,
             ..OfficeStore::load(path.clone())
         };
+        let state = ready_state_with_actor("ses_lead", true, false);
+        let snapshot = project_office(&state, "dev_1", &store.preferences);
         struct View {
             store: OfficeStore,
+            snapshot: OfficeSnapshot,
         }
         impl Render for View {
             fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                let snapshot =
-                    project_office(&ui::State::default(), "dev_1", &self.store.preferences);
                 render(
-                    &snapshot,
+                    &self.snapshot,
                     &self.store,
                     crate::presentation::shell_palette("dark", true),
                     Rc::new(|_| {}),
@@ -1655,13 +3164,183 @@ mod tests {
                 )
             }
         }
-        let (_window, cx) = cx.add_window_view(move |_, _| View { store });
+        let (_, cx) = cx.add_window_view(move |_, _| View { store, snapshot });
         cx.run_until_parked();
-        assert_eq!(
-            office_chip_aria_label("Work pods · 0"),
-            "Work pods · 0",
-            "chip_button must expose its label as an accessibility label"
+        assert!(
+            cx.debug_bounds("office-mountain-backdrop").is_some(),
+            "Office floor must render v3 mountain backdrop"
+        );
+        assert!(
+            cx.debug_bounds("office-open-team-tree").is_some(),
+            "Office floor must expose Team tree link"
         );
         let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn office_room_filter_hides_off_room_actor_inspector_and_offers_recovery(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let path = temp_path("room-empty");
+        let mut store = OfficeStore::load(path.clone());
+        store.set_visible(true);
+        store.select_room(Some(OfficeRoom::Lounge));
+        let state = ready_state_with_actor("ses_busy", true, false);
+        let snapshot = project_office(&state, "dev_1", &store.preferences);
+        struct View {
+            store: OfficeStore,
+            snapshot: OfficeSnapshot,
+        }
+        impl Render for View {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                render(
+                    &self.snapshot,
+                    &self.store,
+                    crate::presentation::shell_palette("dark", true),
+                    Rc::new(|_| {}),
+                    Rc::new(|_| {}),
+                    window,
+                    cx,
+                )
+            }
+        }
+        let (_, cx) = cx.add_window_view(move |_, _| View { store, snapshot });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("office-show-all-rooms").is_some(),
+            "empty filtered room must offer Show all rooms recovery"
+        );
+        assert!(
+            cx.debug_bounds("office-actor-inspector").is_none(),
+            "inspector must not show an actor hidden by the active room filter"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn office_shows_status_banner_when_offline_or_team_failed(cx: &mut gpui::TestAppContext) {
+        let path = temp_path("offline-banner");
+        let store = OfficeStore {
+            visible: true,
+            ..OfficeStore::load(path.clone())
+        };
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Failed("runtime lost".into());
+        let snapshot = project_office(&state, "dev_1", &store.preferences);
+        struct View {
+            store: OfficeStore,
+            snapshot: OfficeSnapshot,
+        }
+        impl Render for View {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                render(
+                    &self.snapshot,
+                    &self.store,
+                    crate::presentation::shell_palette("dark", true),
+                    Rc::new(|_| {}),
+                    Rc::new(|_| {}),
+                    window,
+                    cx,
+                )
+            }
+        }
+        let (_, cx) = cx.add_window_view(move |_, _| View { store, snapshot });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("office-status-banner").is_some(),
+            "Office must render a status banner when offline or team read failed"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn office_narrow_viewport_stacks_inspector_below_floor(cx: &mut gpui::TestAppContext) {
+        let path = temp_path("narrow-stack");
+        let store = OfficeStore {
+            visible: true,
+            ..OfficeStore::load(path.clone())
+        };
+        let state = ready_state_with_actor("ses_narrow", true, false);
+        let snapshot = project_office(&state, "dev_1", &store.preferences);
+        struct View {
+            store: OfficeStore,
+            snapshot: OfficeSnapshot,
+        }
+        impl Render for View {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                render(
+                    &self.snapshot,
+                    &self.store,
+                    crate::presentation::shell_palette("dark", true),
+                    Rc::new(|_| {}),
+                    Rc::new(|_| {}),
+                    window,
+                    cx,
+                )
+            }
+        }
+        let (_, cx) = cx.add_window_view(move |_, _| View { store, snapshot });
+        cx.simulate_resize(gpui::size(px(540.), px(800.)));
+        cx.run_until_parked();
+        let floor = cx
+            .debug_bounds("office-floor-grid")
+            .expect("office floor must render");
+        let inspector = cx
+            .debug_bounds("office-actor-inspector")
+            .expect("selected actor inspector must render");
+        assert!(
+            inspector.top() >= floor.bottom(),
+            "narrow viewport must stack inspector ({:?}) below floor ({:?})",
+            inspector,
+            floor
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn open_team_tree_suspends_office_rendering_and_missing_project_flags_snapshot() {
+        let path = temp_path("team-tree-action");
+        let mut store = OfficeStore::load(path.clone());
+        store.set_visible(true);
+        apply_action(&mut store, OfficeAction::OpenTeamTree);
+        assert!(!store.is_rendering());
+
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 3,
+            version: "0.4.0".into(),
+            pid: 42,
+        };
+        let snapshot =
+            project_office_scoped(&state, "dev_1", &store.preferences, Some("cgrp_missing"));
+        assert!(snapshot.project_filter_missing);
+        assert!(snapshot.actors.is_empty());
+        assert_eq!(
+            status_banner_text(&snapshot).map(|(_, alert)| alert),
+            Some(true)
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn active_actor_resolution_tracks_visible_room_only() {
+        let state = ready_state_with_actor("ses_busy", true, false);
+        let snapshot = project_office(&state, "dev_1", &OfficePreferences::default());
+        let busy_id = snapshot.actors[0].id.as_str();
+        let visible_all: Vec<&OfficeActor> = snapshot.actors.iter().collect();
+        let visible_empty: Vec<&OfficeActor> = Vec::new();
+        assert_eq!(
+            resolve_active_actor_id(&visible_all, Some(busy_id)),
+            Some(busy_id)
+        );
+        assert_eq!(resolve_active_actor_id(&visible_empty, Some(busy_id)), None);
+    }
+
+    #[test]
+    fn office_mountain_svg_is_valid_svg() {
+        let text = std::str::from_utf8(OFFICE_MOUNTAIN_SVG).expect("valid utf-8 svg");
+        assert!(text.starts_with("<svg "));
+        assert!(text.ends_with("</svg>"));
+        assert!(text.contains("viewBox=\"0 0 300 100\""));
     }
 }

@@ -157,8 +157,8 @@ impl StateFilter {
             Self::All => true,
             Self::Active => matches!(status, "running" | "starting"),
             Self::Waiting => false,
-            Self::Failed => status == "failed",
-            Self::Completed => !matches!(status, "running" | "starting" | "failed"),
+            Self::Failed => matches!(status, "failed" | "timeout" | "memory-limit"),
+            Self::Completed => matches!(status, "exited" | "killed" | "completed"),
         }
     }
 }
@@ -180,24 +180,12 @@ impl OpsFilters {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RemovedGroup {
-    pub label: String,
-    pub master_id: String,
-    pub revision: u64,
-    pub task_ids: Vec<String>,
-    pub shell_ids: Vec<String>,
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct OpsState {
     pub view: OpsView,
     pub detail: Option<(OpsDetail, Option<String>)>,
     pub filters: OpsFilters,
     pub machine_menu_open: bool,
-    pub removed_tasks: BTreeSet<String>,
-    pub removed_shells: BTreeSet<String>,
-    pub undo_stack: Vec<RemovedGroup>,
 }
 
 impl OpsState {
@@ -212,56 +200,14 @@ impl OpsState {
                 let id = selected_child
                     .filter(|id| team.children.iter().any(|child| child.session_id == *id))
                     .map(str::to_owned)
-                    .or_else(|| {
-                        team.children
-                            .iter()
-                            .find(|child| !self.removed_tasks.contains(&child.session_id))
-                            .map(|child| child.session_id.clone())
-                    });
+                    .or_else(|| team.children.first().map(|c| c.session_id.clone()));
                 Some((OpsDetail::Agent, id))
             }
             Some(OpsDetail::Shell) => {
-                let id = team
-                    .shells
-                    .iter()
-                    .find(|shell| !self.removed_shells.contains(&shell.id))
-                    .map(|shell| shell.id.clone());
-                Some((OpsDetail::Shell, id))
+                Some((OpsDetail::Shell, team.shells.first().map(|s| s.id.clone())))
             }
             None => None,
         };
-    }
-
-    pub fn remove_group(&mut self, group: RemovedGroup) {
-        self.removed_tasks.extend(group.task_ids.iter().cloned());
-        self.removed_shells.extend(group.shell_ids.iter().cloned());
-        self.undo_stack.push(group);
-    }
-
-    pub fn latest_undo(&self, master_id: &str, revision: u64) -> Option<&RemovedGroup> {
-        self.undo_stack
-            .last()
-            .filter(|group| group.master_id == master_id && group.revision == revision)
-    }
-
-    pub fn restore_last(&mut self, master_id: &str, revision: u64) -> Option<RemovedGroup> {
-        self.latest_undo(master_id, revision)?;
-        let group = self.undo_stack.pop()?;
-        for id in &group.task_ids {
-            self.removed_tasks.remove(id);
-        }
-        for id in &group.shell_ids {
-            self.removed_shells.remove(id);
-        }
-        Some(group)
-    }
-
-    pub fn reset_for_scope(&mut self) {
-        self.detail = None;
-        self.removed_tasks.clear();
-        self.removed_shells.clear();
-        self.undo_stack.clear();
-        self.machine_menu_open = false;
     }
 }
 
@@ -324,7 +270,7 @@ impl ShellOutputBuffer {
             self.reset(shell_id);
         }
         if self.initialized {
-            if page.cursor < self.cursor {
+            if page.cursor < self.cursor || page.size < self.size {
                 return false;
             }
             if page.cursor == self.cursor {
@@ -333,8 +279,25 @@ impl ShellOutputBuffer {
                 self.truncated = page.truncated;
                 return changed;
             }
-            self.text.push_str(&page.output);
+            let advance = page.cursor - self.cursor;
+            let Some(overlap) = (page.output.len() as u64).checked_sub(advance) else {
+                return false;
+            };
+            let overlap = overlap as usize;
+            if overlap > 0
+                && page
+                    .output
+                    .get(..overlap)
+                    .is_some_and(|prefix| self.text.ends_with(prefix))
+            {
+                self.text.push_str(&page.output[overlap..]);
+            } else if overlap == 0 || page.output.contains('\u{fffd}') {
+                self.text.push_str(&page.output);
+            } else {
+                return false;
+            }
         } else {
+            self.dropped_prefix = page.cursor > page.output.len() as u64;
             self.text.push_str(&page.output);
             self.initialized = true;
         }
@@ -355,10 +318,6 @@ impl ShellOutputBuffer {
 
 pub fn shell_record_for<'a>(records: &'a [ShellRecord], shell_id: &str) -> Option<&'a ShellRecord> {
     records.iter().find(|record| record.id == shell_id)
-}
-
-pub fn subagent_message_id(child_id: &str, seq: u64) -> String {
-    format!("steer-{child_id}-{seq}")
 }
 
 pub(crate) fn parse_shell_record(item: &Value) -> Result<ShellRecord, WorkspaceError> {
@@ -396,7 +355,7 @@ pub(crate) fn parse_shell_output(data: &Value) -> Result<ShellOutputPage, Worksp
 }
 
 pub fn shell_pid_matches(shell: &TeamShell, expected_pid: Option<u64>) -> bool {
-    expected_pid.is_none_or(|expected| shell.pid == Some(expected))
+    expected_pid == shell.pid
 }
 
 pub fn shell_owner_label(team: &Team, master_title: Option<&str>, owner_id: &str) -> String {
@@ -440,14 +399,11 @@ pub fn filter_children<'a>(
     team.children
         .iter()
         .filter(|child| {
-            if ops.removed_tasks.contains(&child.session_id) {
-                return false;
-            }
             if !ops.filters.state.matches_child(&child.status) {
                 return false;
             }
             if let Some(machine_filter) = ops.filters.machine_id.as_deref()
-                && active_machine_id.is_some_and(|active| active != machine_filter)
+                && active_machine_id != Some(machine_filter)
             {
                 return false;
             }
@@ -471,21 +427,21 @@ pub fn filter_shells<'a>(
     team.shells
         .iter()
         .filter(|shell| {
-            if ops.removed_shells.contains(&shell.id) {
-                return false;
-            }
             if !ops.filters.state.matches_shell(&shell.status) {
                 return false;
             }
             if let Some(machine_filter) = ops.filters.machine_id.as_deref()
-                && active_machine_id.is_some_and(|active| active != machine_filter)
+                && active_machine_id != Some(machine_filter)
             {
                 return false;
             }
-            if let Some(members) = project_sessions
-                && !members.contains(&shell.owner_session_id)
-            {
-                return false;
+            if let Some(members) = project_sessions {
+                return members.contains(&shell.owner_session_id)
+                    || (members.contains(&team.session_id)
+                        && team
+                            .children
+                            .iter()
+                            .any(|child| child.session_id == shell.owner_session_id));
             }
             true
         })
@@ -494,6 +450,7 @@ pub fn filter_shells<'a>(
 
 pub struct TeamTree<'a> {
     pub root_shells: Vec<&'a TeamShell>,
+    pub other_shells: Vec<&'a TeamShell>,
     pub nodes: Vec<(&'a TeamChild, Vec<&'a TeamShell>)>,
 }
 
@@ -511,9 +468,6 @@ pub fn build_team_tree<'a>(
     let matching_shells = filter_shells(team, ops, project_sessions, active_machine_id);
     let mut nodes = Vec::new();
     for child in &team.children {
-        if ops.removed_tasks.contains(&child.session_id) {
-            continue;
-        }
         let owned: Vec<&TeamShell> = matching_shells
             .iter()
             .copied()
@@ -528,32 +482,36 @@ pub fn build_team_tree<'a>(
         .iter()
         .map(|child| child.session_id.as_str())
         .collect();
-    let root_shells: Vec<&TeamShell> = matching_shells
+    let (root_shells, other_shells) = matching_shells
         .into_iter()
-        .filter(|shell| {
-            shell.owner_session_id == team.session_id
-                || !child_ids.contains(shell.owner_session_id.as_str())
-        })
-        .collect();
-    TeamTree { root_shells, nodes }
+        .filter(|shell| !child_ids.contains(shell.owner_session_id.as_str()))
+        .partition(|shell| shell.owner_session_id == team.session_id);
+    TeamTree {
+        root_shells,
+        other_shells,
+        nodes,
+    }
 }
 
 pub fn running_groups<'a>(
     team: &'a Team,
     ops: &OpsState,
 ) -> (Vec<&'a TeamChild>, Vec<&'a TeamShell>) {
-    let active_children = team
-        .children
-        .iter()
-        .filter(|child| {
-            !ops.removed_tasks.contains(&child.session_id) && is_child_active(&child.status)
-        })
-        .collect();
-    let active_shells = team
-        .shells
-        .iter()
-        .filter(|shell| !ops.removed_shells.contains(&shell.id) && is_shell_running(&shell.status))
-        .collect();
+    running_for_scope(team, ops, None, ops.filters.machine_id.as_deref())
+}
+
+pub(crate) fn running_for_scope<'a>(
+    team: &'a Team,
+    ops: &OpsState,
+    project_sessions: Option<&BTreeSet<String>>,
+    active_machine_id: Option<&str>,
+) -> (Vec<&'a TeamChild>, Vec<&'a TeamShell>) {
+    let mut scope = ops.clone();
+    scope.filters.state = StateFilter::All;
+    let mut active_children = filter_children(team, &scope, project_sessions, active_machine_id);
+    active_children.retain(|child| is_child_active(&child.status));
+    let mut active_shells = filter_shells(team, &scope, project_sessions, active_machine_id);
+    active_shells.retain(|shell| is_shell_running(&shell.status));
     (active_children, active_shells)
 }
 
@@ -577,16 +535,18 @@ pub fn collect_owned_subtree(team: &Team, root_task_id: &str) -> (Vec<String>, V
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Layout {
+    List,
     #[default]
     Table,
     Grid,
 }
 
 impl Layout {
-    pub const ALL: [Self; 2] = [Self::Table, Self::Grid];
+    pub const ALL: [Self; 3] = [Self::List, Self::Table, Self::Grid];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::List => "List",
             Self::Table => "Table",
             Self::Grid => "Grid",
         }
@@ -655,7 +615,13 @@ pub(crate) fn current(state: &State) -> Option<(&Team, u64)> {
     let revision = state.connection.revision()?;
     let master = &state.chat.session.as_ref()?.id;
     let team = crate::view::visible(&state.team, Some(revision))?;
-    (&team.session_id == master).then_some((team, revision))
+    (&team.session_id == master
+        && state
+            .chat
+            .selected_session
+            .as_ref()
+            .is_none_or(|selected| selected == master))
+    .then_some((team, revision))
 }
 
 pub(crate) fn open_child(team: &Team, revision: u64, child: &TeamChild) -> Intent {
@@ -793,7 +759,10 @@ pub fn elapsed(child: &TeamChild, now: u64) -> String {
         "completed" | "failed" | "cancelled" | "lost"
     );
     let end = if settled {
-        child.updated.unwrap_or(created)
+        let Some(end) = child.updated else {
+            return "Elapsed time not recorded".into();
+        };
+        end
     } else {
         now
     };
@@ -1180,7 +1149,7 @@ mod tests {
     }
 
     #[test]
-    fn ops_state_filters_tree_running_and_scoped_undo() {
+    fn ops_state_filters_tree_running_and_owned_subtree() {
         let mut team = team();
         team.shells = vec![
             TeamShell {
@@ -1226,19 +1195,6 @@ mod tests {
         assert!(filter_shells(&team, &ops, None, Some("dev_1")).is_empty());
 
         ops.filters.clear();
-        ops.remove_group(RemovedGroup {
-            label: "Task ses_c".into(),
-            master_id: "ses_master".into(),
-            revision: 7,
-            task_ids: vec!["ses_c".into()],
-            shell_ids: vec!["sh_child".into()],
-        });
-        assert!(ops.restore_last("ses_other", 7).is_none());
-        assert!(ops.restore_last("ses_master", 8).is_none());
-        assert!(ops.restore_last("ses_master", 7).is_some());
-        assert!(!ops.removed_tasks.contains("ses_c"));
-        assert!(!ops.removed_shells.contains("sh_child"));
-
         assert_eq!(collect_owned_subtree(&team, ""), (vec![], vec![]));
         assert_eq!(
             collect_owned_subtree(&team, "ses_c"),
@@ -1328,5 +1284,50 @@ mod tests {
         assert_eq!(buf.shell_id, "sh_2");
         assert!(buf.dropped_prefix);
         assert!(buf.text.len() <= SHELL_OUTPUT_MAX_BYTES);
+    }
+
+    #[test]
+    fn team_project_tree_retains_owned_process_and_never_promotes_unloaded_owners_to_independent() {
+        let mut team = team();
+        for id in ["ses_c", "ses_master", "ses_unloaded"] {
+            team.shells.push(TeamShell {
+                id: format!("sh_{id}"),
+                owner_session_id: id.into(),
+                status: "running".into(),
+                ..Default::default()
+            });
+        }
+        let mut ops = OpsState::default();
+        ops.filters.state = StateFilter::Active;
+        let project = BTreeSet::from([team.session_id.clone()]);
+        let filtered = build_team_tree(&team, &ops, Some(&project), None);
+        assert!(
+            filtered
+                .nodes
+                .iter()
+                .any(|(child, shells)| child.session_id == "ses_c" && shells.len() == 1)
+        );
+        let all = build_team_tree(&team, &ops, None, None);
+        assert_eq!(all.root_shells.len(), 1);
+        assert_eq!(all.other_shells[0].owner_session_id, "ses_unloaded");
+        assert_eq!(all.root_shells[0].owner_session_id, "ses_master");
+        ops.filters.machine_id = Some("other".into());
+        assert!(filter_shells(&team, &ops, None, None).is_empty());
+    }
+
+    #[test]
+    fn team_shell_tail_does_not_append_gaps_or_replay_overlaps() {
+        let mut buffer = ShellOutputBuffer::default();
+        let page = |cursor, value: &str| ShellOutputPage {
+            output: value.into(),
+            cursor,
+            size: 12,
+            truncated: false,
+        };
+        assert!(buffer.merge_page("sh_one", &page(6, "abcdef")));
+        assert!(!buffer.merge_page("sh_one", &page(12, "kl")));
+        assert!(buffer.merge_page("sh_one", &page(9, "efghi")));
+        assert_eq!(buffer.text, "abcdefghi");
+        assert_eq!(buffer.cursor, 9);
     }
 }

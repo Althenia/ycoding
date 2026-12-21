@@ -1,4 +1,4 @@
-import { For, Show, createMemo } from "solid-js"
+import { Index, Show, createMemo } from "solid-js"
 import { rolloutSchedule } from "./rollout-schedule"
 
 export function RolloutPanel(props: { readonly people: number; readonly days: number }) {
@@ -12,15 +12,15 @@ export function RolloutPanel(props: { readonly people: number; readonly days: nu
       </p>
       <span class="rollout-panel__label">Total invited</span>
       <div class="rollout-panel__chart" role="list" aria-label={`Cumulative invitations across ${plan().days} days`}>
-        <For each={plan().cumulative}>{(total, index) => {
-          const day = index() + 1
-          const count = plan().daily[index()] ?? 0
-          const height = Number((total / plan().people * 88).toFixed(2))
-          return <div class="rollout-panel__bar" role="listitem" data-rollout-day={day} title={`Day ${day} · +${count} (${total} total)`}>
-            <span class="rollout-panel__fill" style={{ height: `${height}%` }} />
+        <Index each={plan().cumulative}>{(total, index) => {
+          const day = index + 1
+          const count = () => plan().daily[index] ?? 0
+          const height = () => Number((total() / plan().people * 88).toFixed(2))
+          return <div class="rollout-panel__bar" role="listitem" data-rollout-day={day} title={`Day ${day} · +${count()} (${total()} total)`}>
+            <span class="rollout-panel__fill" style={{ height: `${height()}%` }} />
             <span class="rollout-panel__day">{day}</span>
           </div>
-        }}</For>
+        }}</Index>
       </div>
     </div>
   }}</Show>

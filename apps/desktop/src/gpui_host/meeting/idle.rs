@@ -13,6 +13,8 @@ pub(super) struct IdleData<'a> {
     pub prefs: &'a Preferences,
     pub pref_notice: Option<&'a str>,
     pub readiness: &'a str,
+    pub ready: bool,
+    pub selected_segment: Option<&'a str>,
     pub recents: &'a [Recent],
     pub selected_recent: Option<&'a Recent>,
     pub recent_notes: Option<&'a Notes>,
@@ -23,8 +25,11 @@ pub(super) struct IdleData<'a> {
     pub ask_query: &'a str,
     pub ask_notice: Option<&'a str>,
     pub copy_notice: Option<&'a str>,
+    pub start_notice: Option<&'a str>,
     pub recap_tab: RecapTab,
     pub source_picker_open: bool,
+    pub link_editor_open: bool,
+    pub export_menu_open: bool,
     pub transcript_search_open: bool,
     pub bookmarks: &'a HashSet<String>,
     pub connected: bool,
@@ -40,46 +45,59 @@ impl IdleData<'_> {
     }
 }
 
-pub(super) fn render_subnav(screen: Screen, controls: &Controls<'_>) -> Stateful<Div> {
+fn meta_dot(p: ShellPalette) -> Div {
+    div().size(px(3.)).rounded_full().bg(rgb(p.tertiary_ink))
+}
+
+fn ask_entry_bar(id: &'static str, controls: &Controls<'_>) -> Stateful<Div> {
     let p = controls.palette;
-    let items = [
-        (23, "jump-home", "Home", Screen::Home),
-        (24, "jump-live", "Transcript", Screen::Live),
-        (25, "jump-paused", "Pause & resume", Screen::Paused),
-        (26, "jump-ask", "Ask", Screen::Ask),
-        (27, "jump-recap", "Recap", Screen::Recap),
-        (42, "jump-sources", "Sources", Screen::Sources),
-        (47, "jump-disconnected", "Recovery", Screen::Disconnected),
-        (113, "jump-translation", "Translation", Screen::Translation),
-        (114, "jump-empty", "No speech", Screen::Empty),
-    ];
+    let tx = controls.tx.clone();
+    let sel = id.to_owned();
     div()
-        .id("meeting-subnav")
-        .debug_selector(|| "meeting-subnav".into())
-        .scene_probe("meeting-subnav")
+        .id(id)
+        .debug_selector(move || sel.clone())
+        .scene_probe(id)
         .flex()
         .flex_none()
-        .flex_wrap()
         .items_center()
-        .gap(px(4.))
-        .p(px(4.))
-        .rounded(px(12.))
+        .justify_between()
+        .gap(px(8.))
+        .min_h(px(52.))
+        .mt(px(10.))
+        .pl(px(16.))
+        .pr(px(10.))
+        .py(px(8.))
+        .rounded(px(16.))
         .border_1()
         .border_color(rgb(p.divider))
         .bg(rgb(p.recess))
-        .children(items.into_iter().map(|(id, btn_id, label, target)| {
-            controls
-                .button(
-                    btn_id,
-                    label,
-                    Action::OpenScreen(id),
-                    true,
-                    Some(screen == target),
-                )
-                .rounded(px(8.))
-                .px(px(10.))
-                .min_h(px(30.))
-        }))
+        .cursor_pointer()
+        .hover(move |style| style.border_color(rgb(p.accent_graphic)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(14.))
+                .text_color(rgb(p.tertiary_ink))
+                .child("Ask about this meeting…"),
+        )
+        .child(
+            div()
+                .size(px(34.))
+                .rounded_full()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .bg(super::super::shell::alpha(p.accent_graphic, 0.2))
+                .text_color(rgb(p.accent_graphic))
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("↑"),
+        )
+        .on_click(move |_, _, _| {
+            let _ = tx.try_send(super::super::Action::Meeting(Action::OpenScreen(26)));
+        })
 }
 
 pub(super) fn render_segment_row(
@@ -88,7 +106,7 @@ pub(super) fn render_segment_row(
     is_bookmarked: bool,
     tx: &async_channel::Sender<super::super::Action>,
     p: ShellPalette,
-) -> Div {
+) -> Stateful<Div> {
     let actor = visuals::actor_ink(segment.source.as_deref(), p);
     let select_tx = tx.clone();
     let select_id = segment.id.clone();
@@ -149,7 +167,11 @@ pub(super) fn render_segment_row(
     .when(is_bookmarked, |btn| {
         btn.bg(super::super::shell::alpha(p.note_graphic, 0.14))
     });
+    let key = format!("meeting-segment-{safe_id}");
+    let selector = key.clone();
     div()
+        .id(key)
+        .debug_selector(move || selector.clone())
         .flex()
         .flex_none()
         .items_start()
@@ -230,22 +252,32 @@ pub(super) fn render_note_card(
     if !item.segment_ids.is_empty() {
         head = head.child(row().children(item.segment_ids.iter().map(|seg_id| {
             let safe = view::safe_text(seg_id);
-            let stamp = segments
-                .iter()
-                .find(|s| &s.id == seg_id)
-                .map_or_else(|| safe.clone(), |s| visuals::clock_label(s.start_ms));
-            let jump_tx = tx.clone();
-            let jump_id = seg_id.clone();
-            visuals::stamp_chip(
-                format!("meeting-jump-seg-{safe}"),
-                stamp,
-                Rc::new(move || {
-                    let _ = jump_tx.try_send(super::super::Action::Meeting(Action::JumpToSegment(
-                        jump_id.clone(),
-                    )));
-                }),
-                p,
-            )
+            if let Some(seg) = segments.iter().find(|s| &s.id == seg_id) {
+                let stamp = visuals::clock_label(seg.start_ms);
+                let jump_tx = tx.clone();
+                let jump_id = seg_id.clone();
+                visuals::stamp_chip(
+                    format!("meeting-jump-seg-{safe}"),
+                    stamp,
+                    Rc::new(move || {
+                        let _ = jump_tx.try_send(super::super::Action::Meeting(
+                            Action::JumpToSegment(jump_id.clone()),
+                        ));
+                    }),
+                    p,
+                )
+                .into_any_element()
+            } else {
+                div()
+                    .id(format!("meeting-missing-seg-{safe}"))
+                    .px(px(8.))
+                    .py(px(3.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(p.divider))
+                    .child(caption(format!("{safe} · unavailable"), p))
+                    .into_any_element()
+            }
         })));
     }
     let card_sel = format!("meeting-note-card-{index}");
@@ -332,8 +364,24 @@ fn idle_controls_bar(
                 ),
         )
         .child(visuals::divider_v(32., p))
-        .child(
+        .child(if paused {
             div()
+                .id("meeting-paused-label")
+                .debug_selector(|| "meeting-paused-label".into())
+                .scene_probe("meeting-paused-label")
+                .flex()
+                .flex_1()
+                .min_w(px(120.))
+                .items_center()
+                .text_size(px(15.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(p.warning_ink))
+                .child("Paused")
+        } else {
+            div()
+                .id("meeting-idle-meter")
+                .debug_selector(|| "meeting-idle-meter".into())
+                .scene_probe("meeting-idle-meter")
                 .flex()
                 .flex_1()
                 .min_w(px(120.))
@@ -349,8 +397,8 @@ fn idle_controls_bar(
                     false,
                     true,
                 ))
-                .child(caption(status_word, p)),
-        )
+                .child(caption(status_word, p))
+        })
         .child(visuals::divider_v(32., p))
         .child(
             div()
@@ -384,14 +432,30 @@ fn idle_controls_bar(
                 .flex_none()
                 .items_center()
                 .gap(px(8.))
-                .child(controls.button(
-                    if paused { "idle-resume" } else { "idle-pause" },
-                    if paused { "Resume" } else { "Pause" },
-                    Action::OpenScreen(if paused { 24 } else { 25 }),
-                    false,
-                    None,
-                ))
-                .child(controls.button("idle-stop", "Stop", Action::Close, false, None)),
+                .child(
+                    controls
+                        .button(
+                            if paused { "idle-resume" } else { "idle-pause" },
+                            if paused { "Resume" } else { "Pause" },
+                            Action::OpenScreen(if paused { 24 } else { 25 }),
+                            false,
+                            None,
+                        )
+                        .min_h(px(40.))
+                        .min_w(px(96.))
+                        .rounded(px(12.)),
+                )
+                .child(
+                    controls
+                        .button("idle-stop", "Stop", Action::Close, false, None)
+                        .min_h(px(40.))
+                        .min_w(px(96.))
+                        .rounded(px(12.))
+                        .text_color(rgb(p.danger_ink))
+                        .bg(super::super::shell::alpha(p.danger_graphic, 0.12))
+                        .border_1()
+                        .border_color(super::super::shell::alpha(p.danger_graphic, 0.35)),
+                ),
         )
 }
 
@@ -427,7 +491,12 @@ fn empty_two_col_grid(left: Div, right: Div) -> Stateful<Div> {
         )
 }
 
-pub(super) fn render_home(data: &IdleData<'_>, search_field: Div, controls: &Controls<'_>) -> Div {
+pub(super) fn render_home(
+    data: &IdleData<'_>,
+    search_field: Div,
+    link_field: Option<Div>,
+    controls: &Controls<'_>,
+) -> Div {
     let p = controls.palette;
     let visible: Vec<_> = data
         .recents
@@ -466,6 +535,46 @@ pub(super) fn render_home(data: &IdleData<'_>, search_field: Div, controls: &Con
         .px(px(12.))
         .min_h(px(38.))
         .rounded(px(10.));
+    let link_btn = controls
+        .button(
+            "home-link",
+            "Add Meet link",
+            Action::ToggleLinkEditor,
+            true,
+            Some(data.link_editor_open),
+        )
+        .px(px(12.))
+        .min_h(px(38.))
+        .rounded(px(10.));
+    let start_btn = controls
+        .button(
+            "home-start",
+            "Start recording",
+            Action::StartRecording,
+            data.connected && data.has_directory && data.ready && !data.busy,
+            Some(true),
+        )
+        .h(px(54.))
+        .min_w(px(226.))
+        .px(px(24.))
+        .rounded(px(17.))
+        .gap(px(12.))
+        .text_size(px(17.))
+        .font_weight(FontWeight::MEDIUM)
+        .bg(super::super::shell::alpha(p.accent_graphic, 0.18))
+        .border_1()
+        .border_color(super::super::shell::alpha(p.accent_graphic, 0.48))
+        .child(
+            div()
+                .size(px(18.))
+                .rounded_full()
+                .border_2()
+                .border_color(rgb(p.accent_graphic))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().size(px(8.)).rounded_full().bg(rgb(p.accent_graphic))),
+        );
 
     let mut hero = div()
         .id("meeting-home-hero")
@@ -478,9 +587,9 @@ pub(super) fn render_home(data: &IdleData<'_>, search_field: Div, controls: &Con
         .w_full()
         .max_w(px(680.))
         .mx_auto()
-        .pt(px(8.))
-        .pb(px(16.))
-        .gap(px(14.))
+        .pt(px(10.))
+        .pb(px(12.))
+        .gap(px(16.))
         .child(
             div()
                 .id("meeting-ribbon")
@@ -493,7 +602,7 @@ pub(super) fn render_home(data: &IdleData<'_>, search_field: Div, controls: &Con
         )
         .child(
             div()
-                .text_size(px(34.))
+                .text_size(px(35.))
                 .line_height(px(40.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(p.ink))
@@ -505,27 +614,41 @@ pub(super) fn render_home(data: &IdleData<'_>, search_field: Div, controls: &Con
                 .flex_wrap()
                 .items_center()
                 .justify_center()
-                .gap(px(10.))
+                .gap(px(9.))
                 .child(source_btn)
                 .child(visuals::divider_v(20., p))
                 .child(mic_btn)
                 .child(visuals::divider_v(20., p))
-                .child(controls.button(
-                    "idle-open-sources",
-                    "Audio sources",
-                    Action::OpenScreen(42),
-                    true,
-                    None,
-                ))
-                .child(visuals::divider_v(20., p))
-                .child(controls.button(
-                    "idle-open-translation",
-                    "Translation",
-                    Action::OpenScreen(113),
-                    true,
-                    None,
-                )),
+                .child(link_btn),
+        )
+        .child(div().pt(px(2.)).child(start_btn));
+
+    if let Some(link_input) = link_field {
+        hero = hero.child(
+            div()
+                .id("meeting-home-link-box")
+                .debug_selector(|| "meeting-home-link-box".into())
+                .scene_probe("meeting-home-link-box")
+                .w_full()
+                .max_w(px(460.))
+                .p(px(10.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(rgb(p.divider))
+                .bg(rgb(p.sheet))
+                .child(link_input),
         );
+    }
+    if let Some(notice) = data.start_notice {
+        hero = hero.child(
+            div()
+                .id("meeting-home-start-alert")
+                .role(Role::Alert)
+                .text_size(px(12.))
+                .text_color(rgb(p.danger_ink))
+                .child(notice.to_owned()),
+        );
+    }
 
     if data.source_picker_open {
         let picker = div()
@@ -604,40 +727,34 @@ pub(super) fn render_home(data: &IdleData<'_>, search_field: Div, controls: &Con
         hero = hero.child(picker);
     }
 
+    let source_hint = format!(
+        "{}{}",
+        match data.prefs.source {
+            SourceKind::SystemAudio => "System audio (native macOS 14.2+)",
+            SourceKind::MeetTab => "Meet tab audio (browser sharing)",
+        },
+        if data.prefs.include_mic {
+            " and microphone"
+        } else {
+            " only"
+        }
+    );
+    let hint_text = if data.readiness.trim().is_empty()
+        || data.readiness.eq_ignore_ascii_case("ready")
+        || data.readiness.starts_with("Send a Google Meet link")
+    {
+        source_hint
+    } else {
+        format!("{source_hint} · {}", data.readiness)
+    };
     hero = hero
         .child(
             div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .px(px(18.))
-                .py(px(10.))
-                .rounded(px(14.))
-                .border_1()
-                .border_color(rgb(p.divider))
-                .bg(rgb(p.sheet))
                 .text_size(px(14.))
-                .text_color(rgb(p.ink))
-                .child(data.readiness.to_owned()),
+                .line_height(px(21.))
+                .text_color(rgb(p.tertiary_ink))
+                .child(hint_text),
         )
-        .child(caption(
-            format!(
-                "Defaults: {} · {} · {} · {} · A Meet link alone does not prove capture started.",
-                data.prefs.source.label(),
-                if data.prefs.include_mic {
-                    "Mic on"
-                } else {
-                    "Mic off"
-                },
-                data.prefs.language.label(),
-                if data.prefs.follow_live {
-                    "Follow live"
-                } else {
-                    "Hold scroll"
-                }
-            ),
-            p,
-        ))
         .when_some(data.pref_notice, |b, notice| {
             b.child(caption(notice.to_owned(), p))
         });
@@ -789,7 +906,6 @@ pub(super) fn render_home(data: &IdleData<'_>, search_field: Div, controls: &Con
                 .px(px(24.))
                 .py(px(16.))
                 .gap(px(16.))
-                .child(render_subnav(data.screen, controls))
                 .child(hero)
                 .child(recent_section),
         )
@@ -808,12 +924,29 @@ pub(super) fn render_live_idle(data: &IdleData<'_>, controls: &Controls<'_>) -> 
                 .border_color(rgb(p.divider))
                 .child(
                     div()
-                        .text_size(px(17.))
+                        .text_size(px(20.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.ink))
                         .child("Transcript"),
                 )
-                .child(caption(data.prefs.language.label(), p)),
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(controls.button(
+                            "live-lang",
+                            data.prefs.language.label(),
+                            Action::OpenScreen(113),
+                            true,
+                            None,
+                        ))
+                        .child(controls.button(
+                            "live-search",
+                            "Search",
+                            Action::ToggleTranscriptSearch,
+                            true,
+                            Some(data.transcript_search_open),
+                        )),
+                ),
         )
         .child(
             div()
@@ -841,7 +974,7 @@ pub(super) fn render_live_idle(data: &IdleData<'_>, controls: &Controls<'_>) -> 
                 .border_color(rgb(p.divider))
                 .child(
                     div()
-                        .text_size(px(18.))
+                        .text_size(px(20.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.ink))
                         .child("Live notes"),
@@ -861,7 +994,8 @@ pub(super) fn render_live_idle(data: &IdleData<'_>, controls: &Controls<'_>) -> 
                         .text_color(rgb(p.secondary_ink))
                         .child("Decisions, action items and open questions will appear here while a meeting is live."),
                 ),
-        );
+        )
+        .child(ask_entry_bar("meeting-live-ask-bar", controls));
 
     div()
         .flex()
@@ -872,18 +1006,7 @@ pub(super) fn render_live_idle(data: &IdleData<'_>, controls: &Controls<'_>) -> 
         .px(px(24.))
         .py(px(24.))
         .gap(px(22.))
-        .child(render_subnav(data.screen, controls))
-        .child(page_head(
-            "Live transcript",
-            row().gap(px(8.)).child(controls.button(
-                "live-open-sources",
-                "Audio sources",
-                Action::OpenScreen(42),
-                true,
-                None,
-            )),
-            p,
-        ))
+        .child(page_head(data.screen.label(), div(), p))
         .child(idle_controls_bar(
             data.prefs,
             false,
@@ -906,12 +1029,29 @@ pub(super) fn render_paused_idle(data: &IdleData<'_>, controls: &Controls<'_>) -
                 .border_color(rgb(p.divider))
                 .child(
                     div()
-                        .text_size(px(17.))
+                        .text_size(px(20.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.ink))
                         .child("Transcript"),
                 )
-                .child(caption(data.prefs.language.label(), p)),
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(controls.button(
+                            "paused-lang",
+                            data.prefs.language.label(),
+                            Action::OpenScreen(113),
+                            true,
+                            None,
+                        ))
+                        .child(controls.button(
+                            "paused-search",
+                            "Search",
+                            Action::ToggleTranscriptSearch,
+                            true,
+                            Some(data.transcript_search_open),
+                        )),
+                ),
         )
         .child(
             div()
@@ -939,7 +1079,7 @@ pub(super) fn render_paused_idle(data: &IdleData<'_>, controls: &Controls<'_>) -
                 .border_color(rgb(p.divider))
                 .child(
                     div()
-                        .text_size(px(18.))
+                        .text_size(px(20.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.ink))
                         .child("Live notes"),
@@ -948,12 +1088,14 @@ pub(super) fn render_paused_idle(data: &IdleData<'_>, controls: &Controls<'_>) -
         )
         .child(
             div()
+                .flex_1()
                 .py(px(18.))
                 .text_size(px(14.))
                 .line_height(px(21.))
                 .text_color(rgb(p.secondary_ink))
                 .child("Prior decisions and action items stay visible while recording is paused."),
-        );
+        )
+        .child(ask_entry_bar("meeting-paused-ask-bar", controls));
 
     div()
         .flex()
@@ -964,34 +1106,50 @@ pub(super) fn render_paused_idle(data: &IdleData<'_>, controls: &Controls<'_>) -
         .px(px(24.))
         .py(px(24.))
         .gap(px(22.))
-        .child(render_subnav(data.screen, controls))
-        .child(page_head(
-            "Pause & resume",
-            row()
-                .gap(px(8.))
-                .child(controls.button(
-                    "paused-open-home",
-                    "Meeting home",
-                    Action::OpenScreen(23),
-                    true,
-                    None,
-                ))
-                .child(controls.button(
-                    "paused-open-sources",
-                    "Audio sources",
-                    Action::OpenScreen(42),
-                    true,
-                    None,
-                )),
-            p,
-        ))
-        .child(idle_controls_bar(
-            data.prefs,
-            true,
-            "Paused · no active meeting",
-            controls,
-        ))
+        .child(page_head(data.screen.label(), div(), p))
+        .child(idle_controls_bar(data.prefs, true, "Paused", controls))
         .child(empty_two_col_grid(transcript_pane, notes_pane))
+}
+
+pub(super) fn answer_excerpt(seg: &Segment, controls: &Controls<'_>) -> Div {
+    let p = controls.palette;
+    let safe = view::safe_text(&seg.id);
+    let jump_tx = controls.tx.clone();
+    let jump_id = seg.id.clone();
+    div()
+        .p(px(10.))
+        .rounded(px(10.))
+        .bg(rgb(p.recess))
+        .border_1()
+        .border_color(rgb(p.divider))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(caption(seg.source_label(), p))
+                .child(visuals::stamp_chip(
+                    format!("meeting-ask-cite-{safe}"),
+                    visuals::clock_label(seg.start_ms),
+                    Rc::new(move || {
+                        let _ = jump_tx.try_send(super::super::Action::Meeting(
+                            Action::JumpToSegment(jump_id.clone()),
+                        ));
+                    }),
+                    p,
+                )),
+        )
+        .child(
+            div()
+                .text_size(px(14.))
+                .line_height(px(20.))
+                .text_color(rgb(p.ink))
+                .child(seg.text.clone()),
+        )
 }
 
 pub(super) fn render_ask_idle(data: &IdleData<'_>, ask_field: Div, controls: &Controls<'_>) -> Div {
@@ -1073,46 +1231,8 @@ pub(super) fn render_ask_idle(data: &IdleData<'_>, ask_field: Div, controls: &Co
         );
     }
     if !matches.is_empty() {
-        for seg in &matches {
-            let safe = view::safe_text(&seg.id);
-            let jump_tx = controls.tx.clone();
-            let jump_id = seg.id.clone();
-            notes_body = notes_body.child(
-                div()
-                    .p(px(10.))
-                    .rounded(px(10.))
-                    .bg(rgb(p.recess))
-                    .border_1()
-                    .border_color(rgb(p.divider))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(caption(seg.source_label(), p))
-                            .child(visuals::stamp_chip(
-                                format!("meeting-ask-cite-{safe}"),
-                                visuals::clock_label(seg.start_ms),
-                                Rc::new(move || {
-                                    let _ = jump_tx.try_send(super::super::Action::Meeting(
-                                        Action::JumpToSegment(jump_id.clone()),
-                                    ));
-                                }),
-                                p,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .line_height(px(20.))
-                            .text_color(rgb(p.ink))
-                            .child(seg.text.clone()),
-                    ),
-            );
+        for seg in matches {
+            notes_body = notes_body.child(answer_excerpt(seg, controls));
         }
     } else if let Some(notes) = data.recent_notes {
         for (idx, item) in notes
@@ -1133,11 +1253,25 @@ pub(super) fn render_ask_idle(data: &IdleData<'_>, ask_field: Div, controls: &Co
     let ask_bar = div()
         .flex()
         .flex_none()
-        .items_end()
+        .items_center()
         .gap(px(8.))
-        .pt(px(8.))
+        .mt(px(8.))
+        .pl(px(12.))
+        .pr(px(8.))
+        .py(px(6.))
+        .min_h(px(54.))
+        .rounded(px(16.))
+        .border_1()
+        .border_color(rgb(p.divider))
+        .bg(rgb(p.recess))
         .child(div().flex_1().min_w_0().child(ask_field))
-        .child(controls.button("ask-send", "Search", Action::SubmitAsk, true, None));
+        .child(
+            controls
+                .button("ask-send", "Ask", Action::SubmitAsk, true, Some(true))
+                .rounded_full()
+                .px(px(12.))
+                .min_h(px(34.)),
+        );
 
     let notes_pane = visuals::notes_card(p)
         .child(
@@ -1150,10 +1284,21 @@ pub(super) fn render_ask_idle(data: &IdleData<'_>, ask_field: Div, controls: &Co
                 .border_color(rgb(p.divider))
                 .child(
                     div()
-                        .text_size(px(18.))
+                        .text_size(px(20.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(p.ink))
-                        .child("Questions · Read-only"),
+                        .child("Live notes"),
+                )
+                .child(
+                    controls
+                        .button(
+                            "ask-back-notes",
+                            "Live notes",
+                            Action::OpenScreen(24),
+                            true,
+                            None,
+                        )
+                        .rounded(px(8.)),
                 ),
         )
         .child(notes_body)
@@ -1168,27 +1313,7 @@ pub(super) fn render_ask_idle(data: &IdleData<'_>, ask_field: Div, controls: &Co
         .px(px(24.))
         .py(px(24.))
         .gap(px(22.))
-        .child(render_subnav(data.screen, controls))
-        .child(page_head(
-            "Ask about meeting",
-            row()
-                .gap(px(8.))
-                .child(controls.button(
-                    "ask-open-home",
-                    "Meeting home",
-                    Action::OpenScreen(23),
-                    true,
-                    None,
-                ))
-                .child(controls.button(
-                    "ask-open-recap",
-                    "Recap",
-                    Action::OpenScreen(27),
-                    true,
-                    None,
-                )),
-            p,
-        ))
+        .child(page_head(data.screen.label(), div(), p))
         .child(idle_controls_bar(
             data.prefs,
             false,
@@ -1218,19 +1343,22 @@ pub(super) fn render_recap_idle(
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(14.))
-            .py(px(56.))
+            .gap(px(18.))
+            .py(px(72.))
             .px(px(24.))
-            .rounded(px(18.))
-            .border_1()
-            .border_color(rgb(p.divider))
-            .bg(rgb(p.sheet))
             .child(super::super::icons::icon(
                 super::super::icons::Icon::Lines,
-                36.,
+                40.,
                 p.accent_graphic,
             ))
-            .child(title("No finalized recap loaded"))
+            .child(
+                div()
+                    .text_size(px(26.))
+                    .line_height(px(32.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.ink))
+                    .child("No finalized recap loaded"),
+            )
             .child(caption(
                 "Summary, decisions, actions, plan and transcript appear here after a meeting is recorded or opened from Recent meetings.",
                 p,
@@ -1239,24 +1367,17 @@ pub(super) fn render_recap_idle(
                 row()
                     .gap(px(8.))
                     .child(controls.button(
-                        "recap-load-recents",
-                        "Load recents",
-                        Action::ListRecent,
-                        data.can_read(),
-                        None,
-                    ))
-                    .child(controls.button(
                         "recap-open-home",
                         "Meeting home",
                         Action::OpenScreen(23),
                         true,
-                        None,
+                        Some(true),
                     ))
                     .child(controls.button(
-                        "recap-open-sources",
-                        "Audio sources",
-                        Action::OpenScreen(42),
-                        true,
+                        "recap-load-recents",
+                        "Load recents",
+                        Action::ListRecent,
+                        data.can_read(),
                         None,
                     )),
             );
@@ -1269,8 +1390,7 @@ pub(super) fn render_recap_idle(
             .px(px(24.))
             .py(px(24.))
             .gap(px(22.))
-            .child(render_subnav(data.screen, controls))
-            .child(page_head("Recap & actions", div(), p))
+            .child(page_head(data.screen.label(), div(), p))
             .child(quiet);
     };
 
@@ -1279,6 +1399,13 @@ pub(super) fn render_recap_idle(
         item.title.clone(),
         row()
             .gap(px(8.))
+            .child(controls.button(
+                "recap-export",
+                "Export",
+                Action::ToggleExportMenu,
+                has_notes,
+                Some(data.export_menu_open),
+            ))
             .child(controls.button(
                 "copy-transcript",
                 "Copy transcript",
@@ -1292,16 +1419,55 @@ pub(super) fn render_recap_idle(
                 Action::CopySummary,
                 has_notes,
                 Some(has_notes),
-            ))
-            .child(controls.button(
-                "recap-open-home",
-                "Meeting home",
-                Action::OpenScreen(23),
-                true,
-                None,
             )),
         p,
     );
+
+    let status_lower = item.status.to_ascii_lowercase();
+    let interrupted = status_lower.contains("interrupt")
+        || status_lower.contains("fail")
+        || status_lower.contains("disconnect")
+        || status_lower.contains("denied");
+    let status_badge = if interrupted {
+        div()
+            .id("meeting-recap-interrupted")
+            .scene_probe("meeting-recap-interrupted")
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(p.warning_ink))
+            .child(if data.recent_notes.is_some_and(Notes::has_recap_content) {
+                "Interrupted · partial notes saved"
+            } else {
+                "Interrupted"
+            })
+    } else if data.read_issue.is_some() || !has_notes {
+        div()
+            .id("meeting-recap-pending")
+            .text_color(rgb(p.secondary_ink))
+            .child(if data.read_issue.is_some() {
+                "Notes unavailable"
+            } else {
+                "Checking notes…"
+            })
+    } else {
+        div()
+            .id("meeting-recap-saved")
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(p.success_ink))
+            .child(super::super::icons::icon(
+                super::super::icons::Icon::Check,
+                14.,
+                p.success_graphic,
+            ))
+            .child("Saved")
+    };
 
     let meta = div()
         .flex()
@@ -1312,28 +1478,16 @@ pub(super) fn render_recap_idle(
         .border_b_1()
         .border_color(rgb(p.divider))
         .child(caption(item.updated_at.clone(), p))
+        .child(meta_dot(p))
         .child(caption(item.status.clone(), p))
+        .child(meta_dot(p))
         .child(
             super::super::shell::mono()
                 .text_size(px(12.))
                 .text_color(rgb(p.secondary_ink))
                 .child(item.stamp()),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(p.success_ink))
-                .child(super::super::icons::icon(
-                    super::super::icons::Icon::Check,
-                    14.,
-                    p.success_graphic,
-                ))
-                .child("Saved"),
-        )
+        .child(status_badge)
         .when_some(data.copy_notice, |b, msg| {
             b.child(caption(msg.to_owned(), p))
         })
@@ -1348,6 +1502,38 @@ pub(super) fn render_recap_idle(
                     .child(msg.to_owned()),
             )
         });
+
+    let export_bar = (data.export_menu_open && has_notes).then(|| {
+        div()
+            .id("meeting-export-menu")
+            .debug_selector(|| "meeting-export-menu".into())
+            .scene_probe("meeting-export-menu")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(10.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(p.divider))
+            .bg(rgb(p.sheet))
+            .child(caption("EXPORT RECAP", p))
+            .child(controls.button(
+                "export-summary-md",
+                "Summary and next steps",
+                Action::CopySummary,
+                true,
+                None,
+            ))
+            .child(controls.button(
+                "export-transcript-txt",
+                "Full transcript",
+                Action::CopyTranscript,
+                true,
+                None,
+            ))
+    });
 
     let mut summary_col = div()
         .id("meeting-recap-summary")
@@ -1404,11 +1590,30 @@ pub(super) fn render_recap_idle(
                         ),
                 ),
         );
-        for (heading, items) in [
-            ("Decisions", &notes.findings),
-            ("Next steps", &notes.proposals),
+        let decisions: Vec<_> = notes
+            .findings
+            .iter()
+            .filter(|entry| !entry.is_question())
+            .collect();
+        let questions: Vec<_> = notes
+            .findings
+            .iter()
+            .filter(|entry| entry.is_question())
+            .collect();
+        let mut card_index = 0usize;
+        for (sec_id, heading, items) in [
+            ("meeting-recap-decisions", "Decisions", decisions),
+            (
+                "meeting-recap-actions",
+                "Next steps",
+                notes.proposals.iter().collect::<Vec<_>>(),
+            ),
+            ("meeting-recap-open-questions", "Open questions", questions),
         ] {
             let mut section = div()
+                .id(sec_id)
+                .debug_selector(move || sec_id.into())
+                .scene_probe(sec_id)
                 .flex()
                 .flex_col()
                 .gap(px(10.))
@@ -1425,8 +1630,15 @@ pub(super) fn render_recap_idle(
             if items.is_empty() {
                 section = section.child(caption("None reported.", p));
             } else {
-                for (idx, entry) in items.iter().enumerate() {
-                    section = section.child(render_note_card(idx, entry, segments, controls.tx, p));
+                for entry in items {
+                    section = section.child(render_note_card(
+                        card_index,
+                        entry,
+                        segments,
+                        controls.tx,
+                        p,
+                    ));
+                    card_index += 1;
                 }
             }
             summary_col = summary_col.child(section);
@@ -1525,6 +1737,10 @@ pub(super) fn render_recap_idle(
                 "No bookmarked lines yet."
             } else if !data.transcript_query.trim().is_empty() {
                 "No matching lines."
+            } else if data.read_issue.is_some() || !has_notes {
+                "Transcript unavailable. Refresh to check for saved speech."
+            } else if data.recent_notes.is_some_and(Notes::has_recap_content) {
+                "No speech detected — saved notes are preserved."
             } else {
                 "No speech detected."
             },
@@ -1535,7 +1751,7 @@ pub(super) fn render_recap_idle(
         for seg in filtered_segments {
             list = list.child(render_segment_row(
                 seg,
-                false,
+                data.selected_segment == Some(seg.id.as_str()),
                 data.bookmarks.contains(&seg.id),
                 controls.tx,
                 p,
@@ -1550,6 +1766,7 @@ pub(super) fn render_recap_idle(
             p,
         ));
     }
+    right_card = right_card.child(ask_entry_bar("meeting-recap-ask-bar", controls));
 
     div()
         .flex()
@@ -1560,9 +1777,9 @@ pub(super) fn render_recap_idle(
         .px(px(24.))
         .py(px(24.))
         .gap(px(20.))
-        .child(render_subnav(data.screen, controls))
         .child(head)
         .child(meta)
+        .children(export_bar)
         .child(
             div()
                 .flex()
@@ -1575,7 +1792,7 @@ pub(super) fn render_recap_idle(
         )
 }
 
-pub(super) fn render_disconnected_idle(data: &IdleData<'_>, controls: &Controls<'_>) -> Div {
+pub(super) fn render_disconnected_idle(controls: &Controls<'_>) -> Div {
     let p = controls.palette;
     div()
         .flex()
@@ -1586,7 +1803,6 @@ pub(super) fn render_disconnected_idle(data: &IdleData<'_>, controls: &Controls<
         .px(px(24.))
         .py(px(24.))
         .gap(px(22.))
-        .child(render_subnav(data.screen, controls))
         .child(page_head(
             "Disconnected audio",
             row().child(controls.button(
@@ -1616,52 +1832,182 @@ pub(super) fn render_disconnected_idle(data: &IdleData<'_>, controls: &Controls<
 
 pub(super) fn render_empty_idle(data: &IdleData<'_>, controls: &Controls<'_>) -> Div {
     let p = controls.palette;
+    let entries = data
+        .recent_notes
+        .map_or(&[][..], |notes| notes.segments.as_slice());
+    let speech = entries.iter().any(Segment::speech);
+    let unavailable =
+        data.read_issue.is_some() || data.selected_recent.is_some() && data.recent_notes.is_none();
+    let band_kicker = data.selected_recent.map_or_else(
+        || "MEETING HISTORY".to_owned(),
+        |recent| format!("MEETING ENDED · {}", recent.stamp()),
+    );
+    let capture_meta = data.selected_recent.map_or_else(
+        || "No recording selected".to_owned(),
+        |recent| format!("{} · {}", recent.title, recent.status),
+    );
+    let retained = data
+        .recent_notes
+        .filter(|notes| notes.has_recap_content())
+        .map(|notes| {
+            let mut box_div = div()
+                .id("meeting-empty-retained-notes")
+                .debug_selector(|| "meeting-empty-retained-notes".into())
+                .scene_probe("meeting-empty-retained-notes")
+                .flex()
+                .flex_col()
+                .w_full()
+                .gap(px(8.))
+                .p(px(16.))
+                .rounded(px(14.))
+                .border_1()
+                .border_color(rgb(p.divider))
+                .bg(rgb(p.recess))
+                .child(visuals::section_kicker("RETAINED NOTES", p));
+            if let Some(summary) = notes.summary.as_deref().filter(|s| !s.trim().is_empty()) {
+                box_div = box_div.child(
+                    div()
+                        .text_size(px(14.))
+                        .line_height(px(21.))
+                        .text_color(rgb(p.ink))
+                        .child(summary.to_owned()),
+                );
+            }
+            if let Some(plan) = notes.plan.as_deref().filter(|s| !s.trim().is_empty()) {
+                box_div = box_div
+                    .child(visuals::section_kicker("PLAN", p))
+                    .child(plan.to_owned());
+            }
+            for (index, item) in notes.findings.iter().chain(&notes.proposals).enumerate() {
+                box_div = box_div.child(render_note_card(index, item, entries, controls.tx, p));
+            }
+            for segment in entries {
+                box_div = box_div
+                    .child(caption(
+                        format!("{} · {}", segment.source_label(), segment.stamp()),
+                        p,
+                    ))
+                    .child(segment.text.clone());
+            }
+            box_div
+        });
+
     div()
         .flex()
         .flex_col()
         .w_full()
-        .max_w(px(1140.))
+        .max_w(px(824.))
         .mx_auto()
         .px(px(24.))
         .py(px(24.))
-        .gap(px(22.))
-        .child(render_subnav(data.screen, controls))
+        .gap(px(16.))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .items_center()
+                .gap(px(4.))
+                .child(
+                    visuals::section_kicker("AUDIO & ACCESS", p).text_color(rgb(p.accent_graphic)),
+                )
+                .child(
+                    div()
+                        .text_size(px(30.))
+                        .line_height(px(36.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.ink))
+                        .child(data.screen.label()),
+                ),
+        )
+        .child(
+            div()
+                .id("meeting-empty-band")
+                .debug_selector(|| "meeting-empty-band".into())
+                .scene_probe("meeting-empty-band")
+                .flex()
+                .flex_col()
+                .items_start()
                 .justify_center()
-                .gap(px(14.))
-                .py(px(56.))
-                .px(px(24.))
+                .min_h(px(154.))
+                .gap(px(10.))
+                .p(px(24.))
                 .rounded(px(18.))
                 .border_1()
                 .border_color(rgb(p.divider))
                 .bg(rgb(p.sheet))
-                .child(visuals::section_kicker("MEETING ENDED", p))
-                .child(title("No speech detected"))
-                .child(caption(
-                    "No transcript was created. Check the audio source before the next call.",
-                    p,
-                ))
+                .child(visuals::section_kicker(band_kicker, p).text_color(rgb(p.accent_graphic)))
                 .child(
-                    row()
-                        .gap(px(8.))
-                        .child(controls.button(
+                    div()
+                        .text_size(px(30.))
+                        .line_height(px(35.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.ink))
+                        .child(if speech {
+                            "Speech captured"
+                        } else if unavailable {
+                            "Transcript unavailable"
+                        } else {
+                            "No speech detected"
+                        }),
+                )
+                .child(
+                    div()
+                        .id("meeting-empty-capture-meta")
+                        .debug_selector(|| "meeting-empty-capture-meta".into())
+                        .scene_probe("meeting-empty-capture-meta")
+                        .child(caption(capture_meta, p)),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(14.))
+                .line_height(px(22.))
+                .text_color(rgb(p.secondary_ink))
+                .child(if !entries.is_empty() {
+                    "Recorded entries are preserved below."
+                } else if unavailable {
+                    "Refresh the meeting to check for saved speech."
+                } else {
+                    "No transcript was created. Check the audio source before the next call."
+                }),
+        )
+        .children(retained)
+        .when(!entries.is_empty(), |body| {
+            body.child(controls.button(
+                "empty-transcript",
+                "Open transcript",
+                Action::Transcript,
+                true,
+                None,
+            ))
+        })
+        .child(
+            row()
+                .gap(px(10.))
+                .child(
+                    controls
+                        .button(
                             "empty-new",
                             "New meeting",
                             Action::OpenScreen(23),
                             true,
-                            None,
-                        ))
-                        .child(controls.button(
+                            Some(true),
+                        )
+                        .min_h(px(39.))
+                        .px(px(16.))
+                        .rounded(px(10.)),
+                )
+                .child(
+                    controls
+                        .button(
                             "empty-sources",
                             "Audio sources",
                             Action::OpenScreen(42),
                             true,
                             None,
-                        )),
+                        )
+                        .min_h(px(39.))
+                        .px(px(16.))
+                        .rounded(px(10.)),
                 ),
         )
 }

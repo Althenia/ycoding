@@ -138,6 +138,12 @@ const request: RemoteTransport["request"] = async (operation, request) => {
       return data({ mode: "normal", ...modes, effective: { ...modes, inherited: {}, deferred: false, guardrailsEnabled: true, execution: "sandboxed" } })
     }
     case "session.form.list": return ok([])
+    case "session.scenario.list": {
+      if (id !== sessionID) return reject(operation)
+      if (input !== undefined && (Object.keys(input).some(key => key !== "messageID" && key !== "limit") || (input.messageID !== undefined && typeof input.messageID !== "string") || (input.limit !== undefined && typeof input.limit !== "number"))) return reject(operation)
+      return data({ blocks: [], truncated: false })
+    }
+    case "meeting.capabilities": return id === undefined && input?.include_voice_routes === true && Object.keys(input).length === 1 && request?.workspaceID === workspace.id ? unsupported : reject(operation)
     case "session.permission.list": case "session.guardrail.request.list": case "session.pending.list": case "session.compaction.list":
     case "session.team.economics": case "session.side-chat.list": case "coordination.list": return data([])
     case "workspace.list": return data([workspace])
@@ -158,7 +164,7 @@ const store = createRemoteStore({
     if (deviceID !== devices[0].id) throw new Error("Unexpected synthetic device")
     listeners.current = handlers
     const current = (): RemoteTransportStatus => status.online ? { kind: "open" } : { kind: "connecting", attempt: 1 }
-    return { request, status: current, connect: () => handlers.onStatus?.(current()), close: () => {}, setPriority: () => {} }
+    return { request, status: current, connect: () => handlers.onStatus?.(current()), close: () => {}, setPriority: () => {}, hasMatchingContract: () => true }
   },
 })
 const emit = (type: string, data: object) => listeners.current?.onEvents?.(sessionID, [{ type, data: { ...data, sessionID } }])

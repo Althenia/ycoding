@@ -4,18 +4,20 @@ import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
 import { LoadingPlaceholder } from "./loading"
 import type { AtelierView } from "./atelier-view"
-import { updateWorkspaceDisplay, workspaceDisplay } from "./workspace-display"
+import { updateWorkspaceDisplay, workspaceDisplay, type WorkspaceDisplay } from "./workspace-display"
 import {
-  COMPONENT_STATE_SCREENS,
+  COMPOSER_SLOTS,
   RECOVERY_SLOTS,
   STATUS_COLOR_TOKENS,
   classifyRecoveryState,
   componentStateByNumber,
   describeComposerLiveState,
   describeMotionState,
+  type ComposerHeldMutation,
   type ComponentStateScreen,
   type RecoveryInput,
 } from "./component-states-model"
+import { SCREEN_GROUPS } from "./screen-index-model"
 import "./component-states.css"
 
 export type ComponentStatePanelProps = {
@@ -29,6 +31,9 @@ export type ComponentStatePanelProps = {
   readonly canSend: boolean
   readonly sendDisabled: boolean
   readonly pendingPromptCount: number
+  readonly heldSend?: ComposerHeldMutation
+  readonly onRetrySend?: (id: string) => void
+  readonly onDismissSend?: (id: string) => void
   readonly recovery: RecoveryInput
   readonly closeOverlayToken: number
   readonly onSelectScreen: (screen: number) => void
@@ -49,10 +54,73 @@ export type ComponentStatePanelProps = {
   readonly onClose: () => void
 }
 
+export type DensityValue = WorkspaceDisplay["density"]
+
+export type DensityFeedback =
+  | {
+      readonly kind: "saved" | "undone"
+      readonly previous: DensityValue
+      readonly applied: DensityValue
+    }
+  | {
+      readonly kind: "failed"
+      readonly message: string
+    }
+
+export const COMPONENT_TEXT_SIZES = ["Small", "Default", "Large"] as const
+
+export const COMPONENT_WAVE_BARS: readonly number[] = [
+  22, 34, 48, 28, 62, 42, 76, 54, 88, 66, 38, 52, 72, 92, 58, 44, 30, 64, 80, 46, 36, 50, 26, 40,
+]
+
+export function textSizeFromRangeIndex(value: number): WorkspaceDisplay["size"] | undefined {
+  if (!Number.isInteger(value) || value < 0 || value >= COMPONENT_TEXT_SIZES.length) return undefined
+  return COMPONENT_TEXT_SIZES[value]
+}
+
+export function canUndoDensityFeedback(feedback: DensityFeedback | undefined, current: DensityValue): boolean {
+  return feedback?.kind === "saved" && current === feedback.applied
+}
+
+export function createDensityPreferenceActions(adapter: {
+  readonly read: () => DensityValue
+  readonly update: (next: DensityValue) => boolean
+}) {
+  return {
+    toggle(): DensityFeedback {
+      const previous = adapter.read()
+      const applied: DensityValue = previous === "Comfortable" ? "Compact" : "Comfortable"
+      if (!adapter.update(applied)) {
+        return { kind: "failed", message: "Could not save display density preference." }
+      }
+      return { kind: "saved", previous, applied }
+    },
+    undo(feedback: DensityFeedback | undefined): DensityFeedback | undefined {
+      if (!feedback || !canUndoDensityFeedback(feedback, adapter.read()) || feedback.kind !== "saved") {
+        return undefined
+      }
+      if (!adapter.update(feedback.previous)) {
+        return { kind: "failed", message: "Could not undo display density preference." }
+      }
+      return { kind: "undone", previous: feedback.applied, applied: feedback.previous }
+    },
+  }
+}
+
 export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Element {
   const [jumpValue, setJumpValue] = createSignal(String(props.screen))
+  const [navQuery, setNavQuery] = createSignal("")
   const [overlay, setOverlay] = createSignal<{ readonly kind: "dialog" | "sheet"; readonly id: number }>()
+  const [densityFeedback, setDensityFeedback] = createSignal<DensityFeedback>()
   let overlaySeq = 0
+  const densityActions = createDensityPreferenceActions({
+    read: () => workspaceDisplay().density,
+    update: (density) => updateWorkspaceDisplay({ density }),
+  })
+  const accentKeys: readonly WorkspaceDisplay["accent"][] = ["Mint", "Sky", "Iris", "Rose", "Amber"]
+  const accentOptions = accentKeys.map((name) => ({ value: name, label: name }))
+  const sizeIndex = createMemo(() => Math.max(0, COMPONENT_TEXT_SIZES.indexOf(workspaceDisplay().size)))
+  const canUndoDensity = createMemo(() => canUndoDensityFeedback(densityFeedback(), workspaceDisplay().density))
   const [prefersReduced, setPrefersReduced] = createSignal(
     typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches,
   )
@@ -61,12 +129,29 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
   let panelRef: HTMLElement | undefined
 
   const info = createMemo(() => componentStateByNumber(props.screen))
+  const filteredGroups = createMemo(() => {
+    const query = navQuery().trim().toLowerCase()
+    if (!query) return SCREEN_GROUPS
+    return SCREEN_GROUPS
+      .map((group) => {
+        const groupMatch = group.title.toLowerCase().includes(query)
+        const items = groupMatch
+          ? group.items
+          : group.items.filter(
+              (item) => item.name.toLowerCase().includes(query) || String(item.number).includes(query),
+            )
+        return { ...group, items }
+      })
+      .filter((group) => group.items.length > 0)
+  })
   const recovery = createMemo(() => classifyRecoveryState(props.recovery))
   const composerState = createMemo(() => describeComposerLiveState({
     canSend: props.canSend,
     disabled: props.sendDisabled,
     running: props.running,
     pendingCount: props.pendingPromptCount,
+    connected: props.recovery.transportKind === "open" && props.recovery.connectionKind === "connected",
+    heldSend: props.heldSend,
   }))
   const motion = createMemo(() => describeMotionState({
     prefersReducedMotion: prefersReduced(),
@@ -77,8 +162,16 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
 
   createEffect(on(() => props.screen, (next) => {
     setJumpValue(String(next))
+    if (next !== 130) setDensityFeedback(undefined)
     if (next !== 133) setOverlay(undefined)
   }))
+
+  createEffect(on(() => workspaceDisplay().density, (current) => {
+    const feedback = densityFeedback()
+    if (feedback?.kind === "saved" && current !== feedback.applied) {
+      setDensityFeedback(undefined)
+    }
+  }, { defer: true }))
 
   createEffect(on(() => props.closeOverlayToken, () => {
     setOverlay(undefined)
@@ -121,58 +214,146 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
       aria-label={`${props.screen} ${info().title}`}
       onKeyDown={handlePanelKeyDown}
     >
-      <div class="component-state__nav" role="navigation" aria-label="Component state views">
-        <For each={COMPONENT_STATE_SCREENS}>
-          {(item) => (
-            <button
-              type="button"
-              class="component-state__chip"
-              aria-current={item.screen === props.screen ? "true" : undefined}
-              onClick={() => props.onSelectScreen(item.screen)}
-            >
-              {item.screen} {item.title}
-            </button>
-          )}
-        </For>
-        <button
-          type="button"
-          class="button button--ghost button--small component-state__close"
-          onClick={props.onClose}
-        >
-          Close
-        </button>
-      </div>
+      <aside class="component-state__rail" aria-label="Component state pages">
+        <div class="component-state__find">
+          <Icon name="search" size={15} />
+          <input
+            type="search"
+            class="input component-state__search"
+            aria-label="Filter component pages"
+            placeholder="Filter pages…"
+            value={navQuery()}
+            onInput={(event) => setNavQuery(event.currentTarget.value)}
+          />
+        </div>
+        <nav class="component-state__rail-nav" aria-label="Page directory">
+          <For each={filteredGroups()}>
+            {(group) => (
+              <div class="component-state__rail-group">
+                <h2 class="component-state__rail-heading">{group.title.toUpperCase()}</h2>
+                <For each={group.items}>
+                  {(item) => (
+                    <button
+                      type="button"
+                      class="component-state__rail-item"
+                      aria-current={item.number === props.screen ? "page" : undefined}
+                      onClick={() => props.onSelectScreen(item.number)}
+                    >
+                      {item.name}
+                    </button>
+                  )}
+                </For>
+              </div>
+            )}
+          </For>
+        </nav>
+      </aside>
+      <div class="component-state__body">
+      <div class="component-state__inner">
+        <div class="component-state__topbar">
+          <button
+            type="button"
+            class="preferences__back component-state__back"
+            onClick={props.onOpenScreenIndex}
+          >
+            <Icon name="arrow-left" size={16} />
+            All pages
+          </button>
+          <button
+            type="button"
+            class="button button--ghost button--small component-state__close"
+            onClick={props.onClose}
+          >
+            Close
+          </button>
+        </div>
 
-      <div class="component-state__head">
-        <h2 class="component-state__title">{props.screen} · {info().title}</h2>
-        <p class="component-state__summary">{info().summary}</p>
-      </div>
+        <div class="component-state__head">
+          <div class="component-state__heading-group">
+            <span class="component-state__kicker">COMPONENT STATES</span>
+            <h1 class="component-state__title">{info().title}</h1>
+          </div>
+        </div>
 
+        <Show when={props.screen === 135} fallback={<div class="component-state__surface">
       <Switch>
         <Match when={props.screen === 130}>
           <div class="component-state__row">
-            <button type="button" class="button button--primary button--small" onClick={props.onOpenScreenIndex}>
+            <button type="button" class="button button--primary" onClick={props.onOpenScreenIndex}>
               Screen index
             </button>
-            <button type="button" class="button button--secondary button--small" onClick={props.onOpenAppearance}>
+            <button type="button" class="button button--secondary" onClick={props.onOpenAppearance}>
               Appearance settings
             </button>
-            <button type="button" class="button button--ghost button--small" onClick={props.onOpenVoiceSettings}>
+            <button type="button" class="button button--ghost" onClick={props.onOpenVoiceSettings}>
               <Icon name="audio-lines" size={16} />
               Voice cues
             </button>
-            <button type="button" class="button button--danger button--small" disabled={props.pendingRequests === 0} onClick={props.onOpenReview}>
+            <button type="button" class="button button--danger" disabled={props.pendingRequests === 0} onClick={props.onOpenReview}>
               Pending review ({props.pendingRequests})
             </button>
-            <button type="button" class="button button--secondary button--small" disabled>
+          </div>
+          <div class="component-state__row">
+            <button type="button" class="button button--secondary" disabled>
               Disabled action
             </button>
+            <button
+              type="button"
+              class="button button--secondary"
+              data-action="toggle-density-pref"
+              onClick={() => setDensityFeedback(densityActions.toggle())}
+            >
+              Density: {workspaceDisplay().density}
+            </button>
             <Show when={props.running}>
-              <button type="button" class="button button--secondary button--small" aria-busy="true" onClick={props.onFocusComposer}>
+              <button type="button" class="button button--secondary" aria-busy="true" onClick={props.onFocusComposer}>
                 Working…
               </button>
             </Show>
           </div>
+          <Show when={densityFeedback()}>
+            {(feedback) => {
+              const failed = () => {
+                const current = feedback()
+                return current.kind === "failed" ? current : undefined
+              }
+              const message = () => {
+                const current = feedback()
+                if (current.kind === "saved") return `Display density saved as ${current.applied}.`
+                if (current.kind === "undone") return `Display density restored to ${current.applied}.`
+                return ""
+              }
+              return (
+                <Show
+                  when={!failed()}
+                  fallback={
+                    <p class="component-state__feedback" data-tone="danger" role="alert">
+                      <Icon name="alert" size={14} />
+                      <span>{failed()?.message ?? ""}</span>
+                    </p>
+                  }
+                >
+                  <div class="component-state__feedback" data-tone="success" role="status">
+                    <Icon name="check" size={14} />
+                    <span>{message()}</span>
+                  <Show when={canUndoDensity()}>
+                    <button
+                      type="button"
+                      class="button button--ghost button--small"
+                      data-action="undo-density-pref"
+                      onClick={() => {
+                        const result = densityActions.undo(densityFeedback())
+                        setDensityFeedback(result)
+                      }}
+                    >
+                      Undo
+                    </button>
+                  </Show>
+                </div>
+              </Show>
+              )
+            }}
+          </Show>
           <p class="component-state__status" role="status">
             Session: {props.running ? "running" : "idle"} · Connection: {props.recovery.connectionKind} · Review storage: {props.reviewSaveError ? "save failed" : "ok"}
           </p>
@@ -216,11 +397,11 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
                 }}
               />
             </div>
-            <div class="component-state__field">
+            <div class="component-state__switch-row">
               <span>Side panel at launch</span>
               <button
                 type="button"
-                class="button button--secondary button--small"
+                class="button button--secondary"
                 role="switch"
                 aria-checked={workspaceDisplay().startup}
                 onClick={() => updateWorkspaceDisplay({ startup: !workspaceDisplay().startup })}
@@ -228,13 +409,45 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
                 {workspaceDisplay().startup ? "On" : "Off"}
               </button>
             </div>
+            <div class="component-state__field">
+              <label for="component-state-text-size">Text size ({workspaceDisplay().size})</label>
+              <input
+                id="component-state-text-size"
+                class="component-state__range"
+                type="range"
+                min="0"
+                max="2"
+                step="1"
+                value={sizeIndex()}
+                aria-label="Text size"
+                aria-valuetext={workspaceDisplay().size}
+                onInput={(event) => {
+                  const next = textSizeFromRangeIndex(Number(event.currentTarget.value))
+                  if (next) updateWorkspaceDisplay({ size: next })
+                }}
+              />
+            </div>
+            <div class="component-state__field">
+              <span>Accent color</span>
+              <CustomSelect
+                class="component-state__compact-picker"
+                label="Accent color"
+                value={workspaceDisplay().accent}
+                placeholder="Accent"
+                options={accentOptions}
+                onChange={(value) => {
+                  const next = accentKeys.find((name) => name === value)
+                  if (next) updateWorkspaceDisplay({ accent: next })
+                }}
+              />
+            </div>
           </div>
-          <div class="component-state__row" role="group" aria-label="Workspace view tabs">
+          <div class="component-state__seg" role="group" aria-label="Workspace view tabs">
             <For each={["board", "focus", "timeline"] as const}>
               {(view) => (
                 <button
                   type="button"
-                  class="button button--secondary button--small"
+                  class="component-state__seg-btn"
                   aria-pressed={props.atelierView === view}
                   onClick={() => props.onSetAtelierView(view)}
                 >
@@ -273,12 +486,12 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
           <div class="component-state__row">
             <Show when={recovery().canReconnect && props.onReconnect}>
               {(reconnect) => (
-                <button type="button" class="button button--primary button--small" onClick={reconnect()}>
+                <button type="button" class="button button--primary" onClick={reconnect()}>
                   Reconnect
                 </button>
               )}
             </Show>
-            <button type="button" class="button button--secondary button--small" onClick={props.onOpenUsage}>
+            <button type="button" class="button button--secondary" onClick={props.onOpenUsage}>
               Open Usage
             </button>
           </div>
@@ -288,35 +501,35 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
           <div class="component-state__row">
             <button
               type="button"
-              class="button button--primary button--small"
+              class="button button--primary"
               onClick={(event) => openOverlay("dialog", event.currentTarget)}
             >
               Open dialog
             </button>
             <button
               type="button"
-              class="button button--secondary button--small"
+              class="button button--secondary"
               onClick={(event) => openOverlay("sheet", event.currentTarget)}
             >
               Open sheet
             </button>
             <button
               type="button"
-              class="button button--secondary button--small"
+              class="button button--secondary"
               onClick={(event) => props.onOpenCommandPalette(event.currentTarget)}
             >
               Open menu
             </button>
             <button
               type="button"
-              class="button button--secondary button--small"
+              class="button button--secondary"
               onClick={(event) => props.onOpenSessionsSheet(event.currentTarget)}
             >
               Sessions sheet
             </button>
             <button
               type="button"
-              class="button button--ghost button--small"
+              class="button button--ghost"
               onClick={props.onOpenNotifications}
             >
               Notifications
@@ -328,65 +541,133 @@ export function ComponentStatePanel(props: ComponentStatePanelProps): JSX.Elemen
         </Match>
 
         <Match when={props.screen === 134}>
+          <div class="component-state__slots" aria-label="Live composer state">
+            <For each={COMPOSER_SLOTS}>
+              {(slot) => (
+                <span
+                  class="component-state__slot"
+                  data-slot={slot}
+                  aria-current={composerState().mode === slot ? "true" : undefined}
+                >
+                  {slot}
+                </span>
+              )}
+            </For>
+          </div>
           <div class="component-state__row">
-            <button type="button" class="button button--primary button--small" onClick={props.onFocusComposer}>
+            <button type="button" class="button button--primary" onClick={props.onFocusComposer}>
               Focus composer
             </button>
-            <button type="button" class="button button--secondary button--small" onClick={props.onExpandComposer}>
+            <button type="button" class="button button--secondary" onClick={props.onExpandComposer}>
               Expand composer
             </button>
             <button
               type="button"
-              class="button button--secondary button--small"
+              class="button button--secondary"
               disabled={!props.canSend || props.sendDisabled}
               onClick={props.onAttachFile}
             >
               Attach file
             </button>
-            <button type="button" class="button button--ghost button--small" onClick={props.onOpenVoicePanel}>
+            <button type="button" class="button button--ghost" onClick={props.onOpenVoicePanel}>
               Voice conversation
             </button>
           </div>
           <p class="component-state__status" role="status">
             Composer: {composerState().label} · Pending queued messages: {composerState().pendingCount}
           </p>
+          <Show when={composerState().heldId}>
+            {(heldId) => (
+              <div
+                class="component-state__feedback"
+                role="status"
+                data-tone={composerState().mode === "unknown" ? "warning" : "danger"}
+              >
+                <span>{composerState().detail}</span>
+                <Show when={props.onRetrySend}>
+                  {(retry) => (
+                    <button
+                      type="button"
+                      class="button button--secondary button--small"
+                      data-action="retry-held-send"
+                      disabled={!composerState().canRetry}
+                      onClick={() => retry()(heldId())}
+                    >
+                      {composerState().retryLabel}
+                    </button>
+                  )}
+                </Show>
+                <Show when={props.onDismissSend}>
+                  {(dismiss) => (
+                    <button
+                      type="button"
+                      class="button button--ghost button--small"
+                      data-action="dismiss-held-send"
+                      onClick={() => dismiss()(heldId())}
+                    >
+                      {composerState().dismissLabel}
+                    </button>
+                  )}
+                </Show>
+              </div>
+            )}
+          </Show>
         </Match>
 
-        <Match when={props.screen === 135}>
-          <div class="component-state__swatches" aria-label="Status color tokens">
-            <For each={STATUS_COLOR_TOKENS}>
-              {(item) => (
-                <div class="component-state__swatch">
-                  <span class="component-state__swatch-bar" style={{ background: `var(${item.token})` }} aria-hidden="true" />
-                  <span>{item.label}</span>
-                  <span>{item.token}</span>
-                </div>
-              )}
-            </For>
-          </div>
-          <div class="component-state__specimen-mono">JETBRAINS MONO · {motion().motionLabel}</div>
-          <div class="component-state__specimen-sans">Geist · Heading specimen</div>
-          <div class="component-state__meter">
-            <div class="component-state__progress" role="progressbar" aria-label="Live context usage" aria-valuemin={0} aria-valuemax={100} aria-valuenow={motion().progressPercent}>
-              <span class="component-state__progress-fill" style={{ "inline-size": `${motion().progressPercent ?? 0}%` }} />
-            </div>
-            <span class="component-state__specimen-mono">Context: {motion().progressLabel}</span>
-            <span class="component-state__wave" data-motion={motion().reduced ? "off" : "on"} aria-hidden="true">
-              <i />
-              <i />
-              <i />
-            </span>
-          </div>
-          <div class="component-state__row">
-            <button type="button" class="button button--secondary button--small" onClick={props.onOpenAppearance}>
-              Motion &amp; appearance
-            </button>
-            <button type="button" class="button button--ghost button--small" onClick={props.onOpenVoiceSettings}>
-              Voice &amp; audio
-            </button>
-          </div>
-        </Match>
+        <Match when={props.screen === 135}>{null}</Match>
       </Switch>
+        </div>}>
+          <div class="component-state__stack">
+            <div class="component-state__swatches" aria-label="Status color tokens">
+              <For each={STATUS_COLOR_TOKENS}>
+                {(item) => (
+                  <div class="component-state__swatch" data-tone={item.label}>
+                    <span class="component-state__swatch-bar" aria-hidden="true" />
+                    <span class="component-state__swatch-label">{item.label}</span>
+                  </div>
+                )}
+              </For>
+            </div>
+            <div class="component-state__surface">
+              <span class="component-state__kicker">JETBRAINS MONO · {motion().motionLabel}</span>
+              <div class="component-state__specimen-sans">Geist · Heading</div>
+              <p class="component-state__status">Text stays clear as the workspace updates.</p>
+              <div class="component-state__meter">
+                <div
+                  class="component-state__wave"
+                  role="img"
+                  aria-label="Motion illustration (no live audio)"
+                  data-motion={motion().reduced ? "off" : "on"}
+                  data-source="illustration"
+                  data-audio="none"
+                >
+                  <For each={COMPONENT_WAVE_BARS}>
+                    {(height, index) => (
+                      <i style={{ "--bar-h": `${height}%`, "--bar-i": String(index()) }} />
+                    )}
+                  </For>
+                </div>
+                <div class="component-state__progress" role="progressbar" aria-label="Live context usage" aria-valuemin={0} aria-valuemax={100} aria-valuenow={motion().progressPercent}>
+                  <span class="component-state__progress-fill" style={{ "inline-size": `${motion().progressPercent ?? 0}%` }} />
+                </div>
+                <div class="component-state__meter-meta">
+                  <span class="component-state__specimen-mono">Context: {motion().progressLabel}</span>
+                  <span class="component-state__specimen-mono">Motion illustration · {motion().motionLabel} · No audio</span>
+                </div>
+              </div>
+            </div>
+            <div class="component-state__row">
+              <button type="button" class="button button--secondary" onClick={props.onOpenAppearance}>
+                Motion &amp; appearance
+              </button>
+              <button type="button" class="button button--ghost" onClick={props.onOpenVoiceSettings}>
+                Voice &amp; audio
+              </button>
+            </div>
+          </div>
+        </Show>
+      </div>
+      </div>
 
       <Show when={overlay()} keyed>
         {(current) => (

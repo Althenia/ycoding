@@ -606,6 +606,7 @@ describe("remote notification delivery", () => {
         close: () => {},
         setPriority: () => {},
         status: () => ({ kind: "closed", code: 1006, reason: "unreachable", retryable: true }) as const,
+        hasMatchingContract: () => true,
         request: async () => ({ status: "unavailable", reason: "not-connected" }) as const,
       }),
       notificationDelivery: createNotificationDelivery({

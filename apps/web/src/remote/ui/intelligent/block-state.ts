@@ -42,7 +42,7 @@ export type BlockState = {
 }
 
 type Persisted = Pick<BlockState, "selected" | "values" | "baseline" | "schema"> & Partial<Pick<BlockState, "hidden" | "isolated" | "explode" | "camera">>
-type Owner = { readonly accountID: string; readonly deviceID: string; readonly sessionID: string }
+type Owner = { readonly sourceEpoch?: string; readonly accountID: string; readonly deviceID: string; readonly sessionID: string }
 
 export const BLOCK_STATE_KEY = "ycoding.remote.answer-state.v1"
 export const LEGACY_SAVED_KEY = "ycoding.remote.answer-state.legacy-saved.v1"
@@ -133,7 +133,7 @@ onAnswerPurge((deviceID, sessionID) => {
   legacyDurable = writeLegacy()
   flush(scope => !owned(scope))
   for (const [scope] of live()) if (owned(scope)) setStates(scope, undefined)
-  for (const scope of [...seededSelections]) if (owned(scope)) seededSelections.delete(scope)
+  for (const scope of seededSelections) if (owned(scope)) seededSelections.delete(scope)
 })
 
 export const answerOwner = owner
@@ -168,10 +168,11 @@ export function updateBlock(scope: string, patch: Partial<BlockState>, durable =
 
 const seededSelections = new Set<string>()
 
-export function seedSelection(scope: string, part: string) {
+export function seedSelection(scope: string, part: string | undefined, assembled = false) {
   if (seededSelections.has(scope) || persisted[scope] !== undefined) return
   seededSelections.add(scope)
-  if (blockState(scope).selected === undefined) updateBlock(scope, { selected: part })
+  const current = blockState(scope)
+  updateBlock(scope, { selected: current.selected ?? part, explode: assembled ? 0 : current.explode })
 }
 
 function cloneState(entry: BlockState): BlockState {

@@ -325,6 +325,8 @@ Skill listings re-read and parse the current Markdown bytes without adding full 
 
 A skill is in scope for a Session when its file lies under the Session's project directory or under `~/.agents/skills`, `~/.claude/skills` or `<global config>/skills`; automatic selection and recall consider only in-scope skills.
 
+Web and Desktop Management views present read-only skill metadata (`id`, `source`, `scope`, `slash`, `autoinvoke`, `description`, and reported conflicts) without exposing filesystem paths or raw skill bodies remotely. Per-Session activation state comes from `session.skills`, distinguishing `Active`, `Inactive`, `Available` (not active in the current Session), and `Conflict`. When `session.skills` is unavailable or fails, clients report `Unavailable` and omit fabricated zero counts instead of defaulting to `0`. Web offers **Activate in Session** only for an inactive skill on an open connected Session.
+
 ### Supported layouts
 
 A skill is a directory that contains a `SKILL.md` file:
@@ -425,13 +427,15 @@ Once a local skill activates, supporting reads use the directory retained by tha
 
 Skill availability is filtered through the selected agent's `skill` permission rules.
 
+Local `skill.list` reports each skill's optional `source` (`builtin`, `project`, `global`, `directory`, or `url`), optional `scope` (`project` or `global` under the same project and `~/.agents/skills`, `~/.claude/skills`, `<global config>/skills` eligibility roots above, without widening automatic selection or recall), and `autoinvoke`. Remote `catalog.get` projects the same optional `source`, `scope`, and `autoinvoke` metadata without exposing `location`, `content`, or raw URLs. Per-Session activation state (active, inactive, and conflicts) continues to be read from `session.skills`.
+
 ## Plugins
 
 Plugins are native. The runtime has no loader for JavaScript or TypeScript plugin files or npm plugin packages: nothing reads `plugin/` or `plugins/` directories, a `plugins` entry that names a file or package loads nothing, and the Effect and Promise plugin SDK modules have no runtime in this workspace. The `plugins` configuration key selects built-in plugins; third-party behavior comes from process extensions and MCP servers.
 
 Four kinds of plugin exist:
 
-- Built-in plugins. Each has an ID such as `ycoding.tool.read`, `ycoding.skill`, `ycoding.command`, `ycoding.variant`, `ycoding.system-prompt.openai` or `ycoding.provider.dynamic`. `plugin.list` returns the IDs of the plugins that are active in a Location. Only some IDs can be disabled: the `ycoding.tool.*` plugins except `ycoding.tool.conversation-compact`, `ycoding.command`, `ycoding.skill`, `ycoding.variant`, `ycoding.provider.dynamic` and the `ycoding.system-prompt.*` plugins. Removing any other built-in ID leaves it active and adds a `$.plugins` diagnostic.
+- Built-in plugins. Each has an ID such as `ycoding.tool.read`, `ycoding.skill`, `ycoding.command`, `ycoding.variant`, `ycoding.system-prompt.openai` or `ycoding.provider.dynamic`. Local `plugin.list` and remote `catalog.get` (`plugins.items`) return read-only entries `{ id, kind?, tools? }` (`kind`: `builtin` or `extension`; `tools` wire list as `items`) for active plugins in the Location, preferring logical `declared_id()` for active extensions and including live dynamically registered or removed extension tools once reported. Absent plugin metadata (`kind` or `tools`) stays omitted rather than being fabricated as zero tools. Both surfaces emit sanitized logical plugin IDs and logical tool names only (bounded to at most 200 plugins and 256 tools per plugin) and never expose filesystem paths, commands, URLs, or secrets. In the TUI, `/plugins` and the Status dialog's `Plugins` row open a read-only, config-only inventory of loaded plugins and supplied tools (distinguishing unreported tool metadata from `0 tools`). Only some IDs can be disabled: the `ycoding.tool.*` plugins except `ycoding.tool.conversation-compact`, `ycoding.command`, `ycoding.skill`, `ycoding.variant`, `ycoding.provider.dynamic` and the `ycoding.system-prompt.*` plugins. Removing any other built-in ID leaves it active and adds a `$.plugins` diagnostic.
 - Process extensions, declared under the `extensions` configuration key.
 - Plugins attached by a parent process that launched the runtime with `--plugin-parent-fd` and `--plugin-parent-cleanup-fd`. Their IDs come from the parent's manifest and obey the `plugins` selectors and `capabilities.plugins`.
 - Rust plugins: a self-contained executable that `ycoding-runtime harness plugin-init <identity> <binary>` runs once inside a sandbox. This works on Linux only and requires an enabled Harness² and an approval recorded for the identity and binary hash in `harness/approvals.json` under the state directory. A Rust plugin has no tools, hooks or configuration in the current runtime, and nothing registers Rust plugin tools in a Session.

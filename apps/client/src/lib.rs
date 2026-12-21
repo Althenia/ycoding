@@ -266,8 +266,27 @@ impl Client {
         &self,
         operation: &str,
         scope: Scope,
-        request: Domain,
+        mut request: Domain,
     ) -> Result<Domain, Error> {
+        if operation == "session.pending.edit" && !self.has_matching_contract() {
+            return Err(Error::UnknownOperation(operation.into()));
+        }
+        if operation == "session.pending.list"
+            && let Domain::Object(fields) = &mut request
+        {
+            fields.retain(|(name, _)| {
+                !name
+                    .iter()
+                    .copied()
+                    .eq("includeEditRevision".encode_utf16())
+            });
+            if self.has_matching_contract() {
+                fields.push((
+                    "includeEditRevision".encode_utf16().collect(),
+                    Domain::Bool(true),
+                ));
+            }
+        }
         let request = Request::new(operation, scope, request, false)?;
         let (reply, answer) = oneshot::channel();
         self.owner

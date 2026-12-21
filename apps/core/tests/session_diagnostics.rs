@@ -332,6 +332,7 @@ fn current_diagnostics_take_the_revert_boundary_from_the_same_snapshot() {
         time_created: 0,
         time_updated: 0,
         time_archived: None,
+        time_removed: None,
         time_active: None,
         time_pinned: None,
         time_suspended: None,

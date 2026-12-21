@@ -141,6 +141,7 @@ async fn admitted_text(client: &mut Client, session: &str, id: &str) -> String {
             "session.pending.list",
             session_scope(session),
             v5::SessionPendingListRequest {
+                include_edit_revision: None,
                 params: v5::SessionPendingListRequestParams {
                     session_id: text(session),
                 },

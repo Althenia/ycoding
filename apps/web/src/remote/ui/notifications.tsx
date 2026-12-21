@@ -16,6 +16,70 @@ const kinds: Record<NotificationCategory, { readonly icon: IconName; readonly la
   "quota-pace": { icon: "usage", label: "Quota pace" },
 }
 
+export type NotificationItemState = RemoteNotificationView & {
+  readonly read?: boolean
+  readonly resolved?: boolean
+  readonly messageID?: string
+  readonly turnID?: string
+}
+
+export function isNotificationUnread(entry: NotificationItemState): boolean {
+  return entry.read !== true
+}
+
+export function isNotificationResolved(entry: NotificationItemState): boolean {
+  return entry.resolved === true
+}
+
+export function notificationTurnTarget(entry: NotificationItemState): { readonly sessionID: string; readonly turnID: string } | undefined {
+  const turnID = entry.messageID ?? entry.turnID
+  if (!entry.sessionID || !turnID) return undefined
+  return { sessionID: entry.sessionID, turnID }
+}
+
+export type ActionableSessionGroup = {
+  readonly sessionID: string
+  readonly label: string
+  readonly count: number
+  readonly unreadCount: number
+  readonly items: readonly NotificationItemState[]
+}
+
+function attentionKey(entry: NotificationItemState) {
+  if (entry.category !== "approval-requested" || !entry.sessionID || isNotificationResolved(entry)) return undefined
+  return JSON.stringify([entry.deviceID, entry.sessionID])
+}
+
+export function groupActionableAlertsBySession(entries: readonly NotificationItemState[]): readonly ActionableSessionGroup[] {
+  const groups = new Map<string, NotificationItemState[]>()
+  for (const entry of entries) {
+    const key = attentionKey(entry)
+    if (!key) continue
+    const list = groups.get(key)
+    if (list) list.push(entry)
+    else groups.set(key, [entry])
+  }
+  return [...groups.values()].map(items => ({
+    sessionID: items[0]!.sessionID!,
+    label: items.find(item => item.sessionTitle)?.sessionTitle ?? items[0]!.sessionID!,
+    count: items.length,
+    unreadCount: items.filter(isNotificationUnread).length,
+    items,
+  }))
+}
+
+function partitionDayItems(entries: readonly NotificationItemState[]) {
+  const groups = new Map(groupActionableAlertsBySession(entries).filter(group => group.count > 1).map(group => [attentionKey(group.items[0]!), group]))
+  const blocks = new Map<string, { readonly kind: "item"; readonly item: NotificationItemState } | { readonly kind: "session"; readonly group: ActionableSessionGroup }>()
+  for (const entry of entries) {
+    const key = attentionKey(entry)
+    const group = groups.get(key)
+    if (group) blocks.set(`session:${key}`, { kind: "session", group })
+    else blocks.set(`item:${entry.id}`, { kind: "item", item: entry })
+  }
+  return blocks
+}
+
 export function notificationAge(at: number, now: number): string {
   const minutes = Math.max(0, Math.floor((now - at) / 60_000))
   if (minutes < 1) return "now"
@@ -47,8 +111,8 @@ export function enqueueToasts(current: readonly RemoteNotificationView[], added:
   return [...added, ...current.filter((entry) => !IDs.has(entry.id))].slice(0, maxToasts)
 }
 
-export function noticeCenterView(sync: NoticeSyncState, entries: readonly RemoteNotificationView[]) {
-  const unread = sync.total + entries.filter((entry) => !entry.synced).length
+export function noticeCenterView(sync: NoticeSyncState, entries: readonly NotificationItemState[]) {
+  const unread = sync.total + entries.filter((entry) => !entry.synced && isNotificationUnread(entry)).length
   const failed = sync.status === "error"
   const older = sync.total > sync.loaded
   return {
@@ -75,7 +139,7 @@ export function systemAlertsView(status: PushStatus | undefined, enabled: boolea
   }
 }
 
-export function NotificationCenter(props: { readonly onOpenSession: (sessionID: string) => void; readonly onOpenUsage: (deviceID: string) => void }): JSX.Element {
+export function NotificationCenter(props: { readonly onOpenSession: (sessionID: string) => void; readonly onOpenTurn?: (sessionID: string, turnID: string) => void; readonly onOpenUsage: (deviceID: string) => void }): JSX.Element {
   const remote = useRemote()
   const [open, setOpen] = createSignal(false)
   const [leaving, setLeaving] = createSignal(false)
@@ -193,30 +257,57 @@ export function NotificationCenter(props: { readonly onOpenSession: (sessionID: 
             </div>}>
               <For each={groups().map((group) => group.label)}>{(label) => {
                 const entries = () => groups().find((group) => group.label === label)?.items ?? []
+                const blocks = createMemo(() => partitionDayItems(entries()))
                 return <section class="yc-notification-group" aria-label={label}>
                   <h3>{label}</h3>
-                  <ul data-stagger><For each={entries().map((entry) => entry.id)}>{(id) => {
-                    const entry = () => entries().find((item) => item.id === id)
-                    return <Show when={entry()}>{(item) => (
-                      <li class={`yc-notification yc-notification--${item().category}`}>
-                        <span class="yc-notification__unread" aria-label="Unread" />
-                        <span class="yc-notification__icon" aria-hidden="true"><Icon name={kinds[item().category].icon} size={16} /></span>
-                        <button type="button" class="yc-notification__open" disabled={!item().sessionID && !item().deviceID} onClick={() => {
-                          const sessionID = item().sessionID
-                          const deviceID = item().deviceID
-                          if (!sessionID && !deviceID) return
-                          void remote.store.readNotification(id)
-                          close(false)
-                          if (sessionID) props.onOpenSession(sessionID)
-                          else if (deviceID) props.onOpenUsage(deviceID)
-                        }}>
-                          <strong>{kinds[item().category].label}</strong>
-                          <span>{item().sessionTitle ?? item().body}</span>
-                        </button>
-                        <time datetime={new Date(item().at).toISOString()}>{notificationAge(item().at, clock())}</time>
-                        <button type="button" class="yc-notification__dismiss" aria-label={`Dismiss ${kinds[item().category].label}`} onClick={(event) => dismiss(id, event)}><Icon name="close" size={16} /></button>
-                      </li>
-                    )}</Show>
+                  <ul data-stagger><For each={[...blocks().keys()]}>{(key) => {
+                    const block = () => blocks().get(key)
+                    const renderItem = (item: () => NotificationItemState | undefined) => (
+                      <Show when={item()}>{(current) => {
+                        const target = () => notificationTurnTarget(current())
+                        return (
+                          <li class={`yc-notification yc-notification--${current().category}`} data-resolved={isNotificationResolved(current()) ? "true" : undefined}>
+                            <Show when={isNotificationUnread(current())}><span class="yc-notification__unread" aria-label="Unread" /></Show>
+                            <span class="yc-notification__icon" aria-hidden="true"><Icon name={kinds[current().category].icon} size={16} /></span>
+                            <button type="button" class="yc-notification__open" disabled={!current().sessionID && !current().deviceID} onClick={() => {
+                              const sessionID = current().sessionID
+                              const deviceID = current().deviceID
+                              if (!sessionID && !deviceID) return
+                              if (isNotificationUnread(current())) void remote.store.readNotification(current().id)
+                              close(false)
+                              const turn = target()
+                              if (turn && props.onOpenTurn) props.onOpenTurn(turn.sessionID, turn.turnID)
+                              else if (sessionID) props.onOpenSession(sessionID)
+                              else if (deviceID) props.onOpenUsage(deviceID)
+                            }}>
+                              <strong>{kinds[current().category].label}<Show when={isNotificationResolved(current())}> <span class="yc-notification__status">Resolved</span></Show></strong>
+                              <span>{current().sessionTitle ?? current().body}</span>
+                            </button>
+                            <time datetime={new Date(current().at).toISOString()}>{notificationAge(current().at, clock())}</time>
+                            <button type="button" class="yc-notification__dismiss" aria-label={`Dismiss ${kinds[current().category].label}`} onClick={(event) => dismiss(current().id, event)}><Icon name="close" size={16} /></button>
+                          </li>
+                        )
+                      }}</Show>
+                    )
+                    return <Show when={block()}>{(resolved) => {
+                      const current = resolved()
+                      if (current.kind === "item") return renderItem(() => entries().find((entry) => entry.id === current.item.id))
+                      const group = () => {
+                        const latest = resolved()
+                        return latest.kind === "session" ? latest.group : current.group
+                      }
+                      return (
+                        <li class="yc-notification-session-group" data-session-group={group().sessionID}>
+                          <div class="yc-notification-session-head">
+                            <span>{group().label}</span>
+                            <span>{group().count} alerts{group().unreadCount > 0 ? ` · ${group().unreadCount} unread` : ""}</span>
+                          </div>
+                          <ul class="yc-notification-session-list">
+                            <For each={group().items.map((entry) => entry.id)}>{(id) => renderItem(() => entries().find((entry) => entry.id === id))}</For>
+                          </ul>
+                        </li>
+                      )
+                    }}</Show>
                   }}</For></ul>
                 </section>
               }}</For>
@@ -232,13 +323,13 @@ export function NotificationCenter(props: { readonly onOpenSession: (sessionID: 
   )
 }
 
-function NoticeToast(props: { readonly notification: () => RemoteNotificationView; readonly onOpenSession: (id: string) => void; readonly onDismiss: (id: string) => void }): JSX.Element {
+function NoticeToast(props: { readonly notification: () => NotificationItemState; readonly onOpenSession: (id: string) => void; readonly onOpenTurn?: (sessionID: string, turnID: string) => void; readonly onDismiss: (id: string) => void }): JSX.Element {
   const remote = useRemote()
   return (
     <Toast class={`yc-toast--${props.notification().category}`} onDismiss={() => props.onDismiss(props.notification().id)}>{(dismiss) => <>
       <span class="yc-toast__icon" aria-hidden="true"><Icon name={kinds[props.notification().category].icon} size={20} /></span>
       <div class="yc-toast__body"><strong>{kinds[props.notification().category].label}</strong><span>{props.notification().sessionTitle ?? props.notification().body}</span></div>
-      <Show when={props.notification().sessionID}><button type="button" class="yc-toast__open" onClick={() => { const sessionID = props.notification().sessionID; if (sessionID) { void remote.store.readNotification(props.notification().id); props.onOpenSession(sessionID) } dismiss() }}>Open</button></Show>
+      <Show when={props.notification().sessionID}><button type="button" class="yc-toast__open" onClick={() => { const current = props.notification(); const sessionID = current.sessionID; if (sessionID) { if (isNotificationUnread(current)) void remote.store.readNotification(current.id); const turn = notificationTurnTarget(current); if (turn && props.onOpenTurn) props.onOpenTurn(turn.sessionID, turn.turnID); else props.onOpenSession(sessionID) } dismiss() }}>Open</button></Show>
       <button type="button" class="yc-toast__close" aria-label={`Dismiss ${kinds[props.notification().category].label} toast`} onClick={dismiss}><Icon name="close" size={16} /></button>
     </>}</Toast>
   )
@@ -256,7 +347,7 @@ function OutcomeToast(props: { readonly toast: MutationToast }): JSX.Element {
   )
 }
 
-export function ToastLayer(props: { readonly sessionID: string | undefined; readonly onOpenSession: (sessionID: string) => void }): JSX.Element {
+export function ToastLayer(props: { readonly sessionID: string | undefined; readonly onOpenSession: (sessionID: string) => void; readonly onOpenTurn?: (sessionID: string, turnID: string) => void }): JSX.Element {
   const remote = useRemote()
   const [queue, setQueue] = createSignal<readonly RemoteNotificationView[]>([])
   let seen = new Set(remote.state().notifications.map((entry) => entry.id))
@@ -286,7 +377,7 @@ export function ToastLayer(props: { readonly sessionID: string | undefined; read
     <Show when={outcomes().length + queue().length > 0}>
       <aside ref={measureLayer} class="yc-toasts" role="status" aria-live="polite" aria-label="Toasts">
         <For each={outcomes()}>{(toast) => <OutcomeToast toast={toast} />}</For>
-        <For each={queue().slice(0, maxToasts - outcomes().length).map((entry) => entry.id)}>{(id) => <NoticeToast notification={() => remote.state().notifications.find((entry) => entry.id === id) ?? queue().find((entry) => entry.id === id)!} onOpenSession={props.onOpenSession} onDismiss={(dismissed) => setQueue((current) => current.filter((entry) => entry.id !== dismissed))} />}</For>
+        <For each={queue().slice(0, maxToasts - outcomes().length).map((entry) => entry.id)}>{(id) => <NoticeToast notification={() => remote.state().notifications.find((entry) => entry.id === id) ?? queue().find((entry) => entry.id === id)!} onOpenSession={props.onOpenSession} onOpenTurn={props.onOpenTurn} onDismiss={(dismissed) => setQueue((current) => current.filter((entry) => entry.id !== dismissed))} />}</For>
       </aside>
     </Show>
   )

@@ -65,6 +65,72 @@ export type LocalUrlRegistry = {
   readonly revokeAll: () => void
 }
 
+export type LocalFileRetention = {
+  readonly get: (scopeKey: string) => readonly LocalFileItem[]
+  readonly add: (scopeKey: string, files: readonly File[]) => readonly LocalFileItem[]
+  readonly remove: (scopeKey: string, id: string) => void
+}
+
+export function localFileScopeKey(deviceID?: string, sessionID?: string): string | undefined {
+  if (!deviceID || !sessionID) return undefined
+  return JSON.stringify([deviceID, sessionID])
+}
+
+export function localFileLifetimeNote(hasSessionScope: boolean): string {
+  return hasSessionScope
+    ? "Files stay with this Session while this tab is open. Removing a file, closing the tab or reloading clears them."
+    : "Files stay here while this panel is open. Closing this panel or reloading clears them."
+}
+
+export function createLocalFileItem(file: File, id: string): LocalFileItem {
+  const classified = classifyLocalPreview(file.name, file.type)
+  return {
+    id,
+    file,
+    kind: classified.kind,
+    displayKind: classifyDisplayKind(file.name, classified.effectiveMime),
+    mime: classified.effectiveMime,
+  }
+}
+
+export function createLocalFileRetention(): LocalFileRetention {
+  const byScope = new Map<string, readonly LocalFileItem[]>()
+  let nextId = 0
+  return {
+    get(scopeKey) {
+      return byScope.get(scopeKey) ?? []
+    },
+    add(scopeKey, files) {
+      const added = files.map((file) => createLocalFileItem(file, `local-${++nextId}`))
+      if (added.length > 0) {
+        byScope.set(scopeKey, [...(byScope.get(scopeKey) ?? []), ...added])
+      }
+      return added
+    },
+    remove(scopeKey, id) {
+      const current = byScope.get(scopeKey)
+      if (!current) return
+      const next = current.filter((item) => item.id !== id)
+      if (next.length === 0) byScope.delete(scopeKey)
+      else byScope.set(scopeKey, next)
+    },
+  }
+}
+
+const ownerRetentions = new WeakMap<object, LocalFileRetention>()
+
+export function retentionForOwner(owner: object): LocalFileRetention {
+  const existing = ownerRetentions.get(owner)
+  if (existing) return existing
+  const created = createLocalFileRetention()
+  ownerRetentions.set(owner, created)
+  return created
+}
+
+export function localFilesForOwner(owner: object, scopeKey: string): readonly LocalFileItem[] {
+  return ownerRetentions.get(owner)?.get(scopeKey) ?? []
+}
+
 const codeExtensions = new Set([
   "rs", "ts", "tsx", "jsx", "js", "mjs", "cjs", "py", "go", "java", "kt", "c", "h",
   "cpp", "cc", "hpp", "cs", "rb", "php", "swift", "sh", "bash", "zsh", "fish",

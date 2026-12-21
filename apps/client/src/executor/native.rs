@@ -407,6 +407,17 @@ pub(super) fn request(operation: Operation) -> Result<Request, Error> {
                 Admitted,
             )
         }
+        Operation::EditPending {
+            ref session_id,
+            input_id,
+            expected_revision,
+            text,
+        } => (
+            "session.pending.edit",
+            Scope::Session(session_id.into()),
+            json!({"params":{"sessionID":session_id,"messageID":input_id},"payload":{"expectedRevision":expected_revision,"text":text}}),
+            Acknowledged,
+        ),
         Operation::SteerPending {
             ref session_id,
             input_id,

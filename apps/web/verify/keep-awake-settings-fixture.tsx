@@ -63,6 +63,7 @@ const store = createRemoteStore({
       close: () => {},
       setPriority: () => {},
       status: () => ({ kind: "open" }),
+      hasMatchingContract: () => true,
       request: async (operation, request) => {
         calls.push({ operation, deviceID, request })
         if (operation === "monitoring.get") return params.get("monitoring") === "held"

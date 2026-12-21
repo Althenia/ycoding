@@ -107,3 +107,6 @@
   .swimlanes__decision { grid-column:1 / -1; padding-block-start:var(--yc-space-12); }
   .swimlanes__row--gate .swimlanes__time, .swimlanes__decision { grid-row:1; }
 }
+
+.timeline-view .timeline-view__head { flex-wrap:wrap; }
+.swimlanes__time time { display:block; color:var(--yc-ink-secondary); }

@@ -73,7 +73,9 @@ pub(crate) fn rows(app: &App, width: usize) -> Vec<Line> {
     if let Some(started) = live.started.filter(|started| now >= *started) {
         meta.push(crate::message::duration(now - started));
     }
-    if let Some(key) = crate::atelier::key_label(app, "session_interrupt") {
+    if width >= 60
+        && let Some(key) = crate::atelier::key_label(app, "session_interrupt")
+    {
         meta.push(format!("{key} to interrupt"));
     }
     if !meta.is_empty() {
@@ -83,16 +85,18 @@ pub(crate) fn rows(app: &App, width: usize) -> Vec<Line> {
         ));
     }
     let mut tail = Vec::new();
-    if app.subagents > 0 {
-        tail.push(format!(
-            "{} subagent{}",
-            app.subagents,
-            if app.subagents == 1 { "" } else { "s" }
-        ));
-    }
-    let (cost, cost_ink) = crate::atelier::cost(app);
-    if cost_ink != SUBDUED {
-        tail.push(cost);
+    if !stalled || width >= 72 {
+        if app.subagents > 0 {
+            tail.push(format!(
+                "{} subagent{}",
+                app.subagents,
+                if app.subagents == 1 { "" } else { "s" }
+            ));
+        }
+        let (cost, cost_ink) = crate::atelier::cost(app);
+        if cost_ink != SUBDUED {
+            tail.push(cost);
+        }
     }
     if stalled {
         tail.push("no events for 20s".into());

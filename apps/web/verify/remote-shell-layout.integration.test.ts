@@ -171,12 +171,12 @@ describe("remote shell layout", () => {
       expect(aliased).toEqual({ row: "Studio Alias", rowHostnames: 0, name: "Studio Alias" })
       await page.evaluate(`${nameOf("Laptop")}.querySelector('.machine-row__connect').click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`${nameOf("Laptop")}?.getAttribute('aria-current') === 'true'`); attempt += 1) await Bun.sleep(50)
-      await page.evaluate(`document.querySelector('[aria-label="Open command palette"]')?.click()`)
+      await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('dialog.overlay--command-palette[open]') !== null`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`[...document.querySelectorAll('dialog.overlay--command-palette [role=option] .command-palette__title')].map(title => title.textContent.trim())`)).toContain("Switch machine: Studio Alias")
       await page.pressEscape()
       for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('dialog.overlay--command-palette[open]') === null`); attempt += 1) await Bun.sleep(50)
-      await page.evaluate(`[...document.querySelectorAll('.preferences__rail button')].find(btn => btn.textContent?.trim() === 'Account & devices')?.click()`)
+      await page.evaluate(`document.querySelector('.preferences__rail .preferences__person').click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.device__name')?.textContent?.trim() === 'Studio Alias'`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`(() => { const name = document.querySelector('.device__name'); return { name: name?.textContent?.trim() ?? '', hostnames: document.querySelectorAll('.device__hostname').length, title: name?.getAttribute('data-tooltip') ?? null } })()`)).toEqual({ name: "Studio Alias", hostnames: 0, title: "Studio Mac" })
       await page.evaluate(`[...document.querySelectorAll('.preferences__rail button')].find(btn => btn.textContent?.trim() === 'Machine & pairing')?.click()`)
@@ -229,7 +229,8 @@ describe("remote shell layout", () => {
       await openSheet(page)
       await page.evaluate(`document.querySelector('.overlay--sessions-sheet a[href="/remote/settings"]')?.click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.preferences__rail') !== null`); attempt += 1) await Bun.sleep(25)
-      await page.evaluate(`[...document.querySelectorAll('.preferences__rail button')].find(btn => btn.textContent?.trim() === 'App & diagnostics')?.click()`)
+      await page.evaluate(`document.querySelector('.preferences__back').click()`)
+      await page.evaluate(`[...document.querySelectorAll('.preferences__rail button')].find(btn => btn.textContent?.trim() === 'App & diagnostics' && btn.getClientRects().length).click()`)
       for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('#latency-report')?.value.includes('transcript.load') === true`); attempt += 1) await Bun.sleep(25)
       expect(await page.evaluate(`document.querySelector('#latency-report')?.value.includes('transcript.load') === true`)).toBe(true)
     } finally { await page.close() }
@@ -283,9 +284,11 @@ describe("remote shell layout", () => {
       expect(copied).not.toMatch(/ses_fixture|dev_studio|user_1/)
       await page.evaluate(`document.querySelector('button[aria-label="Clear latency report"]')?.click()`)
       expect(await page.evaluate(`JSON.parse(document.querySelector('textarea[aria-label="Web latency report"]').value).samples`)).toEqual([])
-      expect(await page.evaluate(`document.querySelector('.remote-connection-label')?.textContent ?? ''`)).toContain("Connected")
       await page.evaluate(`${toggle}.click()`)
       expect(await page.evaluate(visibility)).toEqual([false, false, true])
+      await page.evaluate(`document.querySelector('[aria-label="Close settings"]').click()`)
+      for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelector('.remote-connection-label') !== null`); attempt += 1) await Bun.sleep(50)
+      expect(await page.evaluate(`document.querySelector('.remote-connection-label')?.textContent ?? ''`)).toContain("Connected")
     } finally { await page.close() }
   }, 20_000)
 
@@ -448,23 +451,23 @@ describe("remote shell layout", () => {
         } })()`)).toEqual({ count: 3, announcements: 1, busy: true, table: false })
         expect(await page.evaluate(`document.querySelector(${JSON.stringify(selector + ' .loading-placeholder--session')})?.getBoundingClientRect().height >= 64 && document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
         if (view === "sessions") expect(await page.evaluate(`(() => {
-          const head = document.querySelector('.sessions-page > .page-head')
-          const card = document.querySelector('.running-sessions .loading-placeholder__shape')
-          const heading = document.querySelector('.running-sessions h2')
-          if (!(head instanceof HTMLElement) || !(card instanceof HTMLElement) || !(heading instanceof HTMLElement)) return false
+          const head = document.querySelector('.sessions-page .page-head')
+          const skeleton = document.querySelector('.sessions-results .loading-placeholder__shape')
+          const heading = document.querySelector('.sessions-page__title')
+          if (!(head instanceof HTMLElement) || !(skeleton instanceof HTMLElement) || !(heading instanceof HTMLElement)) return false
           const headBox = head.getBoundingClientRect()
-          const cardBox = card.getBoundingClientRect()
+          const skeletonBox = skeleton.getBoundingClientRect()
           const headingBox = heading.getBoundingClientRect()
           const between = [...document.querySelectorAll('.sessions-page *')].some((node) => {
-            if (!(node instanceof HTMLElement) || node === head || head.contains(node) || node.contains(card)) return false
+            if (!(node instanceof HTMLElement) || node === head || head.contains(node) || node.contains(skeleton)) return false
             const box = node.getBoundingClientRect()
-            if (box.height < 24 || box.bottom <= headBox.bottom + 1 || box.top >= cardBox.top - 1) return false
+            if (box.height < 24 || box.bottom <= headBox.bottom + 1 || box.top >= skeletonBox.top - 1) return false
             const style = getComputedStyle(node)
             const bordered = [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth].some((width, index) => parseFloat(width) > 0 && [style.borderTopStyle, style.borderRightStyle, style.borderBottomStyle, style.borderLeftStyle][index] !== 'none')
             return bordered && !(node.innerText || '').trim()
           })
-          return !between && headingBox.top >= headBox.bottom - 1 && cardBox.top - headingBox.bottom <= 16
-        })()`), "Sessions header sits on the Running and recent heading and the first skeleton").toBe(true)
+          return !between && headingBox.top >= headBox.bottom - 1 && skeletonBox.top >= headingBox.bottom - 1
+        })()`), "Sessions header sits cleanly above the workspace heading and loading skeleton").toBe(true)
         for (let attempt = 0; attempt < 20 && await page.evaluate(`Number(getComputedStyle(document.querySelector(${JSON.stringify(selector + ' .loading-placeholder__shape')})).opacity)`, decodeNumber) < 0.9; attempt += 1) await Bun.sleep(25)
         await Bun.write(new URL(`../../../.cache/tmp/shell-loading-${view}-${width}x${height}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
         expect(await page.evaluate(`window.remotePendingSessionLists()`)).toBe(1)
@@ -520,15 +523,15 @@ describe("remote shell layout", () => {
     } finally { await page.close() }
   }, 15_000)
 
-  test("places running Sessions before the workspace heading on the Sessions page", async () => {
+  test("places the searchable suite rail beside the Sessions library workspace heading and toolbar", async () => {
     const page = await browser!.openPage()
     try {
       await page.setViewport(1440, 900)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions`)
-      for (let attempt = 0; attempt < 80 && !await page.evaluate(`Boolean(document.querySelector('.running-sessions') && document.querySelector('.sessions-page__title'))`); attempt += 1) await Bun.sleep(50)
-      const positions = await page.evaluate(`(() => ({ running: document.querySelector('.running-sessions')?.getBoundingClientRect().top ?? Infinity, heading: document.querySelector('.sessions-page__title')?.getBoundingClientRect().top ?? -1, toolbar: document.querySelector('.sessions-page__toolbar')?.getBoundingClientRect().top ?? -1 }))()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, running: (decodeNumber)(record["running"]), heading: (decodeNumber)(record["heading"]), toolbar: (decodeNumber)(record["toolbar"]) } })
-      expect(positions.running).toBeLessThan(positions.heading)
-      expect(positions.running).toBeLessThan(positions.toolbar)
+      for (let attempt = 0; attempt < 80 && !await page.evaluate(`Boolean(document.querySelector('.suite-page .preferences__rail') && document.querySelector('.sessions-page__title'))`); attempt += 1) await Bun.sleep(50)
+      const positions = await page.evaluate(`(() => ({ railRight: document.querySelector('.suite-page .preferences__rail')?.getBoundingClientRect().right ?? Infinity, headingLeft: document.querySelector('.sessions-page__title')?.getBoundingClientRect().left ?? -1, headBottom: document.querySelector('.sessions-page .page-head')?.getBoundingClientRect().bottom ?? Infinity, toolbarTop: document.querySelector('.sessions-page__toolbar')?.getBoundingClientRect().top ?? -1 }))()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, railRight: (decodeNumber)(record["railRight"]), headingLeft: (decodeNumber)(record["headingLeft"]), headBottom: (decodeNumber)(record["headBottom"]), toolbarTop: (decodeNumber)(record["toolbarTop"]) } })
+      expect(positions.railRight).toBeLessThanOrEqual(positions.headingLeft)
+      expect(positions.headBottom).toBeLessThanOrEqual(positions.toolbarTop + 1)
     } finally { await page.close() }
   }, 30_000)
 
@@ -575,7 +578,7 @@ describe("remote shell layout", () => {
     }
   }, 30_000)
 
-  test("shows Office only above phone sizes and keeps the selected Session and draft through rotation", async () => {
+  test("keeps the detailed Office map wide and floor preferences available on phones through Session and draft rotation", async () => {
     const page = await browser!.openPage()
     try {
       await page.setViewport(390, 844)
@@ -606,30 +609,32 @@ describe("remote shell layout", () => {
       expect(await page.evaluate(`document.querySelector('.top-bar__title')?.textContent?.trim() ?? ''`)).toBe("Stream remote output safely")
       const settings = await browser!.openPage()
       try {
-        for (const [width, height, coarse, visible] of layouts) {
+        for (const [width, height, coarse, detailedMap] of layouts) {
           if (coarse) await settings.setCoarsePointer(true)
           expect(await settings.evaluate(`matchMedia('(pointer: coarse)').matches`)).toBe(coarse)
           await settings.setViewport(width, height)
           await settings.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings&presentation=office#settings/office`)
           for (let attempt = 0; attempt < 40 && !await settings.evaluate(`document.querySelector('.preferences__heading h1')?.textContent?.trim() === 'Office'`); attempt += 1) await Bun.sleep(50)
-          expect(await settings.evaluate(`document.querySelector('.settings__section[aria-labelledby="office-settings"]') !== null`)).toBe(visible)
+          expect(await settings.evaluate(`document.querySelector('.settings__section[aria-labelledby="office-settings"]') !== null`)).toBe(true)
+          expect(await settings.evaluate(`document.querySelector('[aria-labelledby="office-view-label"] [role="radio"][aria-checked="true"]')?.textContent.trim()`)).toBe("Office")
+          expect(await settings.evaluate(`document.querySelector('.preferences__notice')?.textContent.includes('simplified Office floor') ?? false`)).toBe(!detailedMap)
         }
       } finally { await settings.close() }
     } finally { await page.close() }
   }, 45_000)
 
-  test("follows another workspace's running Session from the carousel into the Sessions sheet on desktop and phone", async () => {
+  test("follows another workspace's running Session from the cross-workspace strip into the Sessions sheet on desktop and phone", async () => {
     for (const width of [1440, 390]) {
       const page = await browser!.openPage()
       try {
         await page.setViewport(width, 900)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=session-list-${width === 390 ? 390 : 1440}`)
         for (let attempt = 0; attempt < 60 && !await page.evaluate(`window.remoteStatus && document.querySelector('.sessions-page__title')`); attempt += 1) await Bun.sleep(50)
-        for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelector('.running-sessions__item') !== null`); attempt += 1) await Bun.sleep(50)
+        for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelector('.sessions-page__cross-workspace-item') !== null`); attempt += 1) await Bun.sleep(50)
         await page.evaluate(`window.remoteStatus(['ses_fixture', 'ses_telemetry'], [])`)
-        for (let attempt = 0; attempt < 160 && await page.evaluate(`document.querySelectorAll('.running-sessions__item').length`) !== 4; attempt += 1) await Bun.sleep(50)
-        expect(await page.evaluate(`document.querySelectorAll('.running-sessions__item').length`)).toBe(4)
-        await page.evaluate(`[...document.querySelectorAll('.running-sessions__item')].find(button => button.textContent.includes('Telemetry Event'))?.click()`)
+        for (let attempt = 0; attempt < 160 && await page.evaluate(`window.providerAuthState?.().carouselSessions?.length ?? 0`) !== 4; attempt += 1) await Bun.sleep(50)
+        expect(await page.evaluate(`window.providerAuthState?.().carouselSessions?.length ?? 0`)).toBe(4)
+        await page.evaluate(`[...document.querySelectorAll('.sessions-page__cross-workspace-item')].find(button => button.textContent.includes('Telemetry Event'))?.click()`)
         for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.app--conversation.app--selected') !== null`); attempt += 1) await Bun.sleep(50)
         await openSheet(page)
         for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet .session-list__group') !== null`); attempt += 1) await Bun.sleep(50)
@@ -1107,15 +1112,21 @@ describe("remote shell layout", () => {
       const page = await fixture(`scenario=session-list-${width}`, width, "Async Auth Token Revocation Migration")
       try {
         await page.setViewport(width, height)
-        for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelector('.running-sessions__item') !== null`); attempt += 1) await Bun.sleep(50)
+        for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelector('.sessions-page__cross-workspace-item') !== null`); attempt += 1) await Bun.sleep(50)
         await page.evaluate(`window.remoteStatus(['ses_fixture', 'ses_telemetry'], [])`)
-        for (let attempt = 0; attempt < 160 && await page.evaluate(`document.querySelectorAll('.running-sessions__item').length`) !== 4; attempt += 1) await Bun.sleep(50)
-        const cards = await page.evaluate(`[...document.querySelectorAll('.running-sessions__item')].map(card => ({ title: card.querySelector('.running-sessions__title')?.textContent?.trim() ?? '', running: card.querySelector('.running-sessions__status')?.textContent?.trim() === 'Running', lastActive: card.querySelector('.running-sessions__status time[datetime]') !== null }))`)
-        expect(cards).toEqual([
+        for (let attempt = 0; attempt < 160 && await page.evaluate(`window.providerAuthState?.().carouselSessions?.length ?? 0`) !== 4; attempt += 1) await Bun.sleep(50)
+        const canonical = await page.evaluate(`(window.providerAuthState?.().carouselSessions ?? []).map(row => ({ title: row.title, running: row.running === true, lastActive: row.running !== true && row.activeAt !== undefined }))`)
+        expect(canonical).toEqual([
           { title: "Async Auth Token Revocation Migration", running: true, lastActive: false },
           { title: "Telemetry Event Buffer Flush Daemon", running: true, lastActive: false },
           { title: "Redis Cache Cluster Rebalancing Spec", running: false, lastActive: true },
           { title: "Postgres Partition Pruning Worker", running: false, lastActive: true },
+        ])
+        const cross = await page.evaluate(`[...document.querySelectorAll('.sessions-page__cross-workspace-item')].map(item => ({ title: item.querySelector('.sessions-page__cross-workspace-name')?.textContent?.trim() ?? '', running: item.getAttribute('aria-description') === 'Running' }))`)
+        expect(cross).toEqual([
+          { title: "Telemetry Event Buffer Flush Daemon", running: true },
+          { title: "Redis Cache Cluster Rebalancing Spec", running: false },
+          { title: "Postgres Partition Pruning Worker", running: false },
         ])
         expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
         await Bun.write(new URL(`../../../.cache/tmp/running-recent-${width}x${height}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
@@ -1129,9 +1140,14 @@ describe("remote shell layout", () => {
       try {
         await page.setViewport(width, height)
         await page.evaluate(`window.remoteStatus(['ses_fixture', 'ses_telemetry', 'ses_postgres'], [])`)
-        for (let attempt = 0; attempt < 160 && await page.evaluate(`document.querySelectorAll('.running-sessions__item').length`) !== 4; attempt += 1) await Bun.sleep(50)
-        expect(await page.evaluate(`[...document.querySelectorAll('.running-sessions__item')].map(card => ({ title: card.querySelector('.running-sessions__title')?.textContent?.trim() ?? '', running: card.querySelector('.running-sessions__status')?.textContent?.trim() === 'Running' }))`)).toEqual([
+        for (let attempt = 0; attempt < 160 && await page.evaluate(`(window.providerAuthState?.().carouselSessions ?? []).filter(row => row.running === true).length`) !== 3; attempt += 1) await Bun.sleep(50)
+        expect(await page.evaluate(`(window.providerAuthState?.().carouselSessions ?? []).map(row => ({ title: row.title, running: row.running === true }))`)).toEqual([
           { title: "Async Auth Token Revocation Migration", running: true },
+          { title: "Telemetry Event Buffer Flush Daemon", running: true },
+          { title: "Postgres Partition Pruning Worker", running: true },
+          { title: "Redis Cache Cluster Rebalancing Spec", running: false },
+        ])
+        expect(await page.evaluate(`[...document.querySelectorAll('.sessions-page__cross-workspace-item')].map(item => ({ title: item.querySelector('.sessions-page__cross-workspace-name')?.textContent?.trim() ?? '', running: item.getAttribute('aria-description') === 'Running' }))`)).toEqual([
           { title: "Telemetry Event Buffer Flush Daemon", running: true },
           { title: "Postgres Partition Pruning Worker", running: true },
           { title: "Redis Cache Cluster Rebalancing Spec", running: false },

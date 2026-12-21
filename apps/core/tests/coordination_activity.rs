@@ -139,6 +139,7 @@ async fn member_last_activity_follows_its_newest_session_event_after_the_row_upd
             name: "Activity".into(),
             master_session_id: id("ses_master"),
             member_session_ids: vec![id("ses_alpha"), id("ses_quiet")],
+            outcome: None,
         })
         .await
         .unwrap();

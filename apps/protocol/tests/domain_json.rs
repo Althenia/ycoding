@@ -278,6 +278,148 @@ fn conditional_snapshot_fields_are_additive_and_bounded() {
 }
 
 #[test]
+fn coordination_create_and_info_preserve_optional_utf16_bounded_outcome() {
+    let create = domain_json::message("ycoding.v5.Coordination_CreateInput").unwrap();
+    let create_outcome = create
+        .fields
+        .iter()
+        .find(|field| field.name == "outcome")
+        .unwrap();
+    assert_eq!(
+        (
+            create_outcome.tag,
+            create_outcome.required,
+            create_outcome.repeated
+        ),
+        (4, false, false)
+    );
+    assert_eq!(
+        create_outcome.constraints,
+        Some(ycoding_protocol::Constraints {
+            utf16_min: Some(1),
+            utf16_max: Some(2000),
+            ..Default::default()
+        })
+    );
+
+    let info = domain_json::message("ycoding.v5.Coordination_Info").unwrap();
+    let info_outcome = info
+        .fields
+        .iter()
+        .find(|field| field.name == "outcome")
+        .unwrap();
+    assert_eq!(
+        (
+            info_outcome.tag,
+            info_outcome.required,
+            info_outcome.repeated
+        ),
+        (10, false, false)
+    );
+    assert_eq!(
+        info_outcome.constraints,
+        Some(ycoding_protocol::Constraints {
+            utf16_min: Some(1),
+            utf16_max: Some(2000),
+            ..Default::default()
+        })
+    );
+
+    let create_request = |outcome: Option<Domain>| {
+        let mut payload = vec![
+            ("name", text("Project")),
+            ("masterSessionID", text("ses_master")),
+            ("memberSessionIDs", Domain::List(vec![])),
+        ];
+        if let Some(value) = outcome {
+            payload.push(("outcome", value));
+        }
+        object(&[("payload", object(&payload))])
+    };
+    let max_surrogate = text(&"😀".repeat(1000));
+    let lone_surrogate = Domain::Text(vec![0xd800]);
+    for outcome in [
+        None,
+        Some(text("Ship #82")),
+        Some(max_surrogate.clone()),
+        Some(lone_surrogate.clone()),
+    ] {
+        let value = create_request(outcome);
+        let bytes = encode("ycoding.v5.coordination_create_Request", &value).unwrap();
+        assert_eq!(
+            domain_json::decode("ycoding.v5.coordination_create_Request", &bytes).unwrap(),
+            value
+        );
+    }
+    for invalid in [
+        text(""),
+        text(&"x".repeat(2001)),
+        text(&format!("{}x", "😀".repeat(1000))),
+    ] {
+        assert!(
+            encode(
+                "ycoding.v5.coordination_create_Request",
+                &create_request(Some(invalid))
+            )
+            .is_err()
+        );
+    }
+
+    let participant = object(&[
+        ("sessionID", text("ses_master")),
+        ("title", text("Master")),
+        ("location", object(&[("directory", text("/fixture"))])),
+        ("state", text("idle")),
+        ("lastActivity", Domain::Number(0.0)),
+        ("pending", Domain::List(vec![])),
+    ]);
+    let info_result = |outcome: Option<Domain>| {
+        let mut fields = vec![
+            ("id", text("cgrp_fixture")),
+            ("name", text("Project")),
+            ("revision", Domain::Number(0.0)),
+            ("active", Domain::Bool(false)),
+            ("master", participant.clone()),
+            ("members", Domain::List(vec![])),
+            ("settings", object(&[("concurrency", Domain::Null)])),
+            (
+                "time",
+                object(&[
+                    ("created", Domain::Number(1.0)),
+                    ("updated", Domain::Number(1.0)),
+                ]),
+            ),
+        ];
+        if let Some(value) = outcome {
+            fields.push(("outcome", value));
+        }
+        object(&[("data", object(&fields))])
+    };
+    for name in [
+        "ycoding.v5.coordination_create_Result",
+        "ycoding.v5.coordination_get_Result",
+    ] {
+        for outcome in [
+            None,
+            Some(text("Ship #82")),
+            Some(max_surrogate.clone()),
+            Some(lone_surrogate.clone()),
+        ] {
+            let value = info_result(outcome);
+            let bytes = encode(name, &value).unwrap();
+            assert_eq!(domain_json::decode(name, &bytes).unwrap(), value);
+        }
+        for invalid in [
+            text(""),
+            text(&"x".repeat(2001)),
+            text(&format!("{}x", "😀".repeat(1000))),
+        ] {
+            assert!(encode(name, &info_result(Some(invalid))).is_err());
+        }
+    }
+}
+
+#[test]
 fn transcript_segments_are_opt_in_and_bound_cached_references() {
     let request = "ycoding.v5.SessionSnapshotQuery";
     let query = object(&[

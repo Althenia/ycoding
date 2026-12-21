@@ -9,6 +9,61 @@ use ycoding_schema::{event, schema::DateTimeUtcFromMillis, session_message};
 
 pub(crate) const PAGE: usize = 100;
 pub(crate) const HISTORY_STATUS: &str = "history-status";
+pub(crate) const PENDING_EDIT_OPERATION: &str = "session.pending.edit";
+pub(crate) const MAX_SAFE_EDIT_REVISION: u64 = 9_007_199_254_740_991;
+
+pub(crate) fn decode_pending_edit_revision(value: Option<&Value>) -> Option<u64> {
+    let revision = value?.as_u64()?;
+    (revision <= MAX_SAFE_EDIT_REVISION).then_some(revision)
+}
+
+pub(crate) fn pending_edit_revision(pending: &Value) -> Option<u64> {
+    if field(pending, "type") != Some("user") || field(pending, "delivery") != Some("queue") {
+        return None;
+    }
+    decode_pending_edit_revision(pending.get("editRevision"))
+}
+
+pub(crate) fn decode_pending_list(response: &Value) -> io::Result<Vec<Value>> {
+    let items = response["data"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("invalid pending input list"))?;
+    Ok(items
+        .iter()
+        .map(|item| {
+            let mut decoded = item.clone();
+            if let Some(object) = decoded.as_object_mut()
+                && object.contains_key("editRevision")
+                && decode_pending_edit_revision(object.get("editRevision")).is_none()
+            {
+                object.remove("editRevision");
+            }
+            decoded
+        })
+        .collect())
+}
+
+pub(crate) fn pending_editable(pending: &Value) -> bool {
+    pending_edit_revision(pending).is_some()
+}
+
+pub(crate) fn pending_edit_request(session_id: &str, pending: &Value, text: &str) -> Option<Value> {
+    let message_id = field(pending, "id")?;
+    let expected_revision = pending_edit_revision(pending)?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(json!({
+        "params": {
+            "sessionID": session_id,
+            "messageID": message_id,
+        },
+        "payload": {
+            "expectedRevision": expected_revision,
+            "text": text,
+        }
+    }))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Anchor {
@@ -442,11 +497,42 @@ impl Transcript {
                 .iter_mut()
                 .find(|item| field(item, "id") == Some(id))
             {
+                match (
+                    pending_edit_revision(existing),
+                    pending_edit_revision(&pending),
+                ) {
+                    (Some(_), None) => return,
+                    (Some(current), Some(incoming)) if current > incoming => return,
+                    _ => {}
+                }
                 *existing = pending;
             } else {
                 self.pending.push(pending);
             }
         }
+    }
+
+    pub fn apply_pending_edit(&mut self, input_id: &str, text: &str, edit_revision: u64) -> bool {
+        if edit_revision > MAX_SAFE_EDIT_REVISION {
+            return false;
+        }
+        let Some(item) = self
+            .pending
+            .iter_mut()
+            .find(|item| field(item, "id") == Some(input_id))
+        else {
+            return false;
+        };
+        if let Some(current) = pending_edit_revision(item)
+            && edit_revision < current
+        {
+            return false;
+        }
+        item["editRevision"] = json!(edit_revision);
+        if let Some(data) = item.get_mut("data").and_then(Value::as_object_mut) {
+            data.insert("text".to_owned(), json!(text));
+        }
+        true
     }
 
     pub fn event(&mut self, session: &str, epoch: &str, event: &Value) -> Event {
@@ -2292,5 +2378,218 @@ mod tests {
         });
         view.latest("ses_b", "epoch_a", other).unwrap();
         assert_eq!(view.find("msg_early").unwrap()["content"][0]["text"], "");
+    }
+
+    #[test]
+    fn pending_edit_revision_requires_explicit_top_level_safe_integer() {
+        let missing = json!({
+            "id": "msg_q0",
+            "sessionID": "ses_1",
+            "type": "user",
+            "delivery": "queue",
+            "data": {"text": "draft 0", "metadata": {"origin": "direct"}}
+        });
+        assert_eq!(pending_edit_revision(&missing), None);
+        assert!(!pending_editable(&missing));
+        assert_eq!(pending_edit_request("ses_1", &missing, "updated 0"), None);
+
+        let null_rev = json!({
+            "id": "msg_q_null",
+            "sessionID": "ses_1",
+            "type": "user",
+            "delivery": "queue",
+            "editRevision": null,
+            "data": {"text": "null"}
+        });
+        assert_eq!(pending_edit_revision(&null_rev), None);
+
+        let nested_only = json!({
+            "id": "msg_q_nested",
+            "sessionID": "ses_1",
+            "type": "user",
+            "delivery": "queue",
+            "data": {"text": "nested", "editRevision": 0}
+        });
+        assert_eq!(pending_edit_revision(&nested_only), None);
+
+        let explicit_zero = json!({
+            "id": "msg_q_zero",
+            "sessionID": "ses_1",
+            "type": "user",
+            "delivery": "queue",
+            "editRevision": 0,
+            "data": {"text": "draft zero"}
+        });
+        assert_eq!(pending_edit_revision(&explicit_zero), Some(0));
+        assert!(pending_editable(&explicit_zero));
+        assert_eq!(
+            pending_edit_request("ses_1", &explicit_zero, "updated zero"),
+            Some(json!({
+                "params": {"sessionID": "ses_1", "messageID": "msg_q_zero"},
+                "payload": {"expectedRevision": 0, "text": "updated zero"}
+            }))
+        );
+        assert_eq!(pending_edit_request("ses_1", &explicit_zero, "   "), None);
+
+        let max_safe = json!({
+            "id": "msg_q_max",
+            "sessionID": "ses_1",
+            "type": "user",
+            "delivery": "queue",
+            "editRevision": MAX_SAFE_EDIT_REVISION,
+            "data": {"text": "max"}
+        });
+        assert_eq!(
+            pending_edit_revision(&max_safe),
+            Some(MAX_SAFE_EDIT_REVISION)
+        );
+
+        for bad in [
+            json!("0"),
+            json!(true),
+            json!(-1),
+            json!(1.0),
+            json!(MAX_SAFE_EDIT_REVISION + 1),
+        ] {
+            let invalid = json!({
+                "id": "msg_bad",
+                "sessionID": "ses_1",
+                "type": "user",
+                "delivery": "queue",
+                "editRevision": bad,
+                "data": {"text": "bad"}
+            });
+            assert_eq!(pending_edit_revision(&invalid), None);
+        }
+
+        let steer = json!({
+            "id": "msg_steer",
+            "sessionID": "ses_1",
+            "type": "user",
+            "delivery": "steer",
+            "editRevision": 0,
+            "data": {"text": "steer", "metadata": {"origin": "direct"}}
+        });
+        assert_eq!(pending_edit_revision(&steer), None);
+        assert!(!pending_editable(&steer));
+        assert_eq!(pending_edit_request("ses_1", &steer, "new"), None);
+    }
+
+    #[test]
+    fn decode_pending_list_preserves_safe_revisions_and_strips_malformed() {
+        assert!(decode_pending_list(&json!({"data": "bad"})).is_err());
+        let items = decode_pending_list(&json!({
+            "data": [
+                {"id": "q_zero", "type": "user", "delivery": "queue", "editRevision": 0, "data": {"text": "a"}},
+                {"id": "q_omitted", "type": "user", "delivery": "queue", "data": {"text": "b"}},
+                {"id": "q_null", "type": "user", "delivery": "queue", "editRevision": null, "data": {"text": "c"}},
+                {"id": "q_str", "type": "user", "delivery": "queue", "editRevision": "2", "data": {"text": "d"}},
+                {"id": "q_over", "type": "user", "delivery": "queue", "editRevision": MAX_SAFE_EDIT_REVISION + 1, "data": {"text": "e"}}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(pending_edit_revision(&items[0]), Some(0));
+        assert!(items[1].get("editRevision").is_none());
+        assert_eq!(pending_edit_revision(&items[1]), None);
+        for item in &items[2..] {
+            assert!(item.get("editRevision").is_none());
+            assert_eq!(pending_edit_revision(item), None);
+        }
+    }
+
+    #[test]
+    fn apply_pending_edit_fences_stale_acknowledged_revisions_without_client_event() {
+        let mut view = Transcript::default();
+        view.latest("ses_1", "epoch_1", snapshot("epoch_1", 1, None, &[]))
+            .unwrap();
+        view.record_pending(json!({
+            "id": "msg_q1",
+            "sessionID": "ses_1",
+            "type": "user",
+            "delivery": "queue",
+            "editRevision": 0,
+            "data": {"text": "first"}
+        }));
+        assert_eq!(
+            pending_edit_revision(view.pending("msg_q1").unwrap()),
+            Some(0)
+        );
+
+        assert!(matches!(
+            view.event(
+                "ses_1",
+                "epoch_1",
+                &json!({
+                    "type": "session.input.edited",
+                    "sourceEpoch": "epoch_1",
+                    "durable": {"aggregateID": "ses_1", "seq": 3},
+                    "data": {
+                        "sessionID": "ses_1",
+                        "inputID": "msg_q1",
+                        "text": "second",
+                        "editRevision": 1
+                    }
+                }),
+            ),
+            Event::Ignored
+        ));
+        assert_eq!(view.pending("msg_q1").unwrap()["data"]["text"], "first");
+        assert_eq!(
+            pending_edit_revision(view.pending("msg_q1").unwrap()),
+            Some(0)
+        );
+
+        assert!(view.apply_pending_edit("msg_q1", "second", 1));
+        assert_eq!(view.pending("msg_q1").unwrap()["data"]["text"], "second");
+        assert_eq!(
+            pending_edit_revision(view.pending("msg_q1").unwrap()),
+            Some(1)
+        );
+
+        assert!(!view.apply_pending_edit("msg_q1", "stale", 0));
+        let after_stale = view.pending("msg_q1").unwrap();
+        assert_eq!(after_stale["data"]["text"], "second");
+        assert_eq!(pending_edit_revision(after_stale), Some(1));
+
+        assert!(!view.apply_pending_edit("msg_q1", "overflow", MAX_SAFE_EDIT_REVISION + 1));
+        assert_eq!(view.pending("msg_q1").unwrap()["data"]["text"], "second");
+
+        assert!(view.apply_pending_edit("msg_q1", "third", 2));
+        assert_eq!(view.pending("msg_q1").unwrap()["data"]["text"], "third");
+        assert_eq!(
+            pending_edit_revision(view.pending("msg_q1").unwrap()),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn admitted_replay_preserves_newer_pending_edit_revision() {
+        let mut view = Transcript::default();
+        view.record_pending(json!({
+            "id": "msg_q2",
+            "sessionID": "ses_1",
+            "type": "user",
+            "delivery": "queue",
+            "editRevision": 2,
+            "data": {"text": "latest"}
+        }));
+        view.record_pending(json!({
+            "id": "msg_q2",
+            "sessionID": "ses_1",
+            "type": "user",
+            "delivery": "queue",
+            "editRevision": 0,
+            "data": {"text": "older", "metadata": {"origin": "direct"}}
+        }));
+        view.record_pending(json!({
+            "id": "msg_q2",
+            "sessionID": "ses_1",
+            "type": "user",
+            "delivery": "queue",
+            "data": {"text": "without-revision"}
+        }));
+        let current = view.pending("msg_q2").unwrap();
+        assert_eq!(current["data"]["text"], "latest");
+        assert_eq!(pending_edit_revision(current), Some(2));
     }
 }

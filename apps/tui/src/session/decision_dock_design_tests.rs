@@ -2485,7 +2485,7 @@ fn decision_gallery_capture() {
         (100, 28),
         None,
         false,
-        &["Archive session", "Deploy checklist"],
+        &["Archive or remove session", "Deploy checklist"],
     );
 
     let mut c2 = session();

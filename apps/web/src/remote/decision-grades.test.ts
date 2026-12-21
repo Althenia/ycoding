@@ -119,3 +119,12 @@ test("live settlements keep the same newest-100 bound as the guardrail status re
   expect(rows[0]?.requestID).toBe("grq_1")
   expect(rows.at(-1)).toEqual(newest)
 })
+
+test("decision history retains exact tool and external sources and distinguishes closure from denial", () => {
+  const row = { sessionID: "ses_a", requestID: "grq_a", created: 1000, reply: "reject" } as const
+  const tool = { ...row, reason: "expired", source: { type: "tool", messageID: "msg_a", callID: "call_b" } } as const
+  const external = { ...row, requestID: "grq_b", source: { type: "external", invocationID: "inv_c" } } as const
+  const malformed = { ...row, requestID: "grq_c" }
+  expect(readGuardrailDecisions({ data: { decisions: [tool, external, { ...malformed, source: { type: "external", callID: "x" } }] } }, "ses_a"))
+    .toEqual([{ ...row, closed: "expired", source: tool.source }, external, malformed])
+})

@@ -391,6 +391,9 @@ impl StreamParser for Parser {
                     .and_then(json::text)
                     .ok_or_else(|| Error::output("Antigravity completion requires status"))?;
                 let reason = match status {
+                    "completed" | "requires_action" if !self.blocks.is_empty() => {
+                        FinishReason::Incomplete
+                    }
                     "completed" => FinishReason::Stop,
                     "requires_action" => FinishReason::ToolCalls,
                     "incomplete" => FinishReason::Length,

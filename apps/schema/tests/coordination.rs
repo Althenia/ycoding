@@ -223,6 +223,49 @@ fn create_and_update_use_distinct_required_fields_and_bounded_members() {
         }));
     }
     reject::<coordination::CreateInput>(json!({ "name": "x", "masterSessionID": "ses_master" }));
+    let mut with_outcome =
+        json!({ "name": "x", "masterSessionID": "ses_master", "memberSessionIDs": [] });
+    for outcome in [
+        "Ship #82 cleanly".to_owned(),
+        " keep edges ".to_owned(),
+        "\u{0085}".to_owned(),
+        "x".repeat(2000),
+        "😀".repeat(1000),
+    ] {
+        with_outcome["outcome"] = json!(outcome);
+        let decoded = round_trip::<coordination::CreateInput>(with_outcome.clone());
+        assert_eq!(
+            decoded.outcome.as_ref().and_then(|v| v.as_str()),
+            Some(outcome.as_str())
+        );
+    }
+    let surrogate = parse_json(
+        r#"{"name":"x","masterSessionID":"ses_master","memberSessionIDs":[],"outcome":"\ud800"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        stringify_json(
+            &coordination::CreateInput::decode(&surrogate)
+                .unwrap()
+                .encode()
+        ),
+        r#"{"name":"x","masterSessionID":"ses_master","memberSessionIDs":[],"outcome":"\ud800"}"#,
+    );
+    for invalid in [
+        json!(""),
+        json!(" "),
+        json!(" \t\r\n"),
+        json!("\u{00a0}\u{3000}\u{feff}"),
+        json!("x".repeat(2001)),
+        json!(format!("{}x", "😀".repeat(1000))),
+        json!("😀".repeat(1001)),
+        json!(null),
+        json!(42),
+    ] {
+        let mut rejected = with_outcome.clone();
+        rejected["outcome"] = invalid;
+        reject::<coordination::CreateInput>(rejected);
+    }
     round_trip::<coordination::UpdateInput>(json!({ "revision": 0 }));
     round_trip::<coordination::UpdateInput>(json!({
         "revision": 1,
@@ -304,7 +347,35 @@ fn group_reads_preserve_paused_state_unbounded_participants_and_timestamps() {
         "master": participant(), "members": vec![participant(); 65],
         "settings": { "concurrency": null }, "time": { "created": 0, "updated": 1 },
     });
-    round_trip::<coordination::Info>(info.clone());
+    let unset = round_trip::<coordination::Info>(info.clone());
+    assert_eq!(unset.outcome, None);
+    for outcome in [
+        "Ship #82".to_owned(),
+        "x".repeat(2000),
+        "😀".repeat(1000),
+        "\u{0085}".to_owned(),
+    ] {
+        let mut with_outcome = info.clone();
+        with_outcome["outcome"] = json!(outcome);
+        let decoded = round_trip::<coordination::Info>(with_outcome);
+        assert_eq!(
+            decoded.outcome.as_ref().and_then(|v| v.as_str()),
+            Some(outcome.as_str())
+        );
+    }
+    for invalid in [
+        json!(""),
+        json!(" \t\n"),
+        json!("\u{00a0}"),
+        json!("x".repeat(2001)),
+        json!(format!("{}x", "😀".repeat(1000))),
+        json!(null),
+        json!(true),
+    ] {
+        let mut with_outcome = info.clone();
+        with_outcome["outcome"] = invalid;
+        reject::<coordination::Info>(with_outcome);
+    }
     for reason in ["interrupted", "restart"] {
         info["pausedReason"] = json!(reason);
         round_trip::<coordination::Info>(info.clone());

@@ -185,21 +185,35 @@ async fn live_routes_gemini_translate_and_emits_translated_transcript() {
             ))
             .await
             .unwrap();
-        let _ = socket.next().await.unwrap().unwrap();
-        socket
-            .send(Message::Text(
-                json!({
-                    "serverContent": {
-                        "inputTranscription": {"text": "สวัสดีครับ", "finished": true},
-                        "outputTranscription": {"text": "Hello everyone", "finished": true},
-                        "turnComplete": true
-                    }
-                })
-                .to_string()
-                .into(),
-            ))
-            .await
-            .unwrap();
+        for frames in [
+            vec![
+                json!({"outputTranscription":{"text":"Hello everyone","finished":true}}),
+                json!({"inputTranscription":{"text":"สวัสดีครับ","finished":true}}),
+                json!({"turnComplete":true}),
+            ],
+            vec![
+                json!({"inputTranscription":{"text":"Monday","finished":true},"turnComplete":true}),
+            ],
+            vec![
+                json!({"inputTranscription":{"text":"API"},"outputTranscription":{"text":"API"},"turnComplete":true}),
+            ],
+        ] {
+            let audio: Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(
+                audio["realtimeInput"]["audio"]["mimeType"],
+                "audio/pcm;rate=16000"
+            );
+            for content in frames {
+                socket
+                    .send(Message::Text(
+                        json!({"serverContent":content}).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+        }
         let _ = timeout(Duration::from_secs(2), socket.next()).await;
     });
 
@@ -228,20 +242,47 @@ async fn live_routes_gemini_translate_and_emits_translated_transcript() {
             .unwrap(),
         Ok(Event::Ready)
     ));
-    cmd_tx.send(Command::Audio(vec![42; 320])).await.unwrap();
-    let mut final_text = String::new();
-    for _ in 0..8 {
-        match timeout(Duration::from_secs(5), evt_rx.recv())
-            .await
-            .unwrap()
-            .unwrap()
-        {
-            Event::Transcript { text, finalized } if finalized => final_text = text,
-            Event::TurnEnd { .. } => break,
-            _ => {}
+    for (source, translated) in [
+        ("สวัสดีครับ", Some("Hello everyone")),
+        ("Monday", None),
+        ("API", Some("API")),
+    ] {
+        cmd_tx.send(Command::Audio(vec![42; 320])).await.unwrap();
+        let mut finals = 0;
+        loop {
+            match timeout(Duration::from_secs(5), evt_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                Event::Transcript {
+                    text,
+                    finalized: true,
+                } => {
+                    assert!(translated.is_none());
+                    assert_eq!(text, source);
+                    finals += 1;
+                }
+                Event::Translation {
+                    original,
+                    text,
+                    target_language,
+                } => {
+                    assert_eq!(original.as_deref(), Some(source));
+                    assert_eq!(Some(text.as_str()), translated);
+                    assert_eq!(target_language, "en");
+                    finals += 1;
+                }
+                Event::TurnEnd { .. } => break,
+                Event::SpeechStarted
+                | Event::Transcript {
+                    finalized: false, ..
+                } => (),
+                _ => panic!("unexpected live event"),
+            }
         }
+        assert_eq!(finals, 1);
     }
-    assert!(final_text.contains("Hello everyone") || final_text.contains("สวัสดีครับ"));
     cmd_tx.send(Command::Cancel).await.unwrap();
     let _ = timeout(Duration::from_secs(5), task).await;
     let _ = timeout(Duration::from_secs(5), server).await;

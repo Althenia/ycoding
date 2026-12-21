@@ -51,6 +51,39 @@ impl Mode {
 pub const VOICE_DISABLED_TOOLTIP: &str = "Voice is off. Set voice.enable to true and voice.<provider>.profile to an API-key profile in ycoding.json.";
 pub const MEETING_DISABLED_TOOLTIP: &str = "Meeting capture is off. Set meeting.enable to true and meeting.<provider>.profile to an API-key profile in ycoding.json.";
 
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct VoiceRoutes {
+    #[serde(default)]
+    pub choices: Vec<VoiceRouteChoice>,
+    pub revision: Option<String>,
+}
+
+impl std::fmt::Debug for VoiceRoutes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceRoutes")
+            .field("choices", &self.choices)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct VoiceRouteChoice {
+    pub provider: String,
+    pub label: String,
+    pub model: String,
+    pub token: String,
+    pub selected: bool,
+}
+
+impl std::fmt::Debug for VoiceRouteChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceRouteChoice")
+            .field("provider", &self.provider)
+            .field("selected", &self.selected)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Capabilities {
     pub enabled: bool,
@@ -71,6 +104,8 @@ pub struct Capabilities {
     pub voice_profile: Option<String>,
     #[serde(default)]
     pub voice_setup_issue: Option<String>,
+    #[serde(default)]
+    pub voice_routes: Option<VoiceRoutes>,
 }
 
 impl Capabilities {
@@ -82,6 +117,10 @@ impl Capabilities {
         self.voice_enabled == Some(true)
             && self.voice_configured == Some(true)
             && self.voice_setup_issue.is_none()
+            && self
+                .voice_routes
+                .as_ref()
+                .is_none_or(|routes| !routes.choices.is_empty())
     }
 
     pub fn voice_cloud(&self) -> Option<crate::voice_audio::Cloud> {
@@ -122,6 +161,27 @@ pub(crate) fn sanitize_capabilities(mut caps: Capabilities) -> Capabilities {
         .voice_provider
         .filter(|v| matches!(v.as_str(), "openai" | "google"));
     caps.voice_profile = caps.voice_profile.filter(|v| label(v));
+    if let Some(routes) = &mut caps.voice_routes {
+        caps.voice_profile = None;
+        routes.choices.retain(|route| {
+            matches!(route.provider.as_str(), "openai" | "google")
+                && !route.label.trim().is_empty()
+                && safe_text(&route.label) == route.label
+                && !route.model.trim().is_empty()
+                && safe_text(&route.model) == route.model
+                && route.token.len() == 64
+                && route
+                    .token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                && [&route.label, &route.model].iter().all(|value| {
+                    !value
+                        .as_bytes()
+                        .windows(64)
+                        .any(|part| part.iter().all(u8::is_ascii_hexdigit))
+                })
+        });
+    }
     caps.voice_setup_issue = caps
         .voice_setup_issue
         .as_deref()
@@ -148,6 +208,8 @@ pub struct Room {
     pub revision: u64,
     pub reason: Option<String>,
     pub partial_transcript: Option<String>,
+    pub partial_segment_id: Option<String>,
+    pub partial_start_ms: Option<u64>,
     pub dropped_audio_ms: u64,
     pub latency_ms: Option<u64>,
     pub source: Option<String>,
@@ -186,11 +248,62 @@ impl Room {
             || reason.contains("track lost")
     }
 
+    pub fn live_partial(&self, notes: Option<&Notes>) -> Option<&str> {
+        if let Some(id) = &self.partial_segment_id
+            && notes.is_some_and(|notes| {
+                self.meeting_id.as_deref() == Some(&notes.meeting_id)
+                    && notes.segments.iter().any(|seg| seg.id == *id)
+            })
+        {
+            return None;
+        }
+        if self.phase != "listening" || self.paused() || self.disconnected() {
+            return None;
+        }
+        self.partial_transcript
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+    }
+
+    pub fn has_audio(&self, notes: Option<&Notes>, before_gap: Option<&str>) -> bool {
+        if self.phase != "listening" || self.paused() || self.disconnected() {
+            return false;
+        }
+        self.live_partial(notes).is_some()
+            || notes
+                .filter(|notes| self.meeting_id.as_deref() == Some(notes.meeting_id.as_str()))
+                .is_some_and(|notes| {
+                    notes
+                        .segments
+                        .iter()
+                        .rev()
+                        .take_while(|seg| {
+                            seg.source.as_deref() != Some("gap")
+                                && before_gap != Some(seg.id.as_str())
+                        })
+                        .any(Segment::speech)
+                })
+    }
+
+    pub fn capture_label(&self) -> String {
+        let source = SourceKind::ALL
+            .into_iter()
+            .find(|source| Some(source.wire()) == self.source.as_deref())
+            .map_or("Source not reported", SourceKind::label);
+        let mic = match self.include_mic {
+            Some(true) => "Mic on",
+            Some(false) => "Mic off",
+            None => "Mic not reported",
+        };
+        format!("{source} · {mic}")
+    }
+
     pub fn can_speak(&self) -> bool {
         self.phase == "listening"
             && self.speaking_enabled
             && !self.muted
             && !self.paused()
+            && !self.disconnected()
             && matches!(self.mode.as_str(), "when-addressed" | "active")
             && !self.speaking
     }
@@ -201,8 +314,13 @@ impl Room {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Segment {
+    pub original_text: Option<String>,
+    pub translated_text: Option<String>,
+    pub target_language: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
     pub id: String,
     pub text: String,
     pub source: Option<String>,
@@ -210,6 +328,40 @@ pub struct Segment {
 }
 
 impl Segment {
+    pub(crate) fn channels(&self, live_translate: bool) -> (Option<&str>, Option<&str>) {
+        if !self.speech() {
+            return (Some(&self.text), None);
+        }
+        let original = self
+            .original_text
+            .as_deref()
+            .filter(|text| !text.trim().is_empty());
+        let translated = self
+            .translated_text
+            .as_deref()
+            .filter(|text| !text.trim().is_empty());
+        if original.is_some() || translated.is_some() {
+            return (original, translated);
+        }
+        let single_stream = match (self.provider.as_deref(), self.model.as_deref()) {
+            (Some("google"), Some("gemini-4-live-translate")) => true,
+            (None, None) => live_translate,
+            _ => false,
+        };
+        if single_stream {
+            (None, Some(&self.text))
+        } else {
+            (Some(&self.text), None)
+        }
+    }
+
+    pub(crate) fn speech(&self) -> bool {
+        matches!(
+            self.source.as_deref(),
+            Some("remote" | "microphone" | "system")
+        ) && !self.text.trim().is_empty()
+    }
+
     pub fn source_label(&self) -> &'static str {
         match self.source.as_deref() {
             Some("remote") => "Remote / Meet tab",
@@ -252,6 +404,12 @@ pub struct Finding {
     pub segment_ids: Vec<String>,
 }
 
+impl Finding {
+    pub fn is_question(&self) -> bool {
+        self.status.to_ascii_lowercase().contains("question")
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Notes {
     pub meeting_id: String,
@@ -263,6 +421,44 @@ pub struct Notes {
 }
 
 impl Notes {
+    pub(crate) fn retain_channels(&mut self, previous: Option<&Notes>) {
+        let Some(previous) = previous.filter(|prev| prev.meeting_id == self.meeting_id) else {
+            return;
+        };
+        for segment in &mut self.segments {
+            if segment.original_text.is_some()
+                || segment.translated_text.is_some()
+                || segment.target_language.is_some()
+                || segment.provider.is_some()
+                || segment.model.is_some()
+            {
+                continue;
+            }
+            if let Some(old) = previous
+                .segments
+                .iter()
+                .find(|old| old.id == segment.id && old.source == segment.source)
+            {
+                segment.original_text.clone_from(&old.original_text);
+                segment.translated_text.clone_from(&old.translated_text);
+                segment.target_language.clone_from(&old.target_language);
+                segment.provider.clone_from(&old.provider);
+                segment.model.clone_from(&old.model);
+            }
+        }
+    }
+
+    pub fn has_recap_content(&self) -> bool {
+        !self.segments.is_empty()
+            || !self.findings.is_empty()
+            || !self.proposals.is_empty()
+            || self
+                .summary
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || self.plan.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+
     pub fn export_text(&self, title: &str, transcript: bool) -> String {
         let heading = if title.trim().is_empty() {
             "Meeting"
@@ -289,14 +485,18 @@ impl Notes {
                 .unwrap_or("No summary reported.")
                 .to_owned(),
         );
-        if !self.findings.is_empty() {
-            let items = self
-                .findings
-                .iter()
+        let decisions: Vec<_> = self
+            .findings
+            .iter()
+            .filter(|item| !item.is_question())
+            .collect();
+        if !decisions.is_empty() {
+            let items = decisions
+                .into_iter()
                 .map(|item| format!("- [{}] {}", item.status, item.text))
                 .collect::<Vec<_>>()
                 .join("\n");
-            sections.push(format!("Decisions & findings\n{items}"));
+            sections.push(format!("Decisions\n{items}"));
         }
         if !self.proposals.is_empty() {
             let items = self
@@ -306,6 +506,19 @@ impl Notes {
                 .collect::<Vec<_>>()
                 .join("\n");
             sections.push(format!("Next steps\n{items}"));
+        }
+        let questions: Vec<_> = self
+            .findings
+            .iter()
+            .filter(|item| item.is_question())
+            .collect();
+        if !questions.is_empty() {
+            let items = questions
+                .into_iter()
+                .map(|item| format!("- [{}] {}", item.status, item.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            sections.push(format!("Open questions\n{items}"));
         }
         if let Some(plan) = self.plan.as_deref().filter(|s| !s.trim().is_empty()) {
             sections.push(format!("Plan\n{plan}"));
@@ -350,7 +563,7 @@ impl SourceKind {
 
     pub fn detail(self) -> &'static str {
         match self {
-            Self::SystemAudio => "Native macOS system audio capture.",
+            Self::SystemAudio => "Native system audio requires macOS 14.2 or newer.",
             Self::MeetTab => "Browser tab sharing via Chrome extension.",
         }
     }
@@ -507,11 +720,18 @@ pub enum Command {
     Refresh,
     ListRecent(String),
     OpenRecent(Recent),
-    Rename { id: String, title: String },
+    Rename {
+        id: String,
+        title: String,
+    },
     Start(Box<Setup>, Option<Join>),
     SwitchAgent(String),
     Join(Join),
     Control(Control),
+    Prompt {
+        text: String,
+        include_transcript: bool,
+    },
     Speak(String),
     Leave,
 }
@@ -662,7 +882,7 @@ impl View {
                     && title.trim().encode_utf16().count() <= 256
             }
             Command::Start(s, join) => {
-                self.room.is_none()
+                self.room.as_ref().is_none_or(Room::terminal)
                     && self.capabilities.as_ref().is_some_and(|caps| {
                         caps.enabled
                             && join
@@ -679,10 +899,25 @@ impl View {
             }
             Command::SwitchAgent(agent) => self.pending_agent.as_ref() == Some(agent),
             Command::Join(join) => meet_url(&join.url).is_some() && self.can_join(),
-            Command::Control(_) => self
-                .room
-                .as_ref()
-                .is_some_and(|room| room.active() && room.phase != "leaving"),
+            Command::Control(action) => self.room.as_ref().is_some_and(|room| {
+                room.active()
+                    && room.phase != "leaving"
+                    && match action {
+                        Control::Pause | Control::Mute(false) => !room.paused(),
+                        Control::Resume => room.paused(),
+                        _ => true,
+                    }
+            }),
+            Command::Prompt { text, .. } => {
+                let trimmed = text.trim();
+                !trimmed.is_empty()
+                    && trimmed.encode_utf16().count() <= 16_384
+                    && safe_text(trimmed) == trimmed
+                    && self
+                        .room
+                        .as_ref()
+                        .is_some_and(|room| room.active() || room.phase == "ready")
+            }
             Command::Speak(text) => {
                 reviewable(text) && self.speech_ready(Some(r.revision), self.session())
             }
@@ -723,7 +958,8 @@ impl View {
                         self.recents = recents;
                         self.read_issue = None;
                     }
-                    if let Some((item, notes)) = reply.reopened {
+                    if let Some((item, mut notes)) = reply.reopened {
+                        notes.retain_channels(self.recent_notes.as_deref());
                         self.selected_recent = Some(item);
                         self.recent_notes = Some(Arc::new(notes));
                         self.read_issue = None;
@@ -801,10 +1037,13 @@ impl View {
         }
         if self.id() != room.meeting_id.as_deref() {
             self.notes = None;
+            self.selected_recent = None;
+            self.recent_notes = None;
         }
         self.connection = Some(reply.revision);
         self.read_issue = reply.notes_issue;
-        if let Some(notes) = reply.notes {
+        if let Some(mut notes) = reply.notes {
+            notes.retain_channels(self.notes.as_deref());
             self.notes = Some(Arc::new(notes));
         }
         if reply.switched {
@@ -812,6 +1051,31 @@ impl View {
         }
         if let Some(error) = reply.agent_error {
             self.notice = Some(format!("Agent not confirmed: {error}"));
+        }
+        if let Some(id) = room.meeting_id.as_deref()
+            && room.terminal()
+            && self
+                .selected_recent
+                .as_ref()
+                .is_none_or(|item| item.meeting_id == id)
+        {
+            let mut item = self
+                .recents
+                .iter()
+                .find(|item| item.meeting_id == id)
+                .cloned()
+                .unwrap_or_default();
+            item.meeting_id = id.to_owned();
+            item.session_id.clone_from(&room.session_id);
+            if let Some(title) = &room.title {
+                item.title.clone_from(title);
+            }
+            if item.title.is_empty() {
+                item.title = "Meeting".into();
+            }
+            item.status.clone_from(&room.phase);
+            self.selected_recent = Some(item);
+            self.recent_notes.clone_from(&self.notes);
         }
         self.room = room.meeting_id.is_some().then_some(room);
         Some(Settled {
@@ -1025,6 +1289,29 @@ pub(crate) async fn execute(
     reply
 }
 
+fn capabilities_body(query: Value, matching: bool) -> Value {
+    let mut body = json!({"query": query});
+    if matching {
+        body["include_voice_routes"] = json!(true);
+    }
+    body
+}
+
+fn transcript_body(mut body: Value, matching: bool) -> Value {
+    if matching {
+        body["include_transcript_channels"] = json!(true);
+    }
+    body
+}
+
+fn decode_capabilities(value: Value, matching: bool) -> Result<Capabilities, WorkspaceError> {
+    let mut caps: Capabilities = decode(value)?;
+    if !matching {
+        caps.voice_routes = None;
+    }
+    Ok(sanitize_capabilities(caps))
+}
+
 pub(crate) async fn load_capabilities(
     workspace: &Workspace,
     directory: Option<&str>,
@@ -1034,22 +1321,30 @@ pub(crate) async fn load_capabilities(
         Some(dir) => location_request(dir, None),
         None => (crate::workspace::machine(), json!({})),
     };
-    let caps: Capabilities = decode(
-        workspace
-            .read(
-                &lease,
-                "meeting.capabilities",
-                scope,
-                json!({"query": query}),
-            )
-            .await?,
-    )?;
-    Ok(sanitize_capabilities(caps))
+    let matching = lease.client.has_matching_contract();
+    let value = workspace
+        .read(
+            &lease,
+            "meeting.capabilities",
+            scope,
+            capabilities_body(query, matching),
+        )
+        .await?;
+    decode_capabilities(value, matching)
 }
 
 fn sanitize_notes(notes: &mut Notes) {
+    let mut seen = std::collections::HashSet::new();
+    notes
+        .segments
+        .retain(|segment| seen.insert(segment.id.clone()));
     for segment in &mut notes.segments {
         segment.text = safe_text(&segment.text);
+        segment.original_text = segment.original_text.as_deref().map(safe_text);
+        segment.translated_text = segment.translated_text.as_deref().map(safe_text);
+        segment.target_language = segment.target_language.take().filter(|value| label(value));
+        segment.provider = segment.provider.take().filter(|value| label(value));
+        segment.model = segment.model.take().filter(|value| label(value));
         segment.source = segment.source.as_deref().map(safe_status);
     }
     for item in notes.findings.iter_mut().chain(&mut notes.proposals) {
@@ -1088,9 +1383,15 @@ async fn perform(
             }
             Command::OpenRecent(item) => {
                 body["meeting_id"] = json!(item.meeting_id);
+                let matching = lease.client.has_matching_contract();
                 let mut notes: Notes = decode(
                     workspace
-                        .read(&lease, "meeting.intelligence", scope, body)
+                        .read(
+                            &lease,
+                            "meeting.intelligence",
+                            scope,
+                            transcript_body(body, matching),
+                        )
                         .await?,
                 )?;
                 if notes.meeting_id != item.meeting_id {
@@ -1126,11 +1427,16 @@ async fn perform(
         workspace
             .admit_directory(&lease, &request.directory)
             .await?;
-        let caps = sanitize_capabilities(decode(
-            workspace
-                .read(&lease, "meeting.capabilities", scope.clone(), body.clone())
-                .await?,
-        )?);
+        let matching = lease.client.has_matching_contract();
+        let value = workspace
+            .read(
+                &lease,
+                "meeting.capabilities",
+                scope.clone(),
+                capabilities_body(query.clone(), matching),
+            )
+            .await?;
+        let caps = decode_capabilities(value, matching)?;
         let enabled = caps.enabled;
         reply.capabilities = Some(caps);
         if !enabled {
@@ -1144,8 +1450,12 @@ async fn perform(
     if let Some(id) = id {
         body["request_id"] = json!(id);
     }
+    let matching = lease.client.has_matching_contract();
     let name = match &request.command {
-        Command::Load | Command::Reload | Command::Refresh => "meeting.snapshot",
+        Command::Load | Command::Reload | Command::Refresh => {
+            body = transcript_body(body, matching);
+            "meeting.snapshot"
+        }
         Command::Start(setup, join) => {
             reply.join.clone_from(join);
             switch = setup.agent.as_ref();
@@ -1184,6 +1494,14 @@ async fn perform(
                 body["mode"] = json!(mode.wire());
             }
             "meeting.control"
+        }
+        Command::Prompt {
+            text,
+            include_transcript,
+        } => {
+            body["text"] = json!(text.trim());
+            body["include_transcript"] = json!(*include_transcript);
+            "meeting.prompt"
         }
         Command::Speak(text) => {
             body["text"] = json!(text);
@@ -1246,7 +1564,7 @@ async fn perform(
                 &lease,
                 "meeting.intelligence",
                 scope,
-                json!({"query":query,"meeting_id":id}),
+                transcript_body(json!({"query":query,"meeting_id":id}), matching),
             )
             .await
             .and_then(decode::<Notes>);
@@ -1317,6 +1635,134 @@ mod tests {
     }
 
     #[test]
+    fn live_meeting_rejects_duplicate_capture_and_only_resumes_a_paused_room() {
+        let mut view = state();
+        view.room = Some(serde_json::from_value(response("listening", 3)).unwrap());
+        assert!(!view.begin(&req(&view, Command::Start(Box::default(), Some(join())))));
+        assert!(!view.begin(&req(&view, Command::Join(join()))));
+        assert!(!view.begin(&req(&view, Command::Control(Control::Resume))));
+        assert!(
+            view.clone()
+                .begin(&req(&view, Command::Control(Control::Pause)))
+        );
+        let room = view.room.as_mut().unwrap();
+        room.reason = Some("Paused".into());
+        room.muted = true;
+        assert!(!view.begin(&req(&view, Command::Control(Control::Pause))));
+        assert!(!view.begin(&req(&view, Command::Control(Control::Mute(false)))));
+        assert!(
+            view.clone()
+                .begin(&req(&view, Command::Control(Control::Resume)))
+        );
+        assert!(view.begin(&req(&view, Command::Leave)));
+    }
+
+    #[test]
+    fn meeting_terminal_room_can_start_again_and_duplicate_gap_replays_are_removed() {
+        let mut view = state();
+        view.capabilities.as_mut().unwrap().configured = true;
+        view.room = Some(serde_json::from_value(response("left", 5)).unwrap());
+        assert!(view.begin(&req(&view, Command::Start(Box::default(), Some(join())))));
+        let mut notes = Notes {
+            segments: ["s1", "g1", "g1", "s2"]
+                .into_iter()
+                .map(|id| Segment {
+                    id: id.into(),
+                    source: Some(if id == "g1" { "gap" } else { "remote" }.into()),
+                    text: "same".into(),
+                    start_ms: None,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        sanitize_notes(&mut notes);
+        assert_eq!(
+            notes
+                .segments
+                .iter()
+                .map(|seg| seg.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1", "g1", "s2"]
+        );
+    }
+
+    #[test]
+    fn supplied_translation_channels_do_not_duplicate_or_infer_missing_words() {
+        let mut line: Segment = decode(json!({
+            "id":"item1", "source":"remote", "text":"Fallback only", "provider":"google", "model":"pair-model",
+            "original_text":"Launch on Monday", "translated_text":"เปิดตัววันจันทร์", "target_language":"th"
+        })).unwrap();
+        assert_eq!(
+            line.channels(false),
+            (Some("Launch on Monday"), Some("เปิดตัววันจันทร์"))
+        );
+        assert_eq!(line.target_language.as_deref(), Some("th"));
+        line.original_text = None;
+        assert_eq!(line.channels(false), (None, Some("เปิดตัววันจันทร์")));
+        line.translated_text = None;
+        assert_eq!(line.channels(true), (Some("Fallback only"), None));
+        line.model = Some("gemini-4-live-translate".into());
+        assert_eq!(line.channels(false), (None, Some("Fallback only")));
+        line.source = Some("gap".into());
+        assert_eq!(line.channels(true), (Some("Fallback only"), None));
+    }
+
+    #[test]
+    fn channel_reads_opt_in_only_on_matching_contract_and_never_mix_sources() {
+        let old = json!({"query":{"location":{"directory":DIR}}, "meeting_id":"m1"});
+        assert_eq!(transcript_body(old.clone(), false), old);
+        assert_eq!(
+            transcript_body(old, true),
+            json!({"query":{"location":{"directory":DIR}}, "meeting_id":"m1", "include_transcript_channels":true})
+        );
+        let notes = |id: &str, source: &str| Notes {
+            meeting_id: "m1".into(),
+            segments: vec![Segment {
+                id: id.into(),
+                text: "Original".into(),
+                source: Some(source.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut previous = notes("s1", "remote");
+        previous.segments[0].translated_text = Some("บันทึก".into());
+        previous.segments[0].provider = Some("google".into());
+        for (id, source, carries) in [
+            ("s1", "remote", true),
+            ("s1", "microphone", false),
+            ("s2", "remote", false),
+        ] {
+            let mut next = notes(id, source);
+            next.retain_channels(Some(&previous));
+            assert_eq!(
+                next.segments[0].translated_text.as_deref(),
+                carries.then_some("บันทึก")
+            );
+            assert_eq!(
+                next.segments[0].provider.as_deref(),
+                carries.then_some("google")
+            );
+        }
+    }
+
+    #[test]
+    fn selected_source_does_not_replace_unknown_capture_state() {
+        let mut room = Room::default();
+        assert_eq!(
+            room.capture_label(),
+            "Source not reported · Mic not reported"
+        );
+        room.source = Some("meet-tab".into());
+        room.include_mic = Some(false);
+        assert_eq!(room.capture_label(), "Meet tab · Mic off");
+        room.source = Some("system-audio".into());
+        room.include_mic = Some(true);
+        assert_eq!(room.capture_label(), "System audio · Mic on");
+    }
+
+    #[test]
     fn meeting_codes_and_sanitized_links_share_the_canonical_join_target() {
         for input in [
             "abc-defg-hij",
@@ -1373,6 +1819,12 @@ mod tests {
         listening.muted = true;
         assert!(!listening.can_speak());
         listening.muted = false;
+        listening.mode = "active".into();
+        for reason in ["Paused", "Audio source disconnected"] {
+            listening.reason = Some(reason.into());
+            assert!(!listening.can_speak());
+        }
+        listening.reason = None;
         for mode in Mode::ALL {
             listening.mode = mode.wire().into();
             assert_eq!(
@@ -1811,6 +2263,47 @@ mod tests {
     }
 
     #[test]
+    fn meeting_capabilities_request_routes_only_for_the_negotiated_contract() {
+        let query = json!({"directory": DIR});
+        assert_eq!(
+            capabilities_body(query.clone(), false),
+            json!({"query": query})
+        );
+        assert_eq!(
+            capabilities_body(query.clone(), true),
+            json!({"query": query, "include_voice_routes": true})
+        );
+        let raw = json!({"enabled":true,"configured":true,"providers":[],"voice_enabled":true,"voice_configured":true,
+        "voice_provider":"google", "voice_profile":"legacy", "voice_routes":{"revision":"c".repeat(64),"choices":[
+            {"provider":"google","model":"live","label":"Studio","token":"a".repeat(64),"selected":true},
+            {"provider":"other","model":"other","label":"Unknown","token":"b".repeat(64),"selected":false},
+            {"provider":"google","model":"live","label":"Corrupt","token":"z".repeat(64),"selected":false},
+            {"provider":"google","model":"live","label":format!("Studio {}", "d".repeat(64)),"token":"d".repeat(64),"selected":false}
+        ]}});
+        let caps = decode_capabilities(raw.clone(), true).unwrap();
+        assert!(!format!("{caps:?}").contains(&"a".repeat(64)));
+        assert!(!format!("{caps:?}").contains(&"c".repeat(64)));
+        assert_eq!(
+            caps.voice_routes.as_ref().unwrap().revision,
+            Some("c".repeat(64))
+        );
+        let choices = &caps.voice_routes.as_ref().unwrap().choices;
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].token, "a".repeat(64));
+        assert_eq!(choices[0].label, "Studio");
+        assert!(choices[0].selected);
+        assert!(caps.voice_profile.is_none());
+        assert!(
+            decode_capabilities(raw, false)
+                .unwrap()
+                .voice_routes
+                .is_none()
+        );
+        let empty = decode_capabilities(json!({"enabled":true,"configured":true,"providers":[],"voice_enabled":true,"voice_configured":true,"voice_routes":{"choices":[]}}), true).unwrap();
+        assert!(empty.voice_routes.unwrap().choices.is_empty());
+    }
+
+    #[test]
     fn capabilities_parse_voice_and_meeting_readiness_and_setup_issues() {
         let disabled: Capabilities = decode(json!({
             "enabled": false,
@@ -2113,5 +2606,112 @@ mod tests {
         assert_eq!(view.recents[0].title, "Release planning v2");
         assert!(view.notice.is_some());
         assert_eq!(view.selected_recent.unwrap().title, "Release planning v2");
+    }
+
+    #[test]
+    fn meeting_recap_export_separates_open_questions_from_decisions_and_keeps_notes_without_speech()
+    {
+        let notes = Notes {
+            meeting_id: "meet_recap_1".into(),
+            segments: Vec::new(),
+            summary: Some("Mac build passed testing.".into()),
+            plan: None,
+            findings: vec![
+                Finding {
+                    text: "Hold public launch until crash review.".into(),
+                    status: "Decision".into(),
+                    segment_ids: vec!["seg-1".into()],
+                },
+                Finding {
+                    text: "Should beta expand past 50 users?".into(),
+                    status: "Open question".into(),
+                    segment_ids: vec!["seg-2".into()],
+                },
+            ],
+            proposals: vec![Finding {
+                text: "Mina shares the crash report by Friday.".into(),
+                status: "Action item".into(),
+                segment_ids: vec!["seg-3".into()],
+            }],
+        };
+        assert!(notes.has_recap_content());
+        assert!(!Notes::default().has_recap_content());
+        let summary = notes.export_text("Release planning", false);
+        assert!(
+            summary.contains("Open questions\n- [Open question] Should beta expand past 50 users?"),
+            "recap export must group open questions separately: {summary}"
+        );
+        assert!(
+            summary.contains("Decisions\n- [Decision] Hold public launch until crash review."),
+            "recap export must group decisions under Decisions: {summary}"
+        );
+        assert!(
+            !summary.contains("Decisions\n- [Open question]"),
+            "open questions must not be mixed under Decisions: {summary}"
+        );
+    }
+
+    #[compio::test]
+    async fn meeting_prompt_validates_sends_and_fences_read_only_contextual_questions() {
+        let client = Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(
+                    operation(&request).diagnostic_name.as_str(),
+                    "meeting.prompt"
+                );
+                assert_eq!(request.scope.target, Some(location_scope(DIR)));
+                let data = request_data(&request);
+                let Domain::Text(id) = get(&data, "request_id") else {
+                    panic!("request ID");
+                };
+                let id = String::from_utf16(id).unwrap();
+                assert!(id.starts_with("meeting-"));
+                assert_request_data(
+                    &request,
+                    json!({
+                        "query": {"location": {"directory": DIR}},
+                        "meeting_id": "test-meeting",
+                        "request_id": id,
+                        "text": "Who owns the crash report?",
+                        "include_transcript": true,
+                    }),
+                );
+                Ok(success(request, response("listening", 9)))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(5, client.clone()).unwrap();
+        let mut view = state();
+        assert!(!view.begin(&req(
+            &view,
+            Command::Prompt {
+                text: "No room yet".into(),
+                include_transcript: true,
+            },
+        )));
+        view.room = Some(decode(response("listening", 8)).unwrap());
+        assert!(!view.begin(&req(
+            &view,
+            Command::Prompt {
+                text: "   ".into(),
+                include_transcript: true,
+            },
+        )));
+        let ask = req(
+            &view,
+            Command::Prompt {
+                text: "  Who owns the crash report?  ".into(),
+                include_transcript: true,
+            },
+        );
+        assert!(view.begin(&ask));
+        let mut attempts = Attempts::default();
+        let req_id = attempts.identify(&ask).unwrap();
+        assert!(req_id.is_some());
+        let reply = execute(&workspace, ask.clone(), view.room.clone(), req_id).await;
+        attempts.finish(&reply);
+        assert!(view.settle(reply).is_some());
+        assert_eq!(view.room.as_ref().unwrap().revision, 9);
+        assert_eq!(client.calls().len(), 1);
     }
 }

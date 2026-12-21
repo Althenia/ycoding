@@ -30,13 +30,17 @@ const ARTIFACT_FILTER_KINDS: [(&str, &str); 6] = [
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct Panel {
     pub active: Option<Screen>,
+    marks: Vec<(ReviewKey, Mark)>,
+    owner: Option<crate::companion::Owner>,
+    review_diff: Option<ReviewKey>,
+    pub review: bool,
     pub diff_mode: RevisionMode,
     pub diff_layout: DiffLayout,
     pub selected_diff: Option<String>,
     pub selected_boundary: Option<String>,
     pub mcp_mode: McpAppMode,
     pub copy_status: Option<String>,
-    pub restore_confirming: bool,
+    restore_confirming: Option<(crate::companion::Owner, String)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -47,19 +51,125 @@ pub(super) enum Action {
     ClearSearch,
     OpenContainingFolder(String),
     ReadFile(String),
-    OpenHtml(String),
+    OpenHtml(crate::companion::Owner, String),
     SetDiffMode(RevisionMode),
     SetDiffLayout(DiffLayout),
     SelectDiffFile(String),
     RefreshVcs,
     SelectBoundary(String),
-    StageRevert(String),
-    SetRestoreConfirming(bool),
+    StageRevert(crate::companion::Owner, String),
+    SetRestoreConfirming(Option<(crate::companion::Owner, String)>),
+    OpenReview,
+    InspectReview(Box<ReviewKey>),
+    Decide(Box<ReviewKey>, Option<Mark>),
     CommitRevert(String),
-    ClearRevert(String),
+    ClearRevert(crate::companion::Owner, String),
     SelectMcpTarget(McpAppTarget),
     SetMcpMode(McpAppMode),
     SetCopyStatus(Option<String>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct ReviewKey {
+    owner: crate::companion::Owner,
+    message: String,
+    path: String,
+    status: String,
+    additions: u64,
+    deletions: u64,
+    patches: Vec<(String, Option<String>)>,
+}
+
+impl ReviewKey {
+    fn new(owner: &crate::companion::Owner, group: &crate::captured_origin::Group) -> Self {
+        Self {
+            owner: owner.clone(),
+            message: group.message.clone(),
+            path: group.path.clone(),
+            status: group.status.clone(),
+            additions: group.additions,
+            deletions: group.deletions,
+            patches: group
+                .files
+                .iter()
+                .map(|file| (file.path.clone(), file.patch.clone()))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Mark {
+    Reviewed,
+    NeedsWork,
+}
+
+fn current_files(state: &ui::State) -> Option<&files::State> {
+    let revision = state.connection.revision()?;
+    let session = state.chat.selected_session.as_ref()?;
+    (state.files.revision == Some(revision) && state.files.session_id.as_ref() == Some(session))
+        .then_some(state.files.as_ref())
+}
+
+fn review_source(state: &ui::State) -> Option<&crate::captured_origin::CapturedOrigins> {
+    let data = crate::captured_origin::current(state)?;
+    (crate::companion::Owner::current(state).as_ref() == Some(&data.owner)).then_some(data)
+}
+
+impl ReviewKey {
+    fn current(&self, data: &crate::captured_origin::CapturedOrigins) -> bool {
+        self.owner == data.owner
+            && data.groups.iter().any(|group| {
+                self.message == group.message
+                    && self.path == group.path
+                    && self.status == group.status
+                    && self.additions == group.additions
+                    && self.deletions == group.deletions
+                    && self
+                        .patches
+                        .iter()
+                        .map(|(path, patch)| (path, patch))
+                        .eq(group.files.iter().map(|file| (&file.path, &file.patch)))
+            })
+    }
+}
+
+impl Panel {
+    fn decide(
+        &mut self,
+        data: &crate::captured_origin::CapturedOrigins,
+        key: &ReviewKey,
+        mark: Option<Mark>,
+    ) -> bool {
+        if !key.current(data)
+            || key.patches.is_empty()
+            || key.patches.iter().any(|(_, patch)| patch.is_none())
+        {
+            return false;
+        }
+        let position = self.marks.iter().position(|(existing, _)| existing == key);
+        match (position, mark) {
+            (Some(index), None) => {
+                self.marks.remove(index);
+            }
+            (None, Some(value)) => self.marks.push((key.clone(), value)),
+            _ => return false,
+        }
+        true
+    }
+
+    fn reconcile(&mut self, data: Option<&crate::captured_origin::CapturedOrigins>) {
+        if let Some(data) = data {
+            self.marks.retain(|(key, _)| key.current(data));
+            if self
+                .review_diff
+                .as_ref()
+                .is_some_and(|key| !key.current(data))
+            {
+                self.review_diff = None;
+            }
+        }
+    }
 }
 
 pub(super) fn jump_commands(
@@ -103,16 +213,22 @@ pub(super) fn jump_commands(
         Screen::McpApp => {
             let same_scope = state.files.session_id.as_deref() == Some(session_id)
                 && state.files.revision == Some(revision);
-            if same_scope && matches!(state.files.mcp_view, Read::Ready(_)) {
-                return Vec::new();
-            }
+
             let Some(messages) = view::visible(&state.chat.transcript, Some(revision)) else {
                 return Vec::new();
             };
-            let Some(target) = files::completed_mcp_targets(session_id, messages)
-                .into_iter()
-                .next()
-            else {
+            let targets = files::completed_mcp_targets(session_id, messages);
+            if same_scope
+                && matches!(state.files.mcp_view, Read::Ready(_) | Read::Loading)
+                && state
+                    .files
+                    .mcp_target
+                    .as_ref()
+                    .is_some_and(|target| targets.contains(target))
+            {
+                return Vec::new();
+            }
+            let Some(target) = targets.into_iter().next() else {
                 return Vec::new();
             };
             vec![Command::LoadMcpApp { revision, target }]
@@ -123,16 +239,19 @@ pub(super) fn jump_commands(
 impl Desktop {
     pub(super) fn open_files_screen(
         &mut self,
-        id: u16,
+        screen: Screen,
+        review: bool,
         window: &mut Window,
         cx: &mut Context<Root>,
     ) {
-        let Some(screen) = Screen::from_id(id) else {
-            return;
-        };
+        self.files_panel.review = review;
+        self.files_panel.review_diff = None;
+        if screen == Screen::CompareRevisions {
+            self.files_panel.diff_mode = RevisionMode::Captured;
+        }
         self.files_panel.active = Some(screen);
         self.files_panel.copy_status = None;
-        self.files_panel.restore_confirming = false;
+        self.files_panel.restore_confirming = None;
         self.dispatch(Intent::Show(Page::Chat));
         self.set_atelier_view(crate::atelier::View::Focus);
         self.sync_evidence_tab();
@@ -149,10 +268,12 @@ impl Desktop {
             }
             let _ = self.companion.state.show(crate::companion::Tab::Changes);
         }
-        if let (Some(revision), Some(session_id)) = (
-            self.state.connection.revision(),
-            self.state.chat.selected_session.clone(),
-        ) {
+        if !review
+            && let (Some(revision), Some(session_id)) = (
+                self.state.connection.revision(),
+                self.state.chat.selected_session.clone(),
+            )
+        {
             for command in jump_commands(screen, revision, &session_id, &self.state) {
                 self.dispatch(Intent::Files(command));
             }
@@ -169,10 +290,32 @@ impl Desktop {
             self.inputs.remove(FILE_SEARCH);
         }
         match action {
+            Action::OpenReview => {
+                self.files_panel.review = true;
+                self.files_panel.review_diff = None;
+                self.files_panel.active = Some(Screen::CompareRevisions);
+            }
+            Action::InspectReview(key) => {
+                if review_source(&self.state).is_some_and(|data| key.current(data)) {
+                    self.files_panel.review_diff =
+                        if self.files_panel.review_diff.as_ref() == Some(key.as_ref()) {
+                            None
+                        } else {
+                            Some(*key)
+                        };
+                }
+            }
+            Action::Decide(key, mark) => {
+                if let Some(data) = review_source(&self.state) {
+                    self.files_panel.decide(data, &key, mark);
+                }
+            }
             Action::SelectScreen(screen) => {
+                self.files_panel.review = false;
+                self.files_panel.review_diff = None;
                 self.files_panel.active = screen;
                 self.files_panel.copy_status = None;
-                self.files_panel.restore_confirming = false;
+                self.files_panel.restore_confirming = None;
                 if let (Some(screen), Some(revision), Some(session_id)) =
                     (screen, revision, session_id)
                 {
@@ -238,7 +381,13 @@ impl Desktop {
                     }));
                 }
             }
-            Action::OpenHtml(path) => {
+            Action::OpenHtml(owner, path) => {
+                if crate::companion::Owner::current(&self.state).as_ref() != Some(&owner)
+                    || current_files(&self.state).and_then(|state| state.selected_path.as_deref())
+                        != Some(path.as_str())
+                {
+                    return;
+                }
                 if let (Some(revision), Some(session_id)) = (revision, session_id)
                     && files::can_open_html_path(&path)
                 {
@@ -283,10 +432,22 @@ impl Desktop {
             }
             Action::SelectBoundary(message_id) => {
                 self.files_panel.selected_boundary = Some(message_id);
-                self.files_panel.restore_confirming = false;
+                self.files_panel.restore_confirming = None;
             }
-            Action::StageRevert(message_id) => {
-                self.files_panel.restore_confirming = false;
+            Action::StageRevert(owner, message_id) => {
+                if crate::companion::Owner::current(&self.state).as_ref() != Some(&owner)
+                    || !matches!(view::visible(&self.state.chat.revert, revision), Some(None))
+                    || !view::visible(&self.state.chat.transcript, revision).is_some_and(
+                        |messages| {
+                            messages
+                                .iter()
+                                .any(|message| message.from_user && message.id == message_id)
+                        },
+                    )
+                {
+                    return;
+                }
+                self.files_panel.restore_confirming = None;
                 if let (Some(revision), Some(session_id)) = (revision, session_id) {
                     let expected_revert = view::visible(&self.state.chat.revert, Some(revision))
                         .and_then(Clone::clone);
@@ -302,7 +463,16 @@ impl Desktop {
                 self.files_panel.restore_confirming = confirming;
             }
             Action::CommitRevert(expected_revert) => {
-                self.files_panel.restore_confirming = false;
+                let Some((owner, staged)) = self.files_panel.restore_confirming.take() else {
+                    return;
+                };
+                if crate::companion::Owner::current(&self.state).as_ref() != Some(&owner)
+                    || staged != expected_revert
+                    || view::visible(&self.state.chat.revert, revision).and_then(Option::as_ref)
+                        != Some(&staged)
+                {
+                    return;
+                }
                 if let (Some(revision), Some(session_id)) = (revision, session_id) {
                     self.dispatch(Intent::Files(Command::CommitRevert {
                         revision,
@@ -311,8 +481,14 @@ impl Desktop {
                     }));
                 }
             }
-            Action::ClearRevert(expected_revert) => {
-                self.files_panel.restore_confirming = false;
+            Action::ClearRevert(owner, expected_revert) => {
+                if crate::companion::Owner::current(&self.state).as_ref() != Some(&owner)
+                    || view::visible(&self.state.chat.revert, revision).and_then(Option::as_ref)
+                        != Some(&expected_revert)
+                {
+                    return;
+                }
+                self.files_panel.restore_confirming = None;
                 if let (Some(revision), Some(session_id)) = (revision, session_id) {
                     self.dispatch(Intent::Files(Command::ClearRevert {
                         revision,
@@ -322,6 +498,16 @@ impl Desktop {
                 }
             }
             Action::SelectMcpTarget(target) => {
+                if session_id.as_ref() != Some(&target.session_id)
+                    || !view::visible(&self.state.chat.transcript, revision).is_some_and(
+                        |messages| {
+                            files::completed_mcp_targets(&target.session_id, messages)
+                                .contains(&target)
+                        },
+                    )
+                {
+                    return;
+                }
                 self.files_panel.copy_status = None;
                 if let Some(revision) = revision {
                     self.dispatch(Intent::Files(Command::LoadMcpApp { revision, target }));
@@ -345,6 +531,23 @@ impl Desktop {
         cx: &mut gpui::App,
     ) -> gpui::Stateful<Div> {
         let active = self.files_panel.active.unwrap_or(Screen::WorkspaceFiles);
+        let owner = crate::companion::Owner::current(&self.state);
+        if self.files_panel.owner != owner {
+            self.inputs.remove(FILE_SEARCH);
+            self.files_panel = Panel {
+                owner,
+                active: Some(active),
+                review: self.files_panel.review,
+                diff_layout: self.files_panel.diff_layout,
+                ..Panel::default()
+            };
+        }
+        self.files_panel.reconcile(review_source(&self.state));
+        let heading = if self.files_panel.review {
+            "Review changes"
+        } else {
+            active.label()
+        };
         let sender = self.sender.clone();
         let tabs = render_screen_tabs(
             active,
@@ -356,7 +559,9 @@ impl Desktop {
 
         let body = match active {
             Screen::WorkspaceFiles => {
-                let query = self.state.files.query.clone();
+                let query = current_files(&self.state)
+                    .map(|state| state.query.clone())
+                    .unwrap_or_default();
                 let search = self.field(
                     FILE_SEARCH,
                     "Search workspace files",
@@ -374,6 +579,7 @@ impl Desktop {
                     .child(search);
                 self.render_workspace_files(palette, field.into_any_element())
             }
+            Screen::CompareRevisions if self.files_panel.review => self.render_file_review(palette),
             Screen::CompareRevisions => self.render_compare_revisions(palette, available),
             Screen::RestoreChanges => self.render_restore_changes(palette),
             Screen::ArtifactViewer => self.render_artifact_status(palette),
@@ -413,11 +619,11 @@ impl Desktop {
                                 div()
                                     .id("files-panel-heading")
                                     .role(Role::Heading)
-                                    .aria_label(active.label())
+                                    .aria_label(heading)
                                     .text_size(px(16.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.ink))
-                                    .child(active.label()),
+                                    .child(heading),
                             ),
                     )
                     .child(
@@ -448,7 +654,8 @@ impl Desktop {
         palette: ShellPalette,
         search: gpui::AnyElement,
     ) -> gpui::Stateful<Div> {
-        let state = &self.state.files;
+        let empty = files::State::default();
+        let state = current_files(&self.state).unwrap_or(&empty);
         let current_folder = state.folder.clone();
         let directory = self
             .state
@@ -713,7 +920,9 @@ impl Desktop {
                         ));
                     },
                 ));
-                if files::can_open_html_path(&preview.path) {
+                if files::can_open_html_path(&preview.path)
+                    && let Some(owner) = crate::companion::Owner::current(&self.state)
+                {
                     let html_path = preview.path.clone();
                     let sender_html = self.sender.clone();
                     actions = actions.child(small_button(
@@ -722,6 +931,7 @@ impl Desktop {
                         palette,
                         move || {
                             let _ = sender_html.try_send(super::Action::Files(Action::OpenHtml(
+                                owner.clone(),
                                 html_path.clone(),
                             )));
                         },
@@ -790,11 +1000,149 @@ impl Desktop {
         panel
     }
 
+    fn render_file_review(&self, palette: ShellPalette) -> gpui::Stateful<Div> {
+        let team = self.sender.clone();
+        let team_button = small_button("file-review-team", "Team review", palette, move || {
+            let _ = team.try_send(super::Action::Companion(super::companion::Action::Show(
+                crate::companion::Tab::Review,
+            )));
+        });
+        let explanation = note(
+            "Review marks stay in this window for the current revision. They do not answer approval requests.",
+            palette,
+        );
+        let mut panel = div()
+            .id("screen-22-file-review")
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(team_button)
+            .child(explanation);
+        let Some(data) = review_source(&self.state) else {
+            return match &self.state.chat.captured_origins {
+                Read::Failed(error) => panel.child(alert(error, palette)),
+                Read::Loading => panel.child(note("Reading captured changes…", palette)),
+                _ => panel.child(note(
+                    "Captured changes unavailable for this Session.",
+                    palette,
+                )),
+            };
+        };
+        if data.partial {
+            panel = panel.child(note("Showing a partial list of captured changes.", palette));
+        }
+        if data.groups.is_empty() {
+            return panel.child(note(
+                "No changed files to review in this revision.",
+                palette,
+            ));
+        }
+        for (index, group) in data.groups.iter().enumerate() {
+            let key = ReviewKey::new(&data.owner, group);
+            let mark = self
+                .files_panel
+                .marks
+                .iter()
+                .find(|(candidate, _)| candidate == &key)
+                .map(|(_, mark)| *mark);
+            let expanded = self.files_panel.review_diff.as_ref() == Some(&key);
+            let mut card = div()
+                .id(("file-review-row", index))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .p(px(8.))
+                .rounded(px(tokens::RADIUS_DETAIL))
+                .bg(rgb(palette.recess))
+                .child(note(
+                    &format!(
+                        "{} · +{} −{}",
+                        view::safe_text(&group.path),
+                        group.additions,
+                        group.deletions
+                    ),
+                    palette,
+                ))
+                .child(note(
+                    &format!("Message · {}", view::safe_text(&group.message)),
+                    palette,
+                ));
+            let mut actions = div().flex().flex_wrap().gap(px(6.));
+            let action = |id, label, decision| {
+                let sender = self.sender.clone();
+                let owned = key.clone();
+                small_button(id, label, palette, move || {
+                    let _ = sender.try_send(super::Action::Files(Action::Decide(
+                        Box::new(owned.clone()),
+                        decision,
+                    )));
+                })
+            };
+            if let Some(mark) = mark {
+                actions = actions
+                    .child(note(
+                        match mark {
+                            Mark::Reviewed => "Reviewed",
+                            Mark::NeedsWork => "Needs work",
+                        },
+                        palette,
+                    ))
+                    .child(action("file-review-undo", "Undo", None));
+            } else if key.patches.iter().all(|(_, patch)| patch.is_some())
+                && !key.patches.is_empty()
+            {
+                actions = actions
+                    .child(action(
+                        "file-review-needs-work",
+                        "Needs work",
+                        Some(Mark::NeedsWork),
+                    ))
+                    .child(action(
+                        "file-review-approve",
+                        "Mark reviewed",
+                        Some(Mark::Reviewed),
+                    ));
+            }
+            let sender = self.sender.clone();
+            actions = actions.child(small_button(
+                "file-review-diff",
+                if expanded { "Hide diff" } else { "View diff" },
+                palette,
+                move || {
+                    let _ = sender.try_send(super::Action::Files(Action::InspectReview(Box::new(
+                        key.clone(),
+                    ))));
+                },
+            ));
+            card = card.child(actions);
+            if expanded {
+                if group.files.is_empty() {
+                    card = card.child(note("Diff unavailable for this file.", palette));
+                }
+                for (part, file) in group.files.iter().enumerate() {
+                    card = match &file.patch {
+                        Some(text) => card.child(render_patch_preview(
+                            ("file-review-patch", part),
+                            text,
+                            false,
+                            palette,
+                        )),
+                        None => card.child(note("Diff unavailable for this file.", palette)),
+                    };
+                }
+            }
+            panel = panel.child(card);
+        }
+        panel
+    }
+
     fn render_compare_revisions(
         &self,
         palette: ShellPalette,
         _available: f32,
     ) -> gpui::Stateful<Div> {
+        let empty = files::State::default();
+        let state = current_files(&self.state).unwrap_or(&empty);
         let mode = self.files_panel.diff_mode;
         let layout = self.files_panel.diff_layout;
         let mode_sender = self.sender.clone();
@@ -844,9 +1192,7 @@ impl Desktop {
             "Open review",
             palette,
             move || {
-                let _ = review_sender.try_send(super::Action::Companion(
-                    super::companion::Action::Show(crate::companion::Tab::Review),
-                ));
+                let _ = review_sender.try_send(super::Action::Files(Action::OpenReview));
             },
         ));
 
@@ -906,7 +1252,7 @@ impl Desktop {
                     }
                 }
             }
-            RevisionMode::Working => match &self.state.files.working_diff {
+            RevisionMode::Working => match &state.working_diff {
                 Read::Loading => panel = panel.child(note("Reading working tree diff…", palette)),
                 Read::Failed(error) => panel = panel.child(alert(error, palette)),
                 Read::Unavailable => {
@@ -916,7 +1262,7 @@ impl Desktop {
                     panel = panel.child(self.render_diff_snapshot(snapshot, split, palette));
                 }
             },
-            RevisionMode::Branch => match &self.state.files.branch_diff {
+            RevisionMode::Branch => match &state.branch_diff {
                 Read::Loading => panel = panel.child(note("Reading branch diff…", palette)),
                 Read::Failed(error) => panel = panel.child(alert(error, palette)),
                 Read::Unavailable => panel = panel.child(note("Branch diff not loaded.", palette)),
@@ -1002,6 +1348,7 @@ impl Desktop {
             .files_panel
             .selected_diff
             .as_deref()
+            .filter(|path| snapshot.files.iter().any(|file| file.path == *path))
             .or_else(|| snapshot.files.first().map(|file| file.path.as_str()));
         for (index, file) in snapshot.files.iter().enumerate() {
             let selected = selected_path == Some(file.path.as_str());
@@ -1012,7 +1359,7 @@ impl Desktop {
                 (None, None) => file
                     .status
                     .clone()
-                    .unwrap_or_else(|| "unreported".to_owned()),
+                    .unwrap_or_else(|| "No diff stats".to_owned()),
             };
             let path = file.path.clone();
             let safe_path = view::safe_text(&file.path);
@@ -1093,6 +1440,12 @@ impl Desktop {
             .session
             .as_ref()
             .is_some_and(|session| session.running);
+        let known = self
+            .state
+            .chat
+            .session
+            .as_ref()
+            .is_some_and(|session| session.status_known);
         let staged = view::visible(&self.state.chat.revert, revision).and_then(Clone::clone);
         let affected = view::visible(&self.state.chat.files, revision);
         let boundaries: Vec<(String, String)> =
@@ -1111,8 +1464,11 @@ impl Desktop {
             .files_panel
             .selected_boundary
             .clone()
+            .filter(|id| boundaries.iter().any(|(candidate, _)| candidate == id))
             .or_else(|| boundaries.first().map(|(id, _)| id.clone()));
-        let busy = self.state.files.restore_busy;
+        let empty = files::State::default();
+        let state = current_files(&self.state).unwrap_or(&empty);
+        let busy = state.restore_busy;
 
         let mut panel = div()
             .id("screen-98-restore-changes")
@@ -1131,6 +1487,9 @@ impl Desktop {
             ));
         }
 
+        if !known {
+            panel = panel.child(note("Restore requires a confirmed idle Session.", palette));
+        }
         let mut actions = div().flex().flex_wrap().items_center().gap(px(6.));
         if let Some(files) = affected
             && let Some(combined) = files::combined_diff_patch(&captured_diff_snapshot(files).files)
@@ -1161,6 +1520,14 @@ impl Desktop {
         ));
         panel = panel.child(actions);
 
+        let Some(owner) = crate::companion::Owner::current(&self.state)
+            .filter(|owner| self.state.chat.selected_session.as_ref() == Some(&owner.session))
+        else {
+            return panel.child(note(
+                "Select a connected Session to restore changes.",
+                palette,
+            ));
+        };
         if let Some(staged_id) = &staged {
             let commit_id = staged_id.clone();
             let clear_id = staged_id.clone();
@@ -1168,7 +1535,7 @@ impl Desktop {
             let sender_cancel = self.sender.clone();
             let sender_commit = self.sender.clone();
             let sender_clear = self.sender.clone();
-            let enabled = !running && !busy;
+            let enabled = known && !running && !busy;
             let mut card = div()
                 .id("restore-staged-card")
                 .flex()
@@ -1183,7 +1550,9 @@ impl Desktop {
                     &format!("Staged restore boundary · {staged_id}"),
                     palette,
                 ));
-            if self.files_panel.restore_confirming {
+            let confirm_key = crate::companion::Owner::current(&self.state)
+                .map(|owner| (owner, staged_id.clone()));
+            if confirm_key.is_some() && self.files_panel.restore_confirming == confirm_key {
                 card = card
                     .child(
                         div()
@@ -1195,7 +1564,7 @@ impl Desktop {
                             .child("Restore these files?"),
                     )
                     .child(note(
-                        "The affected files will return to the staged boundary.",
+                        "The files have already been restored. Committing removes the later conversation history and cannot be undone here.",
                         palette,
                     ))
                     .child(
@@ -1209,7 +1578,7 @@ impl Desktop {
                                 palette,
                                 move || {
                                     let _ = sender_cancel.try_send(super::Action::Files(
-                                        Action::SetRestoreConfirming(false),
+                                        Action::SetRestoreConfirming(None),
                                     ));
                                 },
                             ))
@@ -1238,7 +1607,7 @@ impl Desktop {
                             palette,
                             move || {
                                 let _ = sender_review.try_send(super::Action::Files(
-                                    Action::SetRestoreConfirming(true),
+                                    Action::SetRestoreConfirming(confirm_key.clone()),
                                 ));
                             },
                         ))
@@ -1249,7 +1618,7 @@ impl Desktop {
                             palette,
                             move || {
                                 let _ = sender_clear.try_send(super::Action::Files(
-                                    Action::ClearRevert(clear_id.clone()),
+                                    Action::ClearRevert(owner.clone(), clear_id.clone()),
                                 ));
                             },
                         )),
@@ -1302,12 +1671,17 @@ impl Desktop {
             let sender_stage = self.sender.clone();
             panel = panel.child(picker).child(gated_button(
                 "restore-stage",
-                "Undo / stage restore",
-                !running && !busy,
+                "Undo files from this turn",
+                known
+                    && !running
+                    && !busy
+                    && matches!(view::visible(&self.state.chat.revert, revision), Some(None)),
                 palette,
                 move || {
-                    let _ = sender_stage
-                        .try_send(super::Action::Files(Action::StageRevert(stage_id.clone())));
+                    let _ = sender_stage.try_send(super::Action::Files(Action::StageRevert(
+                        owner.clone(),
+                        stage_id.clone(),
+                    )));
                 },
             ));
         } else {
@@ -1317,6 +1691,7 @@ impl Desktop {
             ));
         }
 
+        panel = panel.child(note("Session changes are shown for context. Undo restores files from the chosen turn onward, including later turns.",palette));
         match affected {
             Some(files) if !files.is_empty() => {
                 let mut list = div().flex().flex_col().gap(px(6.));
@@ -1372,10 +1747,10 @@ impl Desktop {
         if let Some(status) = &self.files_panel.copy_status {
             panel = panel.child(note(status, palette));
         }
-        if let Some(status) = &self.state.files.restore_status {
+        if let Some(status) = &state.restore_status {
             panel = panel.child(note(status, palette));
         }
-        if let Some(error) = &self.state.files.restore_error {
+        if let Some(error) = &state.restore_error {
             panel = panel.child(alert(error, palette));
         }
         panel
@@ -1387,7 +1762,10 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap(px(8.));
-        match &self.state.chat.artifact {
+        match self.state.chat.artifact.as_ref().filter(|viewer| {
+            self.state.connection.revision() == Some(viewer.revision)
+                && self.state.chat.selected_session.as_ref() == Some(&viewer.session_id)
+        }) {
             Some(viewer) => {
                 let mut actions = div().flex().flex_wrap().items_center().gap(px(6.));
                 let can_back = matches!(
@@ -1784,9 +2162,15 @@ impl Desktop {
                     },
                 ));
         }
+        let scoped = current_files(&self.state).filter(|state| {
+            state
+                .mcp_target
+                .as_ref()
+                .is_some_and(|target| targets.contains(target))
+        });
         let mut target_list = div().flex().flex_col().gap(px(4.));
         for (index, target) in targets.iter().enumerate() {
-            let selected = self.state.files.mcp_target.as_ref() == Some(target);
+            let selected = scoped.and_then(|state| state.mcp_target.as_ref()) == Some(target);
             let picked = target.clone();
             let sender = self.sender.clone();
             let label = format!(
@@ -1842,7 +2226,10 @@ impl Desktop {
             panel = panel.child(note(status, palette));
         }
 
-        match &self.state.files.mcp_view {
+        let Some(state) = scoped else {
+            return panel.child(note("Select a completed tool result to inspect.", palette));
+        };
+        match &state.mcp_view {
             Read::Loading => panel = panel.child(note("Loading scoped MCP app view…", palette)),
             Read::Failed(error) => panel = panel.child(alert(error, palette)),
             Read::Unavailable => {
@@ -1960,7 +2347,7 @@ impl Desktop {
                         ));
                     }
                 }
-                if let Some(target) = self.state.files.mcp_target.as_ref() {
+                if let Some(target) = state.mcp_target.as_ref() {
                     let source_ref = files::mcp_reference_text(target);
                     let sender_ref = self.sender.clone();
                     footer = footer.child(clipboard_button(
@@ -2412,6 +2799,65 @@ mod tests {
 
     use super::*;
     use crate::presentation::shell_palette;
+
+    #[test]
+    fn files_scope_rejects_prior_session_revision_and_missing_selection() {
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 4,
+            version: "v5".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_active".into());
+        state.files.reset_for_scope(4, "ses_other");
+        assert!(current_files(&state).is_none());
+        state.files.reset_for_scope(3, "ses_active");
+        assert!(current_files(&state).is_none());
+        state.files.reset_for_scope(4, "ses_active");
+        assert!(current_files(&state).is_some());
+        state.chat.selected_session = None;
+        assert!(current_files(&state).is_none());
+    }
+
+    #[test]
+    fn files_review_is_local_to_the_exact_turn_patch_and_owner_with_single_undo() {
+        let mut panel = Panel::default();
+        let mut data = crate::captured_origin::CapturedOrigins {
+            owner: crate::companion::Owner {
+                revision: 7,
+                generation: 3,
+                session: "ses_a".into(),
+            },
+            groups: vec![crate::captured_origin::Group {
+                message: "msg_1".into(),
+                path: "src/main.rs".into(),
+                status: "modified".into(),
+                additions: 1,
+                deletions: 1,
+                files: vec![crate::captured_origin::File {
+                    path: "src/main.rs".into(),
+                    patch: Some("@@ -1 +1 @@\n-a\n+b".into()),
+                }],
+            }],
+            partial: false,
+        };
+        let key = ReviewKey::new(&data.owner, &data.groups[0]);
+        assert!(panel.decide(&data, &key, Some(Mark::Reviewed)));
+        assert!(!panel.decide(&data, &key, Some(Mark::NeedsWork)));
+        assert!(panel.decide(&data, &key, None));
+        assert!(!panel.decide(&data, &key, None));
+        assert!(panel.decide(&data, &key, Some(Mark::NeedsWork)));
+        data.groups[0].message = "msg_2".into();
+        assert!(!panel.decide(&data, &key, None));
+        data.groups[0].message = "msg_1".into();
+        data.groups[0].files[0].patch = Some("replacement".into());
+        assert!(!panel.decide(&data, &key, None));
+        panel.reconcile(Some(&data));
+        assert!(panel.marks.is_empty());
+        data.groups[0].files[0].patch = Some("@@ -1 +1 @@\n-a\n+b".into());
+        data.owner.generation += 1;
+        assert!(!panel.decide(&data, &key, Some(Mark::Reviewed)));
+    }
 
     #[test]
     fn jump_commands_never_mutate_for_any_files_screen() {

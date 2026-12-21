@@ -51,6 +51,7 @@ fn typescript_prompt_presence_preserves_false_empty_collections_and_lone_keys() 
 fn typescript_admission_records_preserve_safe_sequences_and_finite_timestamps() {
     let bytes = hex("08ffffffffffffff0f12020a001a020a0021000000000000e0bf280132040a020a003801");
     let mut value = v5::SessionPendingUser {
+        edit_revision: None,
         admitted_seq: 9007199254740991,
         id: encode_lossless(&[]),
         session_id: encode_lossless(&[]),
@@ -67,6 +68,20 @@ fn typescript_admission_records_preserve_safe_sequences_and_finite_timestamps() 
     assert_eq!(decoded.admitted_seq, 9007199254740991);
     assert_eq!(decoded.time_created, -0.5);
     assert_eq!(decoded.encode_to_vec(), bytes);
+    assert_eq!(decoded.edit_revision, None);
+    value.edit_revision = Some(0);
+    assert_eq!(
+        decode_strict::<v5::SessionPendingUser>(&value.encode_to_vec())
+            .unwrap()
+            .edit_revision,
+        Some(0)
+    );
+    value.edit_revision = Some(9007199254740992);
+    assert_eq!(
+        decode_strict::<v5::SessionPendingUser>(&value.encode_to_vec()).unwrap_err(),
+        WireError("integer constraint")
+    );
+    value.edit_revision = None;
     value.admitted_seq = 9007199254740992;
     assert_eq!(
         decode_strict::<v5::SessionPendingUser>(&value.encode_to_vec()).unwrap_err(),

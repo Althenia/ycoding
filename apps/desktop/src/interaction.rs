@@ -281,6 +281,7 @@ impl Flow {
             }
             Command::Resume(generation)
                 if self.view.busy.is_none()
+                    && self.view.missing_control_access().is_empty()
                     && matches!(&self.view.status, Read::Ready(Status::Paused { generation: current, .. }) if current == generation) =>
             {
                 self.mutate(command, Mutation::Resume)
@@ -316,6 +317,7 @@ impl Flow {
                 generation, text, ..
             } if matches!(self.view.busy, None | Some(Mutation::Steer))
                 && !text.trim().is_empty()
+                && self.view.missing_control_access().is_empty()
                 && self.view.controlled() == Some(generation) =>
             {
                 self.view.notice = None;
@@ -506,6 +508,34 @@ impl Flow {
 }
 
 impl View {
+    pub fn missing_control_access(&self) -> Vec<crate::live_control::Capability> {
+        use crate::live_control::Capability;
+        let Some(report) = &self.report else {
+            return Vec::new();
+        };
+        let platform = match &self.status {
+            Read::Ready(
+                Status::Active { platform, .. }
+                | Status::Paused { platform, .. }
+                | Status::Pending { platform, .. }
+                | Status::Stopped { platform, .. },
+            ) => Some(platform),
+            _ => None,
+        };
+        report
+            .missing_capabilities()
+            .into_iter()
+            .filter(|capability| match platform {
+                Some(Platform::Macos) => matches!(
+                    capability,
+                    Capability::Accessibility | Capability::ScreenRecording | Capability::Helper
+                ),
+                Some(Platform::Chrome) => *capability == Capability::ChromeExtension,
+                None => true,
+            })
+            .collect()
+    }
+
     pub fn controlled(&self) -> Option<&Generation> {
         match &self.status {
             Read::Ready(Status::Active { generation, .. } | Status::Paused { generation, .. }) => {

@@ -5,7 +5,12 @@ export function durableManifestGolden() {
   const current = "session.provider.request.recorded.2"
   if (legacyDurable.indexOf(predecessor) === -1 || legacyDurable.includes(current))
     throw new Error("Invalid legacy provider-request versions in the durable golden input")
-  return legacyDurable.flatMap((key) => (key === predecessor ? [key, current] : [key]))
+  return legacyDurable.flatMap((key) => {
+    if (key === "session.revert.committed.1") return [key, "session.message.rated.1", "session.scenario.saved.1"]
+    if (key === predecessor) return [key, current]
+    if (key === "session.question.settled.1") return ["session.input.edited.1", key]
+    return [key]
+  })
 }
 
 if (import.meta.main) {

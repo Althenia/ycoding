@@ -105,7 +105,8 @@ dialog[inert]::backdrop {
   cursor: var(--yc-cursor-surface);
 }
 
-.interaction-preview__ink[data-pen="true"] {
+.interaction-preview__ink[data-pen="true"],
+.interaction-control__screen-ink[data-pen="true"] {
   cursor: var(--yc-cursor-draw);
 }
 

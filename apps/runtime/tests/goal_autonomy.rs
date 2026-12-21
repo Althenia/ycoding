@@ -799,6 +799,7 @@ async fn flow(host: &production_owner::Host, settlement: bool, binary: Option<st
                     name: "Synthetic goal project".into(),
                     master_session_id: session::Id::new("ses_goal_master").unwrap(),
                     member_session_ids: vec![id.clone()],
+                    outcome: None,
                 })
                 .await
                 .unwrap();

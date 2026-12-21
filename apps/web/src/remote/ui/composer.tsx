@@ -1,5 +1,5 @@
 import { agentsSkillsScopeKey, readAgentsSkillsScope } from "./agents-skills-prefs"
-import { For, Show, createComputed, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, useContext, type JSX } from "solid-js"
+import { For, Show, createComputed, createEffect, createMemo, createSignal, onCleanup, onMount, untrack, useContext, type JSX } from "solid-js"
 import { Portal } from "solid-js/web"
 import { createDebouncer, createThrottler } from "@tanstack/solid-pacer"
 import { appUpdate } from "../../pwa/update"
@@ -14,7 +14,7 @@ import { contextWindowDisplay, generationSpeedDisplay } from "../projection"
 import { processingGlowActive } from "./status-footer-model"
 import { nextMessagePrediction, acceptNextMessagePrediction, heldModelSwitch, heldSend, recordedPrompt } from "../view-model"
 import type { ModelRefView, SessionView } from "../projection"
-import { applyMention, autocompleteBound, createDraftRevisions, createSelectionSlots, settledCursor, autocompleteGap, effortLabel, footerModelName, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
+import { applyMention, autocompleteBound, createDraftRevisions, createSelectionSlots, autocompleteGap, effortLabel, footerModelName, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
 import { ComposerPicker } from "./composer-picker"
 import { attachmentCapacitySummary, attachmentIsImage, attachmentLimit, encodeAttachment, type ComposerAttachment } from "./composer-attachment"
 import { ModelControl } from "./model-control"
@@ -28,7 +28,7 @@ import { PendingTray } from "./pending-tray"
 import { EvidenceContext } from "./evidence-context"
 import { EvidenceTray } from "./evidence-desk"
 import { captureReplySources, dropReplySources, holdReplySources } from "./intelligent/reply-source"
-import { AnswerContextTray, answerChips, answerContextBlocked, answerPrompt, clearAnswerChips } from "./intelligent/answer-context"
+import { AnswerContextTray, answerChips, answerContextBlocked, answerPrompt, answerTargetsCurrent, clearAnswerChips } from "./intelligent/answer-context"
 import { RemotePathPicker, type PathSelection } from "./path-picker"
 import type { PaletteModelBinding } from "./command-palette-model"
 import { countPasteLines, formatPasteLabel, formatPastePreview, mergeCollapsedPastes, normalizePasteText, shouldCollapsePaste, type CollapsedPaste } from "./paste-collapse"
@@ -179,6 +179,17 @@ export function MiniComposer(props: {
   const contextClose = createDebouncer(() => { if (!contextPinned()) closeContext() }, { wait: 100 })
   let request = 0
   let attachmentGeneration = 0
+  const pickerGeneration = new WeakMap<HTMLInputElement, number>()
+  const rememberPicker: JSX.EventHandler<HTMLInputElement, MouseEvent> = event => {
+    pickerGeneration.set(event.currentTarget, attachmentGeneration)
+  }
+  const takeFiles: JSX.EventHandler<HTMLInputElement, Event> = event => {
+    const field = event.currentTarget
+    const generation = pickerGeneration.get(field)
+    pickerGeneration.delete(field)
+    if (generation === undefined || generation === attachmentGeneration) void addFiles(Array.from(field.files ?? []))
+    field.value = ""
+  }
 
   const catalogTarget = () => props.target ?? (props.modelPreviewWorkspaceID ? { workspaceID: props.modelPreviewWorkspaceID } : undefined)
   const modelKey = createMemo(() => modelSelectionKey(catalogTarget(), remote.state().activeDeviceID, remote.state().generation))
@@ -890,8 +901,8 @@ export function MiniComposer(props: {
         <For each={attachments()}>{(item) => <div class="composer__attachment" classList={{ "composer__attachment--image": attachmentIsImage(item) }}><Show when={attachmentIsImage(item)}><img src={item.uri} alt={`${item.name} preview`} draggable={false} /></Show><span class="composer__attachment-name">{item.name}</span><span class="composer__attachment-size">{item.size < 1024 ? `${item.size} B` : `${(item.size / 1024).toFixed(1)} KiB`}</span><button type="button" aria-label={`Remove ${item.name}`} onClick={() => { setAttachments((items) => items.filter((entry) => entry.id !== item.id)); setAttachmentError(undefined) }}><Icon name="close" /></button></div>}</For><Show when={attachments().length}><span class="composer__attachments-summary">{attachmentCapacitySummary(attachments())}</span></Show></div></Show>}
       fieldRef={(element) => { inputWrap = element }} accessories={<Show when={!props.allowEmpty}><PendingTray /></Show>} field={<>
         <Show when={glowWanted()}><span class="composer-glow" aria-hidden="true" /></Show>
-        <input ref={fileInput} class="composer__file-input" type="file" multiple aria-label="Choose files" onChange={(event) => { void addFiles(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = "" }} />
-        <input ref={folderInput} class="composer__file-input" type="file" multiple aria-label="Choose local folder" onChange={(event) => { void addFiles(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = "" }} />
+        <input ref={fileInput} class="composer__file-input" type="file" multiple aria-label="Choose files" onClick={rememberPicker} onChange={takeFiles} />
+        <input ref={folderInput} class="composer__file-input" type="file" multiple aria-label="Choose local folder" onClick={rememberPicker} onChange={takeFiles} />
         <textarea ref={input} class="composer__input" rows={1} wrap="soft" data-single-line-prediction={prediction() || (acceptedPrediction()?.sessionID === currentSessionID() && props.text === acceptedPrediction()?.text) ? "" : undefined} aria-label="Message your agent" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded={suggesting()} aria-controls={suggesting() ? "composer-autocomplete" : undefined} aria-activedescendant={options().length ? `composer-option-${active()}` : undefined}
           placeholder={prediction()?.text ?? (props.allowEmpty ? "Describe a task, paste a stack trace, or reference @files…" : props.running ? "Steer or add a message…" : "Message YCoding…")} disabled={props.disabled} value={props.text}
           onInput={(event) => edit(event.currentTarget.value, event.currentTarget.selectionStart)}
@@ -1079,11 +1090,13 @@ export function Composer(props: { readonly footer?: JSX.Element; readonly glow?:
       const sentChips = value.kind === "prompt" ? answerChips(submittedView) : []
       const promptID = sentChips.length > 0 ? `msg_${crypto.randomUUID().replaceAll("-", "")}` : undefined
       const submittedText = value.kind === "prompt" ? answerPrompt(submittedView, value.input.text) : ""
+      const dispatchGuard = (evidenceCurrent?: () => boolean) => sentChips.length === 0 ? evidenceCurrent
+        : () => (evidenceCurrent?.() ?? true) && answerTargetsCurrent(remote.state().view, sentChips)
       if (promptID) holdReplySources(captureReplySources(promptID, submittedView, sentChips))
       const result = value.kind === "command" ? await remote.store.runCommand(value.input)
         : value.kind === "prompt" ? evidence?.attached().length
-          ? await evidence.submit(sessionID, submittedText, (text, evidenceCurrent) => remote.store.sendPrompt({ ...value.input, text, evidenceCurrent, id: promptID }))
-          : await remote.store.sendPrompt({ ...value.input, text: submittedText, id: promptID })
+          ? await evidence.submit(sessionID, submittedText, (text, evidenceCurrent) => remote.store.sendPrompt({ ...value.input, text, evidenceCurrent: dispatchGuard(evidenceCurrent), id: promptID }))
+          : await remote.store.sendPrompt({ ...value.input, text: submittedText, evidenceCurrent: dispatchGuard(), id: promptID })
           : value.kind === "compact" ? await remote.store.compactSession()
           : value.kind === "goal" ? await remote.store.setGoal(value.input.goal)
             : value.kind === "skill" ? await remote.store.activateSkill(value.input.skill)

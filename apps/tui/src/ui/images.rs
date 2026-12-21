@@ -26,6 +26,7 @@ pub(crate) struct Images {
 struct State {
     cell: (u16, u16),
     monochrome: bool,
+    text_fallback: bool,
     pass: Passthrough,
 }
 
@@ -54,6 +55,7 @@ impl Images {
             state: Mutex::new(State {
                 cell: decode::DEFAULT_CELL,
                 monochrome,
+                text_fallback: false,
                 pass,
             }),
             jobs,
@@ -74,6 +76,15 @@ impl Images {
 
     pub(crate) fn set_capability(&self, capability: Capability) {
         lock(&self.store).set_capability(capability);
+        let _ = self.wake.try_send(());
+    }
+
+    pub(crate) fn set_text_fallback(&self, enabled: bool) {
+        let mut state = lock(&self.state);
+        if state.text_fallback == enabled {
+            return;
+        }
+        state.text_fallback = enabled;
         let _ = self.wake.try_send(());
     }
 
@@ -129,6 +140,18 @@ impl Images {
         lock(&self.store).clear_owned(out, pass)
     }
 
+    pub(crate) fn try_clear(&self, out: &mut Vec<u8>) -> bool {
+        let Ok(state) = self.state.try_lock() else {
+            return false;
+        };
+        let pass = state.pass;
+        drop(state);
+        let Ok(mut store) = self.store.try_lock() else {
+            return false;
+        };
+        store.clear_owned(out, pass)
+    }
+
     pub(crate) fn draw(
         &self,
         canvas: &mut CanvasSubviewMut<'_>,
@@ -138,15 +161,16 @@ impl Images {
         layer: Layer<'_>,
     ) {
         let state = *lock(&self.state);
+        let plain = state.monochrome || state.text_fallback;
         let visible = match layer {
-            Layer::OverText if state.monochrome || !lock(&self.store).supports_kitty() => return,
+            Layer::OverText if plain || !lock(&self.store).supports_kitty() => return,
             Layer::OverText => None,
             Layer::Replace(cells) => Some(cells),
         };
         let whole = visible.is_none_or(|cells| cells.iter().all(|&shown| shown));
         let shown =
             |col: usize| visible.is_none_or(|cells| cells.get(col).copied().unwrap_or(false));
-        if state.monochrome {
+        if plain {
             if slice.row == 0 && whole {
                 label(canvas, x, y, slice, &slice.label);
             }
@@ -160,7 +184,9 @@ impl Images {
             background: slice.background,
         };
         let request = match &slice.picture {
-            Picture::Ready(image) => lock(&self.store).request(image, want),
+            Picture::Ready(image) | Picture::Overlay(image) => {
+                lock(&self.store).request(image, want)
+            }
             Picture::Attachment(_) => Request::Pending,
             Picture::Missing(reason) => {
                 if slice.row == 0 && whole {

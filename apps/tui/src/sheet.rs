@@ -51,6 +51,7 @@ pub(crate) struct State {
     pub event: Option<(String, usize)>,
     pub top: Option<(String, usize)>,
     pub chosen: bool,
+    pub collapsed: [bool; LANES],
 }
 
 impl State {
@@ -63,6 +64,18 @@ impl State {
             };
             self.chosen = true;
         }
+    }
+
+    pub(crate) fn lane_collapsed(&self, lane: usize) -> bool {
+        self.collapsed.get(lane).copied().unwrap_or(false)
+    }
+
+    pub(crate) fn toggle_lane(&mut self, lane: usize) -> bool {
+        let Some(slot) = self.collapsed.get_mut(lane) else {
+            return false;
+        };
+        *slot = !*slot;
+        *slot
     }
 }
 
@@ -512,8 +525,6 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
                 .collect::<Vec<_>>();
             let error = last.map(|message| &message["error"]);
             let active = input.running && position + 1 == count;
-            let waiting = input.gates.iter().any(|gate| gate.session == input.session);
-            let outcome = settle(error, active, waiting);
             let reason = error
                 .filter(|error| !error.is_null())
                 .and_then(|error| field(error, "message"))
@@ -691,6 +702,11 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
                         .map(activity)
                 })
                 .flatten();
+            let waiting = input.gates.iter().any(|gate| {
+                gate.session == input.session
+                    || children.iter().any(|child| child.session == gate.session)
+            });
+            let outcome = settle(error, active, waiting);
             Unit {
                 id: span.id.clone(),
                 number: position + 1,
@@ -1054,10 +1070,19 @@ impl Board {
         lanes
     }
 
-    /// Moves focus sheet-to-sheet inside the viewed unit. Sideways moves skip empty lanes and
-    /// keep the row; leaving the first or last lane enters the neighbouring unit's prompt.
-    pub(crate) fn step(&self, from: &Key, direction: Direction, viewed: usize) -> Option<Key> {
-        let lanes = self.lanes(viewed);
+    pub(crate) fn step_visible(
+        &self,
+        from: &Key,
+        direction: Direction,
+        viewed: usize,
+        collapsed: &[bool; LANES],
+    ) -> Option<Key> {
+        let mut lanes = self.lanes(viewed);
+        for (index, keys) in lanes.iter_mut().enumerate() {
+            if collapsed[index] {
+                keys.clear();
+            }
+        }
         let (at, row) = lanes
             .iter()
             .enumerate()
@@ -1469,51 +1494,58 @@ mod tests {
         let board = board(input(&messages, &changes, false));
         let agent = Key::Agent("u2".into());
         let prompt = Key::Prompt("u2".into());
+        let open = [false; LANES];
         assert_eq!(board.resolve(None), Some(agent.clone()));
         assert_eq!(board.viewed(None, None), Some(1));
         assert_eq!(board.viewed(Some(&Key::Folio), Some("u1")), Some(0));
         assert_eq!(board.viewed(Some(&Key::Prompt("u1".into())), None), Some(0));
-        assert_eq!(board.step(&agent, Direction::Left, 1), Some(prompt.clone()));
         assert_eq!(
-            board.step(&agent, Direction::Right, 1),
-            Some(Key::Diff("u2".into()))
-        );
-        assert_eq!(
-            board.step(&Key::Shell("u2".into()), Direction::Left, 1),
-            Some(agent.clone())
-        );
-        assert_eq!(board.step(&agent, Direction::Down, 1), None);
-        assert_eq!(
-            board.step(&Key::Diff("u2".into()), Direction::Down, 1),
-            Some(Key::Shell("u2".into()))
-        );
-        assert_eq!(board.step(&prompt, Direction::Up, 1), Some(Key::Folio));
-        assert_eq!(
-            board.step(&Key::Folio, Direction::Down, 1),
+            board.step_visible(&agent, Direction::Left, 1, &open),
             Some(prompt.clone())
         );
         assert_eq!(
-            board.step(&Key::Folio, Direction::Right, 1),
+            board.step_visible(&agent, Direction::Right, 1, &open),
+            Some(Key::Diff("u2".into()))
+        );
+        assert_eq!(
+            board.step_visible(&Key::Shell("u2".into()), Direction::Left, 1, &open),
             Some(agent.clone())
         );
+        assert_eq!(board.step_visible(&agent, Direction::Down, 1, &open), None);
         assert_eq!(
-            board.step(&prompt, Direction::Left, 1),
-            Some(Key::Prompt("u1".into()))
+            board.step_visible(&Key::Diff("u2".into()), Direction::Down, 1, &open),
+            Some(Key::Shell("u2".into()))
         );
         assert_eq!(
-            board.step(&Key::Shell("u2".into()), Direction::Right, 1),
-            None
-        );
-        assert_eq!(
-            board.step(&Key::Agent("u1".into()), Direction::Right, 0),
-            Some(prompt)
-        );
-        assert_eq!(
-            board.step(&Key::Shell("u2".into()), Direction::Next, 1),
+            board.step_visible(&prompt, Direction::Up, 1, &open),
             Some(Key::Folio)
         );
         assert_eq!(
-            board.step(&Key::Folio, Direction::Previous, 1),
+            board.step_visible(&Key::Folio, Direction::Down, 1, &open),
+            Some(prompt.clone())
+        );
+        assert_eq!(
+            board.step_visible(&Key::Folio, Direction::Right, 1, &open),
+            Some(agent.clone())
+        );
+        assert_eq!(
+            board.step_visible(&prompt, Direction::Left, 1, &open),
+            Some(Key::Prompt("u1".into()))
+        );
+        assert_eq!(
+            board.step_visible(&Key::Shell("u2".into()), Direction::Right, 1, &open),
+            None
+        );
+        assert_eq!(
+            board.step_visible(&Key::Agent("u1".into()), Direction::Right, 0, &open),
+            Some(prompt)
+        );
+        assert_eq!(
+            board.step_visible(&Key::Shell("u2".into()), Direction::Next, 1, &open),
+            Some(Key::Folio)
+        );
+        assert_eq!(
+            board.step_visible(&Key::Folio, Direction::Previous, 1, &open),
             Some(Key::Agent("u1".into()))
         );
         assert_eq!(board.resolve(Some(&Key::Agent("gone".into()))), Some(agent));
@@ -1543,6 +1575,114 @@ mod tests {
                 current: "Editing apps/tui/src/sheet.rs".into(),
                 latest: Some(1_000),
             })
+        );
+    }
+
+    #[test]
+    fn active_unit_waits_when_a_child_session_raises_a_gate() {
+        let mut messages = session();
+        messages[4]["content"][1]["state"]["structured"] = json!({"sessionID": "ses_child"});
+        let tasks = [json!({
+            "sessionID": "ses_child",
+            "agent": "explore",
+            "state": "waiting",
+            "description": "Check callers"
+        })];
+        let child_gate = GateInput {
+            id: crate::decision::Pending::parse(
+                crate::decision::Kind::Permission,
+                "ses_child",
+                &json!({"id": "per_child", "sessionID": "ses_child", "action": "shell"}),
+            )
+            .unwrap()
+            .identity,
+            session: "ses_child".into(),
+            kind: "Permission".into(),
+            title: "Run check".into(),
+            detail: Vec::new(),
+            actions: vec!["Allow once".into(), "Deny".into()],
+        };
+        let waiting = units(&Input {
+            messages: &messages,
+            tasks: &tasks,
+            changes: &[],
+            gates: vec![child_gate],
+            session: "ses_root",
+            running: true,
+            older: false,
+        });
+        assert_eq!(
+            waiting.last().map(|unit| unit.outcome),
+            Some(Outcome::Waiting)
+        );
+
+        let unrelated_gate = GateInput {
+            id: crate::decision::Pending::parse(
+                crate::decision::Kind::Permission,
+                "ses_other",
+                &json!({"id": "per_other", "sessionID": "ses_other", "action": "shell"}),
+            )
+            .unwrap()
+            .identity,
+            session: "ses_other".into(),
+            kind: "Permission".into(),
+            title: "Unrelated".into(),
+            detail: Vec::new(),
+            actions: vec!["Allow once".into()],
+        };
+        let running = units(&Input {
+            messages: &messages,
+            tasks: &tasks,
+            changes: &[],
+            gates: vec![unrelated_gate],
+            session: "ses_root",
+            running: true,
+            older: false,
+        });
+        assert_eq!(
+            running.last().map(|unit| unit.outcome),
+            Some(Outcome::Running)
+        );
+    }
+
+    #[test]
+    fn board_lane_collapse_toggles_and_step_visible_skips_collapsed_lanes() {
+        let mut state = State::default();
+        assert!(!state.lane_collapsed(1));
+        assert!(state.toggle_lane(1));
+        assert!(state.lane_collapsed(1));
+        assert!(!state.toggle_lane(1));
+        assert!(!state.lane_collapsed(1));
+        assert!(!state.toggle_lane(LANES));
+
+        let messages = session();
+        let tasks = [json!({
+            "sessionID": "ses_child",
+            "agent": "explore",
+            "state": "running",
+            "description": "Inspect callers"
+        })];
+        let mut source = input(&messages, &[], false);
+        source.tasks = &tasks;
+        let changes = [json!({
+            "placementMessageID": "a3",
+            "path": "apps/tui/src/sheet.rs",
+            "additions": 2,
+            "deletions": 1
+        })];
+        source.changes = &changes;
+        let board = board(source);
+        let prompt = Key::Prompt("u2".into());
+        let diff = Key::Diff("u2".into());
+        let mut collapsed = [false; LANES];
+        collapsed[1] = true;
+        assert_eq!(
+            board.step_visible(&prompt, Direction::Right, 1, &collapsed),
+            Some(diff.clone())
+        );
+        assert_eq!(
+            board.step_visible(&diff, Direction::Left, 1, &collapsed),
+            Some(prompt)
         );
     }
 }

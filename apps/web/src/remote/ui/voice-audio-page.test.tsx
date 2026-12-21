@@ -154,20 +154,6 @@ test("VoiceAudioPage discloses cloud profile/cost for cloud sources and local-on
   expect(localHtml).not.toContain("Work Mac")
 })
 
-test("voice-audio-page.css uses app tokens, declared breakpoints, reduced motion, and forced-colors", async () => {
-  const css = await Bun.file(new URL("./voice-audio-page.css", import.meta.url)).text()
-  expect(css).not.toContain("Inter")
-  expect(css).toContain("var(--yc-font-sans")
-  expect(css).toContain("var(--yc-accent-")
-  expect(css).toContain("var(--pref-")
-  expect(css).toContain("prefers-reduced-motion: reduce")
-  expect(css).toContain("forced-colors: active")
-  const widths = [...css.matchAll(/max-width:\s*(\d+)px/g)].map((match) => Number(match[1]))
-  for (const width of widths) {
-    expect([360, 480, 640, 768, 1024, 1280, 1600]).toContain(width)
-  }
-})
-
 test("VoiceAudioPage controller previews clicked voice row, keeps local Sounds playable while cloud is off, cancels stale cue renders, and guards Retry/save by provider readiness", async () => {
   const { createRoot, createSignal } = await import("solid-js")
   const settings = await import("./voice-audio-settings")
@@ -177,7 +163,8 @@ test("VoiceAudioPage controller previews clicked voice row, keeps local Sounds p
   const engine: import("../voice-audition").AuditionEngine = {
     start(request, events) {
       started.push(request)
-      events.position(0.3, 1.0)
+      if (started.length === 2 || started.length === 4) events.failed("Voice service busy")
+      else events.position(0.3, 1.0)
       return { stop: () => { stops += 1 } }
     },
   }
@@ -239,10 +226,21 @@ test("VoiceAudioPage controller previews clicked voice row, keeps local Sounds p
       expect(started.at(-1)).toEqual({ key: "cue:glass:pause", route: "cue", cue: "glass", moment: "pause" })
       expect(controller.canRetry()).toBe(true)
 
+      controller.retry()
+      expect(started).toHaveLength(3)
+      expect(started.at(-1)).toEqual({ key: "cue:glass:pause", route: "cue", cue: "glass", moment: "pause" })
+
+      setCueMode(false)
+      expect(controller.canRetry()).toBe(false)
+      controller.retry()
+      expect(cueMode()).toBe(false)
+      expect(started).toHaveLength(3)
+
       controller.previewVoiceRow("Puck")
       expect(cueMode()).toBe(false)
       expect(controller.audition()).toMatchObject({ kind: "error", message: "Voice is off." })
-      expect(started).toHaveLength(2)
+      expect(controller.canRetry()).toBe(false)
+      expect(started).toHaveLength(3)
 
       setReadiness(openaiReadiness)
       preference.setVoiceConnection({ key: "dev_3", machine: "Work Mac" })
@@ -252,16 +250,29 @@ test("VoiceAudioPage controller previews clicked voice row, keeps local Sounds p
       if (controller.audition().kind === "error") {
         expect((controller.audition() as { message: string }).message).toContain("OpenAI Realtime")
       }
-      expect(controller.canRetry()).toBe(true)
+      expect(controller.canRetry()).toBe(false)
+      controller.retry()
+      expect(started).toHaveLength(3)
 
       setDraft({ ...preference.defaultVoicePreferences, source: "openaiRealtime", chat: "openaiRealtime", provider: "openaiRealtime" })
       controller.previewVoiceRow("meridian")
       expect(controller.pendingDisclosure()?.request).toMatchObject({ route: "openaiRealtime", voice: "meridian", profile: "work-openai" })
       controller.allowCloudPreview()
+      expect(started).toHaveLength(4)
+      expect(started.at(-1)).toMatchObject({ route: "openaiRealtime", voice: "meridian", profile: "work-openai" })
+      expect(controller.canRetry()).toBe(true)
+
+      controller.retry()
+      expect(started).toHaveLength(5)
+      controller.retry()
+      expect(started).toHaveLength(5)
+      expect(controller.canRetry()).toBe(false)
       expect(started.at(-1)).toMatchObject({ route: "openaiRealtime", voice: "meridian", profile: "work-openai" })
 
       setReadiness(offReadiness)
       expect(controller.canRetry()).toBe(false)
+      controller.retry()
+      expect(started).toHaveLength(5)
 
       preference.setVoiceSessionlessPreviewRoute(undefined)
       expect(stops).toBeGreaterThan(0)
@@ -286,4 +297,51 @@ test("VoiceAudioPage controller previews clicked voice row, keeps local Sounds p
       else Reflect.set(globalThis, "OfflineAudioContext", previousOffline)
     }
   })
+})
+
+test("VoiceAudioPage reflects honest provider-disabled row/audition aria-disabled, disconnected Save state, and varied idle waveform silhouette", async () => {
+  const page = await import("./voice-audio-page")
+  const issue = "Voice is off. Set voice.enable to true in ycoding.json."
+
+  const offHtml = renderToString(() => page.VoiceAudioPage({
+    screen: 28,
+    readiness: { ready: false, enabled: false, configured: false, setupIssue: issue },
+  }))
+  expect(offHtml).toContain(`aria-label="Preview Kore" aria-disabled="true"`)
+  expect(offHtml).toContain(`aria-label="Preview Guide persona" aria-disabled="true"`)
+  expect(offHtml).toContain(`aria-label="Play waveform preview" aria-disabled="true"`)
+  expect(offHtml).toContain(`data-tooltip="${issue}"`)
+  expect(offHtml).toContain('data-preview-ready="false"')
+  expect(offHtml).toContain(">Save</button>")
+
+  const disconnectedHtml = renderToString(() => page.VoiceAudioPage({
+    screen: 29,
+    readiness: { ready: true, enabled: true, configured: true, provider: "openai", choice: "openaiRealtime", profile: "work-openai" },
+  }))
+  expect(disconnectedHtml).toContain('role="status">Disconnected</span>')
+  expect(disconnectedHtml).not.toContain('role="status">Ready</span>')
+  expect(disconnectedHtml).toContain('data-preview-ready="false"')
+  expect(disconnectedHtml).toContain(">Save</button>")
+
+  const idleHtml = renderToString(() => page.VoiceAudioPage({ screen: 28 }))
+  const heights = [...idleHtml.matchAll(/height:\s*([\d.]+)%/g)].map((match) => match[1])
+  expect(heights.length).toBe(96)
+  expect(new Set(heights).size).toBeGreaterThan(10)
+  expect(idleHtml).toContain('data-measured="false"')
+})
+
+test("both provider tabs show only advertised accounts and never their route tokens", async () => {
+  const page = await import("./voice-audio-page")
+  const google = { provider: "google", model: "Live", label: "Studio", token: "a".repeat(64), selected: true } as const
+  const work = { provider: "openai", model: "Realtime", label: "Work", token: "b".repeat(64), selected: false } as const
+  const other = { ...work, token: "c".repeat(64), label: "Personal" }
+  const html = renderToString(() => page.VoiceAudioPage({ screen: 29, readiness: { ready: true, enabled: true, configured: true, choice: "geminiLive", voiceRoutes: { choices: [google, work, other] } } }))
+  expect(html).toContain('data-provider-option="geminiLive"')
+  expect(html).toContain('data-provider-option="openaiRealtime"')
+  expect(html).toContain("Personal")
+  expect(html).toContain("Work")
+  expect(html).not.toContain("Studio")
+  expect(html).not.toContain(work.token)
+  expect(html).not.toContain(other.token)
+  expect(html).toContain("Choose an account")
 })

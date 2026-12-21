@@ -952,13 +952,16 @@ impl Publisher {
         }
         self.live_draft.clear();
         let text = fragment.full_text();
-        self.assistant_text |= super::messages::meaningful(&text);
+        let phase = phase(fragment.state.as_ref());
+        self.assistant_text |= phase.as_ref().and_then(LosslessString::as_str)
+            != Some("commentary")
+            && super::messages::meaningful(&text);
         self.enqueue(
             "session.text.ended",
             ObjectEncoder::new()
                 .field("ordinal", &(fragment.ordinal as f64))
                 .field("text", &text)
-                .optional("phase", &phase(fragment.state.as_ref()))
+                .optional("phase", &phase)
                 .finish(),
             now,
         )

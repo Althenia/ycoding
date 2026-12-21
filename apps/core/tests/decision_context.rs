@@ -877,6 +877,7 @@ async fn pending_requests_concatenate_by_kind_before_truncating() {
             name: "Synthetic".into(),
             master_session_id: master.clone(),
             member_session_ids: vec![member.clone()],
+            outcome: None,
         })
         .await
         .unwrap();

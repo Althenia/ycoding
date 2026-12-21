@@ -636,3 +636,25 @@ describe("notification center and live toasts", () => {
     }
   }, 30_000)
 })
+
+test("an open group keeps its focused notice while counts, title and membership change", async () => {
+  const page = await open(390, "light", "empty")
+  try {
+    const result = await page.evaluate(`(() => {
+      const add = () => remoteNotify('approval-requested', 'ses_alpha', false, true)
+      add(); add()
+      document.querySelector('.yc-notification-center__trigger').click()
+      const group = document.querySelector('[data-session-group="ses_alpha"]')
+      const row = group.querySelector('.yc-notification__open')
+      row.focus()
+      add()
+      remoteResolveTitle('ses_alpha', 'Release')
+      const title = group.querySelector('.yc-notification-session-head span').textContent
+      const retained = document.activeElement === row
+      const count = group.querySelectorAll('.yc-notification').length
+      row.click()
+      return {title, retained, count, opened: remoteOpened()}
+    })()`)
+    expect(result).toEqual({ title: "Release", retained: true, count: 3, opened: ["ses_alpha"] })
+  } finally { await page.close() }
+}, 30_000)

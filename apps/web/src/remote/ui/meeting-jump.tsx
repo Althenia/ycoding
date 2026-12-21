@@ -15,7 +15,7 @@ import {
 } from "../meeting"
 import { setVoiceReadiness } from "../voice-preference"
 import { onScreenEvent } from "./intelligent/screen-events"
-import { MeetingSurface } from "./meeting-surfaces"
+import { MeetingSurface, type MeetingSurfaceProps } from "./meeting-surfaces"
 import "./meeting.css"
 
 const MEETING_SCREEN_LABELS: Record<MeetingScreen, string> = {
@@ -36,6 +36,7 @@ export function meetingScreenLabel(screen: MeetingScreen): string {
 }
 
 export type MeetingScreenHostProps = {
+  readonly draft?: MeetingSurfaceProps["draft"]
   readonly meeting: MeetingWorkspace
   readonly connected: boolean
   readonly generation: number
@@ -48,6 +49,7 @@ export type MeetingScreenHostProps = {
   readonly onOpenSession?: (sessionID: string) => void
   readonly onScreenChange?: (screen: MeetingScreen | undefined) => void
   readonly onClose?: () => void
+  readonly onBack?: () => void
   readonly listenScreenEvents?: boolean
 }
 
@@ -76,6 +78,7 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
     const current = props.meeting.room()
     if (!current) return undefined
     if (props.deviceID && current.scope.deviceID !== props.deviceID) return undefined
+    if (props.workspaceID && current.workspaceID !== props.workspaceID) return undefined
     return current
   }
 
@@ -112,7 +115,8 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
       const target = event.target
       if (target instanceof HTMLElement && target.closest("input, textarea, select, [role='dialog'], [role='menu']")) return
       event.preventDefault()
-      close()
+      if (props.onBack) props.onBack()
+      else close()
     }
     window.addEventListener("keydown", onKeyDown)
     onCleanup(() => window.removeEventListener("keydown", onKeyDown))
@@ -140,12 +144,18 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
     onCleanup(() => { cancelled = true })
   }))
 
+  const ownsHistory = () => !!props.deviceID && !!props.workspaceID && props.meeting.historyMatches(
+    { deviceID: props.deviceID, generation: props.generation }, props.workspaceID,
+  )
+
   const handleOpenRecent = (id: string) => {
     if (!props.connected || !props.deviceID || !props.workspaceID) return
+    if (!ownsHistory()) return
     const item = props.meeting.recent().find(entry => entry.id === id)
     if (!item) return
+    const startedScreen = screen()
     void props.meeting.openRecent({ deviceID: props.deviceID, generation: props.generation }, props.workspaceID, item).then(ok => {
-      if (ok) updateScreen("recap")
+      if (ok && ownsHistory() && screen() === startedScreen && startedScreen !== undefined) updateScreen("recap")
     })
   }
 
@@ -157,14 +167,16 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
   const reopened = () => {
     const entry = props.meeting.reopened()
     if (!entry) return undefined
-    if (props.deviceID && entry.scope.deviceID !== props.deviceID) return undefined
+    if (!ownsHistory()) return undefined
     return entry
   }
 
-  const activeTargetID = () => {
-    if (screen() === "recap" && reopened()) return reopened()!.item.id
-    return activeRoom()?.meetingID ?? reopened()?.item.id
+  const historyEntry = () => {
+    if (screen() === "recap" || screen() === "empty") return reopened()
+    if (screen() === "translation" && !activeRoom()) return reopened()
+    return undefined
   }
+  const activeTargetID = () => historyEntry()?.item.id ?? activeRoom()?.meetingID
 
   const handleRename = async (title: string): Promise<string | undefined> => {
     const targetID = activeTargetID()
@@ -190,6 +202,7 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
       source: join.source ?? prefs.source,
       include_mic: join.include_mic ?? prefs.includeMic,
     }
+    const startedScreen = screen()
     void props.meeting.start(
       { deviceID: props.deviceID, generation: props.generation },
       props.workspaceID,
@@ -197,7 +210,9 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
       "",
       payload,
       sessionID => props.onOpenSession?.(sessionID),
-    )
+    ).then(ok => {
+      if (ok && activeRoom() && screen() === startedScreen) updateScreen("live")
+    })
   }
 
   return (
@@ -210,22 +225,28 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
           aria-label={meetingScreenLabel(screen() ?? "home")}
         >
           <MeetingSurface
+            draft={props.draft}
             meeting={props.meeting}
             connected={props.connected}
             generation={props.generation}
+            deviceID={props.deviceID}
+            workspaceID={props.workspaceID}
             readiness={props.readiness ?? meetingReadiness()}
-            snapshot={screen() === "recap" && reopened() ? undefined : activeRoom()?.snapshot}
-            notes={screen() === "recap" && reopened() ? reopened()!.notes : activeRoom()?.notes}
-            titleOverride={screen() === "recap" && reopened() ? reopened()!.item.title : undefined}
-            recent={recentSummaries()}
-            recentError={props.meeting.recentError() || undefined}
+            snapshot={historyEntry() ? undefined : activeRoom()?.snapshot}
+            notes={historyEntry()?.notes ?? activeRoom()?.notes}
+            titleOverride={historyEntry()?.item.title}
+            elapsedMs={historyEntry()?.item.elapsedMs}
+            historyStatus={historyEntry()?.item.status}
+            recent={ownsHistory() ? recentSummaries() : []}
+            recentError={ownsHistory() && props.meeting.recentError() || undefined}
             initialScreen={screen()}
             listenScreenEvents={false}
             onStart={props.connected && props.deviceID && props.workspaceID ? handleExplicitStart : undefined}
             onOpenRecent={handleOpenRecent}
             onSearchRecent={handleSearchRecent}
             onRename={activeTargetID() ? handleRename : undefined}
-            onBack={close}
+            onScreenChange={updateScreen}
+            onBack={props.onBack ?? close}
           />
         </section>
     </Show>

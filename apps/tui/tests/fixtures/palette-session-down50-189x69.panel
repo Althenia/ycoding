@@ -3,7 +3,7 @@ panel 46 18 98 34
 ~98:-/1d2027
 |
 ~98:-/1d2027
-|   Commands                                                                      51 / 94   esc
+|   Commands                                                                      51 / 96   esc
 ~3:-/1d2027 8:e0e2ed/1d2027b 70:-/1d2027 2:adc6ff/1d2027 1:-/1d2027 1:adc6ff/1d2027 1:-/1d2027 2:adc6ff/1d2027 3:-/1d2027 3:c2c6d6/1d2027 4:-/1d2027
 |   ━━━────────────────────────────────────────────────────────────────────────────────────────
 ~3:-/1d2027 3:4d8eff/1d2027 88:424754/1d2027 4:-/1d2027
@@ -21,6 +21,8 @@ panel 46 18 98 34
 ~6:-/1d2027 7:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 78:-/1d2027
 |      Isolated browser
 ~6:-/1d2027 8:e0e2ed/1d2027 1:-/1d2027 7:e0e2ed/1d2027 76:-/1d2027
+|      Voice conversation
+~6:-/1d2027 5:e0e2ed/1d2027 1:-/1d2027 12:e0e2ed/1d2027 74:-/1d2027
 |      Open context breakdown
 ~6:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 7:e0e2ed/1d2027 1:-/1d2027 9:e0e2ed/1d2027 70:-/1d2027
 |      Session memory
@@ -37,10 +39,10 @@ panel 46 18 98 34
 ~6:-/1d2027 10:e0e2ed/1d2027 82:-/1d2027
 |      Set autonomous goal
 ~6:-/1d2027 3:e0e2ed/1d2027 1:-/1d2027 10:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 73:-/1d2027
-|      Set approval mode to Always Ask
-~6:-/1d2027 3:e0e2ed/1d2027 1:-/1d2027 8:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 61:-/1d2027
-| ▌    Set approval mode to Approve for me
-~1:-/272a32 1:4d8eff/272a32 4:-/272a32 3:e0e2ed/272a32b 1:-/272a32 8:e0e2ed/272a32b 1:-/272a32 4:e0e2ed/272a32b 1:-/272a32 2:e0e2ed/272a32b 1:-/272a32 7:e0e2ed/272a32b 1:-/272a32 3:e0e2ed/272a32b 1:-/272a32 2:e0e2ed/272a32b 57:-/272a32
+| ▌    Set approval mode to Always Ask
+~1:-/272a32 1:4d8eff/272a32 4:-/272a32 3:e0e2ed/272a32b 1:-/272a32 8:e0e2ed/272a32b 1:-/272a32 4:e0e2ed/272a32b 1:-/272a32 2:e0e2ed/272a32b 1:-/272a32 6:e0e2ed/272a32b 1:-/272a32 3:e0e2ed/272a32b 61:-/272a32
+|      Set approval mode to Approve for me
+~6:-/1d2027 3:e0e2ed/1d2027 1:-/1d2027 8:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 7:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 1:-/1d2027 2:e0e2ed/1d2027 57:-/1d2027
 |      Set approval mode to Auto
 ~6:-/1d2027 3:e0e2ed/1d2027 1:-/1d2027 8:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 67:-/1d2027
 |      Toggle deferred reviews
@@ -63,7 +65,5 @@ panel 46 18 98 34
 ~98:-/1d2027
 |      Switch model                                                                        ⌃x m
 ~6:-/1d2027 6:e0e2ed/1d2027 1:-/1d2027 5:e0e2ed/1d2027 72:-/1d2027 2:c2c6d6/1d2027 1:-/1d2027 1:c2c6d6/1d2027 4:-/1d2027
-|      Model cycle                     Next recently used model                              f2
-~6:-/1d2027 5:e0e2ed/1d2027 1:-/1d2027 5:e0e2ed/1d2027 21:-/1d2027 4:c2c6d6/1d2027 1:-/1d2027 8:c2c6d6/1d2027 1:-/1d2027 4:c2c6d6/1d2027 1:-/1d2027 5:c2c6d6/1d2027 30:-/1d2027 2:c2c6d6/1d2027 4:-/1d2027
 |   ↑↓ move · enter run · esc close
 ~3:-/1d2027 2:e0e2ed/1d2027b 1:-/1d2027 4:c2c6d6/1d2027 1:-/1d2027 1:8c909f/1d2027 1:-/1d2027 5:e0e2ed/1d2027b 1:-/1d2027 3:c2c6d6/1d2027 1:-/1d2027 1:8c909f/1d2027 1:-/1d2027 3:e0e2ed/1d2027b 1:-/1d2027 5:c2c6d6/1d2027 64:-/1d2027

@@ -49,6 +49,7 @@ test("a connection the browser replaces or disconnects stops reporting open", as
         close: () => { open = false },
         setPriority: () => {},
         status: () => open ? { kind: "open" } as const : { kind: "idle" } as const,
+        hasMatchingContract: () => true,
         request: async () => ({ status: "unavailable", reason: "not-connected" }) as const,
       }
     },

@@ -15,13 +15,13 @@ import type {
   RemoteUsageTokens,
 } from "@ycoding-ai/remote"
 import type { OperationName as RemoteOperation } from "./wire-views"
-import { readCentralPolicy, readProject, readProjects, readSessionCandidates, type CentralPolicy, type ProjectBundle, type SessionCandidate } from "./coordination"
+import { readCentralPolicy, readProject, readProjects, readSessionCandidates, type CentralPolicy, type ProjectBundle, type ProjectDetail, type SessionCandidate } from "./coordination"
 import { readUsageForecast } from "./usage-read"
 import { keepAwakeAnswer, readKeepAwakeStatus, type KeepAwakeState } from "./keep-awake"
 import { describeOutcome } from "./outcome"
 import { readMonitoring, type Monitoring } from "./monitoring"
 import { readSnapshot } from "./projection"
-import { readTeamChildren } from "./team-read"
+import { readTeamChildren, readTeamTask, readTeamShell, type TeamTaskView, type TeamShellView } from "./team-read"
 import { ProjectReadError, readProjectContinuity, type ContinuityTarget } from "./project-continuity"
 import type { RemoteRequestOutcome, RemoteTransportRequest } from "./transport"
 import { reportKey, reportNeedsNewerConnector, settleUsageSection, unsupportedReportMessage, usageReportSlots, usageStageReportKey, type UsageOverview, type UsageProvider, type UsageQuota, type UsageReport, type UsageReportInput, type UsageSection, type UsageSectionName, type UsageStage, type UsageSummary } from "./ui/usage-model"
@@ -33,6 +33,7 @@ export type RemoteLink = {
   readonly request: (scope: QueryScope, operation: RemoteOperation, request?: RemoteTransportRequest) => Promise<RemoteRequestOutcome>
   readonly recoveries: () => number
   readonly inventoryRevision?: () => number
+  readonly hasMatchingContract?: (scope: QueryScope) => boolean
   /** Settles true at the next recovery signal after `since`, or false when the scope ends first. */
   readonly recovered: (scope: QueryScope, since: number, signal?: AbortSignal, dashboard?: boolean) => Promise<boolean>
 }
@@ -76,6 +77,7 @@ export const remoteKeys = {
   fsBrowse: (scope: QueryScope, directory: string, showHidden: boolean, includeFiles: boolean) =>
     [...remoteKeys.scope(scope), "fs-browse", directory, showHidden ? "hidden" : "visible", includeFiles ? "all" : "dirs"] as const,
   coordination: (scope: QueryScope) => [...remoteKeys.scope(scope), "coordination"] as const,
+  projectWork: (scope: QueryScope, id: string) => [...remoteKeys.scope(scope), "project-work", id] as const,
   projectContinuities: (scope: QueryScope) => [...remoteKeys.scope(scope), "project-continuity"] as const,
   projectContinuity: (scope: QueryScope, target: ContinuityTarget) => [...remoteKeys.projectContinuities(scope), target.id, target.master.sessionID, target.revision, target.active] as const,
   swarmBoard: (scope: QueryScope, masterSessionID: string, groupID: string) => [...remoteKeys.scope(scope), "swarm-board", masterSessionID, groupID] as const,
@@ -87,7 +89,7 @@ export const remoteKeys = {
 export type CoordinationOverview = { readonly groups: readonly ProjectBundle[]; readonly central: CentralPolicy | undefined }
 export type CoordinationOperation = "coordination.create" | "coordination.update" | "coordination.delete" | "coordination.attach" | "coordination.detach"
 export type CoordinationFailure = { readonly reached: false; readonly message: string; readonly unconfirmed?: true }
-export type CoordinationChange = { readonly reached: true } | CoordinationFailure
+export type CoordinationChange = { readonly reached: true; readonly project?: ProjectDetail } | CoordinationFailure
 
 export type FsBrowseEntry = {
   readonly name: string
@@ -730,9 +732,9 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     return { reached: false, ...(unsupported ? { unsupported: true } : {}), message: describeOutcome(outcome, "Open folder") }
   }
 
+  const unreadable = new Error("The device returned an unreadable project answer.")
   const coordination = (scope: QueryScope | undefined, enabled: boolean) => {
     const current = scope ?? idleScope
-    const unreadable = new Error("The device returned an unreadable project answer.")
     return queryOptions({
       queryKey: remoteKeys.coordination(current),
       enabled: scope !== undefined && enabled,
@@ -761,6 +763,137 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
   }
 
   const refreshCoordination = (scope: QueryScope) => refetchFresh([remoteKeys.coordination(scope)])
+
+  const projectShells = async (scope: QueryScope, roots: readonly string[], rootID: string, signal?: AbortSignal) => {
+    const result = await link.request(scope, "session.team.shell.list", { sessionID: rootID, signal })
+    if (result.status !== "ok") throw new Error(describeOutcome(result, "Project shells"))
+    const value = result.value
+    if (!value || typeof value !== "object" || Reflect.get(value, "truncated") === true) throw new Error("The machine did not return every Project shell.")
+    const rows = Reflect.get(value, "data")
+    if (!Array.isArray(rows)) throw unreadable
+    const shells = new Map<string, TeamShellView>()
+    for (const row of rows) {
+      const shell = readTeamShell(row)
+      if (!shell || !shell.id || !shell.ownerID || shells.has(shell.id) || roots.includes(shell.ownerID) && shell.ownerID !== rootID) throw unreadable
+      shells.set(shell.id, shell)
+    }
+    return [...shells.values()]
+  }
+
+  const projectFamilies = async (scope: QueryScope, project: ProjectDetail, signal?: AbortSignal) => {
+    const roots = [project.master, ...project.members].map(member => member.sessionID)
+    if (new Set(roots).size !== roots.length) throw unreadable
+    const children = async (rootID: string) => {
+      const tasks = new Map<string, TeamTaskView>()
+      const cursors = new Set<string>()
+      let cursor: string | undefined
+      do {
+        const result = await link.request(scope, "session.subagent.list", { sessionID: rootID, signal, ...(cursor ? { input: { cursor } } : {}) })
+        if (result.status !== "ok") throw new Error(describeOutcome(result, "Project subagents"))
+        const page = readTeamChildren(result.value && typeof result.value === "object" ? Reflect.get(result.value, "data") : undefined, rootID)
+        if (!page || page.next && cursors.has(page.next)) throw unreadable
+        for (const task of page.tasks) {
+          if (tasks.has(task.sessionID) || roots.includes(task.sessionID)) throw unreadable
+          tasks.set(task.sessionID, task)
+        }
+        cursor = page.next
+        if (cursor) cursors.add(cursor)
+      } while (cursor)
+      return [...tasks.values()]
+    }
+    const read = async (rootID: string) => {
+      const [tasks, shells] = await Promise.all([children(rootID), projectShells(scope, roots, rootID, signal)])
+      return { rootID, tasks, shells }
+    }
+    const families: Awaited<ReturnType<typeof read>>[] = []
+    for (let i = 0; i < roots.length; i += 3) families.push(...await Promise.all(roots.slice(i, i + 3).map(read)))
+    return families
+  }
+
+  const projectWork = (scope: QueryScope | undefined, project: ProjectDetail, enabled: boolean) => {
+    const current = scope ?? idleScope
+    return queryOptions({
+      queryKey: [...remoteKeys.projectWork(current, project.id), project.revision],
+      enabled: !!scope && enabled,
+      retry: false,
+      queryFn: async ({ signal }) => {
+        const families = await projectFamilies(current, project, signal)
+        const receipt = client.getQueryData<readonly string[]>([...remoteKeys.projectWork(current, project.id), project.revision, "stopped"])
+        return { families, restartable: !!receipt?.length }
+      },
+    })
+  }
+
+  const projectCommands = new Set<string>()
+  const controlProjectTasks = async (scope: QueryScope, groupID: string, revision: number, intent: "stop" | "restart" | "remove") => {
+    const action = intent === "remove" ? "stop" : intent
+    const workKey = [...remoteKeys.projectWork(scope, groupID), revision] as const
+    const key = [...workKey, "stopped"] as const
+    const command = JSON.stringify(key)
+    const failed = (message: string) => ({ status: "failed" as const, message })
+    if (projectCommands.has(command)) return failed("A Project action is already pending.")
+    projectCommands.add(command)
+    const verify = async () => {
+      const result = await link.request(scope, "coordination.get", { input: { groupID } })
+      if (result.status !== "ok") throw new Error(describeOutcome(result, "Project membership"))
+      const project = readProject(result.value)
+      if (project?.id !== groupID || project.revision !== revision) throw new Error("Project membership changed. Refresh before trying again.")
+      return project
+    }
+    const run = async () => {
+      const project = await verify()
+      const families = await projectFamilies(scope, project)
+      const stopped = new Set(client.getQueryData<readonly string[]>(key))
+      const targets = families.flatMap(({ rootID, tasks, shells }) => [
+        ...tasks.map(task => ({ rootID, id: task.sessionID, kind: "task" as const, status: task.state, stamp: JSON.stringify([rootID, task.sessionID, task.startedAt]) })),
+        ...shells.map(shell => ({ rootID, id: shell.id, kind: "shell" as const, status: shell.status, stamp: JSON.stringify([rootID, shell.id, shell.ownerID, shell.startedAt]) })),
+      ]).filter(row => action === "restart" ? stopped.has(row.stamp) : ["starting", "running", "waiting", "supervising"].includes(row.status))
+      if (action === "restart" && (!targets.length || targets.length !== stopped.size || targets.some(row => row.kind === "task" ? row.status !== "cancelled" : row.status !== "killed"))) return failed("Only the tasks stopped together in this Project can restart. Refresh their status first.")
+      if (action === "stop" && families.some(f => f.tasks.some(task => task.state === "cancelling"))) return failed("A task is still stopping. Check the Project again before removing it.")
+      await verify()
+      const results = await Promise.all(targets.map(async row => {
+        const result = row.kind === "shell"
+          ? await link.request(scope, "session.team.shell.control", { sessionID: row.rootID, input: { shellID: row.id, action } })
+          : await link.request(scope, action === "stop" ? "session.subagent.cancel" : "session.subagent.resume", { sessionID: row.rootID, input: { childID: row.id } })
+        if (result.status !== "ok") return describeOutcome(result, row.id)
+        const reply = result.value && typeof result.value === "object" ? result.value : undefined
+        if (row.kind === "task") {
+          const task = readTeamTask(reply && Reflect.get(reply, "data"))
+          if (task?.sessionID !== row.id || task.parentID !== row.rootID) return `Unconfirmed subagent: ${row.id}`
+        } else if (action === "restart") {
+          const next = reply && Reflect.get(reply, "shellID")
+          if (typeof next !== "string" || !next.startsWith("sh_") || next === row.id) return `Unconfirmed shell restart: ${row.id}`
+        }
+        if (action === "stop") stopped.add(row.stamp)
+        if (action === "restart") stopped.delete(row.stamp)
+        return undefined
+      }))
+      client.setQueryData(key, [...stopped])
+      const errors = results.filter(Boolean)
+      if (errors.length) return failed(errors.join("; "))
+      if (intent !== "remove" && targets.every(row => row.kind === "shell")) {
+        const query = client.getQueryCache().find({ queryKey: workKey, exact: true })
+        if (query?.isActive() && query.state.fetchStatus === "idle") {
+          const publication = query.state
+          const roots = families.map(family => family.rootID)
+          const affected = new Set(targets.map(row => row.rootID))
+          const refreshed = await Promise.all(families.map(async family => affected.has(family.rootID)
+            ? { ...family, shells: await projectShells(scope, roots, family.rootID) } : family)).catch(() => undefined)
+          if (refreshed && query.state === publication && query.isActive()) {
+            client.setQueryData(workKey, { families: refreshed, restartable: stopped.size > 0 })
+            return { status: "ok" as const, refreshed: true }
+          }
+        }
+      }
+      return { status: "ok" as const }
+    }
+    const outcome = await run().catch((error: unknown) => failed(error instanceof Error ? error.message : "Project status could not be confirmed."))
+    projectCommands.delete(command)
+    if ("refreshed" in outcome && outcome.refreshed) return { status: "ok" as const }
+    const removed = intent === "remove" && outcome.status === "ok"
+    void client.invalidateQueries({ queryKey: remoteKeys.projectWork(scope, groupID), refetchType: removed ? "none" : "active" })
+    return outcome
+  }
 
   const projectContinuity = (scope: QueryScope | undefined, enabled: boolean, target: ContinuityTarget) => {
     const current = scope ?? idleScope
@@ -797,8 +930,40 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     })
   }
 
-  const settleCoordination = async (scope: QueryScope, outcome: RemoteRequestOutcome): Promise<CoordinationChange> => {
-    const reread = () => client.refetchQueries({ queryKey: remoteKeys.coordination(scope), type: "all" }).catch(() => undefined)
+  const projectBundle = (detail: ProjectDetail): ProjectBundle => ({
+    detail,
+    summary: {
+      id: detail.id,
+      name: detail.name,
+      revision: detail.revision,
+      active: detail.active,
+      ...(detail.pausedReason === undefined ? {} : { pausedReason: detail.pausedReason }),
+      masterSessionID: detail.master.sessionID,
+      memberCount: detail.members.length,
+      settings: detail.settings,
+      created: detail.created,
+      updated: detail.updated,
+    },
+  })
+
+  const mergeCreatedProject = (current: CoordinationOverview | undefined, created: ProjectDetail): CoordinationOverview => {
+    const bundle = projectBundle(created)
+    const groups = current?.groups ?? []
+    const index = groups.findIndex((item) => item.detail.id === created.id)
+    if (index === -1) return { groups: [...groups, bundle], central: current?.central }
+    const existing = groups[index]
+    if (current !== undefined && existing !== undefined && existing.detail.revision >= created.revision) return current
+    return { groups: groups.map((item, position) => position === index ? bundle : item), central: current?.central }
+  }
+
+  const settleCoordination = async (
+    scope: QueryScope,
+    outcome: RemoteRequestOutcome,
+    isCurrent?: () => boolean,
+  ): Promise<CoordinationChange> => {
+    const reread = () => isCurrent !== undefined && !isCurrent()
+      ? Promise.resolve(undefined)
+      : client.refetchQueries({ queryKey: remoteKeys.coordination(scope), type: "all" }).catch(() => undefined)
     if (outcome.status === "ok") {
       await reread()
       return { reached: true }
@@ -811,8 +976,36 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
     return { reached: false, message: describeOutcome(outcome, "Projects") }
   }
 
-  const changeCoordination = async (scope: QueryScope, operation: CoordinationOperation, input: Readonly<Record<string, unknown>>): Promise<CoordinationChange> =>
-    settleCoordination(scope, await link.request(scope, operation, { input }))
+  const changeCoordination = async (
+    scope: QueryScope,
+    operation: CoordinationOperation,
+    input: Readonly<Record<string, unknown>>,
+    isCurrent?: () => boolean,
+  ): Promise<CoordinationChange> => {
+    const outcome = await link.request(scope, operation, { input })
+    if (operation !== "coordination.create" || outcome.status !== "ok") return settleCoordination(scope, outcome, isCurrent)
+    const expectedMaster = typeof input.masterSessionID === "string" && input.masterSessionID.length > 0 ? input.masterSessionID : undefined
+    const created = readProject(outcome.value)
+    const queryKey = remoteKeys.coordination(scope)
+    const reread = () => isCurrent !== undefined && !isCurrent()
+      ? Promise.resolve(undefined)
+      : client.refetchQueries({ queryKey, type: "all" }).catch(() => undefined)
+    if (created === undefined || expectedMaster === undefined || created.master.sessionID !== expectedMaster) {
+      await reread()
+      return { reached: false, message: "The device returned an unreadable or mismatched Project. Check Projects before trying again." }
+    }
+    if (isCurrent !== undefined && !isCurrent()) return { reached: true, project: created }
+    await client.cancelQueries({ queryKey, exact: true })
+    if (isCurrent !== undefined && !isCurrent()) return { reached: true, project: created }
+    client.setQueryData<CoordinationOverview>(queryKey, (current) => mergeCreatedProject(current, created))
+    await reread()
+    if (isCurrent !== undefined && !isCurrent()) return { reached: true, project: created }
+    const settled = client.getQueryState<CoordinationOverview>(queryKey)
+    if (settled === undefined || (settled.status === "success" && !settled.data?.groups.some((item) => item.detail.id === created.id && item.detail.revision >= created.revision))) {
+      client.setQueryData<CoordinationOverview>(queryKey, (current) => mergeCreatedProject(current, created))
+    }
+    return { reached: true, project: created }
+  }
 
   const deleteProjectSession = async (scope: QueryScope, sessionID: string): Promise<CoordinationChange> =>
     settleCoordination(scope, await link.request(scope, "session.remove", { sessionID }))
@@ -901,7 +1094,7 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
   }
 
   return {
-    coordination, projectContinuity, swarmBoard, refreshCoordination, changeCoordination, deleteProjectSession, createProjectSession, projectCandidates, childSnapshot, childTeam,
+    coordination, projectWork, controlProjectTasks, projectContinuity, swarmBoard, refreshCoordination, changeCoordination, deleteProjectSession, createProjectSession, projectCandidates, childSnapshot, childTeam,
     usageProviders, usageSummary, usageForecast, usageReport, usageStage, selectUsageDashboardInput, releaseUsageDashboard, loadUsageDashboard, refreshUsage, retryUsageReport,
     incidentReport, incidentRecent, incidentGuidance, clearIncidentGuidance, retryIncidentReport, retryIncidentRecent, retryIncidentGuidance,
     monitoring, keepAwake, keepAwakeMutation, toggleKeepAwake, workspaces, browseDirectory, openWorkspace,

@@ -393,4 +393,81 @@ mod tests {
         assert!(!hidden_text("/mo "));
         assert!(!hidden_text("/cd src more"));
     }
+
+    #[test]
+    fn v3_aliases_match_in_slash_menu() {
+        let entries = vec![
+            Entry {
+                name: "swarm".into(),
+                description: "Swarm".into(),
+                aliases: vec!["team".into()],
+                command: Some(Command::Swarm),
+            },
+            Entry {
+                name: "status".into(),
+                description: "View status".into(),
+                aliases: vec!["monitor".into()],
+                command: Some(Command::Status),
+            },
+            Entry {
+                name: "debug".into(),
+                description: "View debug info".into(),
+                aliases: Vec::new(),
+                command: Some(Command::Debug),
+            },
+            Entry {
+                name: "shells".into(),
+                description: "Shell output".into(),
+                aliases: Vec::new(),
+                command: Some(Command::Shells),
+            },
+            Entry {
+                name: "context".into(),
+                description: "Open context breakdown".into(),
+                aliases: Vec::new(),
+                command: Some(Command::Context),
+            },
+            Entry {
+                name: "scrap".into(),
+                description: "Open scrap screen".into(),
+                aliases: Vec::new(),
+                command: Some(Command::Scrap),
+            },
+            Entry {
+                name: "commands".into(),
+                description: "Commands".into(),
+                aliases: Vec::new(),
+                command: Some(Command::Commands),
+            },
+            Entry {
+                name: "voice".into(),
+                description: "Voice conversation".into(),
+                aliases: Vec::new(),
+                command: Some(Command::Voice),
+            },
+        ];
+        assert!(
+            matches(&entries, "team")
+                .iter()
+                .any(|&i| entries[i].name == "swarm")
+        );
+        assert!(
+            matches(&entries, "monitor")
+                .iter()
+                .any(|&i| entries[i].name == "status")
+        );
+        assert!(
+            !matches(&entries, "monitor")
+                .iter()
+                .any(|&i| entries[i].name == "debug")
+        );
+        for name in ["shells", "context", "scrap", "commands", "voice"] {
+            assert_eq!(
+                matches(&entries, name)
+                    .first()
+                    .map(|&i| entries[i].name.as_str()),
+                Some(name)
+            );
+        }
+    }
 }

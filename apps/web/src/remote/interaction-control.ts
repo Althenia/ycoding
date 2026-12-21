@@ -271,13 +271,14 @@ export function macCapabilityRows(capabilities: Readonly<Record<string, unknown>
 }
 
 export function macAccessRecovery(status: InteractionView["status"], missing: readonly string[] | undefined) {
-  if (!missing || missing.length === 0) return undefined
-  if (typeof status === "string" || (status.state !== "stopped" && status.state !== "paused") || status.platform !== "macos") return undefined
-  const entries = missing.map((key) => capabilityMeta[key] ?? { label: key, settingsUrl: "x-apple.systempreferences:com.apple.preference.security" })
+  const unique = [...new Set((missing ?? []).map((key) => key.trim()).filter((key) => key.length > 0 && key !== "microphone" && key !== "extensionAttended"))]
+  if (unique.length === 0) return undefined
+  if (typeof status === "string" || (status.state !== "stopped" && status.state !== "paused" && status.state !== "active") || status.platform !== "macos") return undefined
+  const entries = unique.map((key) => capabilityMeta[key] ?? { label: key, settingsUrl: "x-apple.systempreferences:com.apple.preference.security" })
   const labels = entries.map((entry) => entry.label)
   return {
     blocked: true as const,
-    missing: [...missing],
+    missing: unique,
     labels,
     label: `Mac access is off: ${labels.join(", ")}`,
     settingsUrl: entries[0]!.settingsUrl,

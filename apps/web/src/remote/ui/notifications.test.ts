@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { declarationsWhere, readStylesheet } from "../../styles/css-rules"
 import { NOTICE_WINDOW } from "../notifications"
-import { enqueueToasts, groupNotifications, noticeCenterView, notificationAge, newlyAddedNotifications, systemAlertsView } from "./notifications"
+import { enqueueToasts, groupActionableAlertsBySession, groupNotifications, isNotificationResolved, isNotificationUnread, noticeCenterView, notificationAge, notificationTurnTarget, newlyAddedNotifications, systemAlertsView, type NotificationItemState } from "./notifications"
 import type { RemoteNotificationView } from "../notifications"
 
 test("Atelier notifications use a serif sheet title and bare open rows without removing the unread badge", async () => {
@@ -123,4 +123,45 @@ describe("system alerts prompt", () => {
   test("reports the setup failure message", () => {
     expect(systemAlertsView("error", false, "Relay unreachable")?.text).toBe("System alerts could not be turned on: Relay unreachable")
   })
+})
+
+describe("session grouping, read vs resolution separation, and turn targets (#70)", () => {
+  test("groups actionable alerts by session newest-first while preserving order inside each session", () => {
+    const entries: NotificationItemState[] = [
+      { ...notice("a2", today - 1_000), sessionID: "ses_alpha", sessionTitle: "Alpha" },
+      { ...notice("b1", today - 2_000), sessionID: "ses_beta", sessionTitle: "Beta" },
+      { ...notice("a1", today - 3_000), sessionID: "ses_alpha", sessionTitle: "Alpha", read: true },
+      { ...notice("done", today - 500), category: "agent-completed", sessionID: "ses_alpha", sessionTitle: "Alpha" },
+    ]
+    const grouped = groupActionableAlertsBySession(entries)
+    expect(grouped.map((group) => ({ sessionID: group.sessionID, count: group.count, unreadCount: group.unreadCount, ids: group.items.map((item) => item.id) }))).toEqual([
+      { sessionID: "ses_alpha", count: 2, unreadCount: 1, ids: ["a2", "a1"] },
+      { sessionID: "ses_beta", count: 1, unreadCount: 1, ids: ["b1"] },
+    ])
+  })
+
+  test("keeps unread independent from resolution and excludes only explicitly read local entries from unread count", () => {
+    const resolvedUnread: NotificationItemState = { ...notice("r1", today), synced: false, resolved: true }
+    const unresolvedRead: NotificationItemState = { ...notice("r2", today - 1_000), synced: false, read: true, resolved: false }
+    expect(isNotificationUnread(resolvedUnread)).toBe(true)
+    expect(isNotificationResolved(resolvedUnread)).toBe(true)
+    expect(isNotificationUnread(unresolvedRead)).toBe(false)
+    expect(isNotificationResolved(unresolvedRead)).toBe(false)
+    const sync = { status: "ready", total: 0, loaded: 0, hidden: 0, loadingMore: false, message: undefined } as const
+    expect(noticeCenterView(sync, [resolvedUnread, unresolvedRead]).unread).toBe(1)
+  })
+
+  test("extracts turn targets from messageID or turnID only when paired with a sessionID", () => {
+    expect(notificationTurnTarget({ ...notice("t1", today), messageID: "msg_42" })).toEqual({ sessionID: "ses_a", turnID: "msg_42" })
+    expect(notificationTurnTarget({ ...notice("t2", today), turnID: "turn_7" })).toEqual({ sessionID: "ses_a", turnID: "turn_7" })
+    expect(notificationTurnTarget({ ...notice("t3", today), sessionID: undefined, messageID: "msg_42" })).toBeUndefined()
+    expect(notificationTurnTarget(notice("t4", today))).toBeUndefined()
+  })
+})
+
+test("attention groups never combine devices or treat resolved alerts as pending decisions", () => {
+  const first = { ...notice("a", today), deviceID: "device-a" }
+  const second = { ...notice("b", today - 1), deviceID: "device-b" }
+  const groups = groupActionableAlertsBySession([first, second, { ...first, id: "resolved", resolved: true }])
+  expect(groups.map(group => group.items.map(item => item.id))).toEqual([["a"], ["b"]])
 })

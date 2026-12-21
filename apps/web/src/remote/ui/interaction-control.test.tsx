@@ -128,5 +128,55 @@ test("115: MacSetupPanel shows only selected feature capabilities with allowlist
   expect(html).toContain("Available")
   expect(html).toContain("Off")
   expect(html).toContain("Open Settings")
+  expect(html).toContain('aria-label="Open Settings for Screen Recording"')
   expect(html).toContain("Recheck access")
+
+  const noneHtml = renderToString(() => <MacSetupPanel capabilities={{}} features={{}} onRefresh={() => {}} />)
+  expect(noneHtml).toContain("No extra device permissions are needed")
+})
+
+test("116: Manual takeover Resume and Stop reflect busy locks and screen recovery deduplicates missing capabilities", async () => {
+  const logic = await import("../interaction-control")
+  const stopped: InteractionView = {
+    status: { state: "stopped", platform: "macos", generation, reason: "permission", cleanup: "complete" },
+    revealed: false,
+  }
+  expect(logic.macAccessRecovery(stopped.status, ["screenRecording", "screenRecording", "  "])?.missing).toEqual(["screenRecording"])
+
+  const takeoverBusy: InteractionView = {
+    status: {
+      state: "paused",
+      platform: "macos",
+      generation,
+      label: "VS Code",
+      reason: "user_takeover",
+      control: "attended",
+      task: { intent: 3, step: "Opened Build Settings", outcome: "verified", pendingDecisions: 0 },
+    },
+    revealed: false,
+    busy: "resume",
+  }
+  const html = renderToString(() => <InteractionControl view={takeoverBusy} inlinePreview={false} onReveal={() => {}} onStop={() => {}} onResume={() => {}} onRefresh={() => {}} />)
+  const takeoverBlock = html.match(/<div class="interaction-control__takeover"[\s\S]*?<\/div>/)?.[0] ?? ""
+  expect(takeoverBlock).toContain('aria-disabled="true"')
+  expect(takeoverBlock).toContain('aria-busy="true"')
+  expect(takeoverBlock).toContain("Resuming…")
+})
+
+test("Mac takeover has one explicit recovery pair and revocation leaves only Stop usable", () => {
+  const paused: InteractionView = {
+    status: { state: "paused", platform: "macos", label: "Editor", generation, reason: "user_takeover", control: "attended" },
+    revealed: false,
+  }
+  const show = (missing: string[]) => renderToString(() => <InteractionControl view={paused} inlinePreview={false} missingCapabilities={missing} onResume={() => {}} onReveal={() => {}} onStop={() => {}} onRefresh={() => {}} onSteer={async () => true} />)
+  const available = show(["microphone", "extensionAttended"])
+  expect(available.match(/class="interaction-control__button interaction-control__resume"/g)).toHaveLength(1)
+  expect(available.match(/class="interaction-control__button interaction-control__stop"/g)).toHaveLength(1)
+  expect(available).not.toContain("Last step")
+  expect(button(available, "Resume interaction")).toContain('aria-disabled="false"')
+  const revoked = show(["accessibility"])
+  expect(button(revoked, "Resume interaction")).toContain('aria-disabled="true"')
+  expect(button(revoked, "Stop control")).toContain('aria-disabled="false"')
+  expect(revoked).not.toContain('aria-label="Send correction"')
+  expect(revoked).toContain("Recheck access")
 })

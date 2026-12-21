@@ -358,6 +358,7 @@ async fn interrupting_an_idle_project_master_persists_the_pause_before_replying(
             name: "Idle interrupt".into(),
             master_session_id: id.clone(),
             member_session_ids: vec![session::Id::new(MEMBER).unwrap()],
+            outcome: None,
         })
         .await
         .unwrap();

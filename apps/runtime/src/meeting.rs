@@ -178,28 +178,53 @@ async fn capabilities(
     let services = invocation
         .location_async(request.query.location.as_ref())
         .await?;
-    let (has_meeting, configuration) = match services.production.as_ref() {
-        Some(production) => (
-            production.participant.is_some() || production.meeting.is_some(),
-            Some(production.configuration.clone()),
-        ),
-        None => (false, None),
-    };
-    let (meeting, voice) = match configuration {
-        Some(configuration) => {
-            let fallback = configuration.clone();
-            let snapshot = ycoding_core::exec::spawn_blocking(move || configuration.snapshot())
-                .await
-                .ok()
-                .and_then(Result::ok);
-            let active = snapshot.as_ref().unwrap_or(&fallback);
-            (active.meeting(), active.voice())
+    let include_routes = request.include_voice_routes == Some(true);
+    let (has_meeting, meeting, voice, routes) = match services.production.as_ref() {
+        Some(production) => {
+            let configuration = production.configuration.clone();
+            let route_source = if include_routes {
+                Some((invocation.core()?.clone(), production.models.catalog()))
+            } else {
+                None
+            };
+            let (meeting, voice, routes) = ycoding_core::exec::spawn_blocking(move || {
+                let snapshot = configuration.snapshot().ok()?;
+                let routes = route_source
+                    .map(|(core, catalog)| crate::voice::routes(&core, &snapshot, &catalog));
+                Some((snapshot.meeting(), snapshot.voice(), routes))
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                (
+                    production.configuration.meeting(),
+                    production.configuration.voice(),
+                    None,
+                )
+            });
+            (
+                production.participant.is_some() || production.meeting.is_some(),
+                meeting,
+                voice,
+                routes,
+            )
         }
-        None => (Default::default(), Default::default()),
+        None => (false, Default::default(), Default::default(), None),
     };
     let meeting_route = meeting.selected();
     let meeting_profile = meeting.profile();
-    let voice_profile = voice.profile();
+    let voice_routes = include_routes.then(|| routes.unwrap_or_default());
+    let voice_configured = voice_routes.as_ref().map_or_else(
+        || voice.is_configured(),
+        |routes| !routes.choices.is_empty(),
+    );
+    let voice_issue = if include_routes && voice_configured {
+        None
+    } else {
+        voice.setup_issue()
+    };
+    let voice_profile = voice.profile().filter(|_| voice_routes.is_none());
     let setup_issue = if !has_meeting {
         if meeting.enable {
             Some("Meeting runtime is unavailable for this Location".to_owned())
@@ -219,14 +244,15 @@ async fn capabilities(
         default_voice: Some(text(&meeting_route.voice)),
         setup_issue: setup_issue.as_deref().map(text),
         voice_enabled: Some(voice.enable),
-        voice_configured: Some(voice.is_configured()),
+        voice_configured: Some(voice_configured),
         voice_provider: Some(text(voice.provider.as_str())),
         voice_profile: voice_profile.map(text),
-        voice_setup_issue: voice.setup_issue().as_deref().map(text),
+        voice_setup_issue: voice_issue.as_deref().map(text),
+        voice_routes,
     })
 }
 
-fn wire(snapshot: Snapshot) -> Result<v5::MeetingSnapshot, Failure> {
+fn wire(snapshot: Snapshot, include_channels: bool) -> Result<v5::MeetingSnapshot, Failure> {
     let engineering_model = snapshot
         .engineering_model
         .map(|m| convert::model_ref(&m.encode()))
@@ -250,6 +276,12 @@ fn wire(snapshot: Snapshot) -> Result<v5::MeetingSnapshot, Failure> {
         dropped_audio_ms: snapshot.dropped_audio_ms,
         latency_ms: snapshot.latency_ms,
         partial_transcript: snapshot.partial_transcript.as_deref().map(text),
+        partial_segment_id: snapshot
+            .partial_segment_id
+            .as_deref()
+            .filter(|s| include_channels && !s.is_empty() && s.encode_utf16().count() <= 128)
+            .map(text),
+        partial_start_ms: snapshot.partial_start_ms.filter(|_| include_channels),
         speaking: snapshot.speaking,
         source: snapshot.source.map(|s| text(s.as_str())),
         include_mic: snapshot.include_mic,
@@ -319,6 +351,7 @@ async fn start(
             .start(start, create)
             .await
             .map_err(failed)?,
+        false,
     )
 }
 
@@ -368,7 +401,7 @@ async fn snapshot(
             {
                 s.engineering_model = info.info.model.clone()
             }
-            wire(s)
+            wire(s, request.include_transcript_channels == Some(true))
         }
         None => Ok(v5::MeetingSnapshot {
             phase: text(Phase::Idle.as_str()),
@@ -412,6 +445,7 @@ async fn join(
             )
             .await
             .map_err(failed)?,
+        false,
     )
 }
 
@@ -429,6 +463,7 @@ async fn apply(
             .control(&read(&meeting)?, &read(&request)?, action)
             .await
             .map_err(failed)?,
+        false,
     )
 }
 
@@ -549,6 +584,7 @@ async fn prompt(
             .snapshot(Some(&id))
             .map_err(failed)?
             .ok_or_else(|| Failure::Conflict("Meeting changed".into()))?,
+        false,
     )
 }
 
@@ -1024,6 +1060,14 @@ async fn intelligence(
     let ids = |ids: Vec<String>| ids.iter().map(|v| text(v)).collect::<Vec<_>>();
     let content =
         |value: Option<String>| value.filter(|s| !s.is_empty()).map(|s| bounded(&s, 32768));
+    let include_channels = request.include_transcript_channels == Some(true);
+    let channel = |value: Option<String>, limit| {
+        value
+            .filter(|s| {
+                include_channels && !s.trim().is_empty() && s.encode_utf16().count() <= limit
+            })
+            .map(|s| text(&s))
+    };
     Ok(v5::MeetingIntelligence {
         meeting_id: request.meeting_id,
         segments: evidence
@@ -1035,6 +1079,11 @@ async fn intelligence(
                 source: Some(text(&v.source)),
                 start_ms: Some(v.start_ms),
                 end_ms: Some(v.end_ms),
+                original_text: channel(v.original_text, 16384),
+                translated_text: channel(v.translated_text, 16384),
+                target_language: channel(v.target_language, 64),
+                provider: channel(v.provider, 32),
+                model: channel(v.model, 256),
             })
             .collect(),
         summary: content(evidence.summary),

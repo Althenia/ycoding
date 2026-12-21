@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, jest, test } from "bun:test"
 import { QueryObserver } from "@tanstack/solid-query"
 import type { RemoteUsageDashboard, RemoteUsageGroup } from "@ycoding-ai/remote"
-import { createRemoteQueries, createRemoteQueryClient, keepAwakeState, remoteKeys, usageRead, type QueryScope, type RemoteLink } from "./queries"
+import { createRemoteQueries, createRemoteQueryClient, keepAwakeState, remoteKeys, usageRead, type CoordinationOverview, type QueryScope, type RemoteLink } from "./queries"
 import { usageStageReportKey } from "./ui/usage-model"
+import { readProject } from "./coordination"
 import { readMonitoring } from "./monitoring"
 import type { RemoteRequestOutcome, RemoteTransportRequest } from "./transport"
 
@@ -43,7 +44,7 @@ const agentReport = { rows: [{ providerID: "p", modelID: "m", agent: "build", fa
 const recent = { items: [{ id: "inc_1", time: 5, kind: "guardrail-rejected", category: "hard", ruleIDs: ["standard.review.force-push"], agent: "build", decidedBy: "client" }] } as const
 const note = { enabled: true, text: "note" }
 
-function incidents(answer: (operation: string, request: RemoteTransportRequest | undefined, scope: QueryScope) => RemoteRequestOutcome = (operation, request) => ({
+function incidents(answer: (operation: string, request: RemoteTransportRequest | undefined, scope: QueryScope) => RemoteRequestOutcome | Promise<RemoteRequestOutcome> = (operation, request) => ({
   status: "ok",
   value: { data: operation === "incident.report" ? (request?.input?.group === "agent" ? agentReport : report) : operation === "incident.recent" ? recent : note },
 }), recovered = false) {
@@ -396,6 +397,128 @@ describe("Projects reads and changes", () => {
     expect(calls.find((call) => call.operation === "coordination.get")?.request?.input).toEqual({ groupID: "cgrp_1" })
   })
 
+  test("Stop and Restart use the Project roster, not the selected family or unrelated stopped history", async () => {
+    const status = new Map([["sh_master", "running"], ["sh_member", "running"], ["sh_old", "killed"]])
+    const changed: string[] = []
+    const { queries } = incidents((operation, request) => {
+      if (operation === "coordination.get" && request?.input?.groupID === detail.id) return { status: "ok", value: { data: detail } }
+      const root = request?.sessionID
+      if (root !== "ses_lead" && root !== "ses_w1") throw new Error("Not a Project root")
+      if (operation === "session.subagent.list") return { status: "ok", value: { data: { data: [], cursor: {} } } }
+      const ids = root === "ses_lead" ? ["sh_master", "sh_old"] : ["sh_member"]
+      if (operation === "session.team.shell.list") return { status: "ok", value: { data: ids.map(id => ({
+        ownerID: root, id, projectID: "prj_repository", startedAt: 80, status: status.get(id), command: "bun test",
+      })) } }
+      const id = request?.input?.shellID
+      const action = request?.input?.action
+      if (operation !== "session.team.shell.control" || typeof id !== "string" || !ids.includes(id) || (action !== "stop" && action !== "restart")) throw new Error("Unexpected action")
+      changed.push(`${root}:${action}:${id}`)
+      status.set(id, "killed")
+      return { status: "ok", value: action === "restart" ? { shellID: id + "_new" } : {} }
+    })
+    expect(await queries.controlProjectTasks(scope, detail.id, 4, "stop")).toEqual({ status: "ok" })
+    expect(await queries.controlProjectTasks(scope, detail.id, 4, "restart")).toEqual({ status: "ok" })
+    expect(changed.sort()).toEqual(["ses_lead:restart:sh_master", "ses_lead:stop:sh_master", "ses_w1:restart:sh_member", "ses_w1:stop:sh_member"])
+    expect((await queries.controlProjectTasks(scope, detail.id, 4, "restart")).status).toBe("failed")
+    expect(changed).toHaveLength(4)
+  })
+
+  test("slow subagent reads do not block shell discovery, and a repeated Stop cannot execute twice", async () => {
+    const reading = Promise.withResolvers<void>()
+    const pending = Promise.withResolvers<RemoteRequestOutcome>()
+    const inspected: string[] = []
+    const mutations: string[] = []
+    const { client, queries } = incidents((operation, request) => {
+      if (operation === "coordination.get" && request?.input?.groupID === detail.id) return { status: "ok", value: { data: detail } }
+      const root = request?.sessionID
+      if (root !== "ses_lead" && root !== "ses_w1") throw new Error("Unexpected root")
+      if (operation === "session.subagent.list") { reading.resolve(); return pending.promise }
+      if (operation === "session.team.shell.list") {
+        inspected.push(root)
+        return { status: "ok", value: { data: root === "ses_lead" ? [] : [{ ownerID: root, id: "sh_job", startedAt: 100, status: "running", command: "bun test" }] } }
+      }
+      if (operation !== "session.team.shell.control" || request?.input?.shellID !== "sh_job" || request.input.action !== "stop") throw new Error("Unexpected mutation")
+      mutations.push(root)
+      return { status: "ok", value: {} }
+    })
+    const stopping = queries.controlProjectTasks(scope, detail.id, 4, "stop")
+    expect((await queries.controlProjectTasks(scope, detail.id, 4, "stop")).status).toBe("failed")
+    await reading.promise
+    const early = [...inspected]
+    expect(mutations).toEqual([])
+    pending.resolve({ status: "ok", value: { data: { data: [], cursor: {} } } })
+    expect(await stopping).toEqual({ status: "ok" })
+    expect(mutations).toEqual(["ses_w1"])
+    expect(early).toEqual(["ses_lead", "ses_w1"])
+    client.clear()
+  })
+
+  test("stopping a member process refreshes its execution without repeating unrelated roster reads", async () => {
+    const afterStop: string[] = []
+    let stopped = false
+    const { queries, client } = incidents((operation, request) => {
+      const root = request?.sessionID
+      if (operation === "coordination.get" && request?.input?.groupID === detail.id) return { status: "ok", value: { data: detail } }
+      if (root !== "ses_lead" && root !== "ses_w1") throw new Error("Unexpected root")
+      if (stopped) afterStop.push(`${root}:${operation}`)
+      if (operation === "session.subagent.list") return { status: "ok", value: { data: { data: [], cursor: {} } } }
+      if (operation === "session.team.shell.list") return { status: "ok", value: { data: root === "ses_lead" ? [] : [
+        { id: "sh_member", ownerID: root, startedAt: 100, command: "bun test", status: stopped ? "killed" : "running" },
+      ] } }
+      if (operation !== "session.team.shell.control" || root !== "ses_w1" || request?.input?.shellID !== "sh_member" || request.input.action !== "stop") throw new Error("Unexpected mutation")
+      stopped = true
+      return { status: "ok", value: {} }
+    })
+    const observer = new QueryObserver(client, queries.projectWork(scope, readProject({ data: detail })!, true))
+    const updated = Promise.withResolvers<void>()
+    const close = observer.subscribe(result => {
+      if (result.data?.families[1]?.shells[0]?.status === "killed" && result.data.restartable) updated.resolve()
+    })
+    try {
+      await observer.refetch()
+      expect(await queries.controlProjectTasks(scope, detail.id, 4, "stop")).toEqual({ status: "ok" })
+      await updated.promise
+      expect(afterStop).toEqual(["ses_w1:session.team.shell.list"])
+    } finally { close(); client.clear() }
+  })
+
+  test("a confirmed removal leaves no abandoned reads and restore rechecks the stopped family without starting it", async () => {
+    const shells = () => ({ id: "sh_member", ownerID: "ses_w1", startedAt: 100, command: "bun test", status: stopped ? "killed" : "running" })
+    let stopped = false
+    const { queries, client, calls } = incidents((operation, request) => {
+      if (operation === "session.subagent.list") return { status: "ok", value: { data: { data: [], cursor: {} } } }
+      if (operation === "session.team.shell.list") return { status: "ok", value: { data: request?.sessionID === "ses_w1" ? [shells()] : [] } }
+      if (operation === "session.team.shell.control") {
+        expect(request).toMatchObject({ sessionID: "ses_w1", input: { shellID: "sh_member", action: "stop" } })
+        stopped = true
+        return { status: "ok", value: {} }
+      }
+      return answers()(operation)
+    })
+    const overview = await client.fetchQuery(queries.coordination(scope, true))
+    const work = queries.projectWork(scope, overview.groups[0]!.detail, true)
+    const observer = new QueryObserver(client, work)
+    const close = observer.subscribe(() => {})
+    try {
+      await observer.refetch()
+      expect(await queries.controlProjectTasks(scope, detail.id, 4, "remove")).toEqual({ status: "ok" })
+      expect(observer.getCurrentResult().isFetching).toBe(false)
+    } finally { close() }
+    const restored = await client.fetchQuery(work)
+    expect(restored.families[1]?.shells[0]?.status).toBe("killed")
+    expect(calls.filter(call => call.operation === "session.team.shell.control")).toHaveLength(1)
+    client.clear()
+  })
+
+  test("changed Project revision or incomplete shell inventory prevents dispatch to every family", async () => {
+    const { queries, calls } = incidents(answers({
+      "session.subagent.list": { status: "ok", value: { data: { data: [], cursor: {} } } },
+      "session.team.shell.list": { status: "ok", value: { data: [], truncated: true } },
+    }))
+    for (const revision of [3, 4]) expect((await queries.controlProjectTasks(scope, detail.id, revision, "stop")).status).toBe("failed")
+    expect(calls.some(call => call.operation === "session.team.shell.control" || call.operation === "session.subagent.cancel")).toBe(false)
+  })
+
   test("coordination overview never polls", () => {
     const { queries } = incidents(answers())
     expect(queries.coordination(scope, true).refetchInterval).toBeUndefined()
@@ -423,9 +546,14 @@ describe("Projects reads and changes", () => {
   })
 
   test("each change sends once with its operation name, keeps a refusal reason, and rereads the overview", async () => {
-    const { calls, client, queries } = incidents(answers())
+    const { calls, client, queries } = incidents(answers({ "coordination.create": { status: "ok", value: { data: detail } } }))
     await client.fetchQuery(queries.coordination(scope, true))
-    for (const operation of ["coordination.create", "coordination.update", "coordination.delete", "coordination.attach", "coordination.detach"] as const) {
+    const createdDetail = readProject({ data: detail })!
+    expect(createdDetail).toBeDefined()
+    expect(await queries.changeCoordination(scope, "coordination.create", { name: detail.name, masterSessionID: detail.master.sessionID, memberSessionIDs: [] }))
+      .toEqual({ reached: true, project: createdDetail })
+    expect(calls.filter((call) => call.operation === "coordination.create")).toHaveLength(1)
+    for (const operation of ["coordination.update", "coordination.delete", "coordination.attach", "coordination.detach"] as const) {
       expect(await queries.changeCoordination(scope, operation, { groupID: "cgrp_1", revision: 4 })).toEqual({ reached: true })
       expect(calls.filter((call) => call.operation === operation)).toHaveLength(1)
     }
@@ -434,6 +562,165 @@ describe("Projects reads and changes", () => {
     await refused.client.fetchQuery(refused.queries.coordination(scope, true))
     expect(await refused.queries.changeCoordination(scope, "coordination.update", { groupID: "cgrp_1", revision: 3 })).toEqual({ reached: false, message: "Projects: Project revision changed" })
     expect(refused.calls.filter((call) => call.operation === "coordination.list")).toHaveLength(2)
+  })
+
+  test("coordination.create uses its authoritative result to publish into scope even when the follow-up reread is stale", async () => {
+    const created = {
+      id: "cgrp_created",
+      name: "Parity Launch",
+      outcome: "Ship verified project home routing",
+      revision: 0,
+      active: false,
+      settings: { concurrency: null },
+      time: { created: 10, updated: 10 },
+      master: participant("ses_new_master", "idle"),
+      members: [],
+    }
+    const { calls, client, queries } = incidents(answers({
+      "coordination.list": { status: "ok", value: { data: [] } },
+      "coordination.create": { status: "ok", value: { data: created } },
+    }))
+    const key = queries.coordination(scope, true).queryKey
+    await client.fetchQuery(queries.coordination(scope, true))
+    expect(client.getQueryData<CoordinationOverview>(remoteKeys.coordination(scope))).toEqual({ groups: [], central })
+    const result = await queries.changeCoordination(scope, "coordination.create", {
+      name: created.name,
+      masterSessionID: "ses_new_master",
+      memberSessionIDs: [],
+      outcome: created.outcome,
+    })
+    const expected = readProject({ data: created })!
+    expect(expected).toBeDefined()
+    expect(result).toEqual({ reached: true, project: expected })
+    expect(calls.filter((call) => call.operation === "coordination.create")).toHaveLength(1)
+    expect(calls.filter((call) => call.operation === "coordination.list")).toHaveLength(2)
+    expect(client.getQueryData(key)).toMatchObject({
+      central,
+      groups: [{ summary: { id: "cgrp_created", masterSessionID: "ses_new_master" }, detail: expected }],
+    })
+  })
+
+  test("coordination.create retains follow-up refresh errors while keeping the created project on transient failure", async () => {
+    const created = {
+      id: "cgrp_created",
+      name: "Transient Check",
+      outcome: "Keep outcome across timeout",
+      revision: 0,
+      active: false,
+      settings: { concurrency: null },
+      time: { created: 11, updated: 11 },
+      master: participant("ses_new_master", "idle"),
+      members: [],
+    }
+    const expected = readProject({ data: created })!
+    expect(expected).toBeDefined()
+    let listCalls = 0
+    const transient = incidents((operation): RemoteRequestOutcome => {
+      if (operation === "coordination.list") {
+        listCalls += 1
+        return listCalls === 1
+          ? { status: "ok", value: { data: [] } }
+          : { status: "failed", error: { code: "timeout", message: "List timed out" } }
+      }
+      if (operation === "coordination.create") return { status: "ok", value: { data: created } }
+      return answers()(operation)
+    })
+    await transient.client.fetchQuery(transient.queries.coordination(scope, true))
+    const result = await transient.queries.changeCoordination(scope, "coordination.create", {
+      name: created.name,
+      masterSessionID: "ses_new_master",
+      memberSessionIDs: [],
+      outcome: created.outcome,
+    })
+    expect(result).toEqual({ reached: true, project: expected })
+    const state = transient.client.getQueryState(transient.queries.coordination(scope, true).queryKey)
+    expect(state?.status).toBe("error")
+    expect(state?.error?.message).toBe("Projects: List timed out")
+    expect(state?.data).toMatchObject({ groups: [{ detail: { id: "cgrp_created", outcome: "Keep outcome across timeout" } }] })
+
+    let hardListCalls = 0
+    const denied = incidents((operation): RemoteRequestOutcome => {
+      if (operation === "coordination.list") {
+        hardListCalls += 1
+        return hardListCalls === 1
+          ? { status: "ok", value: { data: [] } }
+          : { status: "failed", error: { code: "unauthorized", message: "Access denied" } }
+      }
+      if (operation === "coordination.create") return { status: "ok", value: { data: created } }
+      return answers()(operation)
+    })
+    await denied.client.fetchQuery(denied.queries.coordination(scope, true))
+    expect(await denied.queries.changeCoordination(scope, "coordination.create", {
+      name: created.name,
+      masterSessionID: "ses_new_master",
+      memberSessionIDs: [],
+    })).toEqual({ reached: true, project: expected })
+    const deniedState = denied.client.getQueryState(denied.queries.coordination(scope, true).queryKey)
+    expect(deniedState?.status).toBe("error")
+    expect(deniedState?.error).toMatchObject({ clearsPublication: true, message: "Projects: Access denied" })
+  })
+
+  test("coordination.create rejects unreadable or mismatched-master replies without publishing", async () => {
+    const wrongMaster = { ...detail, id: "cgrp_wrong", master: participant("ses_other", "idle") }
+    const replies: readonly RemoteRequestOutcome[] = [
+      { status: "ok", value: { data: { id: "bad" } } },
+      { status: "ok", value: { data: wrongMaster } },
+    ]
+    for (const reply of replies) {
+      const { calls, client, queries } = incidents(answers({
+        "coordination.list": { status: "ok", value: { data: [] } },
+        "coordination.create": reply,
+      }))
+      await client.fetchQuery(queries.coordination(scope, true))
+      const result = await queries.changeCoordination(scope, "coordination.create", {
+        name: "Checked",
+        masterSessionID: "ses_expected",
+        memberSessionIDs: [],
+      })
+      expect(result).toEqual({ reached: false, message: "The device returned an unreadable or mismatched Project. Check Projects before trying again." })
+      expect(calls.filter((call) => call.operation === "coordination.create")).toHaveLength(1)
+      expect(calls.filter((call) => call.operation === "coordination.list")).toHaveLength(2)
+      expect(client.getQueryData<CoordinationOverview>(remoteKeys.coordination(scope))).toEqual({ groups: [], central })
+    }
+  })
+
+  test("coordination.create never publishes or rereads into a changed scope or workspace", async () => {
+    const created = {
+      id: "cgrp_late",
+      name: "Late Project",
+      revision: 0,
+      active: false,
+      settings: { concurrency: null },
+      time: { created: 12, updated: 12 },
+      master: participant("ses_late_master", "idle"),
+      members: [],
+    }
+    const expected = readProject({ data: created })!
+    expect(expected).toBeDefined()
+    const nextScope: QueryScope = { deviceID: "dev_2", generation: 1 }
+    const pendingCreate = Promise.withResolvers<RemoteRequestOutcome>()
+    const { calls, client, queries } = incidents((operation): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
+      if (operation === "coordination.create") return pendingCreate.promise
+      if (operation === "coordination.list") return { status: "ok", value: { data: [] } }
+      return answers()(operation)
+    })
+    const nextKey = queries.coordination(nextScope, true).queryKey
+    await client.fetchQuery(queries.coordination(scope, true))
+    await client.fetchQuery(queries.coordination(nextScope, true))
+    let current = true
+    const creating = queries.changeCoordination(
+      scope,
+      "coordination.create",
+      { name: created.name, masterSessionID: "ses_late_master", memberSessionIDs: [] },
+      () => current,
+    )
+    current = false
+    pendingCreate.resolve({ status: "ok", value: { data: created } })
+    expect(await creating).toEqual({ reached: true, project: expected })
+    expect(client.getQueryData<CoordinationOverview>(remoteKeys.coordination(scope))).toEqual({ groups: [], central })
+    expect(client.getQueryData<CoordinationOverview>(remoteKeys.coordination(nextScope))).toEqual({ groups: [], central })
+    expect(client.getQueryState(nextKey)?.isInvalidated).toBe(false)
+    expect(calls.filter((call) => call.operation === "coordination.list")).toHaveLength(2)
   })
 
   test("an unconfirmed change is never sent again and says so after rereading", async () => {

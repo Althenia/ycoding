@@ -325,6 +325,7 @@ fn fold_decoded(
                     time_updated: created.get(),
                     time_active: None,
                     time_archived: None,
+                    time_removed: None,
                     time_pinned: None,
                     time_suspended: None,
                     usage_pruned_through: None,
@@ -415,6 +416,27 @@ fn fold_decoded(
             )?;
             PendingTable::insert(tx, &pending)?;
         }
+        Some("session.input.edited.1") => {
+            let input_id: session_message::Id = object.field("inputID").map_err(record_error)?;
+            let revision: ycoding_schema::schema::PositiveInt =
+                object.field("editRevision").map_err(record_error)?;
+            let text: LosslessString = object.field("text").map_err(record_error)?;
+            let mut pending = tx
+                .get::<PendingTable>(&key(input_id.as_lossless()))?
+                .ok_or_else(super::pending::conflict)?;
+            if pending.session_id != event.aggregate_id
+                || super::pending::edit_revision(&pending) != Some(revision.get() as u64 - 1)
+                || text.as_str().is_none_or(|text| text.trim().is_empty())
+            {
+                return Err(super::pending::conflict());
+            }
+            let JsonValue::Object(data) = &mut pending.data else {
+                return Err(super::pending::conflict());
+            };
+            data.insert("text".into(), JsonValue::String(text));
+            data.insert("editRevision".into(), revision.encode());
+            PendingTable::put(tx, &pending)?;
+        }
         Some("session.input.promoted.1") => {
             let input_id: session_message::Id = object.field("inputID").map_err(record_error)?;
             let pending = tx
@@ -427,6 +449,7 @@ fn fold_decoded(
             let JsonValue::Object(mut data) = pending.data else {
                 return Err(super::pending::conflict());
             };
+            data.remove(&"editRevision".into());
             data.insert(
                 "time".into(),
                 ObjectEncoder::new()
@@ -508,8 +531,20 @@ fn fold_decoded(
                     row.title = object.field("title").map_err(record_error)?;
                     row.time_updated = event.created;
                 }
-                Some("session.archived.2") => row.time_archived = Some(event.created),
-                Some("session.unarchived.2") => row.time_archived = None,
+                Some("session.archived.2") => {
+                    let removed = object
+                        .optional::<bool>("removed")
+                        .map_err(record_error)?
+                        .unwrap_or(false);
+                    row.time_archived.get_or_insert(event.created);
+                    if removed {
+                        row.time_removed.get_or_insert(event.created);
+                    }
+                }
+                Some("session.unarchived.2") => {
+                    row.time_archived = None;
+                    row.time_removed = None;
+                }
                 Some("session.pinned.1") => row.time_pinned = Some(event.created),
                 Some("session.unpinned.1") => row.time_pinned = None,
                 Some("session.revert.staged.1") => super::revert::apply_staged(

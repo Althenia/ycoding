@@ -16,7 +16,7 @@ import { FocusInspector } from "./focus-inspector"
 import { promptUnits } from "./prompt-units"
 import { createTimelineHistory } from "./timeline"
 import { historyKey, relativeStamp, swimlanes, type TimelineNode } from "./timeline-model"
-import { defaultWorkbench, migrateReadingPanels, panelOpen, readWorkbench, withOpen, workbenchKey, type PanelLayout, type SheetLayout, type WorkbenchLayout, type WorkbenchPanel } from "./workbench-layout"
+import { defaultWorkbench, migrateReadingPanels, panelOpen, readWorkbench, withOpen, workbenchKey, type PanelLayout, type SheetLayout, type WorkbenchPanel } from "./workbench-layout"
 import { createWorkarea, WorkbenchPanelFrame, WorkbenchSheetHeader } from "./workbench-panel"
 import "./reading-room.css"
 
@@ -83,25 +83,53 @@ export function createReadingRoom(atelier: AtelierViewStore, active: () => boole
     save()
     trigger("sessions")?.focus({ preventScroll: true })
   }
-  const session = createMemo(() => JSON.stringify([state().activeDeviceID, state().activeSessionID]))
-  createEffect(on(session, () => select(undefined), { defer: true }))
   onMount(() => {
     window.addEventListener("pagehide", save)
     onCleanup(() => window.removeEventListener("pagehide", save))
   })
   const decisions = createMemo(() => active() ? actionableDecisions({ view: state().view, team: state().team, activeSessionID: state().activeSessionID }) : [])
   const identity = createMemo(() => JSON.stringify([state().activeDeviceID, state().activeSessionID, state().view?.sourceEpoch]))
+  createEffect(on(identity, () => select(undefined), { defer: true }))
   const explore = createBoardExplore(identity)
   const history = createTimelineHistory(identity)
-  const readGraph = () => {
-    const view = state().view
+  const transcript = remote.select(state => state.view)
+  const tasks = remote.select(state => state.team?.tasks)
+  const directory = remote.select(state => state.selectedSessionInfo?.directory)
+  const readGraph = (includeGates = true) => {
+    const view = transcript()
     const messages = view?.messages ?? []
-    return swimlanes({ units: promptUnits(messages, view?.status), messages, tasks: state().team?.tasks ?? [],
-      changes: sessionChanges((view?.capturedChanges ?? []).map(change => ({ placementMessageID: change.placementMessageID, files: change.files.length ? change.files : [change] })), state().selectedSessionInfo?.directory),
-      gates: boardGates(decisions(), view?.id) })
+    return swimlanes({ units: promptUnits(messages, view?.status), messages, tasks: tasks() ?? [],
+      changes: sessionChanges((view?.capturedChanges ?? []).map(change => ({ placementMessageID: change.placementMessageID, files: change.files.length ? change.files : [change] })), directory()),
+      gates: includeGates ? boardGates(decisions(), view?.id) : [] })
   }
   const graph = createMemo(() => enabled() && (timeline() || changes()) ? readGraph() : undefined)
   const events = () => graph()?.nodes ?? []
+  const selectedID = remote.select(state => state.activeSessionID)
+  const recent = () => {
+    const view = transcript()
+    if (!view || view.id !== selectedID()) return []
+    const byMessage = new Map<string, TimelineNode[]>()
+    for (const node of (graph() ?? readGraph(false)).nodes) {
+      if (!node.messageID || node.kind === "gate") continue
+      const rows = byMessage.get(node.messageID) ?? []
+      rows.push(node)
+      byMessage.set(node.messageID, rows)
+    }
+    const facts = new Map<string, { key: string; node: TimelineNode; time?: Date }>()
+    const starts = new Map(view.messages.map(message => [message.id, "created" in message ? message.created : undefined]))
+    for (let index = view.messages.length - 1; index >= 0 && facts.size < 45; index--) {
+      const message = view.messages[index]!
+      for (const node of byMessage.get(message.id)?.toReversed() ?? []) {
+        const key = JSON.stringify([identity(), historyKey(node)])
+        const start = starts.get(node.unitID)
+        const time = start !== undefined && node.at !== undefined ? start + node.at : starts.get(message.id)
+        const stamp = time ? new Date(time) : undefined
+        facts.set(key, { key, node, time: stamp && Number.isFinite(stamp.getTime()) ? stamp : undefined })
+        if (facts.size === 45) break
+      }
+    }
+    return [...facts.values()]
+  }
   const evidence = createEvidenceContext(atelier, state, () => (graph() ?? readGraph()).nodes)
   const current = createMemo(() => {
     if (!timeline()) return undefined
@@ -117,7 +145,7 @@ export function createReadingRoom(atelier: AtelierViewStore, active: () => boole
     atelier.set("focus")
     atelier.remember(id, { anchor: { top: 0, key: node.messageID ?? node.unitID }, origin: { view: "timeline", sheet: `event:${node.id}` } })
   }
-  return { enabled, phone, timeline, sessions, changes, label, opened, trigger, close, toggle, select, graph, events, current, open, decisions, evidence, explore, history,
+  return { enabled, phone, timeline, sessions, changes, label, opened, trigger, close, toggle, select, graph, events, recent, current, open, decisions, evidence, explore, history,
     panel, sheet, update, updateSheet, tab, setTab, reset, saveFailed }
 }
 
@@ -214,10 +242,10 @@ export function ReaderPanels(props: { readonly room: ReadingRoom; readonly sessi
   </Show>}</For></>
 }
 
-export function CompanionPanel(props: { readonly title?: string; readonly room: ReadingRoom; readonly open: boolean; readonly class: string; readonly ref: (element: HTMLElement) => void; readonly onClose: () => void; readonly onDockSide?: (side: "left" | "right") => void; readonly children: JSX.Element }): JSX.Element {
+export function CompanionPanel(props: { readonly title?: string; readonly heading?: string; readonly room: ReadingRoom; readonly open: boolean; readonly class: string; readonly ref: (element: HTMLElement) => void; readonly onClose: () => void; readonly onDockSide?: (side: "left" | "right") => void; readonly children: JSX.Element }): JSX.Element {
   const [workarea, area] = createWorkarea()
   return <>
     <div ref={area} class="reader-workarea" aria-hidden="true" style={workarea() ? { "block-size": `${workarea()!.height}px` } : undefined} />
-    <WorkbenchPanelFrame title={props.title} room={props.room} side="companion" workarea={workarea} id="session-companion-panel" class={props.class} ref={props.ref} inert={!props.open} onClose={props.onClose} onDockSide={props.onDockSide}>{props.children}</WorkbenchPanelFrame>
+    <WorkbenchPanelFrame title={props.title} heading={props.heading} room={props.room} side="companion" workarea={workarea} id="session-companion-panel" class={props.class} ref={props.ref} inert={!props.open} onClose={props.onClose} onDockSide={props.onDockSide}>{props.children}</WorkbenchPanelFrame>
   </>
 }

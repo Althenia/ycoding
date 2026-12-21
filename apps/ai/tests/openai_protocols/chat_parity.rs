@@ -201,6 +201,41 @@ fn interleaved_chat_arguments_settle_by_index_only_after_usage() {
 }
 
 #[test]
+fn chat_deltas_cannot_redirect_an_existing_call_or_reuse_its_id() {
+    let request = Request::new(Route::openai_chat().model("fixture"));
+    let first = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"one","function":{"name":"lookup","arguments":"{"}}]}}]}"#;
+    for delta in [
+        r#"{"index":0,"id":"two","function":{"arguments":"}"}}"#,
+        r#"{"index":0,"function":{"name":"another","arguments":"}"}}"#,
+        r#"{"index":1,"id":"one","function":{"name":"lookup","arguments":"{}"}}"#,
+    ] {
+        let changed = format!(
+            r#"{{"choices":[{{"delta":{{"tool_calls":[{delta}]}},"finish_reason":"tool_calls"}}]}}"#
+        );
+        assert_eq!(
+            response(&mut OpenAIChat::parser(&request), &[first, &changed])
+                .unwrap_err()
+                .reason,
+            Reason::InvalidProviderOutput
+        );
+    }
+    let result = response(&mut OpenAIChat::parser(&request), &[
+        first,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"one","function":{"name":"lookup","arguments":"}"}}]},"finish_reason":"tool_calls"}]}"#,
+        r#"{"choices":[],"usage":{"completion_tokens":2}}"#,
+    ]).unwrap();
+    assert_eq!(result.usage.unwrap().output_tokens, Some(2.0));
+    assert_eq!(
+        result
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::ToolCall(_)))
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn filtered_and_truncated_chat_never_settle_local_calls() {
     let request = Request::new(Route::openai_chat().model("fixture"));
     for (finish, expected) in [

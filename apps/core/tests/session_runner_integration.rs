@@ -4333,7 +4333,7 @@ async fn quiet_wait_never_masks_actionable_notifications_or_permanent_errors() {
 }
 
 #[compio::test]
-async fn quiet_tool_follow_up_waits_only_for_owned_active_work() {
+async fn internal_tool_follow_up_waits_only_for_owned_active_work() {
     use ycoding_core::{
         job,
         tools::builtin::shell::{Job, JobShells, Jobs},
@@ -4369,14 +4369,16 @@ async fn quiet_tool_follow_up_waits_only_for_owned_active_work() {
                 .await
                 .unwrap();
         }
-        admit(&service).await;
+        admit_completion(&service, "notice").await;
         let (tools, _registration) = admitting_echo(&store, Vec::new());
-        let (endpoint, requests, _server) = server(vec![TOOL, REASONING_STOP, TEXT]).await;
+        let (endpoint, requests, server) =
+            server([TOOL, REASONING_STOP, TEXT][..expected].to_vec()).await;
         let coordinator = Coordinator::new(Arc::new(
             local(&store, &endpoint, tools).with_shell_jobs(jobs),
         ));
         coordinator.run(&id).await.unwrap();
         assert_eq!(requests.len(), expected, "{state} background {background}");
+        assert_eq!(answers(&service), expected - 2);
         assert_eq!(
             event_types(&store)
                 .iter()
@@ -4385,6 +4387,58 @@ async fn quiet_tool_follow_up_waits_only_for_owned_active_work() {
             1
         );
         assert!(last_assistant(&service).error.is_none());
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+#[compio::test]
+async fn user_reply_survives_tool_rounds_and_co_promoted_notices_while_a_child_runs() {
+    for (ending, recovery) in [
+        (REASONING_STOP, TEXT),
+        (WHITESPACE_TEXT, EMPTY),
+        (MALFORMED, TEXT),
+    ] {
+        let store = support::store();
+        let service = Service::new(store.client());
+        let id = session::Id::new("ses_one").unwrap();
+        store
+            .submit(|tx| ycoding_store::session::TaskTable::insert(tx, &child_task("running", 1)))
+            .unwrap()
+            .await
+            .unwrap();
+        admit(&service).await;
+        admit_handback_pair(&service).await;
+        admit_completion(&service, "notice").await;
+        let (tools, _registration) = admitting_echo(&store, Vec::new());
+        let (endpoint, requests, server) =
+            server(vec![TEXT_THEN_TOOL, echo_round(2), ending, recovery]).await;
+        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, tools)));
+        coordinator.run(&id).await.unwrap();
+        assert_eq!(requests.len(), 4, "one text-only recovery after both tools");
+        for _ in 0..3 {
+            assert!(
+                !ycoding_schema::stringify_json(&requests.try_recv().unwrap())
+                    .contains(RECOVERY_REQUEST)
+            );
+        }
+        let body = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
+        assert!(body.contains(RECOVERY_REQUEST) && !body.contains("\"tools\""));
+        assert!(body.contains("call_fixture") && body.contains("call_round_2"));
+        let events = event_types(&store);
+        assert_eq!(count(&events, "session.tool.success"), 2);
+        assert_eq!(count(&events, "session.work.completed"), 0);
+        assert_eq!(
+            count(&events, "session.step.ended") + count(&events, "session.step.failed"),
+            4
+        );
+        if recovery == EMPTY {
+            assert_recovery_failure(&last_assistant(&service), NO_ANSWER_AFTER_RECOVERY);
+        } else {
+            assert_eq!(answers(&service), 1);
+            assert!(last_assistant(&service).error.is_none());
+        }
+        server.await.unwrap();
         coordinator.shutdown().await.unwrap();
     }
 }
@@ -4420,8 +4474,7 @@ fn answers(service: &Service) -> usize {
 }
 
 #[compio::test]
-async fn completed_child_with_an_outstanding_shell_waits_quietly_and_its_final_settlement_answers_once()
- {
+async fn user_reply_precedes_the_last_child_shell_settlement_and_internal_wait_is_quiet() {
     use ycoding_core::{
         job,
         tools::builtin::shell::{Job, JobShells, Jobs},
@@ -4444,17 +4497,22 @@ async fn completed_child_with_an_outstanding_shell_waits_quietly_and_its_final_s
         .unwrap();
     admit(&service).await;
     let (tools, _registration) = admitting_echo(&store, Vec::new());
-    let (endpoint, requests, server) = server(vec![TOOL, REASONING_STOP, TEXT]).await;
+    let (endpoint, requests, server) =
+        server(vec![TOOL, REASONING_STOP, TEXT, REASONING_STOP, TEXT]).await;
     let waiting = Coordinator::new(Arc::new(
         local(&store, &endpoint, tools).with_shell_jobs(jobs.clone()),
     ));
     waiting.run(&id).await.unwrap();
+    assert_eq!(requests.len(), 3, "the user still needs a reply");
+    assert_eq!(answers(&service), 1);
+    admit_completion(&service, "intermediate").await;
+    waiting.run(&id).await.unwrap();
     assert_eq!(
         requests.len(),
-        2,
-        "the child's shell keeps the parent quiet"
+        4,
+        "the child's shell keeps the internal wake quiet"
     );
-    assert_eq!(answers(&service), 0);
+    assert_eq!(answers(&service), 1);
     assert!(last_assistant(&service).error.is_none());
     waiting.shutdown().await.unwrap();
     drop(lease);
@@ -4462,8 +4520,8 @@ async fn completed_child_with_an_outstanding_shell_waits_quietly_and_its_final_s
     admit_completion(&service, "final").await;
     let settled = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
     settled.run(&id).await.unwrap();
-    assert_eq!(requests.len(), 3);
-    assert_eq!(answers(&service), 1);
+    assert_eq!(requests.len(), 5);
+    assert_eq!(answers(&service), 2);
     assert!(last_assistant(&service).error.is_none());
     server.await.unwrap();
     settled.shutdown().await.unwrap();
@@ -4784,6 +4842,41 @@ async fn answerless_recovery_ending_is_omitted_from_later_requests() {
     assert!(later.contains("Continue"));
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn commentary_only_stop_requests_a_final_answer_once() {
+    const COMMENTARY: &str = concat!(
+        r#"data: {"type":"response.completed","response":{"id":"resp_note","status":"completed","output":[{"id":"msg_note","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Checking"}]}]}}"#,
+        "\n\n"
+    );
+    for reply in [RESPONSES, COMMENTARY] {
+        let store = support::store();
+        initial_context(&store);
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let (endpoint, requests, server) = server(vec![COMMENTARY, reply]).await;
+        let coordinator = Coordinator::new(Arc::new(responses_local(
+            &store, &endpoint, "fixture", "gpt-5.5",
+        )));
+        coordinator
+            .run(&session::Id::new("ses_one").unwrap())
+            .await
+            .unwrap();
+        let history = assistants(&service);
+        assert!(
+            matches!(&history[0].content[..], [session_message::AssistantContent::Text(text)] if text.phase.as_ref().and_then(|p| p.as_str()) == Some("commentary"))
+        );
+        assert_eq!(requests.len(), 2, "commentary is not a final answer");
+        if reply == COMMENTARY {
+            assert_recovery_failure(&history[1], NO_ANSWER_AFTER_RECOVERY);
+        } else {
+            assert!(history[1].error.is_none());
+            assert!(history[1].content.iter().any(|part| matches!(part, session_message::AssistantContent::Text(text) if text.phase.as_ref().and_then(|p| p.as_str()) == Some("final_answer"))));
+        }
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+    }
 }
 
 #[compio::test]

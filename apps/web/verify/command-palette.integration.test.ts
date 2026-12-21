@@ -42,10 +42,12 @@ async function search(page: Page, query: string) {
 test("the header button opens a labelled combobox over grouped actions and Escape returns focus to it", async () => {
   const page = await openChat("desktop")
   try {
-    const trigger = await page.evaluate(`(() => { const button = document.querySelector('.app-header__palette'); const box = button.getBoundingClientRect(); return { label: button.getAttribute('aria-label'), width: box.width, height: box.height } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, label: (decodeNullable(decodeString))(record["label"]), width: (decodeNumber)(record["width"]), height: (decodeNumber)(record["height"]) } })
+    const trigger = await page.evaluate(`(() => { const button = document.querySelector('.app-header__palette'); const box = button.getBoundingClientRect(); const footer = button.closest('.composer-toolbar, .status-footer')?.getBoundingClientRect(); const header = document.querySelector('.top-bar')?.getBoundingClientRect(); return { label: button.getAttribute('aria-label'), width: box.width, height: box.height, footerHeight: footer ? Math.round(footer.height) : null, headerHeight: header ? Math.round(header.height) : null } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, label: (decodeNullable(decodeString))(record["label"]), width: (decodeNumber)(record["width"]), height: (decodeNumber)(record["height"]), footerHeight: (decodeNullable(decodeNumber))(record["footerHeight"]), headerHeight: (decodeNullable(decodeNumber))(record["headerHeight"]) } })
     expect(trigger.label).toBe("Open command palette")
     expect(trigger.width).toBeGreaterThanOrEqual(36)
-    expect(trigger.height).toBeGreaterThanOrEqual(36)
+    expect(trigger.height).toBe(32)
+    expect(trigger.footerHeight).toBe(32)
+    expect(trigger.headerHeight).toBe(65)
     await page.evaluate(`document.querySelector('.app-header__palette').click()`)
     await wait(page, paletteOpen)
     expect(await page.evaluate(`(() => { const input = document.getElementById('command-palette-input'); const list = document.getElementById('command-palette-list'); return { focused: document.activeElement === input, role: input.getAttribute('role'), expanded: input.getAttribute('aria-expanded'), controls: input.getAttribute('aria-controls'), listRole: list.getAttribute('role'), described: document.getElementById(input.getAttribute('aria-activedescendant'))?.getAttribute('role') } })()`)).toEqual({ focused: true, role: "combobox", expanded: "true", controls: "command-palette-list", listRole: "listbox", described: "option" })
@@ -142,6 +144,7 @@ test("an action that needs text fills the composer draft and focuses it; a click
     await search(page, "Go to Usage")
     await page.evaluate(`document.querySelector('dialog.overlay--command-palette [role=option]').click()`)
     await wait(page, `new URL(location.href).pathname === '/remote/usage'`)
+    await page.evaluate(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`)
     expect(await page.evaluate(`document.activeElement === document.querySelector('.app-header__palette')`)).toBe(true)
     await page.evaluate(`document.querySelector('.app-header__palette').click()`)
     await wait(page, paletteOpen)
@@ -253,6 +256,86 @@ test("long command labels and descriptions remain inside the palette list", asyn
   } finally { await page.close() }
 }, 60_000)
 
+test("bare $ scopes to Skills, returning from Choose model or detached opener restores focus, arrows navigate options, and clearing search on landing selects first visible option", async () => {
+  const page = await openChat("desktop")
+  try {
+    await page.evaluate(shortcut("k", { ctrl: true }))
+    await wait(page, paletteOpen)
+    await search(page, "$")
+    const skillScoped = await page.evaluate(`(() => {
+      const headings = [...document.querySelectorAll('.command-palette__heading')].map(h => h.textContent)
+      const count = document.querySelectorAll('dialog.overlay--command-palette [role=option]').length
+      return { headings, count }
+    })()`, decodeRecord)
+    expect(decodeArray(decodeString)(skillScoped["headings"])).toEqual(["Skills"])
+    expect(decodeNumber(skillScoped["count"])).toBeGreaterThan(0)
+
+    await search(page, "/models")
+    await page.evaluate(shortcut("Enter", {}))
+    await wait(page, `document.querySelector('.command-palette--models') !== null`)
+    await page.pressEscape()
+    await wait(page, `document.querySelector('.command-palette--models') === null && document.getElementById('command-palette-input') !== null`)
+    expect(await page.evaluate(`document.activeElement?.id === 'command-palette-input'`, decodeBoolean)).toBe(true)
+
+    await search(page, "/models")
+    await page.evaluate(shortcut("Enter", {}))
+    await wait(page, `document.querySelector('.command-palette--models') !== null`)
+    await page.evaluate(`[...document.querySelectorAll('.command-palette--models button')].find(btn => btn.textContent?.trim() === 'Back to actions')?.click()`)
+    await wait(page, `document.querySelector('.command-palette--models') === null && document.getElementById('command-palette-input') !== null`)
+    expect(await page.evaluate(`document.activeElement?.id === 'command-palette-input'`, decodeBoolean)).toBe(true)
+
+    const moved = await page.evaluate(`(() => {
+      const input = document.getElementById('command-palette-input')
+      const options = [...document.querySelectorAll('dialog.overlay--command-palette [role=option]')]
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+      const active = document.getElementById(input.getAttribute('aria-activedescendant'))
+      const listRect = document.getElementById('command-palette-list').getBoundingClientRect()
+      const activeRect = active?.getBoundingClientRect()
+      return {
+        second: active?.id === options[1]?.id,
+        inView: !!activeRect && activeRect.top >= listRect.top - 1 && activeRect.bottom <= listRect.bottom + 1,
+      }
+    })()`, decodeRecord)
+    expect(moved["second"]).toBe(true)
+    expect(moved["inView"]).toBe(true)
+
+    await page.pressEscape()
+    await wait(page, paletteClosed)
+
+    await page.evaluate(`(() => {
+      const btn = document.createElement('button')
+      btn.id = 'ephemeral-palette-opener'
+      btn.textContent = 'Open'
+      document.body.appendChild(btn)
+      btn.focus()
+      btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
+    })()`)
+    await wait(page, paletteOpen)
+    await page.evaluate(`document.getElementById('ephemeral-palette-opener')?.remove()`)
+    await page.pressEscape()
+    await wait(page, paletteClosed)
+    expect(await page.evaluate(`document.activeElement === document.querySelector('.app-header__palette')`, decodeBoolean)).toBe(true)
+  } finally { await page.close() }
+
+  const landing = await openChat("desktop", "view=chat&noSelection=1")
+  try {
+    await landing.evaluate(shortcut("k", { ctrl: true }))
+    await wait(landing, paletteOpen)
+    await search(landing, "settings")
+    await search(landing, "")
+    const landingNav = await landing.evaluate(`(() => {
+      const input = document.getElementById('command-palette-input')
+      const options = [...document.querySelectorAll('dialog.overlay--command-palette [role=option]')]
+      const first = input.getAttribute('aria-activedescendant') === options[0]?.id
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+      const second = input.getAttribute('aria-activedescendant') === options[1]?.id
+      return { first, second }
+    })()`, decodeRecord)
+    expect(landingNav["first"]).toBe(true)
+    expect(landingNav["second"]).toBe(true)
+  } finally { await landing.close() }
+}, 60_000)
+
 async function wait(page: Page, expression: string) {
   for (let index = 0; index < 50; index++) {
     if (await page.evaluate(expression)) return
@@ -261,3 +344,35 @@ async function wait(page: Page, expression: string) {
   throw new Error(`Timed out: ${expression}; ${await page.evaluate(`JSON.stringify({ url: location.href, dialog: document.querySelector('dialog')?.outerHTML?.slice(0, 600), active: document.activeElement?.outerHTML?.slice(0, 200) })`, decodeString)}`)
 }
 async function ready() { return fetch(`${fixtureOrigin}/verify/remote.html`).then((response) => response.ok, () => false) }
+
+test("composition owns arrow keys, Enter and the palette shortcut without changing selection", async () => {
+  const page = await openChat("desktop")
+  try {
+    await page.evaluate(shortcut("k", { ctrl: true }))
+    await wait(page, paletteOpen)
+    const state = await page.evaluate(`(() => {
+      const input = document.getElementById('command-palette-input')
+      const initial = input.getAttribute('aria-activedescendant')
+      const handled = ['ArrowDown','Enter','k'].map(key => input.dispatchEvent(new KeyboardEvent('keydown', { key, ctrlKey:key === 'k', isComposing:true, bubbles:true, cancelable:true })))
+      return {handled, unchanged:initial === input.getAttribute('aria-activedescendant'), open:!!input.closest('dialog[open]')}
+    })()`)
+    expect(state).toEqual({ handled: [true, true, true], unchanged: true, open: true })
+  } finally { await page.close() }
+}, 30_000)
+
+test("a machine switch dismisses the old palette without executing its highlighted command", async () => {
+  const page = await openChat("desktop")
+  try {
+    await page.evaluate(shortcut("k", { ctrl: true }))
+    await wait(page, paletteOpen)
+    await search(page, "/compact")
+    await wait(page, `!!document.querySelector('.command-palette__option[data-active]')`)
+    await page.evaluate(`(() => {
+      const input = document.querySelector('#command-palette-input')
+      window.remoteConnect('dev_laptop')
+      input.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true, cancelable:true}))
+    })()`)
+    await wait(page, paletteClosed)
+    expect(await page.evaluate(`remoteMutationReport().length`, decodeNumber)).toBe(0)
+  } finally { await page.close() }
+}, 30_000)

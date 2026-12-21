@@ -23,7 +23,7 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-16T10:40:08Z'
+  at: '2026-12-20T07:18:56Z'
 verified: []
 ---
 
@@ -31,7 +31,9 @@ verified: []
 
 An explicit Meeting owner prompt uses ordinary Session admission, a stable input ID and a Location check. Mixed meeting speech does not authorize work. Leaving does not interrupt the private engineering Session.[^runtime-doc]
 
-A pending selection or submission is not an acknowledgment. Dependent sends wait for the model choice, and a lost reply calls for reconciliation against the originating Session rather than a new input.[^runtime-doc]
+A pending selection or submission is not an acknowledgment. Dependent sends wait for the model choice, and a lost reply calls for reconciliation against the originating Session rather than a new input. On Desktop, a queued draft whose referenced answer becomes stale before admission is held unsent in `stale_sends`, restored with its attachments and answer bindings when the composer is empty (or deferred behind a newer draft), and requires an explicit retarget before resending.[^runtime-doc]
+
+On Web, a failed, unavailable, or malformed `session.usageReport` read classifies safe typed failures without raw payloads and retains the prior confirmed total for that Session marked `unavailable`; `unknown_operation` marks the connection unsupported.[^runtime-doc]
 
 YCoding admits a prompt in one store transaction that appends the durable event `session.input.admitted`, inserts the `session_pending` row and inserts a `session_admission_receipt` row before any model work starts.[^arch-doc] Reusing an input ID returns the first admission, and reuse across YCoding Sessions or input kinds is a conflict.[^arch-doc] A YCoding request that sets `resume: false` admits the input without waking execution.[^arch-doc]
 
@@ -39,7 +41,7 @@ YCoding admits a prompt in one store transaction that appends the durable event 
 
 `Execution::wake` hands a YCoding Session to the run coordinator, which keeps one drain entry per Session ID and pins that Session deterministically onto one `compio` core in `CorePool` by FNV-1a Session-ID hash (`apps/core/src/exec.rs`), so that a second wake for a running Session sets a pending-wake flag while different Sessions drain concurrently across cores.[^arch-doc] YCoding Session execution ownership is process-local, and every runtime that opens a store file takes its lock file so a second runtime cannot open the same store.[^arch-doc]
 
-Deleting a Session does not require a live worktree. A deletion command ID identifies the committed root deletion event for retries. Cancellation is signalled before the receipt, but retiring the runner can finish later.[^spec-v2] Committing the deletion also retires the Session's saved interactive scenarios and records a tombstone, so a later event for that Session is rejected rather than recreating it.[^runtime-doc] Web keeps the latest pending settings in separate wire-compatible groups while a request is in flight.[^runtime-doc]
+Deleting a Session does not require a live worktree. A deletion command ID identifies the committed root deletion event for retries. Cancellation is signalled before the receipt, but retiring the runner can finish later.[^spec-v2] Committing the deletion also retires that Session's saved interactive scenarios and records a tombstone, so a later event for that Session is rejected rather than recreating it.[^runtime-doc] Web keeps the latest pending settings in separate wire-compatible groups while a request is in flight.[^runtime-doc]
 
 ## Saved Scenarios
 
@@ -49,15 +51,17 @@ A saved interactive scenario is durable Session data, not client state. `session
 
 YCoding prompts steer by default, and a `queue` input stays pending until its Session would go idle.[^arch-doc] At a Step boundary the YCoding runner promotes every `steer` input plus at most one `queue` input, and promotion inserts the message row and deletes the pending row in the same write.[^arch-doc] YCoding records `session.input.consumed` as a separate fact after the first provider stream event.[^arch-doc]
 
+A directly submitted queued prompt with an advertised edit revision can replace its text in place through `session.pending.edit`. Its identity, order, attachments and original receipt stay fixed. Stale edits and attempts to edit a steered, withdrawn or promoted input fail without another admission.[^runtime-doc][^spec-v2]
+
 ## Steps
 
 One YCoding Step is one logical model call with one provider stream call per physical attempt, and every Step that records a start records exactly one end or failure.[^agents]
 
 `session.switchModel` records the requested model and validates availability before activation. Activation waits for the current logical Step, including fallbacks and tool settlement, without interrupting the request or waking an idle Session. Pending decisions can settle on the same connection during a switch or its capacity check without reordering ordinary Session writes. The next Step reads the saved model after selection and context-fit checks settle.[^runtime-doc][^spec-v2]
 
-A silent `stop` can finish a handback, progress or TeamView observation without another reply. A tool-result follow-up or a completion-only Step can do the same only while work is still outstanding: an active child, an outstanding shell job of the Session, or one owned by a descendant task that is active or completed in the background (or with a question notification); the last completion needs an answer. Co-promoted user input still needs an answer. A runtime notice such as a finished shell job is admitted first and follows the same wake gates when still pending and un-reverted: it wakes a root Session or a `running` task, and reactivates a `completed` or `supervising` task when no open review blocks resume; a waiting, held, terminal, reverted or review-blocked task is not resumed, and an admit-only notice wakes nothing.[^runtime-doc][^spec-v2]
+A silent `stop` can finish a handback, progress or TeamView observation without another reply. An internal tool-result follow-up or a completion-only Step can do the same only while work is still outstanding: an active child, an outstanding shell job of that Session, or one owned by a descendant task that is active or completed in the background (or with a question notification); the last completion needs an answer. A direct user prompt still needs a final reply across tool Steps, even with co-promoted notices, running children or background shells. Commentary and text before tools do not count as the final reply. A runtime notice such as a finished shell job is admitted first and follows the same wake gates when still pending and un-reverted: it wakes a root Session or a `running` task, and reactivates a `completed` or `supervising` task when no open review blocks resume; a waiting, held, terminal, reverted or review-blocked task is not resumed, and an admit-only notice wakes nothing.[^runtime-doc][^spec-v2]
 
-A silent response that needs an answer, a truncated response or a safely recoverable malformed response can start one text-only recovery Step for the same promoted input. A request-only reminder asks for an answer based on the available evidence without repeating tool calls. Failed text remains in the transcript but does not become an answer or enter later provider requests. An unsettled draft cannot execute a local tool.[^runtime-doc][^spec-v2]
+A silent response that needs an answer, a truncated response or a safely recoverable malformed response can start one text-only recovery Step for the same promoted input. A request-only reminder asks for an answer based on the available evidence without repeating tool calls. Failed text remains in the transcript but does not become an answer or enter later provider requests. An unsettled draft cannot execute a local tool. If recovery ends with `provider.invalid-output` while an active Goal waits on a child or shell, the failure remains visible and the Goal waits without another steer or a change to its counters.[^runtime-doc][^spec-v2]
 
 ## Autonomy
 

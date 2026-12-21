@@ -270,6 +270,42 @@ async fn push_follows_catch_up(change: impl AsyncFn(&str), id: &str, pass_while_
 }
 
 #[compio::test]
+async fn local_archive_and_restore_refresh_remote_inventory_once_per_change() {
+    use ycoding_core::session::lifecycle::Change;
+    let _serial = SERIAL.lock().await;
+    let id = ycoding_core::ycoding_schema::session::Id::new("ses_remote_archive").unwrap();
+    insert_session_of("prj_one", "ses_remote_archive", "/project", None).await;
+    catch_up().await;
+    let mut session = connect().await;
+    let generation = session.opening.generation;
+    for archived in [true, false] {
+        let change = || {
+            if archived {
+                Change::Archive
+            } else {
+                Change::Unarchive
+            }
+        };
+        assert!(world().core.sessions.change(&id, change()).await.unwrap());
+        catch_up().await;
+        first_invalidation(
+            &mut session.relay,
+            generation,
+            if archived { "archive" } else { "restore" },
+            PUSH_WITHIN,
+        )
+        .await;
+        assert!(world().core.sessions.change(&id, change()).await.unwrap());
+        catch_up().await;
+        assert_eq!(
+            invalidations_within(&mut session.relay, generation, QUIET).await,
+            0
+        );
+    }
+    session.close().await;
+}
+
+#[compio::test]
 async fn family_refresh_wakes_after_shell_deletion_without_a_status_change() {
     let _serial = SERIAL.lock().await;
     catch_up().await;

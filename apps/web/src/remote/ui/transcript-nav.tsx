@@ -1,10 +1,13 @@
 import { For, Show, createComputed, createEffect, createMemo, createSignal, on, onCleanup, onMount, useContext, type JSX } from "solid-js"
+import { validSessionForkMessageID } from "@ycoding-ai/remote"
+import { Icon } from "../../ui/icon"
+import { copyText } from "./clipboard"
 import { EvidenceContext } from "./evidence-context"
 import { Portal } from "solid-js/web"
 import { TranscriptActivityRow } from "./conversation"
 import { createDebouncer, createThrottler } from "@tanstack/solid-pacer"
 import { useRemote } from "../context"
-import { dotSteerDisplay, hasCompactionCheckpoint, toolTone, type RemoteMessageView } from "../projection"
+import { dotSteerDisplay, hasCompactionCheckpoint, toolTone, transcriptPartVisible, type RemoteMessageView } from "../projection"
 import type { GuardrailDecisionView } from "../decision-grades"
 import { previewBlocked } from "../artifact"
 import { ArtifactPreview, type PreviewTarget } from "./artifact-preview"
@@ -105,7 +108,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   let touchY: number | undefined
   let contentUpdate = false
   const [loadingOlder, setLoadingOlder] = createSignal(false)
-  const [returnAnchor, setReturnAnchor] = createSignal<number>()
+  const [returnAnchor, setReturnAnchor] = createSignal<TranscriptPosition>()
   const [screenNotice, setScreenNotice] = createSignal<string>()
   let noticeTimer: ReturnType<typeof setTimeout> | undefined
   onCleanup(() => clearTimeout(noticeTimer))
@@ -330,10 +333,63 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     virtual.virtualizer.scrollToOffset(0, { behavior: jumpBehavior() })
     void loadOlder().then(() => { if (jumpingTop) virtual.virtualizer.scrollToOffset(0) })
   }
+  const promptSource = createMemo(() => JSON.stringify([remote.state().activeDeviceID, activeSession(), remote.state().view?.sourceEpoch]))
+  const [forking, setForking] = createSignal<string>()
+  const promptActions = (id: string) => {
+    const source = promptSource()
+    const message = () => {
+      const index = virtual.indexByKey().get(id)
+      const entry = index === undefined ? undefined : rows()[index]
+      return entry?.kind === "message" && source === promptSource() ? entry.message : undefined
+    }
+    const prompt = () => {
+      const item = message()
+      return item?.kind === "user" ? item.text : item && dotSteerDisplay(item)?.text
+    }
+    const canFork = () => {
+      const item = message()
+      const state = remote.state()
+      return item?.kind === "user" && item.state === "consumed" && validSessionForkMessageID(item.id) && state.view?.id === activeSession() &&
+        state.connection.kind === "connected" && state.transport.kind === "open" && !forking()
+    }
+    const report = (text: string) => {
+      if (!mounted || !active() || source !== promptSource()) return
+      clearTimeout(noticeTimer)
+      setScreenNotice(text)
+      noticeTimer = setTimeout(() => setScreenNotice(undefined), 6_000)
+    }
+    const fork = async () => {
+      const session = activeSession()
+      if (!session || !canFork()) return
+      setForking(id)
+      const result = await remote.store.forkSession(session, id)
+      if (source !== promptSource()) return
+      setForking(undefined)
+      report(result.message)
+    }
+    const copy = async () => {
+      const text = prompt()
+      if (text) report(await copyText(text) ? "Prompt copied." : "Could not copy the prompt.")
+    }
+    return <div class="transcript-navigation__map-actions">
+      <button type="button" class="button button--ghost button--icon" aria-label="Copy prompt" data-tooltip="Copy prompt" disabled={!prompt()} onClick={() => void copy()}><Icon name="copy" size={16} /></button>
+      <button type="button" class="button button--ghost button--icon" aria-label="Fork at prompt" data-tooltip={canFork() ? "Fork at prompt" : "Choose a delivered prompt on a connected Session"} disabled={!canFork()} onClick={() => void fork()}><Icon name="git-fork" size={16} /></button>
+    </div>
+  }
+  createEffect(on(promptSource, () => {
+    setForking(undefined)
+    setReturnAnchor(undefined)
+    setScreenNotice(undefined)
+    pendingFocus = undefined
+  }, { defer: true }))
   const selectPrompt = (id: string) => {
     const index = virtual.indexByKey().get(id)
     if (!scrollRoot || index === undefined) return
-    if (returnAnchor() === undefined) setReturnAnchor(scrollRoot.scrollTop)
+    if (returnAnchor() === undefined) {
+      const top = scrollRoot.scrollTop
+      const anchor = virtual.virtualizer.getVirtualItems().find(item => item.end > top)
+      setReturnAnchor(anchor ? { top, key: String(anchor.key), offset: anchor.start - top } : { top })
+    }
     jumping = false
     jumpingTop = false
     selecting = true
@@ -345,9 +401,13 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     virtual.virtualizer.scrollToIndex(index, { align: "start", behavior: jumpBehavior() })
   }
   const returnToAnchor = () => {
-    const top = returnAnchor()
+    const anchor = returnAnchor()
     setReturnAnchor(undefined)
-    if (!scrollRoot || top === undefined) return
+    pendingFocus = undefined
+    if (!scrollRoot || !anchor) return
+    const index = anchor.key ? virtual.indexByKey().get(anchor.key) : undefined
+    const item = index === undefined ? undefined : virtual.virtualizer.measurementsCache[index]
+    const top = item && item.key === anchor.key ? item.start - (anchor.offset ?? 0) : anchor.top
     jumping = false
     jumpingTop = false
     selecting = true
@@ -515,22 +575,94 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     }
     start()
     createEffect(() => { if (active()) start(); else stop() })
+    let jumpRevision = 0
+    let revealedTool: string | undefined
+    const releaseTool = () => {
+      if (revealedTool !== undefined) virtual.release(revealedTool)
+      revealedTool = undefined
+    }
+    let promptOrigin: HTMLElement | undefined
+    const closeMap = () => {
+      wrapper?.removeAttribute("data-prompt-map")
+      promptOrigin = undefined
+    }
+    createEffect(on(promptSource, () => {
+      jumpRevision++
+      releaseTool()
+      closeMap()
+    }, { defer: true }))
+    const leaveMap = (event: FocusEvent) => {
+      if (event.target instanceof Element && event.target.closest(".transcript-navigation__rail") &&
+        !(event.relatedTarget instanceof Element && event.relatedTarget.closest(".transcript-navigation__rail"))) closeMap()
+    }
+    const dismissMap = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing || !wrapper?.hasAttribute("data-prompt-map")) return
+      event.stopPropagation()
+      event.preventDefault()
+      const origin = promptOrigin
+      closeMap()
+      if (origin?.isConnected && origin !== document.body && !origin.closest("[inert]")) origin.focus({ preventScroll: true })
+      if (document.activeElement instanceof HTMLElement && document.activeElement.closest(".transcript-navigation__rail")) document.activeElement.blur()
+    }
+    wrapper?.addEventListener("focusout", leaveMap)
+    wrapper?.addEventListener("keydown", dismissMap)
     const stopScreen = onScreenEvent((screen, event) => {
+      const revision = ++jumpRevision
+      releaseTool()
+      if (screen !== 78) closeMap()
       if (!active() || (screen !== 78 && screen !== 79 && screen !== 80)) return
       if (!claimSessionToolJump(event)) return
       clearTimeout(noticeTimer)
-      const target = wrapper ? resolveTranscriptScreenTarget<HTMLElement>(wrapper, screen) : undefined
+      if (!wrapper) return
+      const rendered = resolveTranscriptScreenTarget<HTMLElement>(wrapper, screen)
+      if (!rendered && screen !== 78) {
+        const source = rows().findLast(row => row.kind === "message" && (screen === 80
+          ? row.message.kind === "recall"
+          : row.message.kind === "assistant" && row.message.parts.some(part => part.kind === "tool" && transcriptPartVisible(part))))
+        if (source) {
+          revealedTool = source.id
+          virtual.reveal(source.id)
+        }
+      }
+      const row = revealedTool && list?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(revealedTool)}"]`)
+      const target = rendered ?? (row ? resolveTranscriptScreenTarget<HTMLElement>(row, screen) : undefined)
       if (!target) {
+        releaseTool()
         setScreenNotice(sessionToolPrerequisite(screen))
         noticeTimer = setTimeout(() => setScreenNotice(undefined), 6_000)
         return
       }
       setScreenNotice(undefined)
+      const owner = remote.state()
+      if (screen === 78 && wrapper) {
+        if (document.activeElement instanceof HTMLElement && !document.activeElement.closest(".transcript-navigation__rail")) promptOrigin = document.activeElement
+        wrapper.setAttribute("data-prompt-map", "")
+      }
+      if (screen !== 78) setFollowing(false)
       if (target.shouldClick) target.element.click()
       queueMicrotask(() => {
-        target.element.scrollIntoView?.({ block: "nearest" })
+        const current = remote.state()
+        if (jumpRevision !== revision || !active() || !mounted || !wrapper?.contains(target.element) ||
+          current.activeDeviceID !== owner.activeDeviceID || current.activeSessionID !== owner.activeSessionID || current.generation !== owner.generation || current.view?.sourceEpoch !== owner.view?.sourceEpoch) return
+        if (screen !== 78) {
+          if (scrollRoot && row) virtual.write(scrollRoot, scrollRoot.scrollTop + target.element.getBoundingClientRect().top - scrollRoot.getBoundingClientRect().top)
+          target.element.scrollIntoView({ block: "nearest" })
+          target.element.focus({ preventScroll: true })
+          return
+        }
         target.element.focus({ preventScroll: true })
+        const ticks = target.element.closest(".transcript-navigation__ticks")
+        if (!ticks) return
+        const bounds = ticks.getBoundingClientRect()
+        const tick = target.element.getBoundingClientRect()
+        if (tick.top < bounds.top) ticks.scrollTop += tick.top - bounds.top
+        if (tick.bottom > bounds.bottom) ticks.scrollTop += tick.bottom - bounds.bottom
       })
+    })
+    onCleanup(() => {
+      releaseTool()
+      wrapper?.removeEventListener("focusout", leaveMap)
+      wrapper?.removeEventListener("keydown", dismissMap)
     })
     onCleanup(() => { stopScreen(); mounted = false; stop(); if (settling !== undefined) cancelAnimationFrame(settling) })
   })
@@ -555,8 +687,6 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     const current = activeSession()
     if (current !== sessionID) {
       sessionID = current
-      setReturnAnchor(undefined)
-      setScreenNotice(undefined)
       setFollowing(placed() === undefined)
       jumping = false
       jumpingTop = false
@@ -573,8 +703,8 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     jumping = false
     setFollowing(false)
   }
-  return <div class="transcript-navigation" classList={{ "transcript-navigation--empty": ids().length === 0 }} ref={wrapper} data-running={status() === "running" ? "" : undefined} data-waiting={props.waiting ? "" : undefined} data-live={live() ? "" : undefined} onFocusIn={readComponent} onPointerDown={readComponent}>
-    <PromptRail prompts={ticks()} visible={visible()} onSelect={selectPrompt} />
+  return <div class="transcript-navigation" classList={{ "transcript-navigation--empty": ids().length === 0 && !screenNotice() }} ref={wrapper} data-running={status() === "running" ? "" : undefined} data-waiting={props.waiting ? "" : undefined} data-live={live() ? "" : undefined} onFocusIn={readComponent} onPointerDown={readComponent}>
+    <PromptRail prompts={ticks()} visible={visible()} onSelect={selectPrompt} actions={promptActions} />
     <Show when={screenNotice()}>{(message) => <p class="transcript-navigation__history-error" role="status">{message()}</p>}</Show>
     <Show when={historyHeader() === "loading"}><div class="transcript-navigation__history-loading"><LoadingPlaceholder kind="history" label="Loading older messages…" /></div></Show>
     <Show when={historyHeader() === "beginning"}><p class="transcript-navigation__beginning">Beginning of conversation</p></Show>

@@ -988,3 +988,201 @@ fn replay_audition_plays_disclosed_non_selected_voice_without_mutating_draft() {
     let _ = lab.play_cue(CueKind::Listen);
     assert!(!lab.last_audition_is_cloud());
 }
+
+#[test]
+fn toggle_preview_cancels_independently_previewed_voice_instead_of_restarting_selected() {
+    let mut lab = Lab::new(Prefs::default());
+    assert_eq!(lab.draft.voice(), Some("Kore"));
+    let Effect::Play {
+        generation,
+        audition,
+    } = lab.preview_voice("Puck")
+    else {
+        panic!("expected independent preview start");
+    };
+    assert_eq!(audition.selection().unwrap().voice, "Puck");
+    assert!(lab.started(generation, vec![0.4; BARS], 3.0));
+    assert!(lab.advanced(generation, 1.2));
+    assert!(lab.played_bars() > 0);
+    assert!(lab.is_playing_voice("Puck"));
+    assert!(!lab.is_playing_voice("Kore"));
+    assert_eq!(lab.playing_voice(), Some("Puck"));
+    let (elapsed, total, ratio) = lab.playback_progress();
+    assert!((elapsed - 1.2).abs() < 1e-6);
+    assert!((total - 3.0).abs() < 1e-6);
+    assert!((ratio - 0.4).abs() < 1e-5);
+
+    let stop = lab.toggle_preview();
+    assert_eq!(
+        stop,
+        Effect::Stop,
+        "stopping an independently previewed voice must cancel playback rather than starting the selected voice"
+    );
+    assert_eq!(lab.playback, Playback::Idle);
+    assert_eq!(lab.played_bars(), 0);
+    assert_eq!(lab.playback_progress(), (0., 0., 0.));
+    assert!(!lab.is_playing_voice("Puck"));
+    assert!(!lab.advanced(generation, 2.0));
+    assert_eq!(lab.draft.voice(), Some("Kore"));
+}
+
+#[test]
+fn switching_provider_or_locale_clears_stale_previewed_voice_and_cancels_playback() {
+    let mut lab = Lab::new(Prefs::default());
+    let Effect::Play { generation, .. } = lab.preview_voice("Puck") else {
+        panic!("expected Gemini preview start");
+    };
+    assert_eq!(lab.previewed_voice(), Some("Puck"));
+
+    let switched = lab.choose_source(Source::OpenaiRealtime);
+    assert_eq!(switched, Effect::Stop);
+    assert_eq!(lab.playback, Playback::Idle);
+    assert_eq!(
+        lab.previewed_voice(),
+        None,
+        "switching providers must clear the previous provider's previewed voice"
+    );
+    assert!(!lab.started(generation, vec![0.5; BARS], 2.0));
+    assert_eq!(lab.draft.source, Source::OpenaiRealtime);
+
+    let openai_voice = lab.draft.voice().expect("OpenAI default voice").to_owned();
+    let Effect::Play { .. } = lab.preview_voice(&openai_voice) else {
+        panic!("expected OpenAI preview start");
+    };
+    assert_eq!(lab.previewed_voice(), Some(openai_voice.as_str()));
+
+    let locale_switched = lab.choose_locale(Locale::Th);
+    assert_eq!(locale_switched, Effect::Stop);
+    assert_eq!(
+        lab.previewed_voice(),
+        None,
+        "switching locale must clear the previous previewed voice"
+    );
+}
+
+#[test]
+fn persona_and_cue_active_playback_track_exact_audition_without_cross_highlighting() {
+    let mut lab = Lab::new(Prefs::default());
+    let Effect::Play { .. } = lab.choose_persona(Persona::Coach) else {
+        panic!("expected persona preview start");
+    };
+    assert!(lab.is_playing_persona(Persona::Coach));
+    assert!(!lab.is_playing_persona(Persona::Direct));
+    assert!(!lab.is_playing_cue(Cue::Glass));
+
+    let Effect::Play { .. } = lab.choose_cue(Cue::Felt) else {
+        panic!("expected cue preview start");
+    };
+    assert!(lab.is_playing_cue(Cue::Felt));
+    assert!(!lab.is_playing_cue(Cue::Glass));
+    assert!(!lab.is_playing_persona(Persona::Coach));
+    assert_eq!(lab.toggle_preview(), Effect::Stop);
+    assert!(!lab.is_playing_cue(Cue::Felt));
+}
+
+#[test]
+fn failed_preview_cannot_be_retried_during_playback_or_after_changing_account_or_language() {
+    let mut lab = Lab::new(Prefs::default());
+    for change in [0, 1, 2, 3] {
+        let Effect::Play { generation, .. } = lab.toggle_preview() else {
+            panic!("expected preview")
+        };
+        assert_eq!(lab.retry(), Effect::None);
+        assert!(lab.finished(generation, Some("Service busy".into())));
+        assert!(lab.has_retryable_audition());
+        match change {
+            0 => lab.choose_profile(Some("work".into())),
+            1 => lab.choose_locale(Locale::Th),
+            2 => lab.choose_source(Source::OpenaiRealtime),
+            _ => lab.interrupt(),
+        };
+        assert_eq!(lab.retry(), Effect::None);
+        assert!(!lab.has_retryable_audition());
+        assert!(lab.error.is_none());
+    }
+}
+
+#[test]
+fn voice_route_binds_audition_chat_and_live_to_one_runtime_choice_and_rejects_rotation() {
+    let token = "a".repeat(64);
+    let mut caps = crate::meeting::Capabilities {
+        voice_enabled: Some(true),
+        voice_configured: Some(true),
+        voice_provider: Some("google".into()),
+        voice_routes: Some(crate::meeting::VoiceRoutes {
+            revision: None,
+            choices: vec![crate::meeting::VoiceRouteChoice {
+                provider: "openai".into(),
+                label: "Studio".into(),
+                model: "Realtime".into(),
+                token: token.clone(),
+                selected: false,
+            }],
+        }),
+        ..Default::default()
+    };
+    let mut prefs = Prefs::default();
+    prefs.set_source(Source::OpenaiRealtime);
+    prefs.set_profile(Some("legacy".into()));
+    prefs.set_route_token(Some(token.clone()));
+    prefs.set_live_cloud(true);
+    let route = prefs.resolve_route(&caps).unwrap();
+    assert_eq!(route.cloud, Cloud::OpenaiRealtime);
+    assert_eq!(route.label.as_deref(), Some("Studio"));
+    assert!(route.available(&caps));
+    let mut lab = Lab::new(prefs.clone());
+    let Effect::Play { audition, .. } = lab.preview_voice("cedar") else {
+        panic!("expected preview")
+    };
+    let mut preview = audition.selection().unwrap();
+    preview.bind(&route);
+    for selection in [
+        preview,
+        prefs.chat_selection().unwrap(),
+        prefs.live_selection().unwrap(),
+    ] {
+        let options = selection.options();
+        assert_eq!(options.route_token.as_deref(), Some(token.as_str()));
+        assert!(options.profile.is_none());
+        assert!(!format!("{selection:?}").contains(&token));
+    }
+    caps.voice_routes.as_mut().unwrap().choices[0].token = "b".repeat(64);
+    assert!(!route.available(&caps));
+    assert!(prefs.resolve_route(&caps).is_none());
+    caps.voice_routes = None;
+    assert!(prefs.resolve_route(&caps).is_none());
+}
+
+#[test]
+fn runtime_voice_preferences_restore_across_reconnects_without_crossing_backends() {
+    let fixture = Fixture::new();
+    let own = runtime_path(&fixture.file(), crate::ui::Mode::Own, None);
+    let managed = runtime_path(&fixture.file(), crate::ui::Mode::Shared, None);
+    let remote = runtime_path(
+        &fixture.file(),
+        crate::ui::Mode::Shared,
+        Some("https://shared.example"),
+    );
+    assert_ne!(own, managed);
+    assert_ne!(managed, remote);
+    assert!(!remote.to_string_lossy().contains("shared.example"));
+    let mut prefs = Prefs::default();
+    prefs.set_route_token(Some("b".repeat(64)));
+    prefs.save(&remote).unwrap();
+    assert_eq!(Prefs::load(&remote).unwrap(), prefs);
+    assert_eq!(Prefs::load(&own).unwrap(), Prefs::default());
+    assert_eq!(Prefs::load(&managed).unwrap(), Prefs::default());
+}
+
+#[test]
+fn runtime_route_does_not_reuse_a_legacy_global_cloud_opt_in() {
+    let fixture = Fixture::new();
+    let mut global = Prefs::default();
+    global.set_route_token(Some("a".repeat(64)));
+    global.set_live_cloud(true);
+    global.persona = Persona::Coach;
+    let restored = Prefs::load_runtime(&fixture.file(), &global).unwrap();
+    assert!(restored.route_token.is_none());
+    assert!(restored.live_selection().is_none());
+    assert_eq!(restored.persona, Persona::Coach);
+}

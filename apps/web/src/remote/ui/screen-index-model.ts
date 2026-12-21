@@ -418,6 +418,23 @@ export function isUsageReportScreenNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 117 && value <= 129
 }
 
+export function shouldShowOpsNav(state: {
+  readonly audioActive: boolean
+  readonly settingsVisible: boolean
+  readonly floorDesks: boolean
+  readonly usageActive: boolean
+  readonly reviewAt?: number
+}): boolean {
+  return (
+    !state.audioActive &&
+    !state.settingsVisible &&
+    !state.floorDesks &&
+    !state.usageActive &&
+    !isFilesScreenNumber(state.reviewAt) &&
+    !isUsageReportScreenNumber(state.reviewAt)
+  )
+}
+
 export function isRoutableScreenNumber(value: unknown): value is number {
   return isValidScreenNumber(value)
 }

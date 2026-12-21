@@ -28,14 +28,6 @@ export type ScreenJumpResult = {
   readonly target: "sessions" | "files" | "none"
 }
 
-export type RetryBlockDetail = {
-  readonly blockID?: string
-  readonly scope?: string
-  readonly origin?: { readonly messageID: string; readonly ordinal: number }
-  readonly claim: () => void
-  readonly onSettled: (ok: boolean, message: string) => void
-}
-
 const FALLBACKS: Readonly<Record<IntelligentNavScreen, FallbackInfo>> = {
   18: {
     prerequisite: "An open Session containing a valid 3D assembly (ycoding-ui scene) answer.",
@@ -91,7 +83,7 @@ export function sanitizeIssuePath(raw: string | undefined): string | undefined {
   if (!raw) return undefined
   const trimmed = raw.trim()
   if (!trimmed || trimmed.includes("{") || trimmed.includes("}") || trimmed.length > 80) return undefined
-  return /^[A-Za-z0-9_$.\[\]-]+$/.test(trimmed) ? trimmed : undefined
+  return /^[A-Za-z0-9_$.[\]-]+$/.test(trimmed) ? trimmed : undefined
 }
 
 function list(node: JumpElement, selector: string): JumpElement[] {
@@ -124,7 +116,10 @@ export function findFirstInteractiveTarget(
     return { element: block, control, blockID: block.dataset.block }
   }
   const block = blocks.find(el => el.dataset.state === "invalid" || el.querySelector('[data-interrupted-update="true"]') !== null)
-  if (!block) return undefined
+  if (!block) {
+    const warning = root.querySelector('[data-interrupted-update="true"]')
+    return warning ? { element: warning, control: warning.querySelector('[data-action="retry-update"]') ?? undefined } : undefined
+  }
   const control = block.querySelector('[data-action="retry-update"]') ?? block.querySelector('[data-interrupted-update="true"]') ?? undefined
   return { element: block, control, blockID: block.dataset.block }
 }
@@ -151,25 +146,4 @@ export function routeIntelligentScreen(
     control: found.control,
     ...info,
   }
-}
-
-export function dispatchRetryBlock(
-  detail: Pick<RetryBlockDetail, "blockID" | "scope" | "origin">,
-  onSettled: (ok: boolean, message: string) => void,
-): boolean {
-  if (typeof window === "undefined" || typeof window.dispatchEvent !== "function") {
-    onSettled(false, "Retry requires an active browser window and open Session.")
-    return false
-  }
-  let claimed = false
-  const payload: RetryBlockDetail = {
-    ...detail,
-    claim: () => { claimed = true },
-    onSettled,
-  }
-  window.dispatchEvent(new CustomEvent("ycoding:retry-block", { detail: payload }))
-  if (!claimed) {
-    onSettled(false, "Retry requires a connected Session reload handler. Your last view is kept.")
-  }
-  return claimed
 }

@@ -2651,6 +2651,7 @@ async fn settled_sweep_keeps_delivery_evidence_only_after_the_pending_admission(
                     delegated_decisions: None,
                     time_created: 1,
                     time_updated: 1,
+                    outcome: None,
                 },
             )?;
             MemberTable::insert(

@@ -459,9 +459,16 @@ pub(super) fn match_evidence<'a>(segments: &'a [Segment], query: &str) -> Vec<&'
         return Vec::new();
     }
     let lowered = trimmed.to_ascii_lowercase();
-    let direct: Vec<_> = segments
-        .iter()
-        .filter(|seg| seg.matches(&lowered))
+    let eligible = || {
+        segments.iter().filter(|seg| {
+            seg.source.as_deref() != Some("gap")
+                && !seg.text.trim().is_empty()
+                && !seg.id.trim().is_empty()
+        })
+    };
+    let direct: Vec<_> = eligible()
+        .filter(|seg| seg.text.to_ascii_lowercase().contains(&lowered))
+        .take(5)
         .collect();
     if !direct.is_empty() {
         return direct;
@@ -473,10 +480,9 @@ pub(super) fn match_evidence<'a>(segments: &'a [Segment], query: &str) -> Vec<&'
     if terms.is_empty() {
         return Vec::new();
     }
-    let scored: Vec<(&Segment, usize)> = segments
-        .iter()
+    let scored: Vec<(&Segment, usize)> = eligible()
         .filter_map(|seg| {
-            let haystack = format!("{} {}", seg.text, seg.source_label()).to_ascii_lowercase();
+            let haystack = seg.text.to_ascii_lowercase();
             let hits = terms
                 .iter()
                 .filter(|word| haystack.contains(**word))
@@ -488,6 +494,7 @@ pub(super) fn match_evidence<'a>(segments: &'a [Segment], query: &str) -> Vec<&'
     scored
         .into_iter()
         .filter(|(_, hits)| *hits == best)
+        .take(5)
         .map(|(seg, _)| seg)
         .collect()
 }

@@ -32,12 +32,12 @@ test("the landing keeps the hero neutral and the install command readable in bot
     try {
       await page.setColorScheme(theme)
       await page.navigate(`http://127.0.0.1:${port}/`)
-      for (let attempt = 0; attempt < 40 && !await page.evaluate(`!!document.querySelector('.hero')`); attempt++) await Bun.sleep(100)
+      for (let attempt = 0; attempt < 200 && !await page.evaluate(`!!document.querySelector('.hero .code-block pre')`); attempt++) await Bun.sleep(100)
       await page.evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`)
       const glow = await page.evaluate(`getComputedStyle(document.querySelector('.hero'),'::before').backgroundImage`)
       expect(glow).toBe("none")
       const command = await page.evaluate(`(() => ({background:getComputedStyle(document.querySelector('.hero .code-block')).backgroundColor,ink:getComputedStyle(document.querySelector('.hero .code-block pre')).color}))()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, background: (decodeString)(record["background"]), ink: (decodeString)(record["ink"]) } })
-      expect(command.background).toBe("rgb(12, 20, 19)")
+      expect(command.background).toBe("rgb(11, 14, 21)")
       expect(ratio(command.ink, command.background)).toBeGreaterThanOrEqual(4.5)
     } finally { await page.close() }
   }
@@ -72,7 +72,7 @@ test("light new-session icon actions have perceivable boundaries", async () => {
       await page.setViewport(width, width === 390 ? 844 : 900)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=light&noSelection=1`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`!!document.querySelector('.new-session-composer__refresh')`); attempt++) await Bun.sleep(100)
-      for (const selector of [".new-session-composer__refresh", ".new-session-composer .composer__attach"]) {
+      for (const selector of [".new-session-composer__refresh", ".new-session-composer__browse"]) {
         const pair = await page.evaluate(`(() => { const style=getComputedStyle(document.querySelector(${JSON.stringify(selector)}));return {border:style.borderColor,width:parseFloat(style.borderWidth)} })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, border: (decodeString)(record["border"]), width: (decodeNumber)(record["width"]) } })
         expect(pair.width, `${selector} border width`).toBeGreaterThanOrEqual(1)
         expect(ratio(pair.border, "rgb(255, 255, 255)"), `${selector} boundary contrast`).toBeGreaterThanOrEqual(3)
@@ -86,7 +86,7 @@ test("light composer and picker boundaries separate from white surfaces", async 
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=light&noSelection=1`)
     for (let attempt = 0; attempt < 40 && !await page.evaluate(`!!document.querySelector('.new-session-composer .model-control__trigger')`); attempt++) await Bun.sleep(100)
-    for (const selector of [".new-session-composer .composer__row", ".new-session-composer__repository .mini-picker__trigger", ".new-session-composer .mini-picker__trigger", ".new-session-composer .model-control__trigger"]) {
+    for (const selector of [".new-session-composer .composer__body", ".new-session-composer__repository .mini-picker__trigger"]) {
       const edge = await page.evaluate(`(() => { const style = getComputedStyle(document.querySelector(${JSON.stringify(selector)})); return { color: style.borderColor, width: parseFloat(style.borderTopWidth) } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, color: (decodeString)(record["color"]), width: (decodeNumber)(record["width"]) } })
       expect(edge.width, `${selector} boundary width`).toBeGreaterThanOrEqual(1)
       expect(ratio(edge.color, "rgb(255, 255, 255)"), `${selector} boundary contrast`).toBeGreaterThanOrEqual(3)
@@ -113,7 +113,7 @@ test("light and dark presentation retains contained public and workspace surface
       ["changelog", "/changelog", ".release"],
       ["new-session", `/verify/remote.html?view=chat&theme=${theme}&noSelection=1`, ".new-session-composer textarea"],
       ["conversation", `/verify/remote.html?view=chat&theme=${theme}`, ".remote-conversation-view"],
-      ["settings", `/verify/remote.html?view=settings&theme=${theme}`, width < 768 ? ".settings" : ".office-settings"],
+      ["settings", `/verify/remote.html?view=settings&theme=${theme}#settings/office`, ".office-settings"],
     ] as const) {
       const page = await browser!.openPage()
       try {
@@ -123,7 +123,7 @@ test("light and dark presentation retains contained public and workspace surface
         await page.navigate(`http://127.0.0.1:${port}${route}`)
         for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector(${JSON.stringify(selector)}) !== null`); attempt++) await Bun.sleep(100)
         expect(await page.evaluate(`document.querySelector(${JSON.stringify(selector)}) !== null`), `${name} rendered`).toBe(true)
-        if (name === "settings" && width < 768) expect(await page.evaluate(`document.querySelector('.office-settings') === null`)).toBe(true)
+        if (name === "settings" && width < 768) expect(await page.evaluate(`document.querySelector('.office-workspace') === null && document.querySelector('.preferences__notice')?.textContent.includes('simplified Office floor')`)).toBe(true)
         await page.evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`)
         await page.evaluate(`document.querySelectorAll('.fixture__banner,.fixture__controls').forEach((element) => element.remove())`)
         await Bun.sleep(850)

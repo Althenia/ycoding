@@ -56,6 +56,29 @@ fn interactions_local_calls_require_action_completion() {
         defaults: Default::default(),
     });
     let request = Request::new(route.model("fixture"));
+    let mut parser = request.model.route.protocol.parser(&request);
+    let mut events = Vec::new();
+    for frame in [
+        r#"{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"one","name":"lookup"}}"#,
+        r#"{"event_type":"step.delta","index":0,"delta":{"arguments":"{}"}}"#,
+        r#"{"event_type":"step.stop","index":0}"#,
+        r#"{"event_type":"step.start","index":1,"step":{"type":"function_call","id":"two","name":"lookup"}}"#,
+        r#"{"event_type":"interaction.completed","interaction":{"status":"requires_action","usage":{"total_input_tokens":7}}}"#,
+    ] {
+        events.extend(parser.push(&parse_json(frame).unwrap()).unwrap());
+    }
+    let result = ycoding_ai::llm::Response::from_events(events).unwrap();
+    assert_eq!(
+        result.finish_reason,
+        ycoding_ai::llm::FinishReason::Incomplete
+    );
+    assert_eq!(result.usage.unwrap().input_tokens, Some(7.0));
+    assert!(
+        !result
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::ToolCall(_)))
+    );
     for status in [
         None,
         Some("incomplete"),

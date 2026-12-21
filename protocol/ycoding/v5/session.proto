@@ -4,7 +4,7 @@ import "ycoding/v5/foundation.proto";
 import "ycoding/v5/operations.proto";
 import "ycoding/v5/shared.proto";
 
-option (ycoding.v5.operation_range) = { first: 4000 last: 4132 };
+option (ycoding.v5.operation_range) = { first: 4000 last: 4133 };
 
 enum Decision_Item_kind {
   DECISION_ITEM_KIND_PERMISSION = 1 [(ycoding.v5.domain_label) = "permission"];
@@ -2885,6 +2885,7 @@ message SessionPending_User {
   required SessionPending_User_type type = 5;
   required SessionPending_UserData data = 6;
   required SessionPending_User_delivery delivery = 7;
+  optional uint64 editRevision = 8 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
 }
 
 message SessionPending_UserData {
@@ -5002,6 +5003,7 @@ message session_pending_list_Request_params {
 
 message session_pending_list_Request {
   required session_pending_list_Request_params params = 1;
+  optional bool includeEditRevision = 2;
 }
 
 message session_pending_list_Result {
@@ -5062,6 +5064,29 @@ message PendingInputNotFoundError {
   required LosslessString sessionID = 2;
   required LosslessString messageID = 3;
   required LosslessString message = 4;
+}
+
+message session_pending_edit_Request_params {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  required LosslessString messageID = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+}
+
+message session_pending_edit_Request_payload {
+  required uint64 expectedRevision = 1 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  required LosslessString text = 2;
+}
+
+message session_pending_edit_Request {
+  required session_pending_edit_Request_params params = 1;
+  required session_pending_edit_Request_payload payload = 2;
+}
+
+message session_pending_edit_Result_data {
+  required uint64 editRevision = 1 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "9007199254740991" }];
+}
+
+message session_pending_edit_Result {
+  required session_pending_edit_Result_data data = 1;
 }
 
 message session_pending_steer_Request_params {
@@ -11697,6 +11722,25 @@ service server_session {
     option (ycoding.v5.operation) = {
       operation_id: 4106
       diagnostic_name: "session.pending.steer"
+      error_types: "ycoding.v5.SessionNotFoundError"
+      error_types: "ycoding.v5.PendingInputNotFoundError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: SESSION
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc session_pending_edit(session_pending_edit_Request) returns (session_pending_edit_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4133
+      diagnostic_name: "session.pending.edit"
       error_types: "ycoding.v5.SessionNotFoundError"
       error_types: "ycoding.v5.PendingInputNotFoundError"
       error_types: "ycoding.v5.InvalidRequestError"

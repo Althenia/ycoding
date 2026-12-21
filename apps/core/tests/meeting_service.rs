@@ -48,6 +48,7 @@ impl TranscriptionProvider for Echo {
                 start_ms,
                 end_ms: start_ms + 900.0,
                 text: "Service speech".into(),
+                translation: None,
             }])
         })
     }

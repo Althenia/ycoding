@@ -1,10 +1,13 @@
 use crate::{convert, dispatch::Failure};
 use prost::Message;
 use ycoding_core::ycoding_schema::{
-    DomainEncode, JsonObject, JsonValue, LosslessString, agent, command, config, model, provider,
-    reference, skill,
+    DomainEncode, JsonObject, JsonValue, LosslessString, agent, command, config, model, plugin,
+    provider, reference, skill,
 };
 use ycoding_protocol::v5;
+
+pub const MAX_PLUGINS: usize = 200;
+pub const MAX_PLUGIN_TOOLS: usize = 256;
 
 fn choice(value: &LosslessString, values: &[&str]) -> Result<i32, Failure> {
     values
@@ -293,9 +296,107 @@ pub fn reference(info: &reference::Info) -> Result<v5::ReferenceInfo, Failure> {
     })
 }
 
+pub fn skill_scope(scope: ycoding_core::resources::skill::Scope) -> i32 {
+    match scope {
+        ycoding_core::resources::skill::Scope::Global => {
+            v5::ConfigurationScope::ConfigurationscopeGlobal as i32
+        }
+        ycoding_core::resources::skill::Scope::Project => {
+            v5::ConfigurationScope::ConfigurationscopeProject as i32
+        }
+    }
+}
+
+pub fn skill_source(source: skill::SourceKind) -> i32 {
+    match source {
+        skill::SourceKind::Builtin => v5::SkillSource::Builtin as i32,
+        skill::SourceKind::Project => v5::SkillSource::Project as i32,
+        skill::SourceKind::Global => v5::SkillSource::Global as i32,
+        skill::SourceKind::Directory => v5::SkillSource::Directory as i32,
+        skill::SourceKind::Url => v5::SkillSource::Url as i32,
+    }
+}
+
+fn is_logical_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.encode_utf16().count() <= 128
+        && !value.starts_with('.')
+        && !value.starts_with('-')
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
+pub struct SanitizedPlugin {
+    pub id: String,
+    pub kind: Option<v5::PluginKind>,
+    pub tools: Option<Vec<String>>,
+}
+
+pub fn sanitize_plugins(plugins: &[plugin::Info]) -> Result<Vec<SanitizedPlugin>, &'static str> {
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut items = Vec::new();
+    for plugin in plugins {
+        let Some(id) = plugin.id.as_str().filter(|value| is_logical_name(value)) else {
+            continue;
+        };
+        if !seen_ids.insert(id) {
+            continue;
+        }
+        let kind = plugin.kind.map(|kind| match kind {
+            plugin::Kind::Builtin => v5::PluginKind::Builtin,
+            plugin::Kind::Extension => v5::PluginKind::Extension,
+        });
+        let tools = match &plugin.tools {
+            Some(list) => {
+                let mut seen_tools = std::collections::BTreeSet::new();
+                let names: Vec<String> = list
+                    .iter()
+                    .filter_map(|tool| tool.as_str())
+                    .filter(|tool| is_logical_name(tool) && seen_tools.insert(*tool))
+                    .map(str::to_owned)
+                    .collect();
+                if names.len() > MAX_PLUGIN_TOOLS {
+                    return Err("Catalog exceeds the bounded list size");
+                }
+                Some(names)
+            }
+            None => None,
+        };
+        items.push(SanitizedPlugin {
+            id: id.to_owned(),
+            kind,
+            tools,
+        });
+        if items.len() > MAX_PLUGINS {
+            return Err("Catalog exceeds the bounded list size");
+        }
+    }
+    Ok(items)
+}
+
+pub fn plugins_local(plugins: &[plugin::Info]) -> Result<Vec<v5::PluginInfo>, Failure> {
+    sanitize_plugins(plugins)
+        .map_err(|message| Failure::Unavailable(message.into()))
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|plugin| v5::PluginInfo {
+                    id: convert::text(&plugin.id),
+                    kind: plugin.kind.map(|kind| kind as i32),
+                    tools: plugin.tools.map(|tools| v5::PluginInfoTools {
+                        items: tools.iter().map(|tool| convert::text(tool)).collect(),
+                    }),
+                })
+                .collect()
+        })
+}
+
 pub fn skill(
     info: &skill::Info,
     scope: Option<ycoding_core::resources::skill::Scope>,
+    source: Option<skill::SourceKind>,
 ) -> Result<v5::SkillInfo, Failure> {
     Ok(v5::SkillInfo {
         id: convert::wire(&info.id),
@@ -323,14 +424,8 @@ pub fn skill(
             .transpose()?,
         location: convert::wire(info.location.as_lossless()),
         content: convert::wire(&info.content),
-        scope: scope.map(|scope| match scope {
-            ycoding_core::resources::skill::Scope::Global => {
-                v5::ConfigurationScope::ConfigurationscopeGlobal as i32
-            }
-            ycoding_core::resources::skill::Scope::Project => {
-                v5::ConfigurationScope::ConfigurationscopeProject as i32
-            }
-        }),
+        scope: scope.map(skill_scope),
+        source: source.map(skill_source),
     })
 }
 

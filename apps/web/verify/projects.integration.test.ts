@@ -1060,4 +1060,50 @@ describe("Projects", () => {
       expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
     } finally { await page.close() }
   }, 30_000)
+
+  test("Screen 82 create action navigates to the created Project Home even when the follow-up overview reread is stale", async () => {
+    const page = await open(1440, "coordinationCreate=stale")
+    try {
+      await until(page, `!!${button("New project")} && !${button("New project")}.disabled`)
+      await click(page, "New project")
+      await until(page, `!!${button("Use as master Triage flaky tests")}`)
+      await setField(page, "Project name", "Launch parity")
+      await setField(page, "Project outcome (optional)", "Deliver verified Project Home")
+      await click(page, "Use as master Triage flaky tests")
+      await click(page, "Create project")
+      await until(page, `new URL(location.href).searchParams.get('group_id') === 'cgrp_new_1' || new URL(location.href).pathname === '/remote/session'`)
+      expect(await page.evaluate(`new URL(location.href).pathname`)).toBe("/remote/projects")
+      expect(await page.evaluate(`new URL(location.href).searchParams.get('group_id')`)).toBe("cgrp_new_1")
+      expect(await page.evaluate(`new URL(location.href).searchParams.get('session_id')`)).toBeNull()
+      await until(page, `document.querySelector('.projects h1')?.textContent === 'Project Home' && document.querySelector('.project-home')?.textContent.includes('Deliver verified Project Home')`)
+      expect((await mutations(page, "coordination.create"))[0]?.input).toEqual({
+        name: "Launch parity",
+        masterSessionID: "ses_available",
+        memberSessionIDs: [],
+        outcome: "Deliver verified Project Home",
+      })
+      expect(await mutations(page, "session.create")).toHaveLength(0)
+    } finally { await page.close() }
+  }, 30_000)
+
+  test("Screen 82 create action does not navigate when the create reply publication is invalid or mismatched", async () => {
+    for (const mode of ["invalid", "mismatched"] as const) {
+      const page = await open(1440, `coordinationCreate=${mode}`)
+      try {
+        await until(page, `!!${button("New project")} && !${button("New project")}.disabled`)
+        await click(page, "New project")
+        await until(page, `!!${button("Use as master Triage flaky tests")}`)
+        await setField(page, "Project name", "Invalid publication check")
+        await click(page, "Use as master Triage flaky tests")
+        await click(page, "Create project")
+        await until(page, `!!document.querySelector('form.project-create [role="alert"]') || new URL(location.href).pathname !== '/remote/projects' || !document.querySelector('form.project-create')`)
+        expect(await page.evaluate(`new URL(location.href).pathname`)).toBe("/remote/projects")
+        expect(await page.evaluate(`new URL(location.href).searchParams.get('group_id')`)).toBeNull()
+        expect(await page.evaluate(`new URL(location.href).searchParams.get('session_id')`)).toBeNull()
+        expect(await page.evaluate(`!!document.querySelector('form.project-create')`)).toBe(true)
+        expect(await page.evaluate(`document.querySelector('form.project-create [role="alert"]')?.textContent ?? ''`)).toContain("unreadable or mismatched Project")
+        expect(await mutations(page, "coordination.create")).toHaveLength(1)
+      } finally { await page.close() }
+    }
+  }, 60_000)
 })

@@ -9,7 +9,7 @@ function statusText(state: VoiceSessionState): string {
   if (state.kind === "error") return state.message
   if (state.kind === "permission") return "Waiting for microphone permission…"
   if (state.kind === "connecting") return "Connecting voice chat…"
-  if (state.kind === "idle") return "Conversation ended"
+  if (state.kind === "idle") return "Voice chat is off"
   if (state.kind !== "live") return "Conversation ended"
   if (state.muted) return state.playing ? "Playing reply · Muted" : "Muted"
   if (state.playing) return "Speaking…"
@@ -20,6 +20,7 @@ function statusText(state: VoiceSessionState): string {
 export function VoiceConversationPanel(props: {
   readonly provider: string
   readonly voice: string
+  readonly disclosure?: string
   readonly state: VoiceSessionState
   readonly onMute: () => void
   readonly onInterrupt: () => void
@@ -32,12 +33,12 @@ export function VoiceConversationPanel(props: {
   const active = () => props.state.kind === "live" || props.state.kind === "connecting" || props.state.kind === "permission"
   const moving = () => {
     const current = live()
-    return current !== undefined && !current.muted
+    return current !== undefined && (!current.muted || current.playing)
   }
   const error = () => props.state.kind === "error"
   return <section class="voice-conversation" aria-label="Voice conversation" data-state={props.state.kind}>
     <div class="voice-conversation__card">
-      <small class="voice-conversation__route">{props.provider} · {props.voice}</small>
+      <small class="voice-conversation__route">{props.provider}{props.voice ? ` · ${props.voice}` : ""}</small>
       <div class="voice-conversation__meter" data-motion={moving() ? "moving" : "still"} aria-hidden="true">
         {Array.from({ length: bars }, (_, index) => <b style={{ "--i": String(index) }} />)}
       </div>
@@ -65,7 +66,7 @@ export function VoiceConversationPanel(props: {
       </div>
     </div>
     <p class="voice-conversation__note">
-      {error() ? "Voice route is unavailable. Your text draft is preserved." : "Microphone follows your active Session and permission grant."}
+      {error() ? "Your text draft is preserved." : props.state.kind === "idle" && props.disclosure ? props.disclosure : "Microphone follows your active Session and permission grant."}
     </p>
     <div class="voice-conversation__footer">
       <button type="button" class="voice-conversation__button" onClick={props.onChooseVoice}>Choose voice</button>

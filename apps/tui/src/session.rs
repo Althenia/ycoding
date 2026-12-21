@@ -165,7 +165,9 @@ pub(crate) struct App {
     clicks: Option<(Instant, (usize, usize), u8)>,
     pub(crate) hover: Option<(usize, usize)>,
     pub(crate) message_menu: Option<crate::message_menu::Menu>,
-    pending_edit: Option<(String, String, String)>,
+    pub(crate) pending_edit: Option<PendingEditDraft>,
+    pending_edit_in_flight: BTreeMap<(String, String), PendingEditSubmission>,
+    next_pending_edit_id: u64,
     remote_runtime: bool,
     pub system_light: bool,
     pub modal: Modal,
@@ -231,6 +233,9 @@ pub(crate) struct App {
     pub(crate) pictures: crate::pictures::Pictures,
     scroll_remainder: f64,
     terminal_focused: bool,
+    terminal_hidden: bool,
+    office_selected: Option<String>,
+    launch_view_applied: bool,
     attention_player: crate::attention::Player,
     attention: crate::attention::Sessions,
     attention_initial: BTreeMap<(String, u64), AttentionInitial>,
@@ -307,6 +312,8 @@ pub(crate) struct App {
     pub voice: crate::voice::Voice,
     pub(crate) interaction: crate::interaction::State,
     pub(crate) sheets: crate::sheet::State,
+    pub(crate) saved_answers: crate::answer::SavedAnswers,
+    pub(crate) scrap: Option<crate::dialog::scrap::State>,
     hot_press: Option<crate::atelier::Intent>,
     hot_dragged: bool,
     pub(crate) home_focus: Option<usize>,
@@ -351,6 +358,7 @@ pub(crate) enum Modal {
     Decisions(usize),
     Decision,
     Pending(usize),
+    PendingEdit,
     Help,
     MemberExecution {
         master: Arc<str>,
@@ -364,6 +372,7 @@ pub(crate) enum Modal {
     Image(crate::pictures::Preview),
     Answer(Box<crate::answer::Explore>),
     Chrome(usize),
+    Keys(crate::dialog::keys::State),
     Voice,
     Interaction,
     Projects(Box<crate::projects::Projects>),
@@ -427,11 +436,30 @@ impl DecisionDraft {
     }
 }
 
+struct PendingEditSubmission {
+    request_id: u64,
+    expected_revision: u64,
+    submitted_text: String,
+}
+
+pub(crate) struct PendingEditDraft {
+    pub session_id: String,
+    pub message_id: String,
+    pub expected_revision: u64,
+    pub original_text: String,
+    pub editor: Editor,
+    pub submitting: bool,
+    pub request_id: Option<u64>,
+    pub feedback: Option<String>,
+    pub return_to_queue: bool,
+}
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Identity {
     Decision(decision::Identity),
     ChildAnswer(crate::composer::ChildTarget),
     Pending(String, String),
+    PendingEdit(String, String, u64),
     Create(String),
     Interrupt(String),
     KillShell(String, String),
@@ -1488,6 +1516,7 @@ enum Action {
     DotThread(crate::dot_thread::Op),
     Integrations,
     StartVoice,
+    StartVoiceAudition,
     Suspend,
 }
 
@@ -2462,6 +2491,7 @@ impl App {
             Action::Projects => "projects",
             Action::AntigravityLogin => "antigravity login",
             Action::StartVoice => "voice start",
+            Action::StartVoiceAudition => "voice audition",
             _ => "other",
         }
     }
@@ -2536,6 +2566,8 @@ impl App {
             Selection::Exact(id) => Some(id.clone()),
             _ => None,
         };
+        let mut voice = crate::voice::Voice::default();
+        voice.load_preferences(&location.directory);
         Self {
             location,
             id,
@@ -2562,6 +2594,8 @@ impl App {
             hover: None,
             message_menu: None,
             pending_edit: None,
+            pending_edit_in_flight: BTreeMap::new(),
+            next_pending_edit_id: 0,
             remote_runtime: false,
             system_light: crate::theme::system_light(std::env::var("COLORFGBG").ok().as_deref()),
             modal: Modal::None,
@@ -2627,6 +2661,9 @@ impl App {
             pictures: crate::pictures::Pictures::default(),
             scroll_remainder: 0.0,
             terminal_focused: false,
+            terminal_hidden: false,
+            office_selected: None,
+            launch_view_applied: false,
             attention_player: crate::attention::Player::default(),
             attention: crate::attention::Sessions::default(),
             attention_initial: BTreeMap::new(),
@@ -2700,9 +2737,11 @@ impl App {
             dot_thread: None,
             meeting: crate::meeting::State::default(),
             capabilities: crate::meeting::Capabilities::default(),
-            voice: crate::voice::Voice::default(),
+            voice,
             interaction: crate::interaction::State::default(),
             sheets: crate::sheet::State::default(),
+            saved_answers: crate::answer::SavedAnswers::default(),
+            scrap: None,
             hot_press: None,
             hot_dragged: false,
             home_focus: None,
@@ -2714,6 +2753,38 @@ impl App {
         self.rail.hidden = settings.sidebar_hidden();
         self.keymap = crate::keymap::Keymap::new(settings.keybinds());
         self.settings = settings;
+        if self.selection != Selection::Latest {
+            self.apply_launch_view();
+        }
+    }
+
+    pub(crate) fn terminal_hidden(&self) -> bool {
+        self.terminal_hidden
+    }
+
+    pub(crate) fn office_visible(&self) -> bool {
+        !self.terminal_hidden && matches!(&self.modal, Modal::Swarm(page) if page.is_office())
+    }
+
+    pub(crate) fn office_animates(&self) -> bool {
+        self.office_visible()
+            && self.settings.animations()
+            && self.settings.office_quality() != "battery"
+    }
+
+    pub(crate) fn open_office(&mut self) {
+        let selected = self.office_selected.clone().or_else(|| self.id.clone());
+        self.modal = Modal::Swarm(crate::swarm::Page::open(true, selected));
+    }
+
+    pub(crate) fn apply_launch_view(&mut self) {
+        if self.launch_view_applied {
+            return;
+        }
+        self.launch_view_applied = true;
+        if self.settings.office_start_view() == "office" && matches!(self.modal, Modal::None) {
+            self.open_office();
+        }
     }
 
     pub fn approval(&self) -> &Value {
@@ -3134,6 +3205,7 @@ impl App {
                 && projects.project_ref().is_some_and(|project| project.master.session == id));
         self.dot_thread = None;
         if self.id.as_ref() == Some(&id) {
+            self.office_selected = Some(id);
             self.modal = Modal::None;
             if conversation {
                 self.switch_view(crate::sheet::View::Focus);
@@ -3211,6 +3283,7 @@ impl App {
         } else {
             self.restore_outbox(&id);
         }
+        self.office_selected = Some(id.clone());
         self.selection = Selection::Exact(id);
     }
 
@@ -3219,9 +3292,11 @@ impl App {
             return;
         }
         self.voice.reset();
+        self.scrap = None;
         self.retire_location_forms();
         crate::meeting::reset(self);
         self.location = location;
+        self.voice.load_preferences(&self.location.directory);
         self.branch = None;
         self.list.clear();
         self.catalog = crate::target::Catalog::default();
@@ -3530,6 +3605,8 @@ impl App {
         self.usage = None;
         self.usage_tree = None;
         self.pending_target = None;
+        self.pending_edit = None;
+        self.pending_edit_in_flight.clear();
         self.modal = Modal::None;
         self.decisions.retain(|request| request.location.is_some());
         self.decision_order
@@ -3649,6 +3726,7 @@ impl App {
         crate::actions::goal_disconnected(self);
         self.services.clear_browser_start_cancel();
         crate::services::dots_disconnected(self);
+        crate::services::monitor_disconnected(self);
         crate::dot_thread::disconnected(self);
         self.meeting.disconnected();
         crate::interaction::disconnected(self);
@@ -3803,8 +3881,14 @@ impl App {
             return Action::None;
         };
         match page.key(self, &key, size) {
-            crate::swarm::Outcome::Close => return Action::None,
+            crate::swarm::Outcome::Close => {
+                if let Some(selected) = page.selected_id() {
+                    self.office_selected = Some(selected.to_owned());
+                }
+                return Action::None;
+            }
             crate::swarm::Outcome::Open(id) => {
+                self.office_selected = Some(id.clone());
                 self.modal = Modal::Swarm(page);
                 return Action::Switch(id);
             }
@@ -3895,7 +3979,12 @@ impl App {
 
     fn edit(&mut self, key: Key, dimensions: (usize, usize)) -> Action {
         match key {
-            Key::PasteEvent if matches!(self.modal, Modal::Voice | Modal::Interaction) => {
+            Key::PasteEvent
+                if matches!(
+                    self.modal,
+                    Modal::Keys(_) | Modal::Voice | Modal::Interaction
+                ) =>
+            {
                 return Action::None;
             }
             Key::PasteEvent if self.draft_focused() => return self.read_clipboard(),
@@ -4378,7 +4467,11 @@ impl App {
                 }
                 return Action::None;
             }
-            Item::Undo | Item::Edit => {}
+            Item::Edit => {
+                self.open_pending_edit(&menu.id, false);
+                return Action::None;
+            }
+            Item::Undo => {}
         }
         let Some(session) = self.id.clone() else {
             return Action::None;
@@ -4390,10 +4483,6 @@ impl App {
             );
             return Action::None;
         }
-        self.pending_edit = (item == Item::Edit)
-            .then(|| crate::message_menu::content(self, &menu.id))
-            .flatten()
-            .map(|text| (session.clone(), menu.id.clone(), text));
         Action::Control(
             Identity::Pending(session.clone(), menu.id.clone()),
             Call {
@@ -4401,38 +4490,267 @@ impl App {
                 scope: Scope::Session(session.clone()),
                 request: json!({"params":{"sessionID":session,"messageID":menu.id}}),
             },
-            if item == Item::Edit {
-                "Edit queued message"
-            } else {
-                "Withdraw queued message"
-            },
+            "Withdraw queued message",
         )
     }
 
-    fn settle_pending_edit(&mut self, identity: &Identity, accepted: bool) {
-        let Identity::Pending(session, id) = identity else {
+    fn open_pending_edit(&mut self, id: &str, return_to_queue: bool) {
+        let Some(session) = self.id.clone() else {
             return;
         };
-        if !self
-            .pending_edit
-            .as_ref()
-            .is_some_and(|(edit_session, edit_id, _)| edit_session == session && edit_id == id)
+        if !crate::message_menu::withdrawable(self, id) {
+            self.status(
+                "The message was already dispatched; nothing was edited",
+                true,
+            );
+            return;
+        }
+        let Some(pending) = self.transcript.pending(id) else {
+            self.status("The message is no longer pending", true);
+            return;
+        };
+        let Some(expected_revision) = crate::transcript::pending_edit_revision(pending) else {
+            self.status("This pending message cannot be edited in place", true);
+            return;
+        };
+        let original_text = wire::field(&pending["data"], "text")
+            .unwrap_or("")
+            .to_owned();
+        let mut editor = Editor::default();
+        editor.replace(&original_text);
+        self.pending_edit = Some(PendingEditDraft {
+            session_id: session,
+            message_id: id.to_owned(),
+            expected_revision,
+            original_text,
+            editor,
+            submitting: false,
+            request_id: None,
+            feedback: None,
+            return_to_queue,
+        });
+        self.modal = Modal::PendingEdit;
+    }
+
+    fn submit_pending_edit(&mut self) -> Action {
+        let can_write = self.can_write();
+        let Some(draft) = self.pending_edit.as_ref() else {
+            return Action::None;
+        };
+        if draft.submitting {
+            return Action::None;
+        }
+        let session_id = draft.session_id.clone();
+        let message_id = draft.message_id.clone();
+        let expected_revision = draft.expected_revision;
+        let original_text = draft.original_text.clone();
+        let text = draft.editor.text();
+        if self.id.as_deref() != Some(session_id.as_str()) || !can_write {
+            if let Some(draft) = self.pending_edit.as_mut() {
+                draft.feedback = Some("Reconnect before editing pending messages.".into());
+            }
+            return Action::None;
+        }
+        let key = (session_id.clone(), message_id.clone());
+        if self.pending_edit_in_flight.contains_key(&key) {
+            if let Some(draft) = self.pending_edit.as_mut() {
+                draft.feedback =
+                    Some("An edit for this queued message is already in flight.".into());
+            }
+            return Action::None;
+        }
+        if self.transcript.find(&message_id).is_some()
+            || self.transcript.pending(&message_id).is_none()
         {
-            return;
+            if let Some(draft) = self.pending_edit.as_mut() {
+                draft.feedback =
+                    Some("The message was already dispatched and cannot be edited.".into());
+            }
+            return Action::None;
         }
-        let Some((_, _, text)) = self.pending_edit.take() else {
-            return;
-        };
-        if !accepted || self.id.as_deref() != Some(session.as_str()) {
-            return;
+        let pending = self
+            .transcript
+            .pending(&message_id)
+            .expect("pending item checked above");
+        if crate::transcript::pending_edit_revision(pending) != Some(expected_revision) {
+            if let Some(draft) = self.pending_edit.as_mut() {
+                draft.feedback = Some(
+                    "That pending message changed. Review the queue before editing again.".into(),
+                );
+            }
+            return Action::None;
         }
-        let draft = self.draft.text();
-        let next = if draft.is_empty() {
-            text
-        } else {
-            format!("{draft}\n\n{text}")
+        if text.trim().is_empty() || text == original_text {
+            if let Some(draft) = self.pending_edit.as_mut() {
+                draft.feedback = Some("Enter different, nonempty text.".into());
+            }
+            return Action::None;
+        }
+        let Some(request) = crate::transcript::pending_edit_request(&session_id, pending, &text)
+        else {
+            if let Some(draft) = self.pending_edit.as_mut() {
+                draft.feedback = Some("This pending message cannot be edited in place.".into());
+            }
+            return Action::None;
         };
-        self.draft.replace(&next);
+        let request_id = self.next_pending_edit_id;
+        self.next_pending_edit_id = self.next_pending_edit_id.wrapping_add(1);
+        self.pending_edit_in_flight.insert(
+            key,
+            PendingEditSubmission {
+                request_id,
+                expected_revision,
+                submitted_text: text,
+            },
+        );
+        if let Some(draft) = self.pending_edit.as_mut() {
+            draft.submitting = true;
+            draft.request_id = Some(request_id);
+            draft.feedback = None;
+        }
+        Action::Control(
+            Identity::PendingEdit(session_id.clone(), message_id, request_id),
+            Call {
+                operation: crate::transcript::PENDING_EDIT_OPERATION,
+                scope: Scope::Session(session_id),
+                request,
+            },
+            "Edit queued message",
+        )
+    }
+
+    fn edit_pending_edit(&mut self, key: Key) -> Action {
+        match key {
+            Key::Escape => {
+                let return_to_queue = self
+                    .pending_edit
+                    .take()
+                    .is_some_and(|draft| draft.return_to_queue);
+                self.modal = if return_to_queue {
+                    let selected = self
+                        .pending_target
+                        .as_deref()
+                        .and_then(|id| {
+                            self.transcript
+                                .pending
+                                .iter()
+                                .position(|item| wire::field(item, "id") == Some(id))
+                        })
+                        .unwrap_or(0);
+                    Modal::Pending(selected)
+                } else {
+                    Modal::None
+                };
+                Action::None
+            }
+            Key::Enter => self.submit_pending_edit(),
+            Key::Newline => {
+                if let Some(draft) = self.pending_edit.as_mut()
+                    && !draft.submitting
+                {
+                    draft.editor.edit(Key::Newline);
+                    draft.feedback = None;
+                }
+                Action::None
+            }
+            other => {
+                if let Some(draft) = self.pending_edit.as_mut()
+                    && !draft.submitting
+                {
+                    draft.editor.edit(other);
+                    draft.feedback = None;
+                }
+                Action::None
+            }
+        }
+    }
+
+    fn settle_pending_edit(&mut self, identity: &Identity, outcome: Result<&Value, &str>) -> bool {
+        let Identity::PendingEdit(session, id, request_id) = identity else {
+            return false;
+        };
+        let key = (session.clone(), id.clone());
+        let matches_in_flight = self
+            .pending_edit_in_flight
+            .get(&key)
+            .is_some_and(|submission| submission.request_id == *request_id);
+        if !matches_in_flight {
+            return false;
+        }
+        let Some(submission) = self.pending_edit_in_flight.remove(&key) else {
+            return false;
+        };
+        let same_draft = self.pending_edit.as_ref().is_some_and(|draft| {
+            draft.session_id == *session
+                && draft.message_id == *id
+                && draft.request_id == Some(*request_id)
+        });
+        match outcome {
+            Ok(result) => {
+                let revision = crate::transcript::decode_pending_edit_revision(
+                    result["data"]
+                        .get("editRevision")
+                        .or_else(|| result.get("editRevision")),
+                );
+                if let Some(revision) = revision
+                    && revision > submission.expected_revision
+                {
+                    if self.id.as_deref() == Some(session.as_str()) {
+                        self.transcript.apply_pending_edit(
+                            id,
+                            &submission.submitted_text,
+                            revision,
+                        );
+                    }
+                    if same_draft {
+                        let return_to_queue = self
+                            .pending_edit
+                            .take()
+                            .is_some_and(|draft| draft.return_to_queue);
+                        if matches!(self.modal, Modal::PendingEdit) {
+                            self.modal = if return_to_queue {
+                                let selected = self
+                                    .transcript
+                                    .pending
+                                    .iter()
+                                    .position(|item| wire::field(item, "id") == Some(id.as_str()))
+                                    .unwrap_or(0);
+                                Modal::Pending(selected)
+                            } else {
+                                Modal::None
+                            };
+                        }
+                    } else if let Some(draft) = self.pending_edit.as_mut()
+                        && draft.session_id == *session
+                        && draft.message_id == *id
+                    {
+                        draft.feedback = Some(
+                            "That pending message changed. Review the queue before editing again."
+                                .into(),
+                        );
+                    }
+                    self.status("Queued message updated", false);
+                } else {
+                    let message = "The edit revision was not confirmed. Review the queue before trying again.";
+                    if same_draft && let Some(draft) = self.pending_edit.as_mut() {
+                        draft.submitting = false;
+                        draft.request_id = None;
+                        draft.feedback = Some(message.into());
+                    }
+                    self.status(message, true);
+                }
+            }
+            Err(description) => {
+                let message = format!("Edit queued message {description}");
+                if same_draft && let Some(draft) = self.pending_edit.as_mut() {
+                    draft.submitting = false;
+                    draft.request_id = None;
+                    draft.feedback = Some(message.clone());
+                }
+                self.status(message, true);
+            }
+        }
+        true
     }
 
     fn pointer_move(&mut self, press: &PointerPress, row: usize, col: usize, released: bool) {
@@ -4476,12 +4794,40 @@ impl App {
             };
         }
         if matches!(self.modal, Modal::Scrap) {
-            return if key == Key::Escape {
-                self.modal = Modal::None;
-                Action::Landing
+            if key == Key::Ctrl('c') {
+                return Action::Quit;
+            }
+            let key = if key.is_newline_stroke() {
+                key.semantic_newline()
             } else {
-                Action::None
+                key
             };
+            let directory = self.location.directory.clone();
+            let initial = self.settings.scrap_draft(&directory);
+            let scrap = self
+                .scrap
+                .get_or_insert_with(|| crate::dialog::scrap::State::open(directory, &initial));
+            match scrap.key(key, dimensions) {
+                crate::dialog::scrap::Outcome::Close => {
+                    if scrap.dirty() {
+                        let workspace = scrap.workspace().to_owned();
+                        let text = scrap.text();
+                        if self.settings.set_scrap_draft(&workspace, &text).is_ok() {
+                            scrap.mark_saved();
+                        }
+                    }
+                    self.modal = Modal::None;
+                }
+                crate::dialog::scrap::Outcome::Changed => {
+                    let workspace = scrap.workspace().to_owned();
+                    let text = scrap.text();
+                    if self.settings.set_scrap_draft(&workspace, &text).is_ok() {
+                        scrap.mark_saved();
+                    }
+                }
+                crate::dialog::scrap::Outcome::None => {}
+            }
+            return Action::None;
         }
         let key = if key.is_newline_stroke()
             && (!matches!(self.modal, Modal::None)
@@ -4583,6 +4929,7 @@ impl App {
         match key {
             Key::Focus(focused) => {
                 self.terminal_focused = focused;
+                self.terminal_hidden = !focused;
                 if !focused {
                     self.pointer = None;
                     self.hover = None;
@@ -5200,15 +5547,76 @@ impl App {
             }
             return Action::None;
         }
+        if matches!(self.modal, Modal::Keys(_)) {
+            if key == Key::Function(1, false)
+                && self.keymap.commands(false, &key).contains(&"help_show")
+            {
+                self.modal = Modal::None;
+                return Action::None;
+            }
+            let entries = crate::dialog::keys::entries(&self.keymap, self.id.is_some());
+            let Modal::Keys(state) = &mut self.modal else {
+                unreachable!()
+            };
+            return match crate::dialog::keys::key(state, &entries, key, dimensions) {
+                crate::dialog::keys::Outcome::None => Action::None,
+                crate::dialog::keys::Outcome::Close => {
+                    self.modal = Modal::None;
+                    Action::None
+                }
+                crate::dialog::keys::Outcome::Invoke(action) => {
+                    self.modal = Modal::None;
+                    self.invoke_keys_action(action)
+                }
+            };
+        }
+        if key == Key::Function(1, false)
+            && self.leader.is_none()
+            && self.keymap.commands(false, &key).contains(&"help_show")
+        {
+            self.modal = Modal::Keys(crate::dialog::keys::State::default());
+            return Action::None;
+        }
         if matches!(self.modal, Modal::Voice) {
             if key == Key::Escape {
                 self.modal = Modal::None;
-            } else if self
-                .voice
-                .key(key, self.online && self.id.is_some(), &self.capabilities)
-            {
-                return Action::StartVoice;
+                return Action::None;
             }
+            return match self.voice.key_action(key, self.online, &self.capabilities) {
+                crate::voice::VoiceAction::None => Action::None,
+                crate::voice::VoiceAction::PreferencesChanged => {
+                    self.voice.save_preferences(&self.location.directory);
+                    Action::None
+                }
+                crate::voice::VoiceAction::StartAudition => Action::StartVoiceAudition,
+                crate::voice::VoiceAction::Start => {
+                    if self.id.is_some() {
+                        Action::StartVoice
+                    } else {
+                        self.status("Open a Session before starting live voice", true);
+                        Action::None
+                    }
+                }
+            };
+        }
+        if matches!(self.modal, Modal::None)
+            && self.leader.is_none()
+            && self.slash.is_none()
+            && self.dot_thread.is_none()
+            && self.rail.menu.is_none()
+            && !self.draft_focused()
+            && !crate::find::engaged(self)
+            && !crate::actions::engaged(self)
+            && !crate::drafting::engaged(self)
+            && !crate::history::engaged(self)
+            && !crate::navigate::engaged(self)
+            && !crate::skills::engaged(self)
+            && crate::composer::visible(self).is_none()
+            && !self.rail.sessions.as_ref().is_some_and(|s| s.focused)
+            && !self.keymap.display("help_show").is_empty()
+            && key == Key::Char('?')
+        {
+            self.modal = Modal::Keys(crate::dialog::keys::State::default());
             return Action::None;
         }
         if crate::find::engaged(self)
@@ -6142,6 +6550,11 @@ impl App {
                             .and_then(|item| wire::field(item, "id"))
                             .map(str::to_owned);
                     }
+                    Key::Char('e') => {
+                        if let Some(id) = self.pending_target.clone() {
+                            self.open_pending_edit(&id, true);
+                        }
+                    }
                     Key::Char('d' | 's') => {
                         let item = self
                             .pending_target
@@ -6172,7 +6585,10 @@ impl App {
                 }
                 return Action::None;
             }
-            Modal::Scrap | Modal::Voice | Modal::Interaction => return Action::None,
+            Modal::PendingEdit => return self.edit_pending_edit(key),
+            Modal::Scrap | Modal::Keys(_) | Modal::Voice | Modal::Interaction => {
+                return Action::None;
+            }
             Modal::None => {}
         }
         match key {
@@ -6974,7 +7390,8 @@ impl App {
                 self.compose(next)
             }
             Command::Swarm => {
-                self.modal = Modal::Swarm(crate::swarm::Page::default());
+                let selected = self.office_selected.clone().or_else(|| self.id.clone());
+                self.modal = Modal::Swarm(crate::swarm::Page::open(false, selected));
                 Action::None
             }
             Command::Board => {
@@ -7032,6 +7449,10 @@ impl App {
                 self.modal = Modal::Help;
                 Action::None
             }
+            Command::Commands => {
+                self.modal = Modal::Commands(crate::dialog::Select::default());
+                Action::None
+            }
             Command::Chrome => {
                 self.modal = Modal::Chrome(0);
                 Action::None
@@ -7068,8 +7489,7 @@ impl App {
                 Action::None
             }
             Command::Scrap => {
-                self.voice.reset();
-                self.modal = Modal::Scrap;
+                self.open_scrap();
                 Action::None
             }
             Command::Update => {
@@ -7140,6 +7560,7 @@ impl App {
             Command::Connect
             | Command::Settings
             | Command::Status
+            | Command::Plugins
             | Command::IsolatedBrowser
             | Command::Pair
             | Command::Debug
@@ -7264,6 +7685,67 @@ impl App {
                 self.modal = Modal::Mcp(crate::mcp::Dialog::default());
                 Action::Mcp
             }
+            crate::services::Next::Voice => {
+                self.modal = Modal::Voice;
+                Action::None
+            }
+            crate::services::Next::Office => {
+                self.open_office();
+                Action::None
+            }
+        }
+    }
+
+    fn open_scrap(&mut self) {
+        let workspace = self.location.directory.clone();
+        let initial = self.settings.scrap_draft(&workspace);
+        self.scrap = Some(crate::dialog::scrap::State::open(workspace, &initial));
+        self.modal = Modal::Scrap;
+    }
+
+    fn toggle_graphics_mode(&mut self) {
+        let next = if self.settings.graphics_mode() == "text" {
+            "kitty"
+        } else {
+            "text"
+        };
+        let label = if next == "text" {
+            "Image mode: Text fallback"
+        } else {
+            "Image mode: Kitty graphics"
+        };
+        match self.settings.update(&["terminal", "graphics"], json!(next)) {
+            Ok(()) => self.status(label, false),
+            Err(error) => self.status(format!("Image mode update failed: {error}"), true),
+        }
+    }
+
+    fn invoke_keys_action(&mut self, action: crate::keymap::KeysAction) -> Action {
+        use crate::keymap::KeysAction;
+        match action {
+            KeysAction::Board => self.run(Command::Board),
+            KeysAction::Focus => self.run(Command::FocusSheet),
+            KeysAction::Timeline => self.run(Command::UnitTimeline),
+            KeysAction::Sessions => self.run(Command::Sessions),
+            KeysAction::Projects => self.run(Command::Projects),
+            KeysAction::Team => self.run(Command::Swarm),
+            KeysAction::Subagents => self.run(Command::Subagents),
+            KeysAction::Shells => self.run(Command::Shells),
+            KeysAction::Context => self.run(Command::Context),
+            KeysAction::Usage => self.run(Command::Usage),
+            KeysAction::Inbox => self.run(Command::Reviews),
+            KeysAction::Meetings => self.run(Command::Meetings),
+            KeysAction::Voice => self.run(Command::Voice),
+            KeysAction::Settings => self.run(Command::Settings),
+            KeysAction::Dots => self.run(Command::DotThreads),
+            KeysAction::Monitor => self.run(Command::Status),
+            KeysAction::Scrap => self.run(Command::Scrap),
+            KeysAction::ToggleImages => {
+                self.toggle_graphics_mode();
+                Action::None
+            }
+            KeysAction::Screens => self.run(Command::Commands),
+            KeysAction::Companion => self.run(Command::Pair),
         }
     }
 
@@ -7945,6 +8427,40 @@ impl App {
                 self.sheet_focus(Sheet::Prompt(id), &board);
                 Action::None
             }
+            Intent::Lane(lane) => {
+                self.sheets.toggle_lane(lane);
+                let board = crate::sheet_view::model(self);
+                let focus = crate::sheet_view::focus(self, &board);
+                if let Some(current) = focus
+                    && self.sheets.lane_collapsed(crate::sheet::lane(&current))
+                {
+                    let unit = self
+                        .sheets
+                        .unit
+                        .as_deref()
+                        .and_then(|id| board.unit_index(id))
+                        .unwrap_or_else(|| board.units.len().saturating_sub(1));
+                    let fallback = board
+                        .lanes(unit)
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(index, _)| !self.sheets.lane_collapsed(*index))
+                        .flat_map(|(_, keys)| keys)
+                        .next();
+                    if let Some(next) = fallback {
+                        self.sheet_focus(next, &board);
+                    }
+                }
+                Action::None
+            }
+            Intent::KeysPane => {
+                self.modal = Modal::Keys(crate::dialog::keys::State::default());
+                Action::None
+            }
+            Intent::ToggleGraphics => {
+                self.toggle_graphics_mode();
+                Action::None
+            }
             Intent::Tick(id) => {
                 let board = crate::sheet_view::model(self);
                 let focus = crate::sheet_view::focus(self, &board);
@@ -8169,9 +8685,9 @@ impl App {
         .find(|(name, _)| has(name))
         .map(|(_, direction)| direction);
         if let Some(direction) = direction {
-            let next = focus
-                .as_ref()
-                .and_then(|key| board.step(key, direction, geometry.unit));
+            let next = focus.as_ref().and_then(|key| {
+                board.step_visible(key, direction, geometry.unit, &self.sheets.collapsed)
+            });
             if let Some(next) = next {
                 self.sheet_focus(next, &board);
             } else if direction == Direction::Left
@@ -8195,6 +8711,7 @@ impl App {
             return Some(Action::None);
         }
         match key {
+            Key::Char('?') if !self.keymap.display("help_show").is_empty() => None,
             Key::Char(_)
             | Key::Paste(_)
             | Key::Backspace
@@ -9544,6 +10061,7 @@ pub(crate) async fn run(
                 app.selection = Selection::Home;
             }
         }
+        app.apply_launch_view();
         if app.id.is_some() && !app.transcript.info.is_object() {
             app.session_preview = preview;
         }
@@ -9557,6 +10075,7 @@ pub(crate) async fn run(
         app.model_dialog_source = None;
         app.model_dialog_return = None;
         crate::services::dots_disconnected(&mut app);
+        crate::services::monitor_disconnected(&mut app);
         app.online = true;
         connected_once = true;
         app.reconnect_overlay_at = None;
@@ -9836,15 +10355,18 @@ fn next_visual(app: &App, size: (usize, usize), now: Instant) -> Option<Instant>
                     .roster()
                     .any(|(_, member)| member.state == crate::projects::State::Running)
             }),
-            Modal::Swarm(_) => app
-                .rail_swarm
-                .as_ref()
-                .and_then(|swarm| swarm.data["nodes"].as_array())
-                .is_some_and(|nodes| {
-                    nodes.iter().any(|node| {
-                        matches!(wire::field(node, "state"), Some("starting" | "running"))
-                    })
-                }),
+            Modal::Swarm(page) => {
+                (!page.is_office() || app.office_animates())
+                    && app
+                        .rail_swarm
+                        .as_ref()
+                        .and_then(|swarm| swarm.data["nodes"].as_array())
+                        .is_some_and(|nodes| {
+                            nodes.iter().any(|node| {
+                                matches!(wire::field(node, "state"), Some("starting" | "running"))
+                            })
+                        })
+            }
             _ => false,
         };
         if moving
@@ -9898,6 +10420,7 @@ fn present(
     let geometry = terminal.geometry();
     app.pictures.cell_px = (geometry.cell_width, geometry.cell_height);
     terminal.mouse(app.settings.mouse())?;
+    terminal.set_text_fallback(app.settings.graphics_mode() == "text")?;
     terminal.title(crate::system::terminal_title(app).as_deref())?;
     let started = measure.then(Instant::now);
     if app.id.is_none() {
@@ -10143,7 +10666,7 @@ async fn recover_snapshot(
 }
 
 async fn session_controls(client: &Client, id: &str) -> io::Result<SessionControls> {
-    let (mut pending, running) = futures_util::try_join!(
+    let (pending, running) = futures_util::try_join!(
         wire::read(
             client,
             "session.pending.list",
@@ -10152,10 +10675,7 @@ async fn session_controls(client: &Client, id: &str) -> io::Result<SessionContro
         ),
         wire::read(client, "session.active", Scope::Machine, json!({})),
     )?;
-    let pending = pending["data"]
-        .as_array_mut()
-        .map(std::mem::take)
-        .ok_or_else(|| io::Error::other("invalid pending input list"))?;
+    let pending = crate::transcript::decode_pending_list(&pending)?;
     let running = running["data"]
         .as_object()
         .ok_or_else(|| io::Error::other("invalid Session activity list"))?
@@ -11636,6 +12156,9 @@ async fn connected(
         if let Some(request) = crate::services::dots_due(app) {
             service_jobs(&mut jobs, client, &app.location, vec![request]);
         }
+        if let Some(request) = crate::services::monitor_due(app) {
+            service_jobs(&mut jobs, client, &app.location, vec![request]);
+        }
         if let Some(request) = crate::connect::due(app) {
             service_jobs(&mut jobs, client, &app.location, vec![request]);
         }
@@ -11900,6 +12423,7 @@ async fn connected(
             app.send_retry_at.filter(|at| *at > dispatch_at),
             app.pending_create_retry_at.filter(|at| *at > dispatch_at),
             crate::services::dots_refresh_at(app),
+            crate::services::monitor_refresh_at(app),
             crate::connect::poll_at(app),
             crate::dot_thread::retry_at(app),
             crate::meeting::refresh_at(app),
@@ -12284,6 +12808,12 @@ async fn connected(
                                 {
                                     app.voice.sync_capabilities(&app.capabilities);
                                     app.voice.start(client, id);
+                                }
+                            }
+                            Action::StartVoiceAudition=>{
+                                if app.online && app.capabilities.voice_ready() {
+                                    app.voice.sync_capabilities(&app.capabilities);
+                                    app.voice.start_audition(client);
                                 }
                             }
                             Action::Switch(id) if app.id.as_ref()!=Some(&id)=>{
@@ -13146,7 +13676,10 @@ async fn connected(
                                 state.needs_sync |= app.settle_prompt(matches!(mutation,Mutation::Woken),result);
                             }
                             (Mutation::Control(identity,label),Ok(result))=>{
-                                app.settle_pending_edit(&identity,true);
+                                let pending_edit_handled = matches!(&identity, Identity::PendingEdit(..));
+                                if pending_edit_handled {
+                                    state.needs_sync |= app.settle_pending_edit(&identity, Ok(&result));
+                                }
                                 app.autonomy_writes.remove(&identity);
                                 if matches!(&identity,Identity::Autonomy(..)) {
                                     app.apply_autonomy(result["data"].clone());
@@ -13165,10 +13698,17 @@ async fn connected(
                                     app.decision_settled(id);
                                 }
                                 if matches!(&identity,Identity::Agent(..)) {app.preferred_agents.remove(&app.id);}
-                                if form_location.is_none() {app.status(format!("{label} accepted"),false);}
+                                if form_location.is_none() && !pending_edit_handled {app.status(format!("{label} accepted"),false);}
                             }
                             (Mutation::Control(identity,label),Err(error))=>{
-                                app.settle_pending_edit(&identity,false);
+                                if matches!(&identity, Identity::PendingEdit(..)) {
+                                    let detail = if matches!(error, Settlement::Unknown) {
+                                        "not confirmed; review the queue before trying again"
+                                    } else {
+                                        error.description()
+                                    };
+                                    state.needs_sync |= app.settle_pending_edit(&identity, Err(detail));
+                                }
                                 if app.has_unsent_submissions() && matches!(&identity, Identity::Agent(..)) {
                                     app.schedule_send_retry(Instant::now());
                                     state.needs_sync |= app.id.is_some();
@@ -13647,6 +14187,8 @@ mod decision_dock_design_tests;
 mod answer_tests;
 #[cfg(test)]
 mod sheet_tests;
+#[cfg(test)]
+mod v3_shell_tests;
 
 #[cfg(test)]
 mod tests {
@@ -16149,9 +16691,12 @@ mod tests {
                 json!({"id": "msg_u1", "type": "user", "text": "First prompt", "time": {"created": 1}}),
             ],
         );
+        app.draft.insert("Existing composer draft");
         app.transcript.pending = vec![json!({
             "id": "msg_pending_1",
             "type": "user",
+            "delivery": "queue",
+            "editRevision": 0,
             "data": {"text": "Queued **follow-up**"}
         })];
         let queued = locate(&app, size, "Queued");
@@ -16184,29 +16729,74 @@ mod tests {
         assert!(app.pending_edit.is_none());
         assert!(app.message_menu.is_none());
 
-        for accepted in [false, true] {
-            app.edit(
-                Key::MenuClick {
-                    row: queued.0,
-                    col: queued.1,
-                },
-                size,
-            );
-            app.edit(Key::Down, size);
-            app.edit(Key::Down, size);
-            let Action::Control(identity, call, _) = app.edit(Key::Enter, size) else {
-                panic!("expected an edit withdrawal");
-            };
-            assert_eq!(call.operation, "session.pending.remove");
-            assert_eq!(app.draft.text(), "");
-            app.settle_pending_edit(&identity, accepted);
-        }
-        assert_eq!(app.draft.text(), "Queued **follow-up**");
+        app.edit(
+            Key::MenuClick {
+                row: queued.0,
+                col: queued.1,
+            },
+            size,
+        );
+        app.edit(Key::Down, size);
+        app.edit(Key::Down, size);
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(matches!(app.modal, Modal::PendingEdit));
+        app.edit(Key::Char('!'), size);
+        let Action::Control(identity, call, _) = app.edit(Key::Enter, size) else {
+            panic!("expected an in-place pending edit");
+        };
+        assert!(
+            matches!(&identity, Identity::PendingEdit(session, id, _) if session == "ses_queue" && id == "msg_pending_1")
+        );
+        assert_eq!(call.operation, "session.pending.edit");
+        assert_eq!(
+            call.request,
+            json!({
+                "params": {"sessionID": "ses_queue", "messageID": "msg_pending_1"},
+                "payload": {"expectedRevision": 0, "text": "Queued **follow-up**!"}
+            })
+        );
+        assert_eq!(app.draft.text(), "Existing composer draft");
+
+        assert!(app.settle_pending_edit(&identity, Err("failed: stale revision")));
+        assert!(matches!(app.modal, Modal::PendingEdit));
+        assert_eq!(
+            app.pending_edit.as_ref().unwrap().editor.text(),
+            "Queued **follow-up**!"
+        );
+        assert_eq!(app.draft.text(), "Existing composer draft");
+
+        let Action::Control(retry_identity, _, _) = app.edit(Key::Enter, size) else {
+            panic!("expected retryable pending edit after failure");
+        };
+        assert!(
+            app.settle_pending_edit(&retry_identity, Ok(&json!({"data": {"editRevision": 0}})))
+        );
+        assert!(matches!(app.modal, Modal::PendingEdit));
+
+        let Action::Control(final_identity, _, _) = app.edit(Key::Enter, size) else {
+            panic!("expected pending edit after unconfirmed revision");
+        };
+        assert!(
+            app.settle_pending_edit(&final_identity, Ok(&json!({"data": {"editRevision": 1}})))
+        );
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.pending_edit.is_none());
+        assert_eq!(app.draft.text(), "Existing composer draft");
+        assert_eq!(
+            app.transcript.pending("msg_pending_1").unwrap()["data"]["text"],
+            "Queued **follow-up**!"
+        );
+        assert_eq!(
+            crate::transcript::pending_edit_revision(
+                app.transcript.pending("msg_pending_1").unwrap()
+            ),
+            Some(1)
+        );
 
         app.transcript.messages.push(json!({
             "id": "msg_pending_1",
             "type": "user",
-            "text": "Queued **follow-up**",
+            "text": "Queued **follow-up**!",
             "time": {"created": 5}
         }));
         assert_eq!(
@@ -16217,6 +16807,386 @@ mod tests {
             ),
             vec![crate::message_menu::Item::Copy]
         );
+    }
+
+    #[test]
+    fn queued_message_edit_from_menu_uses_revision_checked_pending_edit_and_preserves_draft() {
+        let size = (100, 36);
+        let mut app = transcript_app(
+            "ses_queue",
+            vec![
+                json!({"id": "msg_u1", "type": "user", "text": "First prompt", "time": {"created": 1}}),
+            ],
+        );
+        app.draft.insert("Keep my unrelated draft");
+        app.transcript.pending = vec![json!({
+            "id": "msg_pending_1",
+            "type": "user",
+            "delivery": "queue",
+            "editRevision": 0,
+            "data": {"text": "Queued **follow-up**"}
+        })];
+        let queued = locate(&app, size, "Queued");
+        app.edit(
+            Key::MenuClick {
+                row: queued.0,
+                col: queued.1,
+            },
+            size,
+        );
+        app.edit(Key::Down, size);
+        app.edit(Key::Down, size);
+        let opened = app.edit(Key::Enter, size);
+        assert!(
+            matches!(opened, Action::None),
+            "Edit must open an in-place editor instead of immediately sending session.pending.remove"
+        );
+        assert_eq!(app.draft.text(), "Keep my unrelated draft");
+        let frame = view::frame(&app, size);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Edit queued message")),
+            "expected Edit queued message modal"
+        );
+        app.edit(Key::Char('!'), size);
+        let Action::Control(_, call, _) = app.edit(Key::Enter, size) else {
+            panic!("expected session.pending.edit control call on save");
+        };
+        assert_eq!(call.operation, "session.pending.edit");
+        assert_eq!(
+            call.request,
+            json!({
+                "params": {"sessionID": "ses_queue", "messageID": "msg_pending_1"},
+                "payload": {"expectedRevision": 0, "text": "Queued **follow-up**!"}
+            })
+        );
+        assert_eq!(app.draft.text(), "Keep my unrelated draft");
+    }
+
+    #[test]
+    fn queued_message_edit_from_pending_modal_saves_with_expected_revision_and_cancels_cleanly() {
+        let size = (100, 36);
+        let mut app = transcript_app("ses_queue", vec![]);
+        app.draft.insert("Unrelated draft stays");
+        app.transcript.pending = vec![json!({
+            "id": "msg_pending_1",
+            "type": "user",
+            "delivery": "queue",
+            "editRevision": 0,
+            "data": {"text": "Queued follow-up"}
+        })];
+        app.open_pending();
+        let queue_frame = view::frame(&app, size);
+        assert!(
+            queue_frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("e edit")),
+            "pending queue modal footer must advertise e edit"
+        );
+        assert!(matches!(app.edit(Key::Char('e'), size), Action::None));
+        app.edit(Key::Char('?'), size);
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert_eq!(app.draft.text(), "Unrelated draft stays");
+        assert_eq!(
+            app.transcript.pending("msg_pending_1").unwrap()["data"]["text"],
+            "Queued follow-up"
+        );
+        assert!(matches!(app.edit(Key::Char('e'), size), Action::None));
+        app.edit(Key::Char('!'), size);
+        let Action::Control(_, call, _) = app.edit(Key::Enter, size) else {
+            panic!("expected session.pending.edit control call from queue modal");
+        };
+        assert_eq!(call.operation, "session.pending.edit");
+        assert_eq!(
+            call.request,
+            json!({
+                "params": {"sessionID": "ses_queue", "messageID": "msg_pending_1"},
+                "payload": {"expectedRevision": 0, "text": "Queued follow-up!"}
+            })
+        );
+        assert_eq!(app.draft.text(), "Unrelated draft stays");
+    }
+
+    #[test]
+    fn queued_message_non_editable_omits_edit_while_withdraw_and_steer_remain() {
+        let size = (100, 36);
+        let mut app = transcript_app("ses_queue", vec![]);
+        app.transcript.pending = vec![
+            json!({
+                "id": "msg_no_rev",
+                "type": "user",
+                "delivery": "queue",
+                "data": {"text": "No revision queued"}
+            }),
+            json!({
+                "id": "msg_steer",
+                "type": "user",
+                "delivery": "steer",
+                "editRevision": 0,
+                "data": {"text": "Steer prompt"}
+            }),
+        ];
+        assert_eq!(
+            crate::message_menu::items(
+                &app,
+                "msg_no_rev",
+                &crate::message_menu::Context::default()
+            ),
+            vec![
+                crate::message_menu::Item::Copy,
+                crate::message_menu::Item::Undo
+            ]
+        );
+        assert_eq!(
+            crate::message_menu::items(&app, "msg_steer", &crate::message_menu::Context::default()),
+            vec![
+                crate::message_menu::Item::Copy,
+                crate::message_menu::Item::Undo
+            ]
+        );
+        app.open_pending();
+        assert!(matches!(app.edit(Key::Char('e'), size), Action::None));
+        let Action::Control(_, steer_call, _) = app.edit(Key::Char('s'), size) else {
+            panic!("expected session.pending.steer");
+        };
+        assert_eq!(steer_call.operation, "session.pending.steer");
+        let Action::Control(_, withdraw_call, _) = app.edit(Key::Char('d'), size) else {
+            panic!("expected session.pending.remove");
+        };
+        assert_eq!(withdraw_call.operation, "session.pending.remove");
+    }
+
+    #[test]
+    fn queued_message_edit_cancel_stale_and_promoted_keep_draft_and_never_resubmit() {
+        let size = (100, 36);
+        let mut app = transcript_app("ses_queue", vec![]);
+        app.draft.insert("Do not touch");
+        app.transcript.pending = vec![json!({
+            "id": "msg_pending_1",
+            "type": "user",
+            "delivery": "queue",
+            "editRevision": 0,
+            "data": {"text": "Original queued"}
+        })];
+        app.open_pending();
+        assert!(matches!(app.edit(Key::Char('e'), size), Action::None));
+        app.edit(Key::Char(' '), size);
+        app.edit(Key::Char('v'), size);
+        app.edit(Key::Char('2'), size);
+
+        app.transcript.pending[0]["editRevision"] = json!(1);
+        assert!(
+            matches!(app.edit(Key::Enter, size), Action::None),
+            "stale expectedRevision must not submit session.pending.edit"
+        );
+        assert_eq!(app.draft.text(), "Do not touch");
+
+        app.transcript.pending.clear();
+        app.transcript.messages.push(json!({
+            "id": "msg_pending_1",
+            "type": "user",
+            "text": "Original queued",
+            "time": {"created": 5}
+        }));
+        assert!(
+            matches!(app.edit(Key::Enter, size), Action::None),
+            "promoted message must not resubmit or withdraw"
+        );
+        assert_eq!(app.draft.text(), "Do not touch");
+    }
+
+    #[test]
+    fn queued_message_pending_modal_hides_edit_hint_for_uneditable_selection() {
+        let size = (100, 36);
+        let mut app = transcript_app("ses_queue", vec![]);
+        app.transcript.pending = vec![
+            json!({
+                "id": "msg_editable",
+                "type": "user",
+                "delivery": "queue",
+                "editRevision": 0,
+                "data": {"text": "Editable queued prompt"}
+            }),
+            json!({
+                "id": "msg_uneditable",
+                "type": "user",
+                "delivery": "queue",
+                "data": {"text": "Missing revision queued prompt"}
+            }),
+        ];
+        app.open_pending();
+        let editable_frame = view::frame(&app, size);
+        assert!(
+            editable_frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("e edit")),
+            "editable selection must show e edit hint"
+        );
+        app.edit(Key::Down, size);
+        let uneditable_frame = view::frame(&app, size);
+        assert!(
+            !uneditable_frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("e edit")),
+            "uneditable selection must hide e edit hint"
+        );
+        assert!(
+            uneditable_frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("s steer") && line.text.contains("d withdraw"))
+        );
+    }
+
+    #[test]
+    fn queued_message_edit_modal_tracks_cursor_and_scrolls_long_and_multiline_text() {
+        let size = (60, 14);
+        let mut app = transcript_app("ses_queue", vec![]);
+        let multiline = (1..=16)
+            .map(|index| format!("line-{index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.transcript.pending = vec![json!({
+            "id": "msg_multi",
+            "type": "user",
+            "delivery": "queue",
+            "editRevision": 0,
+            "data": {"text": multiline}
+        })];
+        app.open_pending();
+        assert!(matches!(app.edit(Key::Char('e'), size), Action::None));
+        let bottom = view::frame(&app, size);
+        let bottom_cursor = bottom
+            .cursor
+            .expect("pending edit modal must expose cursor");
+        assert!(
+            bottom
+                .lines
+                .iter()
+                .any(|line| line.text.contains("line-16"))
+        );
+        assert!(
+            !bottom
+                .lines
+                .iter()
+                .any(|line| line.text.contains("line-01"))
+        );
+
+        for _ in 0..15 {
+            app.edit(Key::Up, size);
+        }
+        let top = view::frame(&app, size);
+        let top_cursor = top
+            .cursor
+            .expect("pending edit modal must track cursor after scrolling up");
+        assert!(top.lines.iter().any(|line| line.text.contains("line-01")));
+        assert!(top_cursor.1 < bottom_cursor.1);
+
+        app.edit(Key::Escape, size);
+        let long_line = format!("START-{}END", "x".repeat(120));
+        app.transcript.pending = vec![json!({
+            "id": "msg_long",
+            "type": "user",
+            "delivery": "queue",
+            "editRevision": 0,
+            "data": {"text": long_line}
+        })];
+        app.open_pending();
+        assert!(matches!(app.edit(Key::Char('e'), size), Action::None));
+        let at_end = view::frame(&app, size);
+        let end_cursor = at_end.cursor.expect("long line must expose cursor");
+        assert!(at_end.lines.iter().any(|line| line.text.contains("END")));
+
+        app.edit(Key::Home, size);
+        let at_start = view::frame(&app, size);
+        let start_cursor = at_start
+            .cursor
+            .expect("long line must track cursor after Home");
+        assert!(
+            at_start
+                .lines
+                .iter()
+                .any(|line| line.text.contains("START-"))
+        );
+        assert!(start_cursor.1 <= end_cursor.1);
+    }
+
+    #[test]
+    fn queued_message_edit_escape_during_submission_blocks_duplicate_save_and_isolates_ack() {
+        let size = (100, 36);
+        let mut app = transcript_app("ses_queue", vec![]);
+        app.draft.insert("Keep composer draft");
+        app.transcript.pending = vec![json!({
+            "id": "msg_pending_1",
+            "type": "user",
+            "delivery": "queue",
+            "editRevision": 0,
+            "data": {"text": "Original"}
+        })];
+        app.open_pending();
+        assert!(matches!(app.edit(Key::Char('e'), size), Action::None));
+        app.edit(Key::Char(' '), size);
+        app.edit(Key::Char('v'), size);
+        app.edit(Key::Char('1'), size);
+        let Action::Control(first_identity, first_call, _) = app.edit(Key::Enter, size) else {
+            panic!("expected first session.pending.edit control call");
+        };
+        assert_eq!(first_call.operation, "session.pending.edit");
+        assert_eq!(first_call.request["payload"]["text"], "Original v1");
+
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(matches!(app.edit(Key::Char('e'), size), Action::None));
+        app.edit(Key::Char(' '), size);
+        app.edit(Key::Char('v'), size);
+        app.edit(Key::Char('2'), size);
+        assert!(
+            matches!(app.edit(Key::Enter, size), Action::None),
+            "duplicate save while first request is in flight must be blocked"
+        );
+
+        assert!(
+            app.settle_pending_edit(&first_identity, Ok(&json!({"data": {"editRevision": 1}})))
+        );
+        assert_eq!(
+            app.transcript.pending("msg_pending_1").unwrap()["data"]["text"],
+            "Original v1",
+            "late ack must apply only the actual submitted text, never reopened unsent editor text"
+        );
+        assert_eq!(
+            crate::transcript::pending_edit_revision(
+                app.transcript.pending("msg_pending_1").unwrap()
+            ),
+            Some(1)
+        );
+        assert!(matches!(app.modal, Modal::PendingEdit));
+        assert_eq!(
+            app.pending_edit.as_ref().unwrap().editor.text(),
+            "Original v2"
+        );
+        assert!(
+            !app.settle_pending_edit(&first_identity, Ok(&json!({"data": {"editRevision": 2}}))),
+            "stale duplicate ack must be ignored"
+        );
+        assert_eq!(
+            app.transcript.pending("msg_pending_1").unwrap()["data"]["text"],
+            "Original v1"
+        );
+        assert_eq!(
+            crate::transcript::pending_edit_revision(
+                app.transcript.pending("msg_pending_1").unwrap()
+            ),
+            Some(1)
+        );
+        assert!(
+            matches!(app.edit(Key::Enter, size), Action::None),
+            "reopened draft with stale revision 0 must not submit after rev 1 ack"
+        );
+        assert_eq!(app.draft.text(), "Keep composer draft");
     }
 
     #[test]
@@ -17255,25 +18225,29 @@ mod tests {
         assert!(matches!(app.modal, Modal::Scrap));
 
         let frame = crate::view::frame(&app, size);
-        assert!(frame.cursor.is_none());
+        assert!(frame.cursor.is_some());
         assert_eq!(frame.lines.len(), 24);
-        assert!(
-            frame.lines[..23]
-                .iter()
-                .all(|line| line.text.trim().is_empty())
-        );
-        assert_eq!(frame.lines[23].text.len(), 80);
-        assert!(frame.lines[23].text.starts_with(" ~/code/ycoding"));
-        assert!(frame.lines[23].text.ends_with("esc home "));
-        assert_eq!(
-            crate::view::frame(&app, (10, 1)).lines[0].text,
-            " esc home "
-        );
+        let rendered = frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Scrap"), "{rendered}");
+        assert!(rendered.contains("/repo"), "{rendered}");
+        assert!(rendered.contains("Scratch notes…"), "{rendered}");
+        assert!(!rendered.contains("~/code/ycoding"), "{rendered}");
         assert!(matches!(app.edit(Key::Char('x'), size), Action::None));
         assert!(matches!(app.modal, Modal::Scrap));
-        assert!(matches!(app.edit(Key::Escape, size), Action::Landing));
-        app.landing();
-        assert!(app.id.is_none());
+        let edited = crate::view::frame(&app, size)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(edited.contains('x'), "{edited}");
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert_eq!(app.id.as_deref(), Some("ses_current"));
         assert!(matches!(app.modal, Modal::None));
     }
 
@@ -24179,6 +25153,118 @@ mod tests {
         assert!(
             app.project_event(&json!({"type":"server.connected","data":{}}))
                 .attention
+        );
+    }
+
+    #[test]
+    fn office_launch_view_identity_handoff_and_hidden_tick_suspension() {
+        let size = (120, 32);
+        let now = Instant::now();
+        let frame_text = |app: &App| {
+            view::frame(app, size)
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let mut app = swarm_app();
+        let board_data = app.rail_swarm.as_ref().expect("swarm board").data.clone();
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "office": { "start_view": "office", "quality": "standard" }
+        })));
+        assert!(
+            matches!(app.modal, Modal::Swarm(_)),
+            "start_view=office should open Office floor on launch"
+        );
+        let launched = frame_text(&app);
+        assert!(
+            launched.contains("Office") && launched.contains("Team · Office floor"),
+            "launch frame should show Office page:\n{launched}"
+        );
+        assert!(
+            next_visual(&app, size, now).is_some(),
+            "visible standard-quality Office with running agents should schedule animation tick"
+        );
+
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "office": { "start_view": "office", "quality": "battery" }
+        })));
+        assert_eq!(
+            next_visual(&app, size, now),
+            None,
+            "battery quality must suspend Office animation ticks"
+        );
+
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "office": { "start_view": "office", "quality": "standard" }
+        })));
+        app.edit(Key::Focus(false), size);
+        assert_eq!(
+            next_visual(&app, size, now),
+            None,
+            "hidden terminal must suspend Office animation ticks"
+        );
+        assert!(
+            frame_text(&app).contains("Office rendering paused while hidden"),
+            "hidden Office frame must suspend floor rendering"
+        );
+        app.edit(Key::Focus(true), size);
+        assert!(
+            next_visual(&app, size, now).is_some(),
+            "refocusing terminal should resume Office animation ticks"
+        );
+
+        app.edit(Key::Down, size);
+        let office_selected = frame_text(&app);
+        assert!(
+            office_selected.contains("▸ Scout · ses_scout"),
+            "expected Scout selected in Office:\n{office_selected}"
+        );
+
+        app.edit(Key::Char('o'), size);
+        let team_selected = frame_text(&app);
+        assert!(
+            !team_selected.contains("Team · Office floor") && team_selected.contains("Scout"),
+            "switching Office -> Team must preserve selected agent:\n{team_selected}"
+        );
+
+        app.edit(Key::Escape, size);
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(
+            next_visual(&app, size, now),
+            None,
+            "closing Office to conversation must suspend Office ticks"
+        );
+        app.run(Command::Swarm);
+        let reopened_team = frame_text(&app);
+        assert!(
+            reopened_team.contains("Scout") && reopened_team.contains("Open Session"),
+            "reopening Team from conversation must preserve selected agent identity:\n{reopened_team}"
+        );
+
+        assert!(matches!(
+            app.edit(Key::Enter, size),
+            Action::Switch(ref id) if id == "ses_scout"
+        ));
+        app.switch("ses_scout".into());
+        app.online = true;
+        app.fresh = true;
+        let mut swarm = crate::board::RailSwarm::new(
+            "proj_swarm".into(),
+            "ses_lead".into(),
+            "ses_scout".into(),
+        );
+        swarm.dirty = false;
+        swarm.settle(Ok(board_data));
+        app.rail_swarm = Some(swarm);
+        app.run(Command::Swarm);
+        app.edit(Key::Char('o'), size);
+        let back_in_office = frame_text(&app);
+        assert!(
+            back_in_office.contains("▸ Scout · ses_scout"),
+            "returning to Office from conversation must preserve agent identity:\n{back_in_office}"
         );
     }
 

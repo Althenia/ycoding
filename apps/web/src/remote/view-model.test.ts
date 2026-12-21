@@ -787,6 +787,15 @@ describe("sessionAvailabilityView", () => {
     expect(sessionAvailabilityView(connection, 0, "error", { hasUnlistedSessions: true })?.title).toBe("Couldn't reach your Sessions")
     expect(sessionAvailabilityView(connection, 0, "ready", { filtered: true, hasUnlistedSessions: true })).toBeUndefined()
     expect(sessionAvailabilityView(connection, 1, "ready", { hasUnlistedSessions: true })).toBeUndefined()
+    expect(sessionAvailabilityView(connection, 0, "ready", { hasWorkspaceGroups: false, hasUnlistedSessions: true })?.title).toBe(
+      "No workspace folders listed",
+    )
+    expect(sessionAvailabilityView(connection, 0, "ready", { hasWorkspaceGroups: true, hasUnlistedSessions: true })).toEqual({
+      title: "No Sessions yet",
+      body: "Start YCoding in a project folder on this machine and it shows up here.",
+      note: "Every existing and future session on this machine appears here while it is connected.",
+      loading: false,
+    })
   })
 })
 

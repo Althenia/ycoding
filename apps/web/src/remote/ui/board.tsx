@@ -13,7 +13,7 @@ import { SwimlaneGraph, TimelineHistory, type TimelineHistoryState } from "./tim
 import { createDocumentVisibility } from "./visibility"
 import { historyKey, timelineLive, timelineScrollTarget, type Swimlanes, type TimelineNode } from "./timeline-model"
 import { liveStatusLine, stepsLabel } from "./unit-status"
-import type { PromptUnit, UnitStatus } from "./prompt-units"
+import { responseReason, type PromptUnit, type UnitStatus } from "./prompt-units"
 import { ATELIER_PANEL_ID, ATELIER_VIEWS, atelierTabID, atelierTabTarget, type AtelierView } from "./atelier-view"
 import "./board.css"
 import { answerProse } from "./intelligent/answer"
@@ -76,7 +76,11 @@ export function createBoardExplore(scope: () => string) {
     if (!next.delete(key)) next.add(key)
     return next
   })
-  createComputed(on(source, () => { setQuery(""); clear() }, { defer: true }))
+  createComputed(on(source, () => {
+    setQuery("")
+    clear()
+    if (workingGroup() !== undefined) closeWorkingGroup()
+  }, { defer: true }))
   return { scope: source, position, remember, query, setQuery, selected, toggle, clear }
 }
 
@@ -84,6 +88,7 @@ export type BoardExplore = ReturnType<typeof createBoardExplore>
 
 export type SheetHandlers = {
   readonly now: () => number
+  readonly workingResultID?: () => string | undefined
   readonly renderGate: (key: string) => JSX.Element
   readonly onOpen: (unitID: string, sheetID: string, messageID?: string) => void
   readonly onOpenSession: (sessionID: string) => void
@@ -138,9 +143,16 @@ function SheetBody(props: { readonly sheet: CanvasSheet; readonly handlers: Shee
   }
   if (sheet.kind === "agent") {
     const unit = sheet.unit
+    const inResult = () => props.handlers.workingResultID?.() === unit.id
     return <>
       <header class="board-sheet__head"><p class="board-sheet__kicker board-sheet__kicker--agent"><span class="board-sheet__pulse" aria-hidden="true" />{unit.agent ?? "Agent"}<Show when={unit.model}>{(model) => <span class="board-sheet__more"> · {model()}</span>}</Show></p><StatusMark status={unit.status} label={statusWord[unit.status]} /></header>
-      <Show when={unit.status === "running"} fallback={<><p class="board-sheet__summary">{unit.final ? answerProse(unit.final.text) : unit.error ? unit.error : "No answer reported"}</p><Show when={unit.final}>{final => <AnswerBoard unit={unit.id} messageID={final().messageID} ordinal={final().ordinal} text={final().text} />}</Show></>}>
+      <Show when={unit.status === "running"} fallback={<>
+        <Show when={!inResult() || hasTypedAnswer(unit.final?.text)}>
+          <Show when={unit.partial ?? unit.final}>{answer => <p class="board-sheet__summary">{answerProse(answer().text)}</p>}</Show>
+          <Show when={responseReason(unit)}>{reason => <p class="board-sheet__summary">{reason()}</p>}</Show>
+        </Show>
+        <Show when={unit.final}>{final => <AnswerBoard unit={unit.id} messageID={final().messageID} ordinal={final().ordinal} text={final().text} />}</Show>
+      </>}>
         <p class="board-sheet__summary board-sheet__live" role="status">{liveStatusLine(unit, props.handlers.now())}</p>
       </Show>
       <Show when={unit.recent.length > 0}>
@@ -412,7 +424,6 @@ export function CanvasView(props: {
     return unit !== undefined && final?.final && hasTypedAnswer(final.final.text) ? { unitID: unit, prompt: final.prompt, messageID: final.final.messageID, ordinal: final.final.ordinal, text: final.final.text } : undefined
   })
   const typed = createMemo(() => board.value.groups.findLast(group => hasTypedAnswer(group.unit.final?.text))?.unit.id)
-  createEffect(on(explore.scope, closeWorkingGroup, { defer: true }))
   const [entering, setEntering] = createSignal(true)
   const zoom = () => props.zoom
   const detail = createMemo(() => boardDetail(zoom()))
@@ -734,8 +745,10 @@ export function CanvasView(props: {
 }
 
 export function TimelineView(props: {
+  readonly empty?: () => JSX.Element
   readonly history?: TimelineHistoryState
   readonly onHistory?: (node: TimelineNode) => void
+  readonly onOpenFocus?: (node: TimelineNode) => void
   readonly onLive?: () => void
   readonly inspection?: boolean
   readonly title?: string
@@ -766,6 +779,7 @@ export function TimelineView(props: {
   const settle = () => {
     const target = scroller()
     if (!target) return
+    if (!graph.nodes.length) return
     const top = timelineScrollTarget(target, following() && !props.history?.current()?.expanded && !props.inspection)
     if (top !== undefined) {
       target.scrollTop = top
@@ -807,6 +821,7 @@ export function TimelineView(props: {
       lastHeight = target.scrollHeight
       lastClient = target.clientHeight
     }
+    if (top === undefined && !graph.nodes.length) target.scrollTop = 0
     if (top === undefined) settle()
     else { target.scrollTop = top; lastTop = target.scrollTop; setFollowing(target.scrollHeight - target.clientHeight - target.scrollTop <= 1) }
     const resize = () => {
@@ -847,21 +862,30 @@ export function TimelineView(props: {
   const openEvent = (node: TimelineNode) => props.onInspect ? props.onInspect(historyKey(node))
     : props.onHistory && (props.inspection || props.history?.current()?.expanded) ? props.onHistory(node)
       : props.handlers.onOpen(node.unitID, `event:${node.id}`, node.messageID)
+  const currentEvent = createMemo(() => props.selectedKey
+    ? graph.nodes.find(node => historyKey(node) === props.selectedKey)
+    : graph.nodes.at(-1))
   const liveAnswer = createMemo(() => {
-    const selected = props.selectedKey ? graph.nodes.find(node => historyKey(node) === props.selectedKey) : undefined
-    const inUnit = selected ? graph.nodes.findLast(node => node.unitID === selected.unitID && node.messageID && node.answer && hasTypedAnswer(node.answer.text)) : undefined
-    const node = inUnit ?? graph.nodes.findLast(entry => entry.messageID && entry.answer && hasTypedAnswer(entry.answer.text))
-    return node?.messageID && node.answer ? { messageID: node.messageID, ordinal: node.answer.ordinal, text: node.answer.text } : undefined
+    const current = currentEvent()
+    if (!current) return undefined
+    const node = current.kind === "reply" ? current : graph.nodes.findLast(entry => entry.unitID === current.unitID && entry.kind === "reply")
+    return node?.messageID && node.answer && hasTypedAnswer(node.answer.text)
+      ? { messageID: node.messageID, ordinal: node.answer.ordinal, text: node.answer.text }
+      : undefined
   })
   return <div ref={root} class="timeline-view" data-live={live() ? "" : undefined} data-entering={entering() ? "" : undefined} onAnimationEnd={(event) => { if (event.animationName === "sheet-rise") setEntering(false) }}>
-    <div class="canvas__bar" role="group" aria-label="Timeline controls">
-      <Show when={!following()}><button type="button" class="button button--ghost button--small canvas__newest" onClick={newest}><Icon name="arrow-down" size={16} />Newest prompt</button></Show>
-      <Show when={!reach.clear() && props.pending}>{(gate) => <NeedsYou gate={gate()} count={props.pendingCount} onJump={revealPendingDecision} />}</Show>
-    </div>
+    <Show when={graph.nodes.length > 0}>
+      <div class="canvas__bar" role="group" aria-label="Timeline controls">
+        <Show when={!following()}><button type="button" class="button button--ghost button--small canvas__newest" onClick={newest}><Icon name="arrow-down" size={16} />Newest prompt</button></Show>
+        <Show when={!reach.clear() && props.pending}>{(gate) => <NeedsYou gate={gate()} count={props.pendingCount} onJump={revealPendingDecision} />}</Show>
+      </div>
+    </Show>
     <Show when={props.olderHistory}><p class="canvas__older"><button type="button" class="button button--ghost button--small" disabled={props.olderLoading} onClick={props.onLoadOlder}>{props.olderLoading ? "Reaching further back…" : "Load older history"}</button></p></Show>
-    <Show when={props.title}><header class="timeline-view__head"><h2>{props.title}</h2><button type="button" class="button button--ghost" onClick={newest}><Icon name="arrow-down" size={14} />Follow latest</button></header></Show>
-    <Show when={props.history}>{history => <TimelineHistory lanes={graph} inspection={props.inspection} selectedKey={props.selectedKey} history={history()} onSelect={node => props.onHistory?.(node)} onLive={newest} />}</Show>
-    <Show when={graph.nodes.length > 0} fallback={<p class="timeline-view__empty">Nothing here yet. Send a prompt to begin.</p>}>
+    <Show when={graph.nodes.length > 0} fallback={props.empty?.() ?? <p class="timeline-view__empty">Nothing here yet. Send a prompt to begin.</p>}>
+      <Show when={props.title}><header class="timeline-view__head"><h2>{props.title}</h2><button type="button" class="button button--ghost" onClick={newest}><Icon name="arrow-down" size={14} />Follow latest</button>
+        <Show when={currentEvent()}>{node => <button type="button" class="button button--ghost" data-action="open-focus" onClick={() => props.onOpenFocus ? props.onOpenFocus(node()) : props.handlers.onOpen(node().unitID, `event:${node().id}`, node().messageID)}>Open in Focus</button>}</Show>
+      </header></Show>
+      <Show when={props.history}>{history => <TimelineHistory lanes={graph} inspection={props.inspection} selectedKey={props.selectedKey} history={history()} onSelect={node => props.onHistory?.(node)} onLive={newest} />}</Show>
       <div class="timeline-view__body" classList={{ "timeline-view__body--split": !!liveAnswer() }}>
         <SwimlaneGraph selectedKey={props.selectedKey} lanes={graph} onOpen={openEvent} renderGate={props.handlers.renderGate} renderAttachments={attachments => <PromptAttachments attachments={attachments} />} />
         <Show when={liveAnswer()}>{live => <section class="timeline-view__live" data-timeline-live aria-label="Live interactive view"><AnswerLive messageID={live().messageID} ordinal={live().ordinal} text={live().text} /></section>}</Show>

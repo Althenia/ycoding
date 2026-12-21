@@ -184,6 +184,7 @@ async fn master_send_model_applies_to_the_turn_only_and_never_rebinds_the_member
                 session::Id::new("ses_four").unwrap(),
                 session::Id::new("ses_five").unwrap(),
             ],
+            outcome: None,
         })
         .await
         .unwrap();

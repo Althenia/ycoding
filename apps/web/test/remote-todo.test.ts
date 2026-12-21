@@ -13,7 +13,7 @@ const second = { content: "Second", status: "in_progress", priority: "medium" } 
 test("a connector that never answers todo.list does not hold Session hydration or raise a state notice", async () => {
   const pending = Promise.withResolvers<{ readonly status: "ok"; readonly value: unknown }>()
   const store = createRemoteStore({ http: createRemoteHttp(), createTransport: (_deviceID, handlers) => ({
-    connect: () => handlers.onStatus?.({ kind: "open" }), close: () => {}, setPriority: () => {}, status: () => ({ kind: "open" }),
+    connect: () => handlers.onStatus?.({ kind: "open" }), close: () => {}, setPriority: () => {}, status: () => ({ kind: "open" }), hasMatchingContract: () => true,
     request: async (operation, request) => {
       if (operation === "event.subscribe") return { status: "ok" as const, value: { subscription_id: `sub-${request?.sessionID}` } }
       if (operation === "session.snapshot") return { status: "ok" as const, value: fixtureSnapshot("ses_a") }
@@ -105,6 +105,7 @@ test("a superseded same-Session read cannot overwrite reconnect's newer todo lis
         close: () => {},
         setPriority: () => {},
         status: () => ({ kind: "open" }),
+        hasMatchingContract: () => true,
         request: async (operation, request) => {
           if (operation === "event.subscribe") return { status: "ok" as const, value: { subscription_id: `sub-${request?.sessionID}-${reads}` } }
           if (operation === "session.snapshot") return { status: "ok" as const, value: fixtureSnapshot("ses_a") }

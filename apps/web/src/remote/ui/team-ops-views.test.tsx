@@ -480,3 +480,269 @@ test("Screens 08-12, 39 render full-width op-page workspace with custom filter m
   expect(dockHtml).toContain("Running now")
   expect(dockHtml).toContain("2 active tasks")
 })
+
+test("an active device is not a machine filter, and incomplete inventory stays pageable", () => {
+  const html = renderToString(() => <TeamOpsWorkspace mode="subagents" data={() => ({ ...data, next: "more", total: 3 })}
+    currentSessionID="ses_root" activeMachineID="mac_a" now={() => 10_000} machines={machines} projects={projects}
+    onOpen={() => {}} onCancel={noopOutcome} onKillShell={noopOutcome} onLoadOlder={async () => {}}
+    onBackToWorkspace={() => {}} onViewShell={async () => { throw new Error("unexpected output read") }} />)
+  expect(html).toContain("Completed audit")
+  expect(html).toContain("All machines")
+  expect(html).toContain("Load older")
+  expect(html).toContain("00:09")
+})
+
+test("a shell read failure preserves the last confirmed output and names its owner and execution", () => {
+  const html = renderToString(() => <ShellOutputView shell={shells[0]!} ownerLabel="explorer" now={() => 10_000}
+    output={{ loading: false, hasLoaded: true, text: "committed bytes", error: "Machine disconnected", truncated: false }}
+    onBack={() => {}} onOpenOwner={() => {}} onLoadMore={() => {}} onRetry={() => {}} onStop={() => {}} onRemove={() => {}} />)
+  expect(html).toContain("committed bytes")
+  expect(html).toContain("Retry output")
+  expect(html).toContain("Machine disconnected")
+  expect(html).toContain("ses_arch")
+  expect(html).toContain("sh_arch")
+})
+
+test("Running includes direct navigation to the agent and the owning shell, not a static command", () => {
+  const html = renderTeamOps({ opsView: "running" })
+  expect(html).toContain("Elapsed")
+  expect(html).toContain("Inspect cargo test -p ycoding-desktop")
+  expect(html).toContain("View team")
+  expect(html).not.toContain("team-ops__scenery")
+})
+
+const renderSelection = (currentSessionID: string, inventory: TeamPanelData, connected = true) => renderToString(() =>
+  <TeamOpsWorkspace mode="team" initialDetail={{ kind: "agent", id: "ses_arch" }} leadName="Coordinator"
+    data={() => inventory} currentSessionID={currentSessionID} connected={connected} now={() => 10_000}
+    projects={projects} machines={machines} onOpen={() => {}} onBackToWorkspace={() => {}} onCancel={noopOutcome}
+    onKillShell={noopOutcome} onViewShell={async () => { throw new Error("Rendering must not fetch") }} />)
+
+test("a pending family change cannot display another root's agent or accept actions for its shell", () => {
+  const stale = renderSelection("ses_unrelated", data)
+  expect(stale).not.toContain("Audit runtime boundaries")
+  expect(stale).not.toContain("sh_arch")
+  const child = renderSelection("ses_arch", data)
+  expect(child).toContain("Audit runtime boundaries")
+  expect(child).toContain("Open session")
+})
+
+test("offline team retains confirmed process metadata but has no enabled stop or restart control", () => {
+  const html = renderSelection("ses_root", data, false)
+  expect(html).toContain("PID 4242")
+  const actions = html.match(/<button[^>]*aria-label="(?:Stop|Restart) [^>]+>/g) ?? []
+  expect(actions.length).toBeGreaterThan(0)
+  expect(actions.filter(tag => !tag.includes("disabled"))).toEqual([])
+  expect(html).toContain("Reconnect")
+})
+
+test("team shows the unfiltered authoritative active count and the selected agent's process, not an unrelated PID", () => {
+  const html = renderSelection("ses_root", { ...data, activeTotal: 11, total: 20, next: "older" })
+  expect(html).toContain("11 active subagents")
+  const detail = html.slice(html.indexOf('data-detail="agent"'))
+  expect(detail).toContain("PID 4242")
+  expect(detail).not.toContain("PID 9001")
+  expect(detail).toContain("Coordinator")
+})
+
+test("a disappeared shell cannot claim a stale running state from a previous output page", () => {
+  const html = renderToString(() => <ShellOutputView shell={shells[0]!} ownerLabel="explorer" now={() => 10_000} missing
+    output={{ loading: false, hasLoaded: true, status: "running", text: "last capture", truncated: false }}
+    onBack={() => {}} onOpenOwner={() => {}} onLoadMore={() => {}} onRetry={() => {}} onStop={() => {}} onRemove={() => {}} />)
+  expect(html).toContain("last capture")
+  expect(html).toContain("Exit unconfirmed")
+  expect(html).not.toContain(">Stop</button>")
+})
+
+test("the device that supplied a direct child fills missing host facts without replacing another recorded host", () => {
+  const unlabelled = { ...tasks[0]!, machineID: undefined, machineName: undefined }
+  const html = renderToString(() => <TeamOpsWorkspace mode="subagents" data={() => ({ ...data, tasks: [unlabelled, tasks[1]!] })}
+    currentSessionID="ses_root" activeMachineID="mac_a" machines={machines} projects={projects} now={() => 10_000}
+    onOpen={() => {}} onCancel={noopOutcome} onKillShell={noopOutcome} onBackToWorkspace={() => {}}
+    onViewShell={async () => { throw new Error("Rendering must not read") }} />)
+  expect(html).toContain("ycoding / MacBook Pro")
+  expect(html).toContain("design-lab / Studio PC")
+})
+
+test("Screen 08 Team tree groups repeated otherShells under one owner heading and renders child expansion controls", () => {
+  const otherA = { ...shells[0]!, id: "sh_btw_1", ownerID: "ses_btw", command: "echo one" }
+  const otherB = { ...shells[0]!, id: "sh_btw_2", ownerID: "ses_btw", command: "echo two" }
+  const html = renderToString(() => (
+    <TeamTreeOpsView
+      data={() => ({
+        ...data,
+        sideChats: [{ id: "ses_btw", title: "Side note", updatedAt: 5_000 }],
+        shells: [...shells, otherA, otherB],
+      })}
+      projects={projects}
+      machines={machines}
+      filters={defaultOpsFilters}
+      archive={createEmptyArchiveState()}
+      now={() => 10_000}
+      onSelectTask={() => {}}
+      onSelectShell={() => {}}
+      onToggleTask={() => {}}
+      onToggleShell={() => {}}
+      onFilterChange={() => {}}
+      onClearFilters={() => {}}
+      machineMenuOpen={false}
+      onMachineMenuOpenChange={() => {}}
+    />
+  ))
+  expect((html.match(/data-owner-id="ses_btw"/g) ?? []).length).toBe(1)
+  expect(html).toContain("echo one")
+  expect(html).toContain("echo two")
+  expect(html).toContain('data-control="toggle-children"')
+  expect(html).toContain('aria-expanded="true"')
+  expect(html).toContain("team-ops__children")
+})
+
+test("Screen 08 Team tree keeps authoritative activeTotal when removedTaskIDs only contains a stale restarted execution", () => {
+  const restarted = { ...tasks[0]!, startedAt: 9_000 }
+  const archive = {
+    ...createEmptyArchiveState(),
+    removedTaskIDs: new Set([tasks[0]!.sessionID]),
+    undoStack: [{
+      label: "old run",
+      taskIDs: [tasks[0]!.sessionID],
+      shellIDs: [],
+      executions: [JSON.stringify([tasks[0]!.machineID, tasks[0]!.parentID, tasks[0]!.sessionID, tasks[0]!.startedAt])],
+    }],
+  }
+  const html = renderToString(() => (
+    <TeamTreeOpsView
+      data={() => ({ ...data, tasks: [restarted, tasks[1]!], activeTotal: 7, total: 12, next: "more" })}
+      projects={projects}
+      machines={machines}
+      filters={defaultOpsFilters}
+      archive={archive}
+      now={() => 10_000}
+      onSelectTask={() => {}}
+      onSelectShell={() => {}}
+      onToggleTask={() => {}}
+      onToggleShell={() => {}}
+      onFilterChange={() => {}}
+      onClearFilters={() => {}}
+      machineMenuOpen={false}
+      onMachineMenuOpenChange={() => {}}
+    />
+  ))
+  expect(html).toContain("7 active subagents")
+})
+
+test("Screen 09 and 10 avoid false empty states while loading and omit Clear filters when unfiltered", () => {
+  const loadingShells = renderToString(() => (
+    <ShellsOpsView
+      data={() => ({ ...data, shells: [], shellStatus: "loading" })}
+      projects={projects}
+      filters={defaultOpsFilters}
+      archive={createEmptyArchiveState()}
+      now={() => 10_000}
+      onSelectShell={() => {}}
+      onToggleShell={() => {}}
+      onClearFilters={() => {}}
+    />
+  ))
+  expect(loadingShells).not.toContain("No tasks match these filters.")
+  expect(loadingShells).not.toContain("Clear filters")
+
+  const emptyUnfilteredShells = renderToString(() => (
+    <ShellsOpsView
+      data={() => ({ ...data, shells: [], shellStatus: "ready" })}
+      projects={projects}
+      filters={defaultOpsFilters}
+      archive={createEmptyArchiveState()}
+      now={() => 10_000}
+      onSelectShell={() => {}}
+      onToggleShell={() => {}}
+      onClearFilters={() => {}}
+    />
+  ))
+  expect(emptyUnfilteredShells).toContain("No shells reported.")
+  expect(emptyUnfilteredShells).not.toContain("Clear filters")
+
+  const emptyFilteredSubagents = renderToString(() => (
+    <SubagentsOpsView
+      tasks={tasks}
+      shells={shells}
+      projects={projects}
+      filters={{ ...defaultOpsFilters, machineID: "missing" }}
+      archive={createEmptyArchiveState()}
+      now={() => 10_000}
+      onSelectTask={() => {}}
+      onToggleTask={() => {}}
+      onClearFilters={() => {}}
+    />
+  ))
+  expect(emptyFilteredSubagents).toContain("No tasks match these filters.")
+  expect(emptyFilteredSubagents).toContain("Clear filters")
+
+  const emptyUnfilteredSubagents = renderToString(() => (
+    <SubagentsOpsView
+      tasks={[]}
+      shells={[]}
+      projects={projects}
+      filters={defaultOpsFilters}
+      archive={createEmptyArchiveState()}
+      now={() => 10_000}
+      onSelectTask={() => {}}
+      onToggleTask={() => {}}
+      onClearFilters={() => {}}
+    />
+  ))
+  expect(emptyUnfilteredSubagents).toContain("No subagents reported.")
+  expect(emptyUnfilteredSubagents).not.toContain("Clear filters")
+})
+
+test("Screen 12 ShellOutputView aligns avatar state, tone, and heading with effective status and command", () => {
+  const html = renderToString(() => (
+    <ShellOutputView
+      shell={shells[0]!}
+      ownerLabel="explorer"
+      now={() => 10_000}
+      missing
+      output={{ loading: false, hasLoaded: true, command: "cargo test --locked", status: "timeout", text: "timed out", truncated: false }}
+      onBack={() => {}}
+      onOpenOwner={() => {}}
+      onLoadMore={() => {}}
+      onRetry={() => {}}
+      onStop={() => {}}
+      onRemove={() => {}}
+    />
+  ))
+  expect(html).toContain('data-tone="danger"')
+  expect(html).toContain('data-state="timeout"')
+  expect(html).toContain("<h3>cargo test --locked</h3>")
+})
+
+test("team-ops.css matches v3 390px tree connector geometry and avoids float eyebrow", async () => {
+  const css = await Bun.file(new URL("./team-ops.css", import.meta.url)).text()
+  expect(css).toContain("@container (max-width: 390px)")
+  expect(css).toContain("inset-block-start: 29px")
+  expect(css).toContain("block-size: 44px")
+  expect(css).toContain("margin-inline-start: 27px")
+  expect(css).not.toContain("float: inline-end")
+  expect(css).toContain(".team-ops__expand")
+  expect(css).toContain(".team-ops__other-owners")
+})
+
+test("TeamOpsWorkspace subagents mode does not show loading/error and empty state simultaneously", () => {
+  for (const status of ["loading", "error", "unsupported"] as const) {
+    const html = renderToString(() => (
+      <TeamOpsWorkspace
+        mode="subagents"
+        data={() => ({ ...data, status, tasks: [] })}
+        currentSessionID="ses_root"
+        now={() => 10_000}
+        projects={projects}
+        machines={machines}
+        onOpen={() => {}}
+        onBackToWorkspace={() => {}}
+        onCancel={noopOutcome}
+        onKillShell={noopOutcome}
+        onViewShell={async () => ({ text: "", cursor: 0, size: 0, truncated: false })}
+      />
+    ))
+    expect(html).not.toContain("No subagents reported.")
+    expect(html).not.toContain("No tasks match these filters.")
+  }
+})

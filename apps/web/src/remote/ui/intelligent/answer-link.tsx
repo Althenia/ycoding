@@ -57,7 +57,7 @@ export function connectAnswers(options: {
   createEffect(() => {
     const state = options.state()
     const sessionID = state.view?.id
-    setAnswerOwner(state.owner && state.activeDeviceID && sessionID ? { accountID: state.owner.id, deviceID: state.activeDeviceID, sessionID } : undefined)
+    setAnswerOwner(state.owner && state.activeDeviceID && sessionID ? { accountID: state.owner.id, deviceID: state.activeDeviceID, sessionID, sourceEpoch: state.view?.sourceEpoch } : undefined)
     setMeshSource(state.activeDeviceID && sessionID ? { deviceID: state.activeDeviceID, sessionID, resolve: store.resolveArtifact, read: store.readArtifact } : undefined)
   })
   const take = () => {

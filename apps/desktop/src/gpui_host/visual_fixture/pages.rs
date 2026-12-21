@@ -18,6 +18,8 @@ fn session(
         origin: None,
         activity,
         archived: false,
+        removed: false,
+        removed: false,
         pinned,
         ordinary: true,
         status_known: true,
@@ -329,6 +331,7 @@ pub(super) fn projects() -> State {
             ui::ProjectGroup {
                 id: "cgrp_release".into(),
                 name: "Release train".into(),
+                outcome: None,
                 revision: 3,
                 active: true,
                 master: participant(
@@ -367,6 +370,7 @@ pub(super) fn projects() -> State {
             ui::ProjectGroup {
                 id: "prj_docs".into(),
                 name: "Docs sweep".into(),
+                outcome: None,
                 revision: 1,
                 active: false,
                 master: participant(

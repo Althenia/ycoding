@@ -35,6 +35,24 @@ fn main() -> Result<(), String> {
         }
         return ycoding_desktop::gpui_host::visual_fixture::goal_journey(port);
     }
+    if scene == "--real-backend-journey" {
+        let spec = args
+            .next()
+            .ok_or("missing real-backend journey spec JSON path")?;
+        let output = args.next().ok_or("missing output directory")?;
+        let viewport = args
+            .next()
+            .map(|value| value.into_string().map_err(|_| "invalid viewport"))
+            .transpose()?;
+        if args.next().is_some() {
+            return Err("unexpected argument".into());
+        }
+        return ycoding_desktop::gpui_host::visual_fixture::real_backend_journey(
+            spec.into(),
+            output.into(),
+            viewport.as_deref(),
+        );
+    }
     if matches!(
         scene.as_str(),
         "--evidence-journey"

@@ -511,6 +511,7 @@ impl Rig {
                         delegated_decisions: None,
                         time_created: 1,
                         time_updated: 1,
+                        outcome: None,
                     },
                 )?;
                 MemberTable::insert(

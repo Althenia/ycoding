@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
-import type { MessageInitShape } from "@bufbuild/protobuf"
-import { create, encodeStrict, VoiceError, VoicePacketSchema, VoicePersona, VoiceProvider, VoiceStatus } from "../src/protocol/v5"
+import { isFieldSet, type MessageInitShape } from "@bufbuild/protobuf"
+import { BinaryReader } from "@bufbuild/protobuf/wire"
+import { create, encodeStrict, VoiceError, VoicePacketSchema, VoicePersona, VoiceProvider, VoiceStartSchema, VoiceStatus } from "../src/protocol/v5"
 import {
   MOQ_PUBLISH_DONE_TRACK_ENDED,
   MOQ_REQUEST_ERROR_UNAUTHORIZED,
@@ -503,4 +504,42 @@ test("the shared voice catalog lists each route's default voice and speed capabi
   expect(voiceCatalog.openAiRealtime.voices.map((voice) => voice.id)).toContain("marin")
   expect(voiceCatalog.openAiRealtime.voices.map((voice) => voice.id)).toContain("cedar")
   expect(voiceCatalog.geminiLive.locales).toEqual(["en-US", "th-TH"])
+})
+
+test("route-bound voice starts send the opaque reference alone and reject ambiguous or malformed selections", async () => {
+  const f = fixture()
+  const routeToken = "ab".repeat(32)
+  for (const invalid of [{ routeToken, profile: "legacy" }, { routeToken: "f".repeat(63) }, { routeToken: "A".repeat(64) }, { routeToken: "g".repeat(64) }]) {
+    await rejected(startVoice(f.client, { ...input, ...invalid }), "invalid")
+  }
+  const pair = f.negotiate({ ...input, routeToken, preview: true })
+  const raw = f.peer.frames.at(-1)?.bytes
+  const start = f.peer.sent().at(-1)?.body
+  f.peer.packet(pair.id, 1n, { case: "error", value: VoiceError.DENIED }, input.clientEpoch, "")
+  await rejected(pair.pending, "denied")
+  expect(raw).toBeDefined()
+  const packetReader = new BinaryReader(raw!)
+  const startWireFields: number[] = []
+  while (packetReader.pos < packetReader.len) {
+    const [fieldNo, wireType] = packetReader.tag()
+    if (fieldNo === 4) {
+      const startReader = new BinaryReader(packetReader.bytes())
+      while (startReader.pos < startReader.len) {
+        const [startField, startWire] = startReader.tag()
+        startWireFields.push(startField)
+        startReader.skip(startWire)
+      }
+    }
+    if (fieldNo !== 4) packetReader.skip(wireType)
+  }
+  expect(startWireFields).toContain(12)
+  expect(startWireFields).not.toContain(8)
+  expect(start?.case).toBe("start")
+  if (start?.case !== "start") throw new Error("Expected VoiceStart packet")
+  expect(start.value).toMatchObject({ routeToken, preview: true, provider: VoiceProvider.GEMINI_LIVE })
+  expect(isFieldSet(start.value, VoiceStartSchema.field.routeToken)).toBe(true)
+  expect(isFieldSet(start.value, VoiceStartSchema.field.profile)).toBe(false)
+  expect(Object.hasOwn(start.value, "profile")).toBe(false)
+  expect(start.value.profile).toBe("")
+  expect(f.peer.failures).toEqual([])
 })

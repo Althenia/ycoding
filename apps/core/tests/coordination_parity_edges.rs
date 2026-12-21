@@ -275,6 +275,7 @@ async fn group_fencing(
             name: "Fenced Project".into(),
             master_session_id: master.clone(),
             member_session_ids: vec![],
+            outcome: None,
         })
         .await
         .unwrap();
@@ -283,6 +284,7 @@ async fn group_fencing(
             name: "Other fenced Project".into(),
             master_session_id: id("ses_fence_other"),
             member_session_ids: vec![],
+            outcome: None,
         })
         .await
         .unwrap();
@@ -520,6 +522,7 @@ async fn coordination_activity_capacity_and_completion_barriers() {
             name: "Synthetic parity".into(),
             master_session_id: id("ses_master"),
             member_session_ids: vec![id("ses_alpha"), id("ses_beta")],
+            outcome: None,
         })
         .await
         .unwrap();

@@ -101,7 +101,7 @@ CodeMode keeps one fixed provider-visible `execute` definition, so a tool catalo
 
 YCoding appends changed running-shell observations without rewriting the earlier model input or starting a new Codex HTTP turn.[^efficiency-doc]
 
-The runner assembles eligible Project context from the current role and linked work. It rechecks the scoped revision before each provider attempt, including retries. The 32 KiB budget must fit complete objectives, acceptance checks and decisions or dispatch fails. Temporary notes use remaining space only. A layout stores digests and positions, not earlier content or authority.[^efficiency-doc]
+The runner assembles eligible Project context from the current role and linked work and rechecks the full scoped revision fence before each provider attempt, including retries. The 32 KiB budget counts escaped UTF-8 bytes including headers: valid overflow does not fail dispatch, keeping whole role-scoped entries with discoverable omissions while leaving full records unaffected. Temporary notes use remaining space only. No tool rights are invented: `project continuity` leaves a receipt and `work` remains Master-only. A layout stores digests and positions, not earlier content or authority.[^efficiency-doc]
 
 ## Anthropic and OpenAI Caching
 

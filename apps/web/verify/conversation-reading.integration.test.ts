@@ -481,7 +481,7 @@ test("completed output and snapshot refresh leave trusted typing, agent/model co
   } finally { await page.close() }
 }, 60_000)
 
-test("Sessions paints named loading content in the carousel and Sessions sheet until inventory settles", async () => {
+test("Sessions paints named loading content in the Sessions library and Sessions sheet until inventory settles", async () => {
   const page = await browser.openPage()
   try {
     await page.setViewport(1440, 900)
@@ -489,15 +489,15 @@ test("Sessions paints named loading content in the carousel and Sessions sheet u
     await wait(page, `document.querySelector('.sessions-page')!==null`)
     await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
     await wait(page, `window.providerAuthState().transport.kind === 'open' && document.querySelector('.overlay--sessions-sheet .session-list[aria-busy="true"] .loading-placeholder') !== null`)
-    expect(await page.evaluate(`document.querySelectorAll('.running-sessions [role="status"]').length`)).toBe(1)
+    expect(await page.evaluate(`document.querySelectorAll('.sessions-results [role="status"]').length`)).toBe(1)
     expect(await page.evaluate(`document.querySelectorAll('.overlay--sessions-sheet [role="status"]').length`)).toBeGreaterThanOrEqual(1)
-    await wait(page, `(() => {const node=document.querySelector('.running-sessions .loading-placeholder');return node!==null&&getComputedStyle(node).visibility==='visible'})()`)
+    await wait(page, `(() => {const node=document.querySelector('.sessions-results .loading-placeholder');return node!==null&&getComputedStyle(node).visibility==='visible'})()`)
     const before = await page.evaluate(`document.querySelector('.sessions-page__content,.sessions-page__empty').getBoundingClientRect().top`, decodeNumber)
     await page.evaluate(`window.remoteReleaseInventory()`)
-    await wait(page, `document.querySelectorAll('.overlay--sessions-sheet .session-row').length>0 && document.querySelectorAll('.running-sessions__item').length>0`)
+    await wait(page, `document.querySelectorAll('.overlay--sessions-sheet .session-row').length>0 && document.querySelectorAll('.sessions-table__row').length>0`)
     expect(await page.evaluate(`document.querySelector('.remote-connection-label').textContent`)).toBe("Connected")
     expect(await page.evaluate(`Math.abs(document.querySelector('.sessions-page__content').getBoundingClientRect().top-${before})`)).toBeLessThanOrEqual(1)
-    expect(await page.evaluate(`document.querySelectorAll('.overlay--sessions-sheet .loading-placeholder,.running-sessions .loading-placeholder').length`)).toBe(0)
+    expect(await page.evaluate(`document.querySelectorAll('.overlay--sessions-sheet .loading-placeholder,.sessions-results .loading-placeholder').length`)).toBe(0)
   } finally { await page.close() }
 }, 60_000)
 

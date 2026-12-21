@@ -49,6 +49,13 @@ fn valid_selection(start: &v5::VoiceStart) -> bool {
         .persona
         .is_none_or(|persona| v5::VoicePersona::try_from(persona).is_ok());
     let profile = start.profile.as_deref().is_none_or(valid_id);
+    let route = start.route_token.as_deref().is_none_or(|token| {
+        start.profile.is_none()
+            && token.len() == 64
+            && token
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    });
     let live = match (start.live_generation.as_deref(), start.live_intent) {
         (None, None) => true,
         (Some(generation), Some(intent)) => {
@@ -58,7 +65,7 @@ fn valid_selection(start: &v5::VoiceStart) -> bool {
     };
     let check = start.check != Some(true)
         || (start.preview != Some(true) && start.live_generation.is_none());
-    voice && locale && speed && persona && profile && live && check
+    voice && locale && speed && persona && profile && route && live && check
 }
 
 fn valid_generation(generation: &str) -> bool {

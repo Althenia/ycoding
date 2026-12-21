@@ -59,6 +59,25 @@ pub(crate) fn tray(app: &App, width: usize) -> Vec<Line> {
         return Vec::new();
     }
     let background = chrome::BACKGROUND;
+    if app.settings.graphics_mode() == "text" {
+        let mut spans = vec![(style(chrome::SUBDUED, background), " ".repeat(TRAY_LEFT))];
+        let mut used = TRAY_LEFT;
+        for (index, (_, name)) in files.iter().enumerate() {
+            let chip = format!("[{} {}]", index + 1, terminal::safe(name));
+            let room = width.saturating_sub(used);
+            if room < 4 {
+                break;
+            }
+            let chip = fit(&chip, room);
+            used += terminal::cell_width(&chip);
+            spans.push((style(chrome::SUBDUED, background), chip));
+            if used + 2 <= width {
+                spans.push((style(chrome::SUBDUED, background), "  ".to_owned()));
+                used += 2;
+            }
+        }
+        return vec![chrome::line(spans, width, background)];
+    }
     let rows = pictures::thumbnails(&app.pictures, &files, TRAY_LEFT, width, rgb(background));
     let mut lines = rows
         .into_iter()
@@ -121,7 +140,7 @@ pub(crate) fn preview_frame(
         }
         Source::Picture(picture, name) => {
             let found = match picture {
-                Picture::Ready(image) => Ok(image.clone()),
+                Picture::Ready(image) | Picture::Overlay(image) => Ok(image.clone()),
                 Picture::Missing(reason) => Err(reason.to_string()),
                 Picture::Attachment(digest) => match app.pictures.remote(digest) {
                     Some(Remote::Ready(image)) => Ok(image.clone()),
@@ -196,6 +215,41 @@ pub(crate) fn preview_frame(
     let box_cols = width - TRAY_LEFT * 2;
     let box_rows = height - 4;
     match found {
+        Ok(image) if app.settings.graphics_mode() == "text" => {
+            let detail = match app.pictures.info(&image) {
+                Some((format, w, h)) => {
+                    format!("{} · {w}×{h} px · {mode}", pictures::format_label(format))
+                }
+                None => format!("Image · {mode}"),
+            };
+            let rows = [
+                format!("▣ {}", terminal::safe(&name)),
+                detail,
+                "Text fallback mode · Kitty graphics off".to_owned(),
+            ];
+            let start = (height / 2).saturating_sub(rows.len() / 2).max(2);
+            for (offset, text) in rows.into_iter().enumerate() {
+                let row = start + offset;
+                if row + 1 >= height {
+                    break;
+                }
+                let text = fit(&text, box_cols);
+                let left = width.saturating_sub(terminal::cell_width(&text)) / 2;
+                let ink = if offset == 0 {
+                    chrome::TEXT
+                } else {
+                    chrome::SUBDUED
+                };
+                lines[row] = chrome::line(
+                    vec![
+                        (style(ink, background), " ".repeat(left)),
+                        (style(ink, background), text),
+                    ],
+                    width,
+                    background,
+                );
+            }
+        }
         Ok(image) => {
             let crop = app.pictures.crop(&image, preview, (box_cols, box_rows));
             let size = crop
@@ -584,5 +638,35 @@ mod tests {
         key(&mut app, &Key::Delete);
         assert!(matches!(app.modal, Modal::None));
         assert!(app.draft.images().is_empty());
+    }
+
+    #[test]
+    fn text_fallback_mode_renders_artifact_metadata_and_text_chips_without_slices() {
+        let mut app = app();
+        app.settings = crate::settings::Settings::with(serde_json::json!({
+            "terminal": { "graphics": "text" }
+        }));
+        let chips = tray(&app, 60);
+        assert_eq!(chips.len(), 1);
+        assert!(chips.iter().all(|line| line.images.is_empty()));
+        assert!(chips[0].text.contains("1 red\\u{"), "{}", chips[0].text);
+        assert!(chips[0].text.contains("2 blue.png"), "{}", chips[0].text);
+
+        assert!(open_draft(&mut app, 1));
+        let Modal::Image(preview) = &app.modal else {
+            panic!("preview closed")
+        };
+        let frame = preview_frame(&app, preview, (60, 20));
+        assert!(frame.lines.iter().all(|line| line.images.is_empty()));
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("blue.png"), "{text}");
+        assert!(text.contains("PNG"), "{text}");
+        assert!(text.contains("80×40"), "{text}");
+        assert!(text.contains("Text fallback"), "{text}");
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+mod activity;
 mod usage_dock;
 use crate::companion::patch::{self, Cell, Kind, Row};
 use crate::{
@@ -35,14 +36,17 @@ pub(super) enum Action {
     Read(Query),
     Review(RequestKey),
     SubmitReviewText(RequestKey),
+    SideChats(Owner),
+    FollowActivity(Owner, String),
     ChildDetails(String),
+    InspectShell(Owner, String, String),
     Shell(Option<String>),
     File(Option<String>),
     Turn(Option<String>),
     Navigate(Owner, SessionNavigation),
     FullChanges,
     Disclosure(&'static str),
-    GuardrailDetails(usize),
+    GuardrailDetails(HistoryKey),
     ChangePolicy(Owner, ui::SessionManage),
     ResetGoalDraft,
     StageAutonomy(Owner, usize, ui::Autonomy),
@@ -54,6 +58,71 @@ pub(super) enum Action {
     OpenContextScreen(usize),
     OpenUsageScreen(usize),
     UsageDock(usage_dock::DockAction),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct HistoryKey {
+    session: Option<String>,
+    request: Option<String>,
+    created: Option<u64>,
+    unrecorded_index: Option<usize>,
+}
+
+fn review_waiting(created: Option<u64>, now: u64) -> String {
+    created
+        .and_then(|start| now.checked_sub(start))
+        .map_or_else(
+            || "Waiting".into(),
+            |age| format!("Waiting · {}", crate::team::duration(age)),
+        )
+}
+
+#[derive(Default)]
+pub(super) struct PendingOpen {
+    awaiting_chat: bool,
+    action: Option<Action>,
+}
+
+impl PendingOpen {
+    pub(super) fn begin_page_intent(&mut self, target: Page, current: Page) {
+        self.awaiting_chat = target == Page::Chat && current != Page::Chat;
+        self.action = None;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.awaiting_chat = false;
+        self.action = None;
+    }
+
+    pub(super) fn defer_if_awaiting(&mut self, action: Action) -> bool {
+        if self.awaiting_chat && is_deferred_open(&action) {
+            self.action = Some(action);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn take_on_chat(&mut self) -> Option<Action> {
+        self.awaiting_chat = false;
+        self.action.take()
+    }
+
+    #[cfg(test)]
+    pub(super) fn action(&self) -> Option<&Action> {
+        self.action.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_awaiting_chat(&self) -> bool {
+        self.awaiting_chat
+    }
+}
+
+fn is_deferred_open(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Show(_) | Action::OpenContextScreen(_) | Action::OpenUsageScreen(_)
+    )
 }
 
 pub(super) struct Panel {
@@ -74,12 +143,15 @@ pub(super) struct Panel {
     pub(super) turn: Option<String>,
     pub(super) expanded_child: Option<String>,
     pub(super) selected_source: Option<String>,
+    pending_child: bool,
+    pending_compaction: bool,
+    selected_job: Option<String>,
     pub(super) expanded_category: Option<&'static str>,
     pub(super) selected_turn: Option<usize>,
     full: bool,
     tab_menu: bool,
     pub(super) expanded: Vec<&'static str>,
-    guardrail_details: Vec<usize>,
+    guardrail_details: Vec<HistoryKey>,
     goal_baseline: Option<(String, String)>,
     goal_revision: Option<u64>,
     pub(super) pending_goal: Option<(Owner, String)>,
@@ -87,6 +159,7 @@ pub(super) struct Panel {
     pub(super) usage_dock: Option<usage_dock::State>,
     usage_dock_synced: bool,
     autonomy_draft: Option<(ui::AutonomyModes, ui::AutonomyModes)>,
+    pub(super) pending_open: PendingOpen,
     pub preview: Option<(crate::interaction::Owner, crate::interaction::Generation)>,
 }
 
@@ -115,6 +188,9 @@ impl Panel {
             turn: None,
             expanded_child: None,
             selected_source: None,
+            pending_child: false,
+            pending_compaction: false,
+            selected_job: None,
             expanded_category: None,
             selected_turn: None,
             full: false,
@@ -128,6 +204,7 @@ impl Panel {
             usage_dock: None,
             usage_dock_synced: false,
             autonomy_draft: None,
+            pending_open: PendingOpen::default(),
             preview: None,
         }
     }
@@ -165,6 +242,9 @@ impl Desktop {
     }
 
     fn companion_running(&self) -> bool {
+        if self.screen_index.review_at == Some(13) && self.companion.state.tab == Tab::Running {
+            return true;
+        }
         (self.companion.owner.is_some()
             || matches!(
                 self.state.connection.phase,
@@ -179,7 +259,7 @@ impl Desktop {
                     .is_some_and(|row| row.status_known && row.running))
     }
 
-    fn visible_companion_tab(&self) -> Tab {
+    pub(super) fn visible_companion_tab(&self) -> Tab {
         self.companion.state.visible_tab(self.companion_running())
     }
 
@@ -371,6 +451,83 @@ impl Desktop {
         }
     }
 
+    fn sync_context_turn(&mut self) {
+        let report = match self.companion.selected_source.as_ref() {
+            Some(id) => self
+                .companion_data()
+                .and_then(|data| match &data.child_context {
+                    Some((child, Read::Ready(context))) if child == id => context.report.as_ref(),
+                    _ => None,
+                }),
+            None => view::displayable(&self.state.chat.context, &self.state.connection)
+                .and_then(Option::as_ref),
+        };
+        let Some(report) = report else { return };
+        let selected = if let Some(job) = self.companion.selected_job.as_ref() {
+            self.companion.selected_turn = report
+                .history
+                .iter()
+                .position(|point| point.job_id.as_ref() == Some(job));
+            return;
+        } else if self.companion.pending_compaction {
+            report
+                .history
+                .iter()
+                .position(|point| point.is_compaction())
+        } else {
+            self.companion.selected_turn
+        };
+        let Some(index) = selected else { return };
+        let job = report
+            .history
+            .get(index)
+            .and_then(|point| point.job_id.clone());
+        self.companion.pending_compaction = false;
+        self.companion.selected_job = job;
+        self.companion.selected_turn = Some(index);
+    }
+
+    fn sync_child_context(&mut self) {
+        let Some(data) = self
+            .companion_data()
+            .filter(|data| self.companion.owner.as_ref() == Some(&data.owner))
+        else {
+            return;
+        };
+        let Read::Ready(activity) = &data.activity else {
+            return;
+        };
+        let selected = if self.companion.pending_child {
+            activity
+                .children
+                .first()
+                .map(|child| child.session_id.clone())
+        } else {
+            self.companion.selected_source.clone().filter(|id| {
+                activity
+                    .children
+                    .iter()
+                    .any(|child| child.session_id == *id)
+            })
+        };
+        let missing = selected.as_ref().is_some_and(|id| {
+            data.child_context
+                .as_ref()
+                .is_none_or(|(current, _)| current != id)
+        });
+        self.companion.pending_child = false;
+        if self.companion.selected_source != selected {
+            self.companion.expanded_category = None;
+            self.companion.selected_job = None;
+            self.companion.pending_compaction = false;
+            self.companion.selected_turn = None;
+            self.companion.selected_source.clone_from(&selected);
+        }
+        if missing && let Some(id) = selected {
+            self.read_companion(Query::ChildContext(id));
+        }
+    }
+
     fn read_companion_tab(&mut self, refresh: bool) {
         let tab = self.visible_companion_tab();
         if refresh
@@ -515,6 +672,9 @@ impl Desktop {
                 self.companion.children.clear();
                 self.companion.expanded_child = None;
                 self.companion.selected_source = None;
+                self.companion.pending_child = false;
+                self.companion.selected_job = None;
+                self.companion.pending_compaction = false;
                 self.companion.expanded_category = None;
                 self.companion.selected_turn = None;
                 self.companion.shell = None;
@@ -561,6 +721,13 @@ impl Desktop {
                 }
             }
         }
+        if self.inspector_open()
+            && self.visible_companion_tab() == Tab::Context
+            && self.companion.usage_dock.is_none()
+        {
+            self.sync_child_context();
+            self.sync_context_turn();
+        }
         if self.companion.state.tab == Tab::Running
             && !matches!(
                 self.state.connection.phase,
@@ -587,34 +754,21 @@ impl Desktop {
         cx: &mut Context<Root>,
     ) {
         if self.state.page != Page::Chat {
+            self.companion.pending_open.defer_if_awaiting(action);
             return;
         }
-        if self.state.project_panel
-            && matches!(
-                action,
-                Action::Toggle
-                    | Action::Show(_)
-                    | Action::Context
-                    | Action::OpenContextScreen(_)
-                    | Action::OpenUsageScreen(_)
-            )
-        {
+        if is_deferred_open(&action) {
+            self.apply_companion_open(action, window, cx);
+            return;
+        }
+        if self.state.project_panel && matches!(action, Action::Toggle | Action::Context) {
             self.write(Intent::ProjectPanel(false));
         }
-        if matches!(
-            action,
-            Action::Toggle
-                | Action::Show(_)
-                | Action::Context
-                | Action::OpenContextScreen(_)
-                | Action::OpenUsageScreen(_)
-        ) {
+        if matches!(action, Action::Toggle | Action::Context) {
             self.quick_panel = None;
         }
         let was_open = self.inspector_open();
         let previous = self.visible_companion_tab();
-        let is_context_screen = matches!(action, Action::OpenContextScreen(_));
-        let is_usage_screen = matches!(action, Action::OpenUsageScreen(_));
         let was_usage_dock = self.companion.usage_dock.is_some();
         let action = if self.companion.reading && !self.companion.state.open {
             match action {
@@ -622,37 +776,7 @@ impl Desktop {
                     self.reading_action(super::reading::Action::Right, window, cx);
                     return;
                 }
-                Action::Show(tab) => Action::Tab(tab),
                 Action::Context => Action::Tab(Tab::Context),
-                Action::OpenContextScreen(id) => {
-                    let first_child = self.companion_data().and_then(|data| match &data.activity {
-                        Read::Ready(activity) => activity
-                            .children
-                            .first()
-                            .map(|child| child.session_id.clone()),
-                        _ => None,
-                    });
-                    let first_compaction =
-                        view::displayable(&self.state.chat.context, &self.state.connection)
-                            .and_then(Option::as_ref)
-                            .and_then(|report| {
-                                report
-                                    .history
-                                    .iter()
-                                    .enumerate()
-                                    .find(|(_, point)| point.marker.is_some())
-                                    .map(|(index, _)| index)
-                            });
-                    apply_context_screen(
-                        &mut self.companion.selected_source,
-                        &mut self.companion.expanded_category,
-                        &mut self.companion.selected_turn,
-                        id,
-                        first_child,
-                        first_compaction,
-                    );
-                    Action::Tab(Tab::Context)
-                }
                 other => other,
             }
         } else {
@@ -678,70 +802,8 @@ impl Desktop {
                 self.close_usage_dock();
                 Some(self.companion.state.context())
             }
-            Action::Show(tab) => {
-                self.close_usage_dock();
-                Some(self.companion.state.show(tab))
-            }
-            Action::OpenContextScreen(id) => {
-                self.close_usage_dock();
-                let first_child = self.companion_data().and_then(|data| match &data.activity {
-                    Read::Ready(activity) => activity
-                        .children
-                        .first()
-                        .map(|child| child.session_id.clone()),
-                    _ => None,
-                });
-                let first_compaction =
-                    view::displayable(&self.state.chat.context, &self.state.connection)
-                        .and_then(Option::as_ref)
-                        .and_then(|report| {
-                            report
-                                .history
-                                .iter()
-                                .enumerate()
-                                .find(|(_, point)| point.marker.is_some())
-                                .map(|(index, _)| index)
-                        });
-                apply_context_screen(
-                    &mut self.companion.selected_source,
-                    &mut self.companion.expanded_category,
-                    &mut self.companion.selected_turn,
-                    id,
-                    first_child,
-                    first_compaction,
-                );
-                Some(self.companion.state.show(Tab::Context))
-            }
-            Action::OpenUsageScreen(id) => {
-                if let Some(dock) = &mut self.companion.usage_dock {
-                    if !dock.apply_screen(id) {
-                        return;
-                    }
-                } else if let Some(dock) = usage_dock::State::for_screen(id) {
-                    self.companion.usage_dock = Some(dock);
-                } else {
-                    return;
-                }
-                if let Some((range, metric, quotas_open)) = self
-                    .companion
-                    .usage_dock
-                    .as_ref()
-                    .map(|dock| (dock.range, dock.metric, dock.quotas_open))
-                {
-                    self.companion.usage_dock_synced = true;
-                    self.write(Intent::UsageDock(true));
-                    self.write(Intent::Usage(crate::usage::Control::Select(
-                        crate::usage::View::Overview,
-                    )));
-                    self.write(Intent::Usage(crate::usage::Control::SetLedgerRange(range)));
-                    self.write(Intent::Usage(crate::usage::Control::SetLedgerMetric(
-                        metric,
-                    )));
-                    self.write(Intent::Usage(crate::usage::Control::SetLedgerQuotasOpen(
-                        quotas_open,
-                    )));
-                }
-                Some(self.companion.state.set_open(true))
+            Action::Show(_) | Action::OpenContextScreen(_) | Action::OpenUsageScreen(_) => {
+                unreachable!("deferred open actions are handled by apply_companion_open")
             }
             Action::UsageDock(dock_action) => {
                 use usage_dock::DockAction;
@@ -751,6 +813,7 @@ impl Desktop {
                             dock.set_range(range);
                         }
                         self.write(Intent::Usage(crate::usage::Control::SetLedgerRange(range)));
+                        self.read_companion(Query::DockProjects(range));
                         None
                     }
                     DockAction::Metric(metric) => {
@@ -778,6 +841,12 @@ impl Desktop {
                     DockAction::SelectBar(index) => {
                         if let Some(dock) = &mut self.companion.usage_dock {
                             dock.select_bar(index);
+                        }
+                        None
+                    }
+                    DockAction::Project(key) => {
+                        if let Some(dock) = &mut self.companion.usage_dock {
+                            dock.project = (dock.project.as_ref() != Some(&key)).then_some(key);
                         }
                         None
                     }
@@ -870,13 +939,49 @@ impl Desktop {
                 }
                 None
             }
+            Action::SideChats(owner) => {
+                if was_open
+                    && previous == Tab::Activity
+                    && self.opening_session.is_none()
+                    && self.state.chat.selected_session.as_ref() == Some(&owner.session)
+                    && Owner::current(&self.state).as_ref() == Some(&owner)
+                {
+                    self.open_session_screen(74, window, cx);
+                }
+                return;
+            }
+            Action::FollowActivity(owner, key) => {
+                self.follow_activity(owner, key, window, cx);
+                return;
+            }
+            Action::InspectShell(owner, id, session) => {
+                if was_open
+                    && matches!(previous, Tab::Activity | Tab::Running)
+                    && self.opening_session.is_none()
+                    && self.state.chat.selected_session.as_ref() == Some(&owner.session)
+                    && Owner::current(&self.state).as_ref() == Some(&owner)
+                    && let Some(data) = self.companion_data().filter(|data| data.owner == owner)
+                    && let Read::Ready(activity) = &data.activity
+                    && activity
+                        .shells
+                        .iter()
+                        .any(|row| row.id == id && row.owner_session_id == session)
+                {
+                    self.handle_companion(Action::Shell(Some(id)), window, cx);
+                }
+                return;
+            }
             Action::ChildDetails(id) => {
                 self.companion.expanded_child =
                     (self.companion.expanded_child.as_ref() != Some(&id)).then_some(id);
                 None
             }
             Action::SelectContextSource(source) => {
+                self.companion.pending_child = false;
+                self.companion.pending_compaction = false;
+                self.companion.selected_job = None;
                 self.companion.selected_source = source;
+                self.sync_child_context();
                 self.companion.expanded_category = None;
                 self.companion.selected_turn = None;
                 None
@@ -888,6 +993,9 @@ impl Desktop {
             }
             Action::SelectContextTurn(turn) => {
                 self.companion.selected_turn = turn;
+                self.companion.selected_job = None;
+                self.companion.pending_compaction = false;
+                self.sync_context_turn();
                 None
             }
             Action::Shell(shell) => {
@@ -1037,14 +1145,12 @@ impl Desktop {
                 }
                 None
             }
-            Action::GuardrailDetails(index) => {
+            Action::GuardrailDetails(key) => {
                 if was_open && previous == Tab::Context {
-                    if self.companion.guardrail_details.contains(&index) {
-                        self.companion
-                            .guardrail_details
-                            .retain(|open| *open != index);
+                    if self.companion.guardrail_details.contains(&key) {
+                        self.companion.guardrail_details.retain(|open| open != &key);
                     } else {
-                        self.companion.guardrail_details.push(index);
+                        self.companion.guardrail_details.push(key);
                     }
                 }
                 None
@@ -1064,15 +1170,19 @@ impl Desktop {
         if open
             && (!was_open
                 || tab != previous
-                || is_context_screen
-                || is_usage_screen
                 || (was_usage_dock && self.companion.usage_dock.is_none()))
         {
             if !was_open {
                 self.companion.focus_open(window, cx);
             }
-            if self.companion.usage_dock.is_none() {
+            if let Some(dock) = &self.companion.usage_dock {
+                self.read_companion(Query::DockProjects(dock.range));
+            } else {
                 self.read_companion_tab(false);
+                if tab == Tab::Context {
+                    self.sync_child_context();
+                    self.sync_context_turn();
+                }
             }
         } else if was_open && !open {
             self.companion.full = false;
@@ -1082,6 +1192,180 @@ impl Desktop {
                 self.write(Intent::CloseCompanion(owner));
             }
             self.companion.focus_closed(window, cx);
+        }
+        if tab != previous
+            || was_open != open
+            || was_usage_dock != self.companion.usage_dock.is_some()
+        {
+            self.sync_workbench();
+        }
+    }
+
+    pub(super) fn apply_companion_open(
+        &mut self,
+        action: Action,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.state.page != Page::Chat {
+            self.companion.pending_open.defer_if_awaiting(action);
+            return;
+        }
+        if self.state.project_panel {
+            self.write(Intent::ProjectPanel(false));
+        }
+        self.quick_panel = None;
+        let was_open = self.inspector_open();
+        let previous = self.visible_companion_tab();
+        let is_context_screen = matches!(action, Action::OpenContextScreen(_));
+        if is_context_screen {
+            self.companion.pending_child = matches!(action, Action::OpenContextScreen(40));
+            self.companion.pending_compaction = matches!(action, Action::OpenContextScreen(41));
+            self.companion.selected_job = None;
+        }
+        let is_usage_screen = matches!(action, Action::OpenUsageScreen(_));
+        let was_usage_dock = self.companion.usage_dock.is_some();
+        let action = if self.companion.reading && !self.companion.state.open {
+            match action {
+                Action::Show(tab) => Action::Tab(tab),
+                Action::OpenContextScreen(id) => {
+                    let first_child = self.companion_data().and_then(|data| match &data.activity {
+                        Read::Ready(activity) => activity
+                            .children
+                            .first()
+                            .map(|child| child.session_id.clone()),
+                        _ => None,
+                    });
+                    let first_compaction =
+                        view::displayable(&self.state.chat.context, &self.state.connection)
+                            .and_then(Option::as_ref)
+                            .and_then(|report| {
+                                report
+                                    .history
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, point)| point.is_compaction())
+                                    .map(|(index, _)| index)
+                            });
+                    apply_context_screen(
+                        &mut self.companion.selected_source,
+                        &mut self.companion.expanded_category,
+                        &mut self.companion.selected_turn,
+                        id,
+                        first_child,
+                        first_compaction,
+                    );
+                    Action::Tab(Tab::Context)
+                }
+                other => other,
+            }
+        } else {
+            action
+        };
+        let change = match action {
+            Action::Show(tab) => {
+                self.close_usage_dock();
+                Some(self.companion.state.show(tab))
+            }
+            Action::OpenContextScreen(id) => {
+                self.close_usage_dock();
+                let first_child = self.companion_data().and_then(|data| match &data.activity {
+                    Read::Ready(activity) => activity
+                        .children
+                        .first()
+                        .map(|child| child.session_id.clone()),
+                    _ => None,
+                });
+                let first_compaction =
+                    view::displayable(&self.state.chat.context, &self.state.connection)
+                        .and_then(Option::as_ref)
+                        .and_then(|report| {
+                            report
+                                .history
+                                .iter()
+                                .enumerate()
+                                .find(|(_, point)| point.is_compaction())
+                                .map(|(index, _)| index)
+                        });
+                apply_context_screen(
+                    &mut self.companion.selected_source,
+                    &mut self.companion.expanded_category,
+                    &mut self.companion.selected_turn,
+                    id,
+                    first_child,
+                    first_compaction,
+                );
+                Some(self.companion.state.show(Tab::Context))
+            }
+            Action::OpenUsageScreen(id) => {
+                if let Some(dock) = &mut self.companion.usage_dock {
+                    if !dock.apply_screen(id) {
+                        return;
+                    }
+                } else if let Some(dock) = usage_dock::State::for_screen(id) {
+                    self.companion.usage_dock = Some(dock);
+                } else {
+                    return;
+                }
+                if let Some((range, metric, quotas_open)) = self
+                    .companion
+                    .usage_dock
+                    .as_ref()
+                    .map(|dock| (dock.range, dock.metric, dock.quotas_open))
+                {
+                    self.companion.usage_dock_synced = true;
+                    self.write(Intent::UsageDock(true));
+                    self.write(Intent::Usage(crate::usage::Control::Select(
+                        crate::usage::View::Overview,
+                    )));
+                    self.write(Intent::Usage(crate::usage::Control::SetLedgerRange(range)));
+                    self.write(Intent::Usage(crate::usage::Control::SetLedgerMetric(
+                        metric,
+                    )));
+                    self.write(Intent::Usage(crate::usage::Control::SetLedgerQuotasOpen(
+                        quotas_open,
+                    )));
+                }
+                Some(self.companion.state.set_open(true))
+            }
+            Action::Tab(tab) => {
+                self.close_usage_dock();
+                self.companion.tab_menu = false;
+                self.companion.state.select(tab, self.companion_running());
+                None
+            }
+            _ => return,
+        };
+        if let Some(change) = change {
+            self.apply_presentation(change, cx);
+        }
+        let open = self.inspector_open();
+        let tab = self.visible_companion_tab();
+        if (was_open && !open) || tab != previous {
+            self.park_hidden_review();
+            self.reset_goal_draft();
+            self.companion.autonomy_draft = None;
+            self.hide_companion_preview();
+        }
+        if open
+            && (!was_open
+                || tab != previous
+                || is_context_screen
+                || is_usage_screen
+                || (was_usage_dock && self.companion.usage_dock.is_none()))
+        {
+            if !was_open {
+                self.companion.focus_open(window, cx);
+            }
+            if let Some(dock) = &self.companion.usage_dock {
+                self.read_companion(Query::DockProjects(dock.range));
+            } else {
+                self.read_companion_tab(false);
+                if tab == Tab::Context {
+                    self.sync_child_context();
+                    self.sync_context_turn();
+                }
+            }
         }
         if tab != previous
             || was_open != open
@@ -1190,7 +1474,15 @@ impl Desktop {
             let sender = self.sender.clone();
             column().child(usage_dock::render(
                 dock,
-                &self.state.usage,
+                usage_dock::Data {
+                    usage: &self.state.usage,
+                    projects: self
+                        .companion_data()
+                        .filter(|data| self.companion.owner.as_ref() == Some(&data.owner))
+                        .and_then(|data| data.projects.as_ref())
+                        .filter(|(range, _)| *range == dock.range)
+                        .map(|(_, rows)| rows),
+                },
                 self.state.connection.revision(),
                 palette,
                 Rc::new(move |dock_action| {
@@ -1266,9 +1558,9 @@ impl Desktop {
                 width: available,
                 tab_menu: self.companion.tab_menu,
                 running: self.companion_running(),
-                review_count: crate::view::visible(
+                review_count: crate::view::displayable(
                     &self.state.chat.requests,
-                    self.state.connection.revision(),
+                    &self.state.connection,
                 )
                 .map(|items| {
                     items
@@ -1322,6 +1614,7 @@ impl Desktop {
         if reviews.peek().is_none() {
             return body.child("No pending reviews.");
         }
+        let now = shell::now_ms();
         for item in reviews {
             let key = gpui_view::RequestKey::new(requests.revision, item);
             let selected = self.inspector_review_open()
@@ -1376,14 +1669,21 @@ impl Desktop {
             } else {
                 row = row.child(label);
             }
-            if selected && current {
-                row = row.child(title).child(self.request_panel(window, cx));
-            } else {
-                row = row.child(title).child(shell::state_label(
-                    "Waiting",
+            row = row.child(div().min_w_0().whitespace_normal().child(title));
+            if !selected
+                || !self
+                    .request
+                    .as_ref()
+                    .is_some_and(|editor| editor.review_status.is_some())
+            {
+                row = row.child(shell::state_label(
+                    review_waiting(item.created, now),
                     shell::Tone::Waiting,
                     palette,
                 ));
+            }
+            if selected && current {
+                row = row.child(self.request_panel(window, cx));
             }
             body = body.child(row);
         }
@@ -1403,11 +1703,23 @@ impl Desktop {
             .items_center()
             .justify_between()
             .gap_2()
-            .px_3()
-            .pt_1()
-            .pb(px(4.))
-            .child(panels::caps(if running { "Live work" } else { "History" }, palette).min_w_0())
-            .min_h(px(40.))
+            .when_else(
+                running,
+                |row| {
+                    row.px_3()
+                        .pt_1()
+                        .pb(px(4.))
+                        .min_h(px(40.))
+                        .child(panels::caps("Live work", palette).min_w_0())
+                },
+                |row| {
+                    row.flex_wrap().pt(px(20.)).child(activity::heading(
+                        "activity-recent",
+                        "Recent activity",
+                        palette,
+                    ))
+                },
+            )
             .when_else(
                 matches!(
                     self.state.connection.phase,
@@ -1418,6 +1730,9 @@ impl Desktop {
                         div()
                             .scene_probe("companion-reconnecting")
                             .id("companion-reconnecting")
+                            .min_h(px(presentation::tokens::CONTROL_SMALL))
+                            .flex()
+                            .items_center()
                             .role(Role::Status)
                             .text_size(px(12.))
                             .text_color(rgb(palette.secondary_ink))
@@ -1439,14 +1754,28 @@ impl Desktop {
                     )
                 },
             );
-        let mut body = column().gap_2().px_3().pt_1().pb(px(16.));
+        let mut body = if running {
+            column().gap_2().px_3().pt_1().pb(px(16.))
+        } else {
+            column().gap(px(11.)).px(px(19.)).py(px(17.))
+        };
         if !running && self.companion.docked {
             body = body.when_some(self.interaction_preview(), |body, preview| {
                 body.child(preview)
             });
         }
-        match data.map(|data| &data.activity) {
-            Some(Read::Ready(activity)) => {
+        if running {
+            body = body.child(heading);
+        } else {
+            body = self.recent_activity(body, heading, palette);
+        }
+        match data {
+            Some(
+                data @ Snapshot {
+                    activity: Read::Ready(activity),
+                    ..
+                },
+            ) => {
                 let children = activity
                     .children
                     .iter()
@@ -1454,202 +1783,250 @@ impl Desktop {
                         !running || crate::companion::activity_group(&child.status) == "Active"
                     })
                     .collect::<Vec<_>>();
-                body = body.child(format!(
-                    "Subagents · {} active · {} reported",
-                    activity.active_total, activity.total
+                body = body.child(self.activity_group_link(
+                    shell::OpsNavTarget::Subagents,
+                    if running {
+                        activity.active_total
+                    } else {
+                        activity.total
+                    },
+                    palette,
                 ));
                 let groups: &[&str] = if running {
                     &["Active"]
                 } else {
                     &["Active", "Done", "Other reported states"]
                 };
-                if let Some(owner) = data.map(|data| &data.owner) {
-                    for &group in groups {
-                        let members = children
-                            .iter()
-                            .copied()
-                            .filter(|child| {
-                                crate::companion::activity_group(&child.status) == group
-                            })
-                            .collect::<Vec<_>>();
-                        if group == "Other reported states" && members.is_empty() {
-                            continue;
-                        }
-                        if running {
-                            body = body.child(panels::caps(
-                                &format!("{} active loaded", members.len()),
-                                palette,
-                            ));
-                        } else {
-                            body = body.child(panels::caps(
-                                &format!("{group} · {} loaded", members.len()),
-                                palette,
-                            ));
-                        }
-                        if members.is_empty() {
-                            body = body.child(if group == "Active" {
-                                "No active subagents in the loaded results."
-                            } else {
-                                "No finished subagents in the loaded results."
-                            });
-                        }
-                        for child in members {
-                            let child_title = view::safe_text(&child.title);
-                            let child_status =
-                                view::safe_text(&crate::companion::words(&child.status));
-                            let (ink, dot) = match child.status.as_str() {
-                                "starting" | "running" | "supervising" => {
-                                    (palette.current_ink, palette.accent_graphic)
-                                }
-                                "completed" => (palette.success_ink, palette.success_graphic),
-                                "failed" | "lost" => (palette.danger_ink, palette.danger_graphic),
-                                "waiting" | "cancelling" => {
-                                    (palette.warning_ink, palette.warning_graphic)
-                                }
-                                _ => (palette.secondary_ink, palette.tertiary_ink),
-                            };
-                            let expanded =
-                                self.companion.expanded_child.as_ref() == Some(&child.session_id);
-                            let marker = if expanded { "⌄" } else { "›" };
-                            let sender = self.sender.clone();
-                            let id = child.session_id.clone();
-                            let summary = div()
-                                .flex()
-                                .min_w_0()
-                                .gap_2()
-                                .items_start()
-                                .child(marker)
-                                .child(div().min_w_0().flex_1().child(child_title.clone()))
-                                .when(!running, |row| {
-                                    row.child(shell::state_mark(child_status.clone(), ink, dot))
-                                });
-                            let toggle = gpui_view::action_button_with_body(
-                                format!("companion-child-{}", child.session_id),
-                                summary,
-                                format!("{child_title} · {child_status}"),
-                                None,
-                                Rc::new(move || {
-                                    let _ = sender.try_send(super::Action::Companion(
-                                        Action::ChildDetails(id.clone()),
-                                    ));
-                                }),
-                            )
-                            .bg(rgb(palette.sheet))
-                            .aria_expanded(expanded)
-                            .min_h(px(28.))
-                            .px_0()
-                            .hover(move |style| crate::gpui_host::shell::raise(style, palette));
-                            let mut row = column()
-                                .gap_1()
-                                .border_t_1()
-                                .border_color(rgb(palette.divider))
-                                .py_1()
-                                .child(toggle);
-                            if running {
-                                row = row.child(shell::state_mark(child_status, ink, dot));
+                let mut tasks = column().gap(px(2.));
+                let owner = &data.owner;
+                for &group in groups {
+                    let members = children
+                        .iter()
+                        .copied()
+                        .filter(|child| crate::companion::activity_group(&child.status) == group)
+                        .collect::<Vec<_>>();
+                    if group == "Other reported states" && members.is_empty() {
+                        continue;
+                    }
+                    let count = if group == "Active" {
+                        format!(
+                            "Active · {} loaded · {} reported",
+                            members.len(),
+                            activity.active_total
+                        )
+                    } else {
+                        format!("{group} · {} loaded", members.len())
+                    };
+                    tasks = tasks.child(panels::caps(&count, palette).py(px(3.)));
+                    for child in members {
+                        let child_title = view::safe_text(&child.title);
+                        let child_status = view::safe_text(&crate::companion::words(&child.status));
+                        let (ink, dot) = match child.status.as_str() {
+                            "starting" | "running" | "supervising" => {
+                                (palette.current_ink, palette.accent_graphic)
                             }
-                            if expanded {
-                                for value in [&child.agent, &child.model].into_iter().flatten() {
-                                    row = row.child(
-                                        shell::mono()
-                                            .text_size(px(12.))
-                                            .text_color(rgb(palette.secondary_ink))
-                                            .child(view::safe_text(value)),
-                                    );
-                                }
+                            "completed" => (palette.success_ink, palette.success_graphic),
+                            "failed" | "lost" => (palette.danger_ink, palette.danger_graphic),
+                            "waiting" | "cancelling" => {
+                                (palette.warning_ink, palette.warning_graphic)
                             }
-                            if running || expanded {
-                                for value in
-                                    [&child.progress, &child.question].into_iter().flatten()
-                                {
-                                    row = row.child(view::safe_text(value));
-                                }
-                            }
-                            if expanded {
+                            _ => (palette.secondary_ink, palette.tertiary_ink),
+                        };
+                        let expanded =
+                            self.companion.expanded_child.as_ref() == Some(&child.session_id);
+                        let sender = self.sender.clone();
+                        let id = child.session_id.clone();
+                        let summary = activity::task_row(
+                            icons::Icon::Bot,
+                            &child_title,
+                            &child_status,
+                            child.created.filter(|_| child.status == "running"),
+                            (ink, dot),
+                            expanded,
+                            palette,
+                        );
+                        let toggle = gpui_view::action_button_with_body(
+                            format!("companion-child-{}", child.session_id),
+                            summary,
+                            format!("{child_title} · {child_status}"),
+                            None,
+                            Rc::new(move || {
+                                let _ = sender.try_send(super::Action::Companion(
+                                    Action::ChildDetails(id.clone()),
+                                ));
+                            }),
+                        )
+                        .bg(rgb(palette.sheet))
+                        .aria_expanded(expanded)
+                        .min_h(px(66.))
+                        .rounded(px(10.))
+                        .px_0()
+                        .hover(move |style| crate::gpui_host::shell::raise(style, palette));
+                        let mut row = column()
+                            .gap_1()
+                            .border_t_1()
+                            .border_color(rgb(palette.divider))
+                            .child(toggle);
+                        if expanded {
+                            for value in [&child.agent, &child.model].into_iter().flatten() {
                                 row = row.child(
-                                    shell::text_action(
-                                        self.companion_button(
-                                            format!("open-companion-child-{}", child.session_id),
-                                            "Open child session",
-                                            None,
-                                            Action::Navigate(
-                                                owner.clone(),
-                                                SessionNavigation::ActivityChild(
-                                                    child.session_id.clone(),
-                                                ),
-                                            ),
-                                        ),
-                                        palette,
-                                    )
-                                    .px_0(),
+                                    shell::mono()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(palette.secondary_ink))
+                                        .child(view::safe_text(value)),
                                 );
                             }
-                            body = body.child(row);
                         }
+                        if running || expanded {
+                            for value in [&child.progress, &child.question].into_iter().flatten() {
+                                row = row.child(view::safe_text(value));
+                            }
+                        }
+                        if expanded {
+                            row = row.child(
+                                shell::text_action(
+                                    self.companion_button(
+                                        format!("open-companion-child-{}", child.session_id),
+                                        "Open child session",
+                                        None,
+                                        Action::Navigate(
+                                            owner.clone(),
+                                            SessionNavigation::ActivityChild(
+                                                child.session_id.clone(),
+                                            ),
+                                        ),
+                                    ),
+                                    palette,
+                                )
+                                .px_0(),
+                            );
+                        }
+                        tasks = tasks.child(row);
                     }
                 }
-                if let Some(data) = data {
-                    body = self.more_activity(body, data);
-                }
-                body = body.child(panels::caps("Shells", palette));
+                body = self.more_activity(body.child(tasks), data);
+
                 let shells = activity
                     .shells
                     .iter()
                     .filter(|shell| !running || shell.status == "running")
                     .collect::<Vec<_>>();
-                if shells.is_empty() {
+                body = body.child(self.activity_group_link(
+                    shell::OpsNavTarget::Shells,
+                    shells.len() as u64,
+                    palette,
+                ));
+                let has_shells = !shells.is_empty();
+                if !has_shells {
                     body = body.child(if running {
                         "No running shells in the loaded results."
                     } else {
                         "No attributed shells in the loaded results."
                     });
                 }
+                let mut shell_rows = column().gap(px(2.));
                 for (index, shell) in shells.into_iter().enumerate() {
                     let open = !running && self.companion.shell.as_ref() == Some(&shell.id);
-                    let label = format!(
-                        "Shell {} · {}",
-                        index + 1,
+                    let child = activity
+                        .children
+                        .iter()
+                        .find(|child| child.session_id == shell.owner_session_id);
+                    let owner_title = child.map(|child| &child.title).or_else(|| {
+                        self.state
+                            .chat
+                            .session
+                            .as_ref()
+                            .filter(|row| row.id == shell.owner_session_id)
+                            .map(|row| &row.title)
+                    });
+                    let Some(owner_title) = owner_title else {
+                        continue;
+                    };
+                    let owner_title = view::safe_text(owner_title);
+                    let detail = format!(
+                        "{} · {owner_title}",
                         view::safe_text(&crate::companion::words(&shell.status))
                     );
-                    let action = if running {
-                        "Open output"
-                    } else if open {
-                        "⌄"
+                    let output = match &data.shell {
+                        Read::Ready(output)
+                            if output.id == shell.id && output.owner == shell.owner_session_id =>
+                        {
+                            Some(output)
+                        }
+                        _ => None,
+                    };
+                    let label = output
+                        .map(|output| view::safe_text(&output.command))
+                        .unwrap_or_else(|| {
+                            shell.pid.map_or_else(
+                                || format!("Shell {}", index + 1),
+                                |pid| format!("Shell · PID {pid}"),
+                            )
+                        });
+                    let action = if open {
+                        Action::Shell(None)
                     } else {
-                        "›"
+                        Action::InspectShell(
+                            data.owner.clone(),
+                            shell.id.clone(),
+                            shell.owner_session_id.clone(),
+                        )
                     };
                     let sender = self.sender.clone();
-                    let selection = (!open).then(|| shell.id.clone());
-                    let line = div()
-                        .flex()
-                        .gap_2()
-                        .items_center()
-                        .min_w_0()
-                        .child(div().flex_1().min_w_0().child(label.clone()))
-                        .child(div().text_color(rgb(palette.current_ink)).child(action));
-                    body = body.child(
+                    let tone = if shell.status == "running" {
+                        (palette.current_ink, palette.accent_graphic)
+                    } else {
+                        (palette.secondary_ink, palette.tertiary_ink)
+                    };
+                    shell_rows = shell_rows.child(
                         gpui_view::action_button_with_body(
                             format!("companion-shell-{}", shell.id),
-                            line,
+                            activity::task_row(
+                                icons::Icon::Terminal,
+                                &label,
+                                &detail,
+                                output
+                                    .filter(|_| shell.status == "running")
+                                    .map(|output| output.started),
+                                tone,
+                                open,
+                                palette,
+                            ),
                             format!(
-                                "{label} · {} shell output",
+                                "{label} · {detail} · {} shell output",
                                 if open { "Close" } else { "Open" }
                             ),
                             None,
                             Rc::new(move || {
-                                let _ = sender.try_send(super::Action::Companion(Action::Shell(
-                                    selection.clone(),
-                                )));
+                                let _ = sender.try_send(super::Action::Companion(action.clone()));
                             }),
                         )
                         .bg(rgb(palette.sheet))
                         .aria_expanded(open)
                         .px_0()
-                        .min_h(px(32.))
+                        .rounded(px(10.))
+                        .min_h(px(66.))
                         .border_t_1()
                         .border_color(rgb(palette.divider))
                         .hover(move |style| crate::gpui_host::shell::raise(style, palette)),
                     );
+                    if open && let Some(child) = child {
+                        shell_rows = shell_rows.child(shell::text_action(
+                            self.companion_button(
+                                format!("activity-shell-owner-{}", shell.id),
+                                format!("Open {owner_title}"),
+                                None,
+                                Action::Navigate(
+                                    data.owner.clone(),
+                                    SessionNavigation::ActivityChild(child.session_id.clone()),
+                                ),
+                            ),
+                            palette,
+                        ));
+                    }
+                }
+                if has_shells {
+                    body = body.child(shell_rows);
                 }
                 if activity.unattributed_shell_count > 0 {
                     body = body.child(format!(
@@ -1658,8 +2035,14 @@ impl Desktop {
                     ));
                 }
             }
-            Some(Read::Failed(error)) => body = body.child(status(error, true)),
-            Some(Read::Unavailable) => body = body.child("Activity unavailable."),
+            Some(Snapshot {
+                activity: Read::Failed(error),
+                ..
+            }) => body = body.child(status(error, true)),
+            Some(Snapshot {
+                activity: Read::Unavailable,
+                ..
+            }) => body = body.child("Activity unavailable."),
             _ => {
                 body = body.child(status(
                     if running {
@@ -1680,8 +2063,15 @@ impl Desktop {
                     None,
                     Action::Shell(None),
                 ));
+            let selected = data.and_then(|data| match &data.activity {
+                Read::Ready(activity) => activity.shells.iter().find(|row| &row.id == id),
+                _ => None,
+            });
             match data.map(|data| &data.shell) {
-                Some(Read::Ready(shell)) if &shell.id == id => {
+                Some(Read::Ready(shell))
+                    if &shell.id == id
+                        && selected.is_some_and(|row| row.owner_session_id == shell.owner) =>
+                {
                     body = body
                         .child(view::safe_text(&shell.command))
                         .child(
@@ -1749,6 +2139,9 @@ impl Desktop {
                         }),
                     ))
                 }
+                _ if selected.is_none() => {
+                    body = body.child(status("Shell is no longer in the loaded results.", false))
+                }
                 _ => body = body.child(status("Reading shell output…", false)),
             }
         }
@@ -1787,11 +2180,9 @@ impl Desktop {
             Some(Read::Unavailable) => body = body.child("Bridge status unavailable."),
             _ => body = body.child(status("Reading bridge status…", false)),
         }
-        column().child(heading).child(
-            body.when(self.state.connection.revision().is_none(), |body| {
-                body.child(view::connection_status(&self.state.connection))
-            }),
-        )
+        body.when(self.state.connection.revision().is_none(), |body| {
+            body.child(view::connection_status(&self.state.connection))
+        })
     }
 
     fn loaded_children(&self, mut body: Div, activity: &crate::workspace::Activity) -> Div {
@@ -2501,6 +2892,14 @@ impl Desktop {
             }
             body = body.child(switcher);
         }
+        let sender = self.sender.clone();
+        let on_toggle_category: Rc<dyn Fn(&'static str)> = Rc::new(move |id| {
+            let _ = sender.try_send(super::Action::Companion(Action::ToggleContextCategory(id)));
+        });
+        let sender = self.sender.clone();
+        let on_select_turn: Rc<dyn Fn(Option<usize>)> = Rc::new(move |turn| {
+            let _ = sender.try_send(super::Action::Companion(Action::SelectContextTurn(turn)));
+        });
         if let Some(child) = active_child {
             body = body.child(
                 column()
@@ -2512,16 +2911,17 @@ impl Desktop {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(view::safe_text(&child.title)),
                     )
-                    .children([&child.agent, &child.model].into_iter().flatten().map(|value| {
-                        shell::mono()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.secondary_ink))
-                            .child(view::safe_text(value))
-                    }))
-                    .child(status(
-                        "Agent context window is loaded when you open this child session. Parent metrics are not shown here.",
-                        false,
-                    ))
+                    .children(
+                        [&child.agent, &child.model]
+                            .into_iter()
+                            .flatten()
+                            .map(|value| {
+                                shell::mono()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.secondary_ink))
+                                    .child(view::safe_text(value))
+                            }),
+                    )
                     .child(
                         shell::text_action(
                             self.companion_button(
@@ -2552,16 +2952,37 @@ impl Desktop {
                         )
                     }),
             );
-            return body;
+            let loaded = data
+                .filter(|data| self.companion.owner.as_ref() == Some(&data.owner))
+                .and_then(|data| data.child_context.as_ref())
+                .filter(|(id, _)| id == &child.session_id);
+            return match loaded {
+                Some((_, Read::Ready(context))) => {
+                    let body = match &context.report {
+                        Some(report) => body.child(context_overview(
+                            report,
+                            self.companion.expanded_category,
+                            self.companion.selected_turn,
+                            on_toggle_category,
+                            on_select_turn,
+                            palette,
+                        )),
+                        None => body.child(status(
+                            crate::companion::ContextReport::empty_history_caption(),
+                            false,
+                        )),
+                    };
+                    let cost = context.cost.as_ref().map_or_else(
+                        || "Cost not reported".to_owned(),
+                        crate::usage::Spend::label,
+                    );
+                    body.child(context_metric("Session cost", &cost, palette))
+                        .child(step_cache_rows(context.cache.as_ref(), palette))
+                }
+                Some((_, Read::Failed(error))) => body.child(status(&view::safe_text(error), true)),
+                _ => body.child(status("Reading agent context…", false)),
+            };
         }
-        let sender = self.sender.clone();
-        let on_toggle_category: Rc<dyn Fn(&'static str)> = Rc::new(move |id| {
-            let _ = sender.try_send(super::Action::Companion(Action::ToggleContextCategory(id)));
-        });
-        let sender = self.sender.clone();
-        let on_select_turn: Rc<dyn Fn(Option<usize>)> = Rc::new(move |turn| {
-            let _ = sender.try_send(super::Action::Companion(Action::SelectContextTurn(turn)));
-        });
         match view::displayable(&chat.context, &self.state.connection) {
             Some(Some(report)) => {
                 body = body.child(context_overview(
@@ -3285,7 +3706,13 @@ impl Desktop {
                     body = body.child("No recorded guardrail decisions.");
                 }
                 for (index, row) in rows.iter().enumerate() {
-                    let open = self.companion.guardrail_details.contains(&index);
+                    let key = HistoryKey {
+                        session: row.session.clone(),
+                        request: row.request.clone(),
+                        created: row.created,
+                        unrecorded_index: row.request.is_none().then_some(index),
+                    };
+                    let open = self.companion.guardrail_details.contains(&key);
                     let mut card =
                         column()
                             .gap_1()
@@ -3318,7 +3745,7 @@ impl Desktop {
                                 format!("companion-guardrail-details-{index}"),
                                 "Decision details",
                                 Some(open),
-                                Action::GuardrailDetails(index),
+                                Action::GuardrailDetails(key),
                             ));
                     if open {
                         for (label, value) in [
@@ -3863,9 +4290,26 @@ fn compaction_detail(
     index: usize,
 ) -> Option<CompactionDetail> {
     let point = history.get(index)?;
-    point.marker?;
-    let before = history[..index].iter().rev().find_map(|item| item.used);
-    let after = history[index + 1..].iter().find_map(|item| item.used);
+    if !point.is_compaction() {
+        return None;
+    }
+    let (before, after) = if let Some((input, retained)) = point.compaction_tokens {
+        (Some(input), Some(retained))
+    } else {
+        let prior = index
+            .checked_sub(1)
+            .and_then(|i| history.get(i))
+            .filter(|p| !p.is_compaction());
+        let next = if point.used.is_some() {
+            Some(point)
+        } else {
+            history.get(index + 1).filter(|p| p.marker.is_none())
+        };
+        match prior.zip(next) {
+            Some((left, right)) if left.limit == right.limit => (left.used, right.used),
+            _ => (None, None),
+        }
+    };
     let delta = before
         .zip(after)
         .map(|(b, a)| i128::from(a) - i128::from(b));
@@ -4026,6 +4470,101 @@ fn active_window(
         )
 }
 
+fn context_trace(
+    report: &crate::companion::ContextReport,
+    selected: Option<usize>,
+    palette: presentation::ShellPalette,
+) -> impl IntoElement + use<> {
+    let peak = report
+        .history
+        .iter()
+        .flat_map(|point| [point.used, point.limit])
+        .flatten()
+        .max()
+        .unwrap_or(report.limit)
+        .max(1);
+    let heights = report
+        .history
+        .iter()
+        .map(|point| {
+            point
+                .used
+                .map(|used| (used as f32 / peak as f32, point.is_compaction()))
+        })
+        .collect::<Vec<_>>();
+    gpui::canvas(
+        |bounds, _, _| bounds,
+        move |_, bounds, window, _| {
+            let width = f32::from(bounds.size.width) / heights.len().max(1) as f32;
+            let bottom = bounds.origin.y + bounds.size.height;
+            let points = heights
+                .iter()
+                .enumerate()
+                .map(|(index, sample)| {
+                    sample.map(|(fraction, _)| {
+                        gpui::point(
+                            bounds.origin.x + px(width * (index as f32 + 0.5)),
+                            bottom - px(5. + 38. * fraction),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            for segment in points.split(Option::is_none) {
+                let [Some(first), .., Some(last)] = segment else {
+                    continue;
+                };
+                let mut area = gpui::PathBuilder::fill();
+                let mut line = gpui::PathBuilder::stroke(px(1.8));
+                area.move_to(gpui::point(first.x, bottom));
+                line.move_to(*first);
+                area.line_to(*first);
+                for point in segment[1..].iter().flatten() {
+                    line.line_to(*point);
+                    area.line_to(*point);
+                }
+                area.line_to(gpui::point(last.x, bottom));
+                area.close();
+                if let Ok(path) = area.build() {
+                    window.paint_path(
+                        path,
+                        gpui::linear_gradient(
+                            180.,
+                            gpui::linear_color_stop(shell::alpha(palette.accent_graphic, 0.26), 0.),
+                            gpui::linear_color_stop(shell::alpha(palette.accent_graphic, 0.), 1.),
+                        ),
+                    );
+                }
+                if let Ok(path) = line.build() {
+                    window.paint_path(path, rgb(palette.accent_graphic));
+                }
+            }
+            for (index, point) in points.iter().enumerate() {
+                let Some(center) = point else { continue };
+                let radius = if selected == Some(index) { 4. } else { 2. };
+                let color = if heights[index].is_some_and(|(_, compacted)| compacted) {
+                    palette.note_graphic
+                } else {
+                    palette.accent_graphic
+                };
+                window.paint_quad(gpui::quad(
+                    gpui::Bounds::new(
+                        gpui::point(center.x - px(radius), center.y - px(radius)),
+                        gpui::size(px(radius * 2.), px(radius * 2.)),
+                    ),
+                    px(radius),
+                    rgb(color),
+                    px(1.),
+                    rgb(palette.sheet),
+                    gpui::BorderStyle::Solid,
+                ));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
 fn context_history_chart(
     report: &crate::companion::ContextReport,
     selected_turn: Option<usize>,
@@ -4042,62 +4581,52 @@ fn context_history_chart(
         .relative()
         .flex()
         .items_end()
-        .gap(px(1.))
         .h(px(HEIGHT))
         .w_full()
         .overflow_hidden()
         .child(context_history_grid(palette));
-    let peak = report
-        .history
-        .iter()
-        .filter_map(|point| point.limit)
-        .max()
-        .unwrap_or(report.limit)
-        .max(1);
     let first_compaction = report
         .history
         .iter()
         .enumerate()
-        .find(|(_, point)| point.marker.is_some())
+        .find(|(_, point)| point.is_compaction())
         .map(|(index, _)| index);
     let history_len = report.history.len();
-    let current_turn_index = selected_turn.or_else(|| history_len.checked_sub(1));
+    let current_turn_index = selected_turn
+        .filter(|index| *index < history_len)
+        .or_else(|| history_len.checked_sub(1));
+    chart = chart.child(context_trace(report, current_turn_index, palette));
     for (index, point) in report.history.iter().enumerate() {
-        let height = point
-            .used
-            .map(|used| (used as f32 / peak as f32).min(1.) * HEIGHT);
         let detail = point.detail();
-        let selected = selected_turn == Some(index);
+        let step = point.step;
         let select = on_select_turn.clone();
         let key_select = on_select_turn.clone();
         chart = chart.child(
             div()
                 .id(format!("companion-context-point-{}", point.step))
+                .debug_selector(move || format!("companion-context-point-{step}"))
                 .role(Role::ListItem)
+                .tab_index(0)
+                .tab_stop(current_turn_index == Some(index))
+                .focus_visible(move |style| style.border_1().border_color(rgb(palette.focus)))
                 .aria_label(detail.clone())
                 .tooltip(super::icons::hint(&detail, palette))
                 .flex_1()
-                .min_w(px(2.))
-                .max_w(px(12.))
+                .min_w_0()
                 .h_full()
                 .flex()
                 .flex_col()
                 .justify_end()
-                .when(point.marker.is_some(), |slot| {
-                    slot.border_l_1().border_color(rgb(palette.note_graphic))
-                })
-                .when_some(height, |slot, height| {
-                    slot.child(div().w_full().h(px(height.max(1.))).bg(rgb(if selected {
-                        palette.note_graphic
-                    } else {
-                        palette.accent_graphic
-                    })))
+                .when(point.is_compaction(), |slot| {
+                    slot.items_center()
+                        .child(div().w(px(1.)).h_full().bg(rgb(palette.note_graphic)))
                 })
                 .on_click(move |_, _, _| select(Some(index)))
                 .on_key_down(move |event, _, cx| {
                     let next = match event.keystroke.key.as_str() {
-                        "left" => index.saturating_sub(1),
-                        "right" => (index + 1).min(history_len.saturating_sub(1)),
+                        "left" => current_turn_index.unwrap_or(index).saturating_sub(1),
+                        "right" => (current_turn_index.unwrap_or(index) + 1)
+                            .min(history_len.saturating_sub(1)),
                         "home" => 0,
                         "end" => history_len.saturating_sub(1),
                         _ => return,
@@ -4115,7 +4644,10 @@ fn context_history_chart(
             .role(Role::Image)
             .aria_label("Context history by completed step")
     });
-    if let Some(compaction_index) = first_compaction {
+    if let Some(compaction_index) = current_turn_index
+        .filter(|index| report.history[*index].is_compaction())
+        .or(first_compaction)
+    {
         let detail = compaction_detail(&report.history, compaction_index);
         let jump_label = match &detail {
             Some(CompactionDetail {
@@ -4126,36 +4658,56 @@ fn context_history_chart(
                 let sign = if *delta < 0 { "−" } else { "+" };
                 format!(
                     "Compacted at turn {} · {sign}{}",
-                    turn_step + 1,
+                    turn_step,
                     crate::usage::compact_tokens(delta.unsigned_abs() as u64)
                 )
             }
             Some(CompactionDetail { turn_step, .. }) => {
-                format!("Compacted at turn {}", turn_step + 1)
+                format!("Compacted at turn {turn_step}")
             }
             None => "Compacted".to_owned(),
         };
         let jump_select = on_select_turn.clone();
+        let target = current_turn_index
+            .and_then(|active| {
+                report
+                    .history
+                    .iter()
+                    .enumerate()
+                    .skip(active + 1)
+                    .find(|(_, point)| point.is_compaction())
+                    .map(|(index, _)| index)
+            })
+            .or(first_compaction)
+            .unwrap_or(compaction_index);
         body = body.child(
             gpui_view::action_button(
                 "companion-compaction-jump".to_owned(),
                 jump_label.clone(),
                 jump_label,
                 None,
-                Rc::new(move || jump_select(Some(compaction_index))),
+                Rc::new(move || jump_select(Some(target))),
             )
             .px_2()
             .bg(rgb(palette.hover)),
         );
     }
-    if let Some(index) = selected_turn
+    if let Some(point) = current_turn_index.and_then(|index| report.history.get(index)) {
+        body = body.child(shell::mono().text_size(px(12.)).child(point.detail()));
+    }
+    if let Some(index) = current_turn_index
         && let Some(detail) = compaction_detail(&report.history, index)
     {
         let summary = match (detail.before, detail.after, detail.delta) {
             (Some(before), Some(after), Some(delta)) => {
                 let sign = if delta < 0 { "−" } else { "+" };
+                let source = if report.history[index].compaction_tokens.is_some() {
+                    ""
+                } else {
+                    " · from adjacent turns"
+                };
                 format!(
-                    "Compaction · {} → {} ({sign}{}) · from adjacent turns",
+                    "Compaction · {} → {} ({sign}{}){source}",
                     crate::usage::compact_tokens(before),
                     crate::usage::compact_tokens(after),
                     crate::usage::compact_tokens(delta.unsigned_abs() as u64),
@@ -4353,6 +4905,7 @@ fn estimated_context_section(
     };
     let total = report.estimated_tokens().unwrap_or(1);
     let mut offset = 0.;
+    let sweep = (report.used as f64 / report.limit.max(1) as f64).min(1.);
     let mut arcs = Vec::with_capacity(report.breakdown.len());
     let mut legend = column()
         .id("companion-context-category-table")
@@ -4364,7 +4917,7 @@ fn estimated_context_section(
         .gap_0()
         .scene_probe("companion-context-category-legend");
     for ((label, count), category) in report.breakdown.iter().zip(report.categories()) {
-        let share = *count as f64 / total as f64;
+        let share = *count as f64 / total as f64 * sweep;
         let color = context_category_color(label, palette);
         if *count > 0 {
             let arc_color = match expanded_category {
@@ -4594,11 +5147,13 @@ fn surface(
     content: Div,
     action: Rc<dyn Fn(Action)>,
 ) -> gpui::Stateful<Div> {
-    let (row_height, gap, text) = if surface.narrow {
+    let activity = !surface.usage_mode && matches!(surface.selected, Tab::Activity | Tab::Running);
+    let (row_height, gap, text) = if surface.narrow || surface.usage_mode {
         (32., TAB_GAP_NARROW, 11.)
     } else {
         (40., TAB_GAP, 12.)
     };
+    let row_height = if activity { 41. } else { row_height };
     let mut first = div()
         .id("companion-tablist")
         .role(Role::TabList)
@@ -4796,10 +5351,20 @@ fn surface(
         scroll_panel(
             "companion-tab-content",
             motion::enter(
-                content.min_w_0().when(
-                    surface.usage_mode || !matches!(surface.selected, Tab::Activity | Tab::Running),
-                    |body| body.p_3(),
-                ),
+                content
+                    .min_w_0()
+                    .when(
+                        surface.usage_mode || surface.selected == Tab::Context,
+                        |body| body.p_2(),
+                    )
+                    .when(
+                        !surface.usage_mode
+                            && !matches!(
+                                surface.selected,
+                                Tab::Activity | Tab::Running | Tab::Context
+                            ),
+                        |body| body.p_3(),
+                    ),
                 if surface.usage_mode {
                     "companion-in-usage".into()
                 } else {
@@ -4818,6 +5383,7 @@ fn surface(
     };
     column()
         .id("session-companion")
+        .when(activity, |panel| panel.gap_0())
         .scene_probe("companion")
         .role(Role::Group)
         .aria_label("Session companion")
@@ -5261,6 +5827,7 @@ fn apply_context_screen(
         15 => {
             *selected_source = None;
             *expanded_category = Some("tools");
+            *selected_turn = None;
         }
         40 => {
             *selected_source = first_child;
@@ -5269,6 +5836,7 @@ fn apply_context_screen(
         }
         41 => {
             *selected_source = None;
+            *expanded_category = None;
             *selected_turn = first_compaction;
         }
         _ => {}
@@ -5278,6 +5846,13 @@ fn apply_context_screen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_waiting_age_uses_the_request_clock_without_inventing_missing_times() {
+        assert_eq!(review_waiting(Some(1_000), 135_000), "Waiting · 2m 14s");
+        assert_eq!(review_waiting(None, 135_000), "Waiting");
+        assert_eq!(review_waiting(Some(135_001), 135_000), "Waiting");
+    }
 
     #[gpui::test]
     fn captured_diff_controls_keep_other_preferences_and_accept_keyboard_and_pointer(
@@ -5716,6 +6291,38 @@ mod tests {
     }
 
     #[test]
+    fn compaction_turns_use_their_own_metrics_and_exclude_unrelated_markers() {
+        use serde_json::json;
+        let items = [
+            json!({"type":"assistant","model":{"providerID":"fixture","id":"a"}, "time":{"completed":1},"diagnostics":{"contextUsed":200,"contextLimit":500}}),
+            json!({"type":"assistant","model":{"providerID":"fixture","id":"b"}, "time":{"completed":2},"diagnostics":{"contextUsed":120,"contextLimit":500}}),
+            json!({"type":"assistant","model":{"providerID":"fixture","id":"b"}, "time":{"completed":3},"diagnostics":{"contextUsed":110,"contextLimit":300}}),
+            json!({"type":"compaction","jobID":"second","status":"completed","time":{"completed":4},"metrics":{"inputTokens":100,"retainedTokens":30}}),
+            json!({"type":"compaction","jobID":"first","status":"completed","time":{"completed":4},"metrics":{"inputTokens":30,"retainedTokens":10}}),
+            json!({"type":"compaction","jobID":"absent","status":"completed","time":{"completed":5}}),
+            json!({"type":"assistant","model":{"providerID":"fixture","id":"b"}, "time":{"completed":6},"diagnostics":{"contextUsed":11,"contextLimit":300}}),
+        ];
+        let report = crate::companion::context_report(&items).unwrap().unwrap();
+        assert_eq!(compaction_detail(&report.history, 1), None);
+        assert_eq!(compaction_detail(&report.history, 2), None);
+        let second = compaction_detail(&report.history, 3).unwrap();
+        assert_eq!(
+            (second.turn_step, second.before, second.after, second.delta),
+            (4, Some(100), Some(30), Some(-70))
+        );
+        assert_eq!(report.history[3].used, Some(30));
+        assert_eq!(
+            compaction_detail(&report.history, 4).unwrap().delta,
+            Some(-20)
+        );
+        assert_eq!(compaction_detail(&report.history, 5).unwrap().delta, None);
+        assert_eq!(compaction_detail(&report.history, 6), None);
+        assert_eq!(report.history[3].job_id.as_deref(), Some("second"));
+        assert_eq!(report.history[4].job_id.as_deref(), Some("first"));
+        assert_eq!(report.history[5].job_id.as_deref(), Some("absent"));
+    }
+
+    #[test]
     fn compaction_detail_never_infers_compaction_from_lower_count_alone() {
         let history = vec![
             crate::companion::ContextPoint {
@@ -5723,6 +6330,8 @@ mod tests {
                 used: Some(240_000),
                 limit: Some(500_000),
                 time: Some(1_000),
+                compaction_tokens: None,
+                job_id: None,
                 marker: None,
             },
             crate::companion::ContextPoint {
@@ -5730,6 +6339,8 @@ mod tests {
                 used: Some(90_000),
                 limit: Some(500_000),
                 time: Some(2_000),
+                compaction_tokens: None,
+                job_id: None,
                 marker: None,
             },
             crate::companion::ContextPoint {
@@ -5737,13 +6348,17 @@ mod tests {
                 used: None,
                 limit: Some(500_000),
                 time: Some(3_000),
-                marker: Some("compaction"),
+                compaction_tokens: None,
+                job_id: None,
+                marker: Some("Compaction"),
             },
             crate::companion::ContextPoint {
                 step: 3,
                 used: Some(60_000),
                 limit: Some(500_000),
                 time: Some(4_000),
+                compaction_tokens: None,
+                job_id: None,
                 marker: None,
             },
         ];
@@ -5799,6 +6414,35 @@ mod tests {
         apply_context_screen(&mut source, &mut expanded, &mut turn, 41, None, Some(1));
         assert_eq!(source, None);
         assert_eq!(turn, Some(1));
+    }
+
+    #[gpui::test]
+    fn context_graph_spans_the_panel_and_selects_the_recorded_turn(cx: &mut gpui::TestAppContext) {
+        struct History(Rc<std::cell::Cell<Option<usize>>>);
+        impl Render for History {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let items = [120, 150, 90].into_iter().enumerate().map(|(index, count)| serde_json::json!({
+                    "type": "assistant", "model": {"id": "fixture", "providerID": "fixture"},
+                    "time": {"completed": index + 1}, "diagnostics": {"contextUsed": count, "contextLimit": 200}
+                })).collect::<Vec<_>>();
+                let report = crate::companion::context_report(&items).unwrap().unwrap();
+                let selection = self.0.clone();
+                div().w(px(300.)).child(context_history_chart(
+                    &report,
+                    None,
+                    Rc::new(move |index| selection.set(index)),
+                    presentation::shell_palette("dark", true),
+                ))
+            }
+        }
+        let selected = Rc::new(std::cell::Cell::new(None));
+        let selection = selected.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| History(selection));
+        let chart = cx.debug_bounds("companion-context-history").unwrap();
+        let last = cx.debug_bounds("companion-context-point-3").unwrap();
+        assert!(last.center().x > chart.center().x);
+        cx.simulate_click(last.center(), Default::default());
+        assert_eq!(selected.get(), Some(2));
     }
 
     #[gpui::test]
@@ -6017,5 +6661,86 @@ mod tests {
         let close = cx.debug_bounds("companion-close").unwrap();
         cx.simulate_click(close.center(), Default::default());
         assert_eq!(*seen.borrow(), vec!["context", "close"]);
+    }
+
+    #[gpui::test]
+    fn usage_dock_surface_uses_compact_chrome_header_height(cx: &mut gpui::TestAppContext) {
+        struct TestCompactUsageSurface;
+
+        impl Render for TestCompactUsageSurface {
+            fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+                let focus = cx.focus_handle();
+                div().w(px(358.)).h(px(640.)).flex().flex_col().child(
+                    surface(
+                        &focus,
+                        Surface {
+                            context_scroll: ScrollHandle::new(),
+                            usage_scroll: Some(ScrollHandle::new()),
+                            measure: Rc::new(|label| label.len() as f32 * 7.),
+                            selected: Tab::Context,
+                            usage_mode: true,
+                            running: false,
+                            review_count: None,
+                            narrow: false,
+                            width: 358.,
+                            tab_menu: false,
+                            full: false,
+                            palette: presentation::shell_palette("dark", false),
+                        },
+                        column(),
+                        Rc::new(|_| {}),
+                    )
+                    .w(px(358.)),
+                )
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| TestCompactUsageSurface);
+        let header = cx
+            .debug_bounds("companion-tabs")
+            .expect("usage dock header chrome");
+        assert!(
+            header.size.height <= px(32.),
+            "usage dock chrome should stay compact (<= 32px), got {:?}",
+            header.size.height
+        );
+        assert!(cx.debug_bounds("companion-tab-Context").is_some());
+        assert!(cx.debug_bounds("companion-close").is_some());
+    }
+
+    #[test]
+    fn companion_show_from_usage_survives_async_chat_transition_and_close_stays_gated() {
+        let mut pending = PendingOpen::default();
+
+        assert!(!pending.defer_if_awaiting(Action::Show(Tab::Changes)));
+        assert!(pending.action().is_none());
+
+        pending.begin_page_intent(Page::Chat, Page::Usage);
+        assert!(pending.is_awaiting_chat());
+        assert!(pending.defer_if_awaiting(Action::Show(Tab::Changes)));
+        assert!(matches!(pending.action(), Some(Action::Show(Tab::Changes))));
+
+        assert!(!pending.defer_if_awaiting(Action::Close));
+        assert!(!pending.defer_if_awaiting(Action::Toggle));
+        assert!(!pending.defer_if_awaiting(Action::Context));
+        assert!(matches!(pending.action(), Some(Action::Show(Tab::Changes))));
+
+        assert!(matches!(
+            pending.take_on_chat(),
+            Some(Action::Show(Tab::Changes))
+        ));
+        assert!(!pending.is_awaiting_chat());
+        assert!(pending.take_on_chat().is_none());
+
+        pending.begin_page_intent(Page::Chat, Page::Usage);
+        assert!(pending.defer_if_awaiting(Action::Show(Tab::Review)));
+        pending.begin_page_intent(Page::Settings, Page::Usage);
+        assert!(!pending.is_awaiting_chat());
+        assert!(pending.take_on_chat().is_none());
+
+        pending.begin_page_intent(Page::Chat, Page::Usage);
+        assert!(pending.defer_if_awaiting(Action::Show(Tab::Activity)));
+        pending.clear();
+        assert!(!pending.is_awaiting_chat());
+        assert!(pending.take_on_chat().is_none());
     }
 }

@@ -45,6 +45,7 @@ pub struct Group {
     pub active: bool,
     pub paused_reason: Option<c::PausedReason>,
     pub time: c::Time,
+    pub outcome: Option<LosslessString>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scope {
@@ -403,6 +404,7 @@ impl Service {
                     delegated_decisions: None,
                     time_created: now,
                     time_updated: now,
+                    outcome: input.outcome,
                 };
                 GroupTable::insert(tx, &row)?;
                 for member in input.member_session_ids {
@@ -932,6 +934,7 @@ impl Service {
                 created: NonNegativeInt::new(row.time_created)?,
                 updated: NonNegativeInt::new(row.time_updated)?,
             },
+            outcome: row.outcome,
         })
     }
 }

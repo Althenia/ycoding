@@ -42,10 +42,15 @@ const open = async (width = 1440, height = 900, hash = "") => {
   const page = await browser.openPage()
   await page.setViewport(width, height)
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&sessionView=focus&details=folded${hash}`)
-  const ready = hash
-    ? `document.querySelector('#opsNav .index-launch') !== null`
-    : `document.querySelector('#opsNav .index-launch') !== null && document.querySelector('.conversation-pane') !== null`
-  await until(page, ready, "workspace ready")
+  const componentMatch = /^#screen\/(13[0-5])$/.exec(hash)
+  const ready = componentMatch
+    ? `document.querySelector('[data-component-state="${componentMatch[1]}"]') !== null && location.pathname === '/remote/session'`
+    : hash === "#screen/49"
+      ? `location.pathname === '/remote/settings' && document.querySelector('#checkBar') !== null`
+      : hash === "#screen/118"
+        ? `location.pathname === '/remote/usage' && document.querySelector('#checkBar') !== null`
+        : `document.querySelector('#opsNav .index-launch') !== null && document.querySelector('.conversation-pane') !== null`
+  await until(page, ready, `route ready (${hash || "session"})`)
   return page
 }
 
@@ -54,6 +59,8 @@ const decodePanelInfo = (value: unknown) => {
   return {
     screen: decodeString(row.screen),
     key: decodeString(row.key),
+    kicker: decodeString(row.kicker),
+    ariaLabel: decodeString(row.ariaLabel),
     title: decodeString(row.title),
     text: decodeString(row.text),
     overflowX: decodeBoolean(row.overflowX),
@@ -65,12 +72,12 @@ test("screens 130-135 render distinct real component states inside Focus without
   const page = await open(1440, 900)
   try {
     const expected: readonly [number, string, string][] = [
-      [130, "buttons", "130 · Buttons & feedback"],
-      [131, "inputs", "131 · Inputs & selectors"],
-      [132, "loading", "132 · Loading & recovery"],
-      [133, "overlays", "133 · Overlays & sheets"],
-      [134, "composer", "134 · Composer states"],
-      [135, "motion", "135 · Motion & typography"],
+      [130, "buttons", "Buttons & feedback"],
+      [131, "inputs", "Inputs & selectors"],
+      [132, "loading", "Loading & recovery"],
+      [133, "overlays", "Overlays & sheets"],
+      [134, "composer", "Composer states"],
+      [135, "motion", "Motion & typography"],
     ]
 
     for (const [screen, key, title] of expected) {
@@ -85,6 +92,8 @@ test("screens 130-135 render distinct real component states inside Focus without
         return {
           screen: panel.dataset.componentState,
           key: panel.dataset.componentKey,
+          kicker: panel.querySelector('.component-state__kicker')?.textContent?.trim() ?? '',
+          ariaLabel: panel.getAttribute('aria-label') ?? '',
           title: panel.querySelector('.component-state__title')?.textContent?.trim() ?? '',
           text: panel.textContent ?? '',
           overflowX: panel.scrollWidth > panel.clientWidth + 1 || document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
@@ -93,6 +102,8 @@ test("screens 130-135 render distinct real component states inside Focus without
       })()`, decodePanelInfo)
       expect(info.screen).toBe(String(screen))
       expect(info.key).toBe(key)
+      expect(info.kicker).toBe("COMPONENT STATES")
+      expect(info.ariaLabel).toBe(`${screen} ${title}`)
       expect(info.title).toBe(title)
       expect(info.overflowX).toBe(false)
       expect(info.composerCount).toBe(1)
@@ -176,7 +187,10 @@ test("navigation from settings and usage lands on distinct component states and 
       `location.pathname === '/remote/session' && location.hash === '#screen/135' && document.querySelector('.component-state')?.dataset.componentState === '135'`,
       "pending transition from usage to 135",
     )
-    expect(await page.evaluate(`document.querySelectorAll('.component-state__swatch').length`, decodeNumber)).toBe(6)
+    expect(await page.evaluate(
+      `[...document.querySelectorAll('.component-state__swatch')].map((el) => el.textContent?.trim() ?? '').join(',')`,
+      decodeString,
+    )).toBe("mint,cyan,lilac,rose")
 
     await page.evaluate(`document.querySelector('#checkBar [data-action="exit"]').click()`)
     await until(page, `document.querySelector('#checkBar') === null && document.querySelector('.component-state') === null && location.hash === ''`, "exit clears review bar and component panel")

@@ -475,6 +475,41 @@ impl Default for Options {
 }
 type RequestItem = (Request, Option<maitake_sync::semaphore::OwnedPermit>);
 const REQUEST_CAPACITY: usize = 32;
+#[derive(Default)]
+struct RegisteredTools {
+    reported: bool,
+    initial: Vec<String>,
+    extra: BTreeMap<u64, String>,
+}
+impl RegisteredTools {
+    fn set_initial(&mut self, initial: Vec<String>) {
+        self.reported = true;
+        self.initial = initial;
+    }
+    fn clear(&mut self) {
+        self.reported = false;
+        self.initial.clear();
+        self.extra.clear();
+    }
+    fn names(&self) -> Option<Vec<LosslessString>> {
+        if !self.reported {
+            return None;
+        }
+        let mut unique = BTreeSet::new();
+        for name in self.initial.iter().chain(self.extra.values()) {
+            unique.insert(name.clone());
+        }
+        Some(unique.into_iter().map(LosslessString::from).collect())
+    }
+}
+fn logical_tool_name(namespace: &str, name: &str) -> String {
+    let name = registry::normalize_name(name);
+    if namespace.is_empty() {
+        name
+    } else {
+        format!("{}_{}", namespace.replace('.', "_"), name)
+    }
+}
 pub(super) struct Shared {
     sender: mpsc::Sender<RequestItem>,
     sender_budget: Arc<maitake_sync::Semaphore>,
@@ -496,6 +531,7 @@ pub(super) struct Shared {
     parent_services: Mutex<Option<SessionServices>>,
     extra_declarations: Mutex<Vec<v6::TransformRegistration>>,
     extra_domains: Mutex<Vec<v6::DomainRegistration>>,
+    registered_tools: Mutex<RegisteredTools>,
     setup: watch::Sender<Option<Result<(), Error>>>,
     setup_started: AtomicBool,
     integration_transforms: Mutex<
@@ -912,6 +948,7 @@ impl Extension {
             parent_services: Default::default(),
             extra_declarations: Default::default(),
             extra_domains: Default::default(),
+            registered_tools: Default::default(),
             setup: watch::channel(None).0,
             setup_started: AtomicBool::new(false),
             integration_transforms: Default::default(),
@@ -1093,6 +1130,7 @@ impl Extension {
             parent_services: Default::default(),
             extra_declarations: Default::default(),
             extra_domains: Default::default(),
+            registered_tools: Default::default(),
             setup: watch::channel(None).0,
             setup_started: AtomicBool::new(false),
             integration_transforms: Default::default(),
@@ -1189,9 +1227,20 @@ impl Extension {
                 }
             }
         }
+        let tool_names = batches
+            .iter()
+            .map(|registration| logical_tool_name(&registration.namespace, &registration.name))
+            .collect::<Vec<_>>();
         let registered = registry.register_process_batch(batches);
         match registered {
-            Ok(registration) => owner.registration = Some(registration),
+            Ok(registration) => {
+                owner.registration = Some(registration);
+                shared
+                    .registered_tools
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .set_initial(tool_names);
+            }
             Err(_) => {
                 owner.finish(Error::Unauthorized).await;
                 return Err(Error::Unauthorized);
@@ -1232,6 +1281,13 @@ impl Extension {
     }
     pub fn declared_id(&self) -> Option<&LosslessString> {
         self.declared.as_ref()
+    }
+    pub fn registered_tools(&self) -> Option<Vec<LosslessString>> {
+        self.shared
+            .registered_tools
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .names()
     }
     pub fn trusted(&self) -> bool {
         self.shared.trusted
@@ -2127,6 +2183,10 @@ impl Owner {
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let tool_names = prepared
+            .iter()
+            .map(|registration| logical_tool_name(&registration.namespace, &registration.name))
+            .collect::<Vec<_>>();
         let registration = if self.shared.trusted {
             registry.register_plugin_batch(prepared)
         } else {
@@ -2134,6 +2194,11 @@ impl Owner {
         }
         .map_err(|_| Error::Unauthorized)?;
         self.registration = Some(registration);
+        self.shared
+            .registered_tools
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .set_initial(tool_names);
         self.hooks.extend(super::families::install_hooks(
             &self.shared,
             &batch.transforms,
@@ -2194,10 +2259,17 @@ impl Owner {
                     &self.shared.policy,
                     &mut names,
                 )?;
+                let tool_name = logical_tool_name(&prepared.namespace, &prepared.name);
                 let registration = registry
                     .register_plugin_batch(vec![prepared])
                     .map_err(|_| Error::Unauthorized)?;
                 self.extra_tools.insert(implementation, registration);
+                self.shared
+                    .registered_tools
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .extra
+                    .insert(implementation, tool_name);
             }
             self.hooks.extend(super::families::install_hooks(
                 &self.shared,
@@ -2237,6 +2309,12 @@ impl Owner {
                 .and_then(|value| value.parse::<u64>().ok())
                 .ok_or(Error::Protocol)?;
             self.extra_tools.remove(&id).ok_or(Error::Protocol)?;
+            self.shared
+                .registered_tools
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .extra
+                .remove(&id);
         }
         Ok(())
     }
@@ -3371,6 +3449,11 @@ impl Owner {
         );
         self.registration.take();
         self.extra_tools.clear();
+        self.shared
+            .registered_tools
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
         self.extra_auth.clear();
         self.auth_registration.take();
         self.hooks.clear();
@@ -3582,6 +3665,7 @@ mod tests {
             parent_services: Default::default(),
             extra_declarations: Default::default(),
             extra_domains: Default::default(),
+            registered_tools: Default::default(),
             setup: watch::channel(None).0,
             setup_started: AtomicBool::new(false),
             integration_transforms: Default::default(),
@@ -3614,5 +3698,46 @@ mod tests {
             created_json.contains(r#""scope":"bound""#),
             "{created_json}"
         );
+    }
+
+    #[test]
+    fn registered_tools_track_initial_dynamic_updates_and_cleanup() {
+        let mut tools = RegisteredTools::default();
+        assert_eq!(tools.names(), None);
+        tools.set_initial(vec![]);
+        assert_eq!(tools.names(), Some(vec![]));
+        tools.set_initial(vec![
+            logical_tool_name("company.ops", "lookup"),
+            logical_tool_name("", "ping"),
+        ]);
+        assert_eq!(
+            tools.names(),
+            Some(vec![
+                LosslessString::from("company_ops_lookup"),
+                "ping".into(),
+            ])
+        );
+        tools
+            .extra
+            .insert(7, logical_tool_name("company", "dynamic"));
+        tools.extra.insert(8, logical_tool_name("", "ping"));
+        assert_eq!(
+            tools.names(),
+            Some(vec![
+                LosslessString::from("company_dynamic"),
+                "company_ops_lookup".into(),
+                "ping".into(),
+            ])
+        );
+        tools.extra.remove(&7);
+        assert_eq!(
+            tools.names(),
+            Some(vec![
+                LosslessString::from("company_ops_lookup"),
+                "ping".into(),
+            ])
+        );
+        tools.clear();
+        assert_eq!(tools.names(), None);
     }
 }

@@ -1953,7 +1953,7 @@ macro_rules! frozen {
     };
 }
 
-frozen!(session, SessionTable, Session, { usage_pruned_through: None, origin: None, scope: bound() }, {
+frozen!(session, SessionTable, Session, { usage_pruned_through: None, origin: None, scope: bound(), time_removed: None }, {
     id: LosslessString, project_id: LosslessString, workspace_id: Option<LosslessString>, parent_id: Option<LosslessString>,
     fork_session_id: Option<LosslessString>, fork_message_id: Option<LosslessString>, fork_seq: Option<i64>, directory: LosslessString,
     path: Option<LosslessString>, title: LosslessString, cost: f64, tokens_input: i64, tokens_output: i64, tokens_reasoning: i64,
@@ -1964,7 +1964,7 @@ frozen!(session, SessionTable, Session, { usage_pruned_through: None, origin: No
     time_pinned: Option<i64>, time_suspended: Option<i64>
 });
 
-frozen!(session_without_origin, SessionTable, Session, { origin: None, scope: bound() }, {
+frozen!(session_without_origin, SessionTable, Session, { origin: None, scope: bound(), time_removed: None }, {
     id: LosslessString, project_id: LosslessString, workspace_id: Option<LosslessString>, parent_id: Option<LosslessString>,
     fork_session_id: Option<LosslessString>, fork_message_id: Option<LosslessString>, fork_seq: Option<i64>, directory: LosslessString,
     path: Option<LosslessString>, title: LosslessString, cost: f64, tokens_input: i64, tokens_output: i64, tokens_reasoning: i64,
@@ -1975,7 +1975,7 @@ frozen!(session_without_origin, SessionTable, Session, { origin: None, scope: bo
     time_pinned: Option<i64>, time_suspended: Option<i64>, usage_pruned_through: Option<i64>
 });
 
-frozen!(session_without_scope, SessionTable, Session, { scope: bound() }, {
+frozen!(session_without_scope, SessionTable, Session, { scope: bound(), time_removed: None }, {
     id: LosslessString, project_id: LosslessString, workspace_id: Option<LosslessString>, parent_id: Option<LosslessString>,
     fork_session_id: Option<LosslessString>, fork_message_id: Option<LosslessString>, fork_seq: Option<i64>, directory: LosslessString,
     path: Option<LosslessString>, title: LosslessString, cost: f64, tokens_input: i64, tokens_output: i64, tokens_reasoning: i64,
@@ -2223,6 +2223,7 @@ mod mcp_events_tests {
             time_created: 10,
             time_updated: 20,
             time_archived: None,
+            time_removed: None,
             time_active: None,
             time_pinned: None,
             time_suspended: None,
@@ -2721,6 +2722,7 @@ mod mcp_events_tests {
                     time_created: 1,
                     time_updated: 1,
                     time_archived: None,
+                    time_removed: None,
                     time_active: None,
                     time_pinned: None,
                     time_suspended: None,
@@ -2952,6 +2954,7 @@ mod mcp_events_tests {
                     time_created: 1,
                     time_updated: 1,
                     time_archived: None,
+                    time_removed: None,
                     time_active: None,
                     time_pinned: None,
                     time_suspended: None,

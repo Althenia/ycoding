@@ -524,6 +524,7 @@ let pendingInputs: readonly unknown[] = accountParams.get("queued") === "1" || l
   : []
 const pendingOperations: { readonly operation: string; readonly sessionID: string; readonly input?: Readonly<Record<string, unknown>> }[] = []
 const staleInputs = new Set<string>()
+const lostPendingReceipts = new Set<string>()
 const notesDigest = "32beecb58a128af8248504600bd203dcc676adf41045300485655e6b8780a01d"
 const imageDigests = ["a", "b", "c", "e"].map((letter) => `${letter}${"0".repeat(63)}`)
 /** `promptImages=wide` attaches two different screenshots to the newest prompt, the second a very wide strip. */
@@ -685,12 +686,18 @@ const catalog = {
     { name: "review", description: "Review the working tree" },
   ],
   skills: [
-    { id: "frontend-workflow", name: "frontend-workflow", description: "Implement or review existing frontend UI", slash: true },
-    { id: "git-commit-message", name: "git-commit-message", description: "Write commit messages from inspected changes", slash: false },
+    { id: "frontend-workflow", name: "frontend-workflow", description: "Implement or review existing frontend UI", slash: true, source: "project", scope: "project", autoinvoke: true },
+    { id: "git-commit-message", name: "git-commit-message", description: "Write commit messages from inspected changes", slash: false, source: "builtin", scope: "global", autoinvoke: false },
+  ],
+  plugins: [
+    { id: "core-fs", kind: "builtin", tools: ["read_file", "search_glob"] },
+    { id: "team-lint", kind: "extension", tools: ["lint_workspace"] },
   ],
   references: [{ name: "design-system", uri: "file:///workspace/design-system", description: "/workspace/design-system" }],
   resources: [{ name: "Runbook", uri: "mcp://docs/runbook", description: "Operations runbook" }],
 }
+
+const activeSessionSkills = new Map<string, Set<string>>()
 
 const fixtureFiles = [
   { path: "apps/web/src/remote/store.ts", kind: "file" },
@@ -883,12 +890,14 @@ function createFixtureStore(): Fixture {
   }
   const inventoryInputs: Readonly<Record<string, unknown>>[] = []
   let transportsCreated = 0
-  type FixtureGroup = { id: string; name: string; active: boolean; pausedReason?: "interrupted" | "restart"; revision: number; settings: Record<string, unknown>; masterSessionID: string; memberSessionIDs: string[]; created: number; updated: number }
+  type FixtureGroup = { id: string; name: string; outcome?: string; active: boolean; pausedReason?: "interrupted" | "restart"; revision: number; settings: Record<string, unknown>; masterSessionID: string; memberSessionIDs: string[]; created: number; updated: number }
   const coordinationMode = accountParams.get("coordination")
+  const coordinationCreateMode = accountParams.get("coordinationCreate")
   const coordinationDelay = Number(accountParams.get("coordinationDelay") ?? 0)
   const coordinationTime = accountParams.get("coordinationTime")
   let coordinationPulse = 0
   let coordinationSeq = 0
+  const staleCreatedGroupIDs = new Set<string>()
   let continuityRevision = 1
   let continuityCondition: "ready" | "truncated" | "error" | "refused" | "mismatch" = "ready"
   let coordinationGroups: FixtureGroup[] = coordinationMode === "empty" ? [] : [
@@ -903,7 +912,7 @@ function createFixtureStore(): Fixture {
     const session = createdSessions.get(id) ?? sessions.find((entry) => entry.id === id)
     return { sessionID: id, title: session?.title ?? id, location: session?.location ?? { directory: "/workspace/ycoding" }, state: id === "ses_lead" || id === "ses_api" ? "running" : id === "ses_tests" ? "waiting" : id === "ses_audit" ? "failed" : "idle", lastActivity: coordinationTime === null ? id === "ses_api" ? Date.now() - 12_000 : ago(4) : Number(coordinationTime) + coordinationPulse, pending: id === "ses_tests" ? [{ kind: "question", requestID: "q_member", fingerprint: "fp_member", summary: "Which column should checkout read?" }] : [], ...(id === "ses_api" ? { drivenBy: { sessionID: "ses_driver", title: "Migration agent" } } : {}) }
   }
-  const coordinationInfo = (group: FixtureGroup) => ({ id: group.id, name: group.name, active: group.active, pausedReason: group.pausedReason, revision: group.revision, settings: group.settings, master: participant(group.masterSessionID), members: group.memberSessionIDs.map(participant), time: { created: group.created, updated: group.updated } })
+  const coordinationInfo = (group: FixtureGroup) => ({ id: group.id, name: group.name, ...(group.outcome === undefined ? {} : { outcome: group.outcome }), active: group.active, pausedReason: group.pausedReason, revision: group.revision, settings: group.settings, master: participant(group.masterSessionID), members: group.memberSessionIDs.map(participant), time: { created: group.created, updated: group.updated } })
   const coordinationOutcome = (operation: string, input: Readonly<Record<string, unknown>> | undefined): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
     if (coordinationMode === "unsupported") return { status: "failed", error: { code: "unknown_operation", message: "Update YCoding on this machine" } }
     const group = coordinationGroups.find((entry) => entry.id === input?.groupID)
@@ -919,7 +928,8 @@ function createFixtureStore(): Fixture {
       if (coordinationMode === "error") return { status: "failed", error: { code: "internal_error", message: "Projects are unavailable" } }
       if ((window as typeof window & { coordinationListFailure?: boolean }).coordinationListFailure) return { status: "failed", error: { code: "internal_error", message: "Synthetic refresh failure" } }
       if (coordinationMode === "loading") return new Promise(() => {})
-      return { status: "ok", value: { data: coordinationGroups.map((entry) => ({ ...coordinationInfo(entry), masterSessionID: entry.masterSessionID, memberCount: entry.memberSessionIDs.length })) } }
+      const visible = staleCreatedGroupIDs.size === 0 ? coordinationGroups : coordinationGroups.filter((entry) => !staleCreatedGroupIDs.has(entry.id))
+      return { status: "ok", value: { data: visible.map((entry) => ({ ...coordinationInfo(entry), masterSessionID: entry.masterSessionID, memberCount: entry.memberSessionIDs.length })) } }
     }
     if (operation === "coordination.settings") {
       const central = accountParams.get("central")
@@ -974,8 +984,12 @@ function createFixtureStore(): Fixture {
       if (!fixtureStrings(members)) return invalidInput("memberSessionIDs must contain only Session ids")
       const refused = ineligible(undefined, String(input?.masterSessionID), members)
       if (refused) return refused
-      const created: FixtureGroup = { id: `cgrp_new_${++coordinationSeq}`, name: String(input?.name), active: false, revision: 0, created: Date.now(), updated: Date.now(), settings: { concurrency: null }, masterSessionID: String(input?.masterSessionID), memberSessionIDs: structuredClone(members) }
+      const outcome = typeof input?.outcome === "string" ? input.outcome : undefined
+      const created: FixtureGroup = { id: `cgrp_new_${++coordinationSeq}`, name: String(input?.name), ...(outcome === undefined ? {} : { outcome }), active: false, revision: 0, created: Date.now(), updated: Date.now(), settings: { concurrency: null }, masterSessionID: String(input?.masterSessionID), memberSessionIDs: structuredClone(members) }
+      if (coordinationCreateMode === "invalid") return { status: "ok", value: { data: { id: "bad" } } }
+      if (coordinationCreateMode === "mismatched") return { status: "ok", value: { data: coordinationInfo({ ...created, masterSessionID: "ses_spare" }) } }
       coordinationGroups = [...coordinationGroups, created]
+      if (coordinationCreateMode === "stale") staleCreatedGroupIDs.add(created.id)
       return { status: "ok", value: { data: coordinationInfo(created) } }
     })
     if (operation === "coordination.update") return mutate(() => {
@@ -1713,7 +1727,30 @@ function createFixtureStore(): Fixture {
       localStorage.setItem("fixture.runtime.scenarios", JSON.stringify(blocks))
       return { status: "ok", value: { data: { entry, head: block.head, current: block.current } } }
     }
-    if (operation === "session.skill" || operation === "session.switchModel" || operation === "session.switchAgent") return { status: "ok", value: null }
+    if (operation === "session.skills") {
+      const activeIDs = activeSessionSkills.get(targetSessionID) ?? new Set<string>()
+      const data = catalog.skills
+        .filter((skill) => activeIDs.has(skill.id))
+        .map((skill) => ({
+          state: "active",
+          id: skill.id,
+          name: skill.name,
+          content: skill.description ?? "",
+          activationMessageID: `msg_skill_${skill.id}`,
+          conflicts: [],
+        }))
+      return { status: "ok", value: { data } }
+    }
+    if (operation === "session.skill") {
+      const skillID = typeof input?.skill === "string" ? input.skill.trim() : ""
+      if (skillID) {
+        const current = activeSessionSkills.get(targetSessionID) ?? new Set<string>()
+        current.add(skillID)
+        activeSessionSkills.set(targetSessionID, current)
+      }
+      return { status: "ok", value: null }
+    }
+    if (operation === "session.switchModel" || operation === "session.switchAgent") return { status: "ok", value: null }
     if (operation === "fs.browse") {
       const requested = typeof input?.directory === "string" && input.directory.trim() ? input.directory.trim() : "/Users/me"
       const showHidden = input?.showHidden === true
@@ -2118,12 +2155,20 @@ function createFixtureStore(): Fixture {
       emitEvent(sessionID, { type: "session.input.deleted", data: { sessionID, inputID: messageID } })
       return { status: "ok", value: null }
     }
-    if (operation === "session.pending.remove" || operation === "session.pending.steer") {
+    if (operation === "session.pending.edit" || operation === "session.pending.remove" || operation === "session.pending.steer") {
       pendingOperations.push({ operation, sessionID: targetSessionID, input })
       const row = pendingInputs.find((entry) => typeof entry === "object" && entry !== null && Reflect.get(entry, "id") === input?.messageID)
       if (row === undefined || staleInputs.has(String(input?.messageID))) {
         pendingInputs = pendingInputs.filter((entry) => entry !== row)
         return { status: "failed", error: { code: "not_found", message: "That input is no longer pending" } }
+      }
+      if (operation === "session.pending.edit") {
+        if (!row || typeof row !== "object" || Reflect.get(row, "sessionID") !== targetSessionID || !input || typeof input.expectedRevision !== "number" || Reflect.get(row, "editRevision") !== input.expectedRevision || typeof input.text !== "string")
+          return { status: "failed", error: { code: "invalid_message", message: "That pending message changed." } }
+        const editRevision = input.expectedRevision + 1
+        pendingInputs = pendingInputs.map(entry => entry === row ? { ...row, editRevision, data: { ...Object(Reflect.get(row, "data")), text: input.text } } : entry)
+        if (lostPendingReceipts.delete(String(input.messageID))) return { status: "unknown", error: { code: "outcome_unknown", message: "Pending edit receipt lost." } }
+        return { status: "ok", value: { data: { editRevision } } }
       }
       pendingInputs = operation === "session.pending.remove" ? pendingInputs.filter((entry) => entry !== row) : pendingInputs.map((entry) => entry === row ? { ...Object(entry), delivery: "steer" } : entry)
       return { status: "ok", value: null }
@@ -2159,7 +2204,7 @@ function createFixtureStore(): Fixture {
       emitEvent(sessionID, { type: "session.input.consumed", data: { sessionID, inputIDs: [inputID] } })
     },
   })
-  Object.assign(window, { remotePendingOperations: pendingOperations, remoteStaleInput: (id: string) => staleInputs.add(id), remoteEmit: (event: unknown) => emitEvent(sessionID, event), remoteCaptureStep: (assistantMessageID: string) => emitEvent(sessionID, { type: "session.step.ended", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { sessionID, assistantMessageID, finish: "stop", cost: 0, tokens: { input: 100, output: 10, reasoning: 0, cache: { read: 0, write: 0 } } } }), remoteSetPendingInputs: (rows: readonly unknown[]) => { pendingInputs = rows; return store.reloadMessages() } })
+  Object.assign(window, { remotePendingOperations: pendingOperations, remoteLosePendingReceipt: (id: string) => lostPendingReceipts.add(id), remoteStaleInput: (id: string) => staleInputs.add(id), remoteEmit: (event: unknown) => emitEvent(sessionID, event), remoteCaptureStep: (assistantMessageID: string) => emitEvent(sessionID, { type: "session.step.ended", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { sessionID, assistantMessageID, finish: "stop", cost: 0, tokens: { input: 100, output: 10, reasoning: 0, cache: { read: 0, write: 0 } } } }), remoteSetPendingInputs: (rows: readonly unknown[]) => { pendingInputs = rows; return store.reloadMessages() } })
 
   const laptopSession = { id: "ses_laptop", title: "Laptop release check", projectID: "prj_laptop", location: { directory: "/workspace/laptop" }, agent: "god", model, time: { created: ago(20), updated: ago(2) } }
   const laptopGroup = { id: "workspace_laptop", projectID: "prj_laptop", directory: "/workspace/laptop", name: "Laptop repository" }
@@ -2212,6 +2257,7 @@ function createFixtureStore(): Fixture {
         publish({ kind: "closed", code, reason, retryable: false })
       },
       setPriority: () => {},
+      hasMatchingContract: () => true,
       status: () => current,
       request: async (operation, request) => {
         deviceRequests.push({ deviceID, operation, ...(request?.sessionID === undefined ? {} : { sessionID: request.sessionID }), sent: current.kind === "open" })
@@ -2231,6 +2277,7 @@ function createFixtureStore(): Fixture {
     close: () => {},
     setPriority: () => {},
     status: (): RemoteTransportStatus => ({ kind: open ? "open" : "closed", code: open ? 1000 : 1006, reason: "", retryable: false }),
+    hasMatchingContract: () => true,
     request: async (operation, request) => {
       if (!open) return { status: "unavailable", reason: "not-connected" }
       if (requestLatencyMs > 0) await new Promise((resolve) => setTimeout(resolve, requestLatencyMs))

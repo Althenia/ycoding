@@ -26,3 +26,11 @@ test("access-key HTTP distinguishes invalid, limited, and network failures witho
   const accepted = createInviteHttp({ fetch: Object.assign(async () => new Response(null, { status: 204 }), { preconnect: () => undefined }) })
   expect(await accepted.signIn("valid")).toEqual({ ok: true, value: undefined })
 })
+
+test("invite HTTP maps expired HTTP 410 without echoing the token", async () => {
+  const token = "T".repeat(43)
+  const expired = createInviteHttp({ fetch: Object.assign(async () => Response.json({ error: { code: "not_found", message: "Invite has expired" } }, { status: 410 }), { preconnect: () => undefined }) })
+  const result = await expired.redeem(token)
+  expect(result).toEqual({ ok: false, status: 410, message: "Invite has expired", kind: "http" })
+  expect(JSON.stringify(result)).not.toContain(token)
+})

@@ -294,10 +294,11 @@ function accountActions(context: PaletteContext): readonly PaletteAction[] {
  * keep their display order.
  */
 export function filterPaletteActions(actions: readonly PaletteAction[], query: string): readonly PaletteAction[] {
+  const trimmed = query.trimStart()
+  const scoped = trimmed.startsWith("$") ? actions.filter((action) => action.group === "Skills") : actions
   const terms = query.toLowerCase().split(/\s+/).map((term) => term.replace(/^[/$]/, "")).filter((term) => term.length > 0)
-  if (terms.length === 0) return actions
-  return actions
-    .filter((action) => !query.trimStart().startsWith("$") || action.group === "Skills")
+  if (terms.length === 0) return scoped
+  return scoped
     .map((action, index) => ({ action, index, score: rank(action, terms) }))
     .filter((entry): entry is { action: PaletteAction; index: number; score: number } => entry.score !== undefined)
     .toSorted((left, right) => right.score - left.score || left.index - right.index)

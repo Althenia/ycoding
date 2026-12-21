@@ -5,5 +5,9 @@
 .composer .composer__actions > .composer__voice-mute[aria-pressed="true"] { color: var(--yc-warning-ink); }
 @media (hover: hover) { .composer .composer__actions > :is(.composer__voice, .composer__meeting, .composer__voice-mute, .composer__voice-interrupt):not([aria-disabled="true"]):hover { background: var(--yc-plane-hover); border-radius: var(--yc-radius-detail); } }
 .composer__voice-status { margin: 0; padding: 0 var(--yc-space-4) var(--yc-space-2); overflow-wrap: anywhere; }
+.composer:has(.composer__sessions) .composer__voice-status { padding-inline: calc(var(--yc-space-4) + var(--yc-space-1)); }
 .composer__voice-status[data-state="error"] { color: var(--yc-danger-ink); }
-@media (max-width: 479px) { .composer__voice-status { padding-inline: var(--yc-space-2); } }
+@media (max-width: 479px) {
+  .composer__voice-status { padding-inline: var(--yc-space-2); }
+  .composer:has(.composer__sessions) .composer__voice-status { padding-inline: calc(var(--yc-space-2) + var(--yc-space-1)); }
+}

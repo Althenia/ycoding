@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import type { AssistantPart, RemoteMessageView } from "../projection"
+import { readMessageList, type AssistantPart, type RemoteMessageView } from "../projection"
 import { activityLabel, promptUnits } from "./prompt-units"
 import { liveStatusLine } from "./unit-status"
 
@@ -27,8 +27,59 @@ describe("prompt units", () => {
     expect(unit?.final).toEqual({ messageID: "retry", ordinal: 0, text: "Checks failed." })
     expect(unit?.status).toBe("done")
     expect(unit?.error).toBeUndefined()
-    expect(promptUnits([failed])[0]).toMatchObject({ status: "failed", error: "Response interrupted", final: { text: "Partial" } })
+    expect(promptUnits([failed])[0]).toMatchObject({ status: "failed", error: "Response interrupted", partial: { messageID: "failed", ordinal: 0, text: "Partial" } })
+    expect(promptUnits([failed])[0]?.final).toBeUndefined()
   })
+  test("a tool or later empty Step cannot promote commentary or earlier prose into the closing answer", () => {
+    const prompt = user("u", "Run checks", 1)
+    const read = tool("inspect", "read")
+    for (const messages of [
+      [assistant("a", [text(0, "Checking", "commentary")], 2)],
+      [assistant("a", [text(0, "Before the tool", "final_answer"), read], 2)],
+      [assistant("a", [text(0, "Before the tool")], 2), assistant("b", [read], 4)],
+      [assistant("a", [text(0, "Prior prose")], 2), assistant("b", [reasoning(0), text(1, " \u200b\u2060 ")], 4)],
+      [assistant("a", [read, text(1, "Still checking", "commentary")], 2)],
+    ]) {
+      const unit = promptUnits([prompt, ...messages])[0]!
+      expect(unit.final).toBeUndefined()
+      expect(unit.partial).toBeUndefined()
+    }
+    const answer = assistant("b", [text(0, "Checking", "commentary"), read, text(1, "Ready")], 4)
+    expect(promptUnits([prompt, assistant("a", [text(0, "Older", "final_answer")], 2), answer])[0]?.final).toEqual({ messageID: "b", ordinal: 1, text: "Ready" })
+  })
+
+  test("a stopped or failed execution retains only the most recent partial and never publishes a final answer", () => {
+    const messages = [user("u", "Go", 1), assistant("a", [text(0, "First")], 2, { error: "First attempt failed" }), assistant("b", [text(0, "Second", "final_answer")], 4)]
+    for (const status of ["interrupted", "failed"] as const) {
+      const unit = promptUnits(messages, status)[0]!
+      expect(unit.status).toBe(status)
+      expect(unit.final).toBeUndefined()
+      expect(unit.partial).toEqual({ messageID: "b", ordinal: 0, text: "Second" })
+      expect(unit.error).toBeUndefined()
+    }
+    expect(promptUnits([...messages, user("next", "Continue", 6)], "failed")[0]?.final?.text).toBe("Second")
+  })
+
+  test("typed internal-only empty Steps keep the settled reply across hydration, but never mask a failure or a new prompt", () => {
+    const prompt = user("u", "Check", 1)
+    const settled = assistant("answer", [text(0, "Ready", "final_answer")], 2)
+    const notices = ["progress", "handback", "completed"].flatMap((type, index) => readMessageList({ data: [
+      { type: "synthetic", id: `n${index}`, text: "Update", metadata: { source: "subagent_notification", type, childID: "ses_sub" }, time: { created: 4 + 3 * index } },
+      { type: "assistant", id: `quiet${index}`, content: [], time: { created: 5 + 3 * index, completed: 6 + 3 * index } },
+    ] }))
+    const messages = [prompt, settled, ...notices]
+    expect(promptUnits(messages)).toHaveLength(1)
+    expect(promptUnits(messages)[0]?.messageIDs).toEqual(["u", "answer", "n0", "quiet0", "n1", "quiet1", "n2", "quiet2"])
+    expect(promptUnits(messages)[0]?.final).toEqual({ messageID: "answer", ordinal: 0, text: "Ready" })
+    expect(promptUnits(messages, "failed", "Provider unavailable")[0]?.final).toBeUndefined()
+    expect(promptUnits([...messages.slice(0, -1), assistant("failed", [], 11, { error: "Provider unavailable" })])[0]?.error).toBe("Provider unavailable")
+    expect(promptUnits([prompt, settled, user("u2", "Continue", 4), ...notices]).at(-1)?.final).toBeUndefined()
+    expect(promptUnits([prompt, settled, { kind: "synthetic", id: "n", delivery: "queue", description: "Update", text: "Subagent notification", created: 4 }, assistant("quiet", [], 5)])[0]?.final).toBeUndefined()
+    for (const earlier of [assistant("aside", [text(0, "Looking", "commentary")], 2), assistant("failed", [text(0, "Partial")], 2, { error: "Refused" }), assistant("pre", [text(0, "Checking"), tool("inspect", "read")], 2)]) {
+      expect(promptUnits([prompt, earlier, ...notices])[0]?.final).toBeUndefined()
+    }
+  })
+
   test("keep the prompt's reported attachments whole so images can use the transcript's image read", () => {
     const attachments = [{ name: "shot.png", mime: "image/png", bytes: 12, digest: "sha256:a" }, { name: "notes.pdf", mime: "application/pdf", bytes: 3, digest: "sha256:b" }]
     const [unit] = promptUnits([{ ...user("u1", "Look", 1), attachments } as RemoteMessageView, assistant("a1", [text(0, "Seen")], 2)])

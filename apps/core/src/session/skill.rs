@@ -647,11 +647,19 @@ pub(crate) async fn activate_with_origin(
 }
 
 pub fn selected(metadata: Option<&JsonObject>) -> Vec<skill::Id> {
+    selected_for_text(metadata, None)
+}
+
+pub(super) fn selected_for_text(
+    metadata: Option<&JsonObject>,
+    text: Option<&LosslessString>,
+) -> Vec<skill::Id> {
     let Some(JsonValue::Array(skills)) =
         metadata.and_then(|metadata| metadata.get(&"skills".into()))
     else {
         return Vec::new();
     };
+    let units = std::cell::OnceCell::new();
     skills
         .iter()
         .filter_map(|value| {
@@ -661,6 +669,15 @@ pub fn selected(metadata: Option<&JsonObject>) -> Vec<skill::Id> {
             let Some(JsonValue::String(id)) = fields.get(&"id".into()) else {
                 return None;
             };
+            if let Some(text) = text
+                && fields.get(&"textMention".into()) == Some(&JsonValue::Bool(true))
+                && !mentioned(
+                    units.get_or_init(|| text.code_units().collect::<Vec<_>>()),
+                    id,
+                )
+            {
+                return None;
+            }
             (!id.as_str().is_some_and(|id| id.trim().is_empty())).then(|| id.clone())
         })
         .collect()
@@ -791,6 +808,28 @@ mod tests {
         assert_eq!(selected(Some(&metadata)), ids(&["audit"]));
         assert!(selected(None).is_empty());
         assert!(selected(Some(&JsonObject::new())).is_empty());
+    }
+
+    #[test]
+    fn edited_text_releases_only_auto_detected_mentions_not_explicit_selections() {
+        let mut detected = object("demo");
+        detected.insert("textMention".into(), JsonValue::Bool(true));
+        let mut metadata = JsonObject::new();
+        metadata.insert(
+            "skills".into(),
+            JsonValue::Array(vec![
+                JsonValue::Object(object("chosen")),
+                JsonValue::Object(detected),
+            ]),
+        );
+        assert_eq!(
+            super::selected_for_text(Some(&metadata), Some(&"updated".into())),
+            ids(&["chosen"])
+        );
+        assert_eq!(
+            super::selected_for_text(Some(&metadata), Some(&"keep $demo".into())),
+            ids(&["chosen", "demo"])
+        );
     }
 
     fn object(id: &str) -> JsonObject {

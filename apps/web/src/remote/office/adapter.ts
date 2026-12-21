@@ -5,6 +5,11 @@ import type { OfficeActivity, OfficeInput, SessionSummary } from "./types"
 type AssistantMessage = Extract<RemoteMessageView, { kind: "assistant" }>
 
 export function officeInputFromRemote(state: RemoteStoreState): OfficeInput {
+  const activeID = state.activeSessionID
+  const summary = state.selectedSessionInfo?.id === activeID ? state.selectedSessionInfo : state.sessions.find(item => item.id === activeID)
+  const reportedParent = state.team?.tasks.find(task => task.sessionID === activeID)?.parentID
+  const rootID = summary?.parentID ?? (summary ? activeID : reportedParent ?? activeID)
+  const team = !activeID || state.team?.rootID === rootID ? state.team : undefined
   const view = state.view?.id === state.activeSessionID ? state.view : undefined
   const assistants = view?.messages.filter((message): message is AssistantMessage => message.kind === "assistant") ?? []
   const unfinished = assistants.findLast((message) => message.completed === undefined)
@@ -20,27 +25,27 @@ export function officeInputFromRemote(state: RemoteStoreState): OfficeInput {
     connection: officeConnection(state),
     activeSessionID: state.activeSessionID,
     sessions: officeSessions(state),
-    team: state.team ? {
-      rootID: state.team.rootID,
-      status: state.team.status,
-      members: state.team.tasks.map((task) => ({
+    team: team ? {
+      rootID: team.rootID,
+      status: team.status,
+      members: team.tasks.map((task) => ({
         sessionID: task.sessionID,
         parentID: task.parentID,
         description: task.description,
         agent: task.agent,
         state: task.state,
       })),
-      total: state.team.total,
-      more: state.team.next !== undefined,
+      total: team.total,
+      more: team.next !== undefined,
       cues: state.teamCues,
-    } : state.activeSessionID === undefined ? undefined : {
-      rootID: state.selectedSessionInfo?.parentID ?? state.activeSessionID,
+    } : rootID === undefined ? undefined : {
+      rootID,
       status: "loading",
       members: [],
       more: false,
       cues: [],
     },
-    familyActivity: state.familyActivity ?? { status: "loading", members: [] },
+    familyActivity: state.familyActivity?.rootID === rootID ? state.familyActivity : { status: "loading", members: [] },
     selected: view && {
       id: view.id,
       status: view.status,

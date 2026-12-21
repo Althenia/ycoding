@@ -97,7 +97,7 @@ test("overview controls keep report scopes, exact table values, distribution met
     expect(await page.evaluate(`window.usageRequests().flatMap(item => [item.input.daily, item.input.monthly, item.input.breakdown]).map(slot => ({ group: slot.group, limit: slot.limit, sort: slot.sort, order: slot.order }))`)).toEqual([
       { group: "day", limit: 30, sort: "key", order: "asc" }, { group: "model", limit: 200, sort: "cost", order: "desc" }, { group: "model", limit: 25, sort: "cost", order: "desc" },
     ])
-    await page.evaluate(`document.querySelector('.usage-chart__head button').focus()`)
+    await page.evaluate(`document.querySelector('.usage-chart__head [aria-controls="usage-daily-table"]').focus()`)
     await page.pressKey("Enter", "Enter", 13, "\r")
     expect(await page.evaluate(`document.querySelectorAll('#usage-daily-table tbody tr').length`)).toBe(30)
     expect(await page.evaluate(`document.querySelector('#usage-daily-table tbody tr').textContent`)).toContain("$5.40")

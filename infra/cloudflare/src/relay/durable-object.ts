@@ -9,7 +9,7 @@ import { sendPush, sendPushToOwner } from "../push/send"
 import { createNoticeStore } from "./notice-store"
 import { createQuotaClaims, parseQuotaClaimRequest, parseQuotaReservation, type QuotaClaimRequest } from "./quota-claims"
 import { createRelay, type RelayAuthority, type RelayConnection, type RelayDeps } from "./core"
-import { BinaryRelayAdapter, binaryRelaySocketTag, moqAttachmentSocketTag } from "./binary-adapter"
+import { BinaryRelayAdapter, binaryRelaySocketTag, jsonRelaySocketTag, moqAttachmentSocketTag } from "./binary-adapter"
 import { readBoundedText } from "../http"
 import { PreviewRelayError, createPreviewRelay } from "./preview"
 import { previewDirectoryName } from "../preview/directory-store"
@@ -134,6 +134,8 @@ class JsonRelayAdapter {
   readonly #preview: ReturnType<typeof createPreviewRelay>
   readonly #relay: ReturnType<typeof createRelay>
   readonly #attached = new Set<string>()
+  readonly #namespace: DurableObjectNamespace
+  #closeEpoch = 0
   #lastDeadline: number | undefined
 
   constructor(
@@ -142,6 +144,7 @@ class JsonRelayAdapter {
     service: ReturnType<typeof createAuthService>,
     private readonly delivery: RelayDelivery,
   ) {
+    this.#namespace = env.DEVICE_RELAY
     this.#quotaClaims = createQuotaClaims(ctx.storage.kv, Date.now)
     this.#preview = createPreviewRelay({
       origins: parsePreviewOrigins(env.PREVIEW_ORIGINS),
@@ -205,7 +208,11 @@ class JsonRelayAdapter {
 
     const trusted = trustedConnection(request)
     const protocol = request.headers.get("x-ycoding-protocol")
-    if (!trusted || (protocol !== null && protocol !== "4")) return new Response("Invalid relay connection", { status: 400 })
+    if (
+      !trusted ||
+      (protocol !== null && protocol !== "4") ||
+      !this.#matchesDevice(trusted.ownerID, trusted.deviceID)
+    ) return new Response("Invalid relay connection", { status: 400 })
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket")
       return new Response("WebSocket upgrade required", { status: 426 })
 
@@ -218,10 +225,19 @@ class JsonRelayAdapter {
       priority: "interactive",
       pending: [],
     }
+    const closeEpoch = this.#closeEpoch
     pair[1].serializeAttachment(attachment)
-    this.ctx.acceptWebSocket(pair[1], [attachment.role])
+    this.ctx.acceptWebSocket(pair[1], [jsonRelaySocketTag, attachment.role, attachment.connectionID])
     this.#attached.add(attachment.connectionID)
     await this.#relay.attach(toConnection(attachment))
+    if (this.#closeEpoch !== closeEpoch) {
+      this.#attached.delete(attachment.connectionID)
+      if (attachment.role === "agent") await this.#releasePreview(attachment.connectionID)
+      this.#relay.closeDevice()
+      if (pair[1].readyState === webSocketOpen) pair[1].close(RemoteCloseCode.unauthorized, "Device is no longer authorized")
+      await this.#armAlarm()
+      return new Response("Device is no longer authorized", { status: 401 })
+    }
     if (attachment.role === "agent" && pair[1].readyState === webSocketOpen && this.#relay.agentConnected()) {
       this.#preview.setAgent({ agentID: attachment.connectionID, ownerID: attachment.ownerID, deviceID: attachment.deviceID })
     }
@@ -230,11 +246,13 @@ class JsonRelayAdapter {
   }
 
   async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (this.#isBinarySocket(socket)) return
     const attachment = readAttachment(socket)
     if (!attachment) {
       socket.close(1003, "Connection metadata is missing")
       return
     }
+    if (!this.#matchesDevice(attachment.ownerID, attachment.deviceID)) return
     if (typeof message !== "string") {
       socket.close(1003, "Binary frames are not supported")
       return
@@ -253,8 +271,9 @@ class JsonRelayAdapter {
   }
 
   async webSocketClose(socket: WebSocket): Promise<void> {
+    if (this.#isBinarySocket(socket)) return
     const attachment = readAttachment(socket)
-    if (!attachment) return
+    if (!attachment || !this.#matchesDevice(attachment.ownerID, attachment.deviceID)) return
     this.#attached.delete(attachment.connectionID)
     if (attachment.role === "agent") await this.#releasePreview(attachment.connectionID)
     if (attachment.role === "agent") await this.#relay.agentClosed(toConnection(attachment))
@@ -275,7 +294,7 @@ class JsonRelayAdapter {
     if (request.method !== "POST") return transportError(405, "invalid_message", "Preview forwarding accepts POST only")
     const ownerID = request.headers.get("x-ycoding-owner")
     const deviceID = request.headers.get("x-ycoding-device")
-    if (!ownerID || !deviceID) return transportError(400, "invalid_message", "Trusted device headers are missing")
+    if (!ownerID || !deviceID || !this.#matchesDevice(ownerID, deviceID)) return transportError(400, "invalid_message", "Trusted device headers are missing")
     if (Number(request.headers.get("content-length") ?? 0) > previewMaxBodyBytes) return transportError(413, "message_too_large", "Request exceeds the frame bound")
     const body = await readBoundedText(request.body, previewMaxBodyBytes).catch(() => null)
     if (body === null || body === undefined) return transportError(400, "invalid_message", "Request body could not be read")
@@ -302,7 +321,15 @@ class JsonRelayAdapter {
     if (url.pathname === "/_ycoding/stream-message" || url.pathname === "/_ycoding/stream-attachment")
       return this.#streamContent(request, url.pathname === "/_ycoding/stream-message")
     if (url.pathname === "/_ycoding/close-device") {
+      if (!this.#matchesTargetHeaders(request)) return new Response("Invalid relay target", { status: 400 })
+      this.#closeEpoch += 1
       this.#relay.closeDevice()
+      for (const socket of this.#jsonSockets()) {
+        const attachment = readAttachment(socket)
+        if (!attachment || !this.#matchesDevice(attachment.ownerID, attachment.deviceID)) continue
+        this.#attached.delete(attachment.connectionID)
+        if (socket.readyState === webSocketOpen) socket.close(RemoteCloseCode.unauthorized, "Device is no longer authorized")
+      }
       await this.ctx.storage.delete("lastStatus")
       this.delivery.notices.clear()
       await this.#armAlarm()
@@ -313,6 +340,7 @@ class JsonRelayAdapter {
         headers: { "content-type": "application/json", "cache-control": "no-store" },
       })
     if (url.pathname === "/_ycoding/revoke-session") {
+      if (!this.#matchesTargetHeaders(request)) return new Response("Invalid relay target", { status: 400 })
       const sessionID = request.headers.get("x-ycoding-target-session")
       if (sessionID === null || sessionID.length === 0) return new Response(null, { status: 204 })
       await this.#relay.revokeSession(sessionID)
@@ -342,6 +370,7 @@ class JsonRelayAdapter {
     const expiresAt = Number(request.headers.get("x-ycoding-credential-expires-at"))
     if (!isSessionID(sessionID) || sessionID.length > 128 || !/^[A-Za-z0-9_-]{1,128}$/.test(ownerID) ||
       !/^[A-Za-z0-9_-]{1,64}$/.test(deviceID) || browserSessionID.length === 0 || !Number.isSafeInteger(expiresAt) ||
+      !this.#matchesDevice(ownerID, deviceID) ||
       (message ? !/^msg_[A-Za-z0-9_-]+$/.test(item) || item.length > 128 : !/^[0-9a-f]{64}$/.test(item)))
       return new Response("Invalid stream target", { status: 400 })
     if (!this.#relay.agentConnected()) return new Response("Local agent unavailable", { status: 503 })
@@ -409,9 +438,9 @@ class JsonRelayAdapter {
   }
 
   async #restoreConnections(): Promise<void> {
-    const restored = this.ctx.getWebSockets().flatMap((socket) => {
+    const restored = this.#jsonSockets().flatMap((socket) => {
       const attachment = readAttachment(socket)
-      if (!attachment || this.#attached.has(attachment.connectionID)) return []
+      if (!attachment || !this.#matchesDevice(attachment.ownerID, attachment.deviceID) || this.#attached.has(attachment.connectionID)) return []
       this.#attached.add(attachment.connectionID)
       return [{ socket, attachment }]
     })
@@ -423,9 +452,47 @@ class JsonRelayAdapter {
     }
   }
 
+  #matchesDevice(ownerID: string, deviceID: string): boolean {
+    return this.#namespace.idFromName(`${ownerID}:${deviceID}`).equals(this.ctx.id)
+  }
+
+  #matchesTargetHeaders(request: Request): boolean {
+    if (this.ctx.id.name?.startsWith("v5:")) return false
+    const owner = request.headers.get("x-ycoding-owner")
+    const device = request.headers.get("x-ycoding-device")
+    if (owner === null && device === null) return true
+    return owner !== null && owner.length > 0 && device !== null && device.length > 0 && this.#matchesDevice(owner, device)
+  }
+
+  #isBinarySocket(socket: WebSocket): boolean {
+    return (
+      this.ctx.getWebSockets(binaryRelaySocketTag).includes(socket) ||
+      this.ctx.getWebSockets(moqAttachmentSocketTag).includes(socket)
+    )
+  }
+
+  #jsonSockets(): WebSocket[] {
+    const excluded = new Set([
+      ...this.ctx.getWebSockets(binaryRelaySocketTag),
+      ...this.ctx.getWebSockets(moqAttachmentSocketTag),
+    ])
+    return this.ctx.getWebSockets().filter((socket) => !excluded.has(socket))
+  }
+
   #socketFor(connectionID: string): WebSocket | undefined {
-    for (const socket of this.ctx.getWebSockets())
-      if (readAttachment(socket)?.connectionID === connectionID) return socket
+    const excluded = new Set([
+      ...this.ctx.getWebSockets(binaryRelaySocketTag),
+      ...this.ctx.getWebSockets(moqAttachmentSocketTag),
+    ])
+    for (const socket of this.ctx.getWebSockets(connectionID)) {
+      if (excluded.has(socket)) continue
+      const attachment = readAttachment(socket)
+      if (attachment?.connectionID === connectionID && this.#matchesDevice(attachment.ownerID, attachment.deviceID)) return socket
+    }
+    for (const socket of this.#jsonSockets()) {
+      const attachment = readAttachment(socket)
+      if (attachment?.connectionID === connectionID && this.#matchesDevice(attachment.ownerID, attachment.deviceID)) return socket
+    }
     return undefined
   }
 

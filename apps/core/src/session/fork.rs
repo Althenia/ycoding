@@ -146,6 +146,7 @@ pub(crate) fn apply(
     row.time_updated = event.created;
     row.time_active = None;
     row.time_archived = None;
+    row.time_removed = None;
     row.time_pinned = None;
     row.time_suspended = None;
     SessionTable::insert(tx, &row)?;

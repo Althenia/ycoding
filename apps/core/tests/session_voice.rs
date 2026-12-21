@@ -189,6 +189,7 @@ async fn held_child_and_project_member_sessions_refuse_voice_work() {
                     delegated_decisions: None,
                     time_created: 1,
                     time_updated: 1,
+                    outcome: None,
                 },
             )?;
             MemberTable::insert(
@@ -481,6 +482,7 @@ async fn active_project_master_accepts_only_synthetic_voice_work() {
             name: "Voice Project".into(),
             master_session_id: master.clone(),
             member_session_ids: vec![member.clone()],
+            outcome: None,
         })
         .await
         .unwrap();

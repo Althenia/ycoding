@@ -44,18 +44,20 @@ function databasePort(sqlite: Database): D1Database {
   return value
 }
 
-async function harness(options: { readonly key?: string } = { key: adminKey }) {
+async function harness(options: { readonly key?: string; readonly now?: () => number; readonly relayFetch?: (name: string, request: Request) => Promise<Response> } = { key: adminKey }) {
+  const clock = options.now ?? (() => 100)
   const sqlite = new Database(":memory:")
   sqlite.exec("PRAGMA foreign_keys = ON")
   sqlite.exec(await Bun.file(new URL("../migrations/0001_auth.sql", import.meta.url)).text())
   sqlite.exec(await Bun.file(new URL("../migrations/0002_push.sql", import.meta.url)).text())
   sqlite.exec(await Bun.file(new URL("../migrations/0003_invite.sql", import.meta.url)).text())
   sqlite.exec(await Bun.file(new URL("../migrations/0008_device_alias.sql", import.meta.url)).text())
-  const service = createAuthService(createD1AuthStore(databasePort(sqlite)), { now: () => 100 })
+  sqlite.exec(await Bun.file(new URL("../migrations/0010_invite_expires.sql", import.meta.url)).text())
+  const service = createAuthService(createD1AuthStore(databasePort(sqlite)), { now: clock })
   const closed: string[] = []
-  const router = createRouter({ service, invite: createInviteService(createD1InviteStore(databasePort(sqlite)), () => 100), adminKey: options.key,
-    endpoints: testEndpoints(), allowedEmails: new Set(), fetch: globalThis.fetch, now: () => 100,
-    relay: { getByName: (name) => ({ fetch: async (request) => { closed.push(`${name}:${new URL(request.url).pathname}`); return new Response(null, { status: 204 }) } }) } })
+  const router = createRouter({ service, invite: createInviteService(createD1InviteStore(databasePort(sqlite)), clock), adminKey: options.key,
+    endpoints: testEndpoints(), allowedEmails: new Set(), fetch: globalThis.fetch, now: clock,
+    relay: { getByName: (name) => ({ fetch: async (request) => { closed.push(`${name}:${new URL(request.url).pathname}`); return options.relayFetch ? options.relayFetch(name, request) : new Response(null, { status: 204 }) } }) } })
   const call = (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => router(new Request(`${origin}${path}`, {
     method, headers: { ...headers, ...(body === undefined ? {} : { "content-type": "application/json" }) },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -109,8 +111,8 @@ test("create, list, and validate labeled or unlabeled single-use fragment invite
     expect(listed.status).toBe(200)
     expect(listed.headers.get("cache-control")).toBe("no-store")
     expect(await listed.json()).toEqual({ invites: [
-      { id: (await second.json()).id, label: null, createdAt: 100, redeemedAt: null },
-      { id: created.id, label: "Teammate", createdAt: 100, redeemedAt: null },
+      { id: (await second.json()).id, label: null, createdAt: 100, redeemedAt: null, expiresAt: null },
+      { id: created.id, label: "Teammate", createdAt: 100, redeemedAt: null, expiresAt: null },
     ].sort((a, b) => a.id < b.id ? 1 : -1) })
     expect(JSON.stringify(await (await h.admin("GET", "/api/admin/invites")).json())).not.toContain(created.url.split("#")[1])
     const pendingID = h.sqlite.prepare("SELECT id FROM invite WHERE label IS NULL").get()?.id
@@ -255,4 +257,158 @@ test("invite and key credentials remain hashed and no route logs credential mate
     console.error = previous.error
     h.sqlite.close()
   }
+})
+
+test("admin invite creation validates expiresInSeconds and reports expiresAt", async () => {
+  const h = await harness()
+  try {
+    for (const body of [
+      { expiresInSeconds: 0 },
+      { expiresInSeconds: -1 },
+      { expiresInSeconds: 1.5 },
+      { expiresInSeconds: "60" },
+      { expiresInSeconds: 365 * 24 * 60 * 60 + 1 },
+      { expiresInSeconds: 60, extra: true },
+    ]) expect((await h.admin("POST", "/api/admin/invites", body)).status).toBe(400)
+    const legacy = await (await h.admin("POST", "/api/admin/invites", { label: "Legacy" })).json()
+    expect(legacy.expiresAt).toBeNull()
+    const expiring = await (await h.admin("POST", "/api/admin/invites", { label: "Temp", expiresInSeconds: 10 })).json()
+    expect(expiring.createdAt).toBe(100)
+    expect(expiring.expiresAt).toBe(10_100)
+    const listed = await (await h.admin("GET", "/api/admin/invites")).json()
+    expect(listed.invites).toEqual([
+      { id: legacy.id, label: "Legacy", createdAt: 100, redeemedAt: null, expiresAt: null },
+      { id: expiring.id, label: "Temp", createdAt: 100, redeemedAt: null, expiresAt: 10_100 },
+    ].sort((a, b) => a.id < b.id ? 1 : -1))
+  } finally { h.sqlite.close() }
+})
+
+test("expiring invite enforces boundary atomically without creating user or session", async () => {
+  let now = 100
+  const h = await harness({ key: adminKey, now: () => now })
+  try {
+    const expiring = await (await h.admin("POST", "/api/admin/invites", { label: "Boundary", expiresInSeconds: 10 })).json()
+    const expiredToken = expiring.url.split("#")[1]
+    const adjacent = await (await h.admin("POST", "/api/admin/invites", { label: "Before", expiresInSeconds: 10 })).json()
+    const adjacentToken = adjacent.url.split("#")[1]
+
+    now = 10_099
+    const accepted = await h.redeem(adjacentToken)
+    expect(accepted.status).toBe(201)
+    expect(accepted.headers.get("cache-control")).toBe("no-store")
+    expect(h.sqlite.prepare('SELECT COUNT(*) AS count FROM "user"').get()).toEqual({ count: 1 })
+    expect(h.sqlite.prepare("SELECT COUNT(*) AS count FROM browser_session").get()).toEqual({ count: 1 })
+
+    now = 10_100
+    const [first, second] = await Promise.all([h.redeem(expiredToken), h.redeem(expiredToken)])
+    expect([first.status, second.status]).toEqual([410, 410])
+    expect(first.headers.get("cache-control")).toBe("no-store")
+    expect(second.headers.get("cache-control")).toBe("no-store")
+    expect(h.sqlite.prepare('SELECT COUNT(*) AS count FROM "user"').get()).toEqual({ count: 1 })
+    expect(h.sqlite.prepare("SELECT COUNT(*) AS count FROM browser_session").get()).toEqual({ count: 1 })
+
+    now = 10_101
+    expect((await h.redeem(expiredToken)).status).toBe(410)
+    expect(h.sqlite.prepare('SELECT COUNT(*) AS count FROM "user"').get()).toEqual({ count: 1 })
+    expect(h.sqlite.prepare("SELECT COUNT(*) AS count FROM browser_session").get()).toEqual({ count: 1 })
+  } finally { h.sqlite.close() }
+})
+
+test("redeemed expiring invite returns 404 on reuse and keeps key, account, and active session valid after expiry", async () => {
+  let now = 100
+  const h = await harness({ key: adminKey, now: () => now })
+  try {
+    const created = await (await h.admin("POST", "/api/admin/invites", { label: "Short", expiresInSeconds: 10 })).json()
+    const token = created.url.split("#")[1]
+    now = 10_099
+    const accepted = await h.redeem(token)
+    expect(accepted.status).toBe(201)
+    const firstCookie = accepted.headers.get("set-cookie")?.split(";")[0] ?? ""
+    const { accessKey } = await accepted.json()
+
+    now = 10_200
+    expect((await h.redeem(token)).status).toBe(404)
+    expect((await h.call("GET", "/api/me", undefined, { cookie: firstCookie })).status).toBe(200)
+    const secondBrowser = await h.signIn(accessKey)
+    expect(secondBrowser.status).toBe(204)
+    const secondCookie = secondBrowser.headers.get("set-cookie")?.split(";")[0] ?? ""
+    expect((await h.call("GET", "/api/me", undefined, { cookie: secondCookie })).status).toBe(200)
+  } finally { h.sqlite.close() }
+})
+
+test("legacy invites with NULL expires_at continue to redeem without expiry", async () => {
+  let now = 100
+  const h = await harness({ key: adminKey, now: () => now })
+  try {
+    const created = await (await h.admin("POST", "/api/admin/invites", { label: "LegacyRow" })).json()
+    const token = created.url.split("#")[1]
+    h.sqlite.prepare("UPDATE invite SET expires_at = NULL WHERE id = ?").run(created.id)
+    now = 100 + 365 * 24 * 60 * 60 * 1000 * 5
+    const accepted = await h.redeem(token)
+    expect(accepted.status).toBe(201)
+    expect(h.sqlite.prepare('SELECT COUNT(*) AS count FROM "user"').get()).toEqual({ count: 1 })
+    expect(h.sqlite.prepare("SELECT COUNT(*) AS count FROM browser_session").get()).toEqual({ count: 1 })
+  } finally { h.sqlite.close() }
+})
+
+test("deleting one redeemed invite closes only its devices and leaves an unrelated invited client active", async () => {
+  const h = await harness()
+  try {
+    const targetInvite = await (await h.admin("POST", "/api/admin/invites", { label: "Target" })).json()
+    const unrelatedInvite = await (await h.admin("POST", "/api/admin/invites", { label: "Unrelated" })).json()
+    const targetRedeem = await h.redeem(targetInvite.url.split("#")[1])
+    const unrelatedRedeem = await h.redeem(unrelatedInvite.url.split("#")[1])
+    expect([targetRedeem.status, unrelatedRedeem.status]).toEqual([201, 201])
+    const targetCookie = targetRedeem.headers.get("set-cookie")?.split(";")[0] ?? ""
+    const unrelatedCookie = unrelatedRedeem.headers.get("set-cookie")?.split(";")[0] ?? ""
+    const targetKey = (await targetRedeem.json()).accessKey
+    const unrelatedKey = (await unrelatedRedeem.json()).accessKey
+    const targetUserID = h.sqlite.prepare("SELECT user_id FROM invite WHERE id = ?").get(targetInvite.id)?.user_id
+    const unrelatedUserID = h.sqlite.prepare("SELECT user_id FROM invite WHERE id = ?").get(unrelatedInvite.id)?.user_id
+    if (typeof targetUserID !== "string" || typeof unrelatedUserID !== "string") throw new Error("Missing invited accounts")
+    const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])
+    const jwk = await crypto.subtle.exportKey("jwk", pair.publicKey)
+    const publicKey = JSON.stringify({ kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y })
+    h.sqlite.prepare("INSERT INTO device (id, user_id, name, public_key_jwk, key_algorithm, created_at) VALUES ('dev_target', ?, 'Target', ?, 'P-256', 1)")
+      .run(targetUserID, publicKey)
+    h.sqlite.prepare("INSERT INTO device (id, user_id, name, public_key_jwk, key_algorithm, created_at) VALUES ('dev_unrelated', ?, 'Unrelated', ?, 'P-256', 1)")
+      .run(unrelatedUserID, publicKey)
+
+    const deleted = await h.admin("DELETE", `/api/admin/invites/${targetInvite.id}`)
+    expect(deleted.status).toBe(204)
+    expect(h.closed).toEqual([
+      `${targetUserID}:dev_target:/_ycoding/close-device`,
+      `v5:${targetUserID}:dev_target:/_ycoding/v5/close-device`,
+    ])
+    expect((await h.call("GET", "/api/me", undefined, { cookie: targetCookie })).status).toBe(401)
+    expect((await h.signIn(targetKey)).status).toBe(401)
+    expect((await h.call("GET", "/api/me", undefined, { cookie: unrelatedCookie })).status).toBe(200)
+    expect((await h.signIn(unrelatedKey)).status).toBe(204)
+    expect(h.sqlite.prepare("SELECT id FROM device").all()).toEqual([{ id: "dev_unrelated" }])
+  } finally { h.sqlite.close() }
+})
+
+test("deleting a redeemed invite fails closed with 503 and preserves rows when relay close fails", async () => {
+  const h = await harness({
+    key: adminKey,
+    relayFetch: async (name) => new Response(null, { status: name.startsWith("v5:") ? 500 : 204 }),
+  })
+  try {
+    const created = await (await h.admin("POST", "/api/admin/invites", { label: "Retryable" })).json()
+    const accepted = await h.redeem(created.url.split("#")[1])
+    expect(accepted.status).toBe(201)
+    const userID = h.sqlite.prepare("SELECT user_id FROM invite WHERE id = ?").get(created.id)?.user_id
+    if (typeof userID !== "string") throw new Error("Missing invited account")
+    const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"])
+    const jwk = await crypto.subtle.exportKey("jwk", pair.publicKey)
+    h.sqlite.prepare("INSERT INTO device (id, user_id, name, public_key_jwk, key_algorithm, created_at) VALUES ('dev_retry', ?, 'Retry', ?, 'P-256', 1)")
+      .run(userID, JSON.stringify({ kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y }))
+
+    const failed = await h.admin("DELETE", `/api/admin/invites/${created.id}`)
+    expect(failed.status).toBe(503)
+    expect(failed.headers.get("cache-control")).toBe("no-store")
+    expect(h.sqlite.prepare("SELECT COUNT(*) AS count FROM invite").get()).toEqual({ count: 1 })
+    expect(h.sqlite.prepare('SELECT COUNT(*) AS count FROM "user"').get()).toEqual({ count: 1 })
+    expect(h.sqlite.prepare("SELECT COUNT(*) AS count FROM device").get()).toEqual({ count: 1 })
+  } finally { h.sqlite.close() }
 })

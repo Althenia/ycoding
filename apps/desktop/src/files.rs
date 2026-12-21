@@ -245,6 +245,7 @@ pub struct State {
     pub revision: Option<Revision>,
     pub session_id: Option<String>,
     pub token: u64,
+    pending: Vec<(u64, Command)>,
     pub folder: String,
     pub query: String,
     pub entries: Read<Vec<FileItem>>,
@@ -261,11 +262,65 @@ pub struct State {
 }
 
 impl State {
+    pub fn begin(&mut self, command: &Command) -> Option<u64> {
+        if self
+            .pending
+            .iter()
+            .any(|(_, prior)| prior.conflicts(command))
+        {
+            return None;
+        }
+        self.reset_for_scope(command.revision(), command.session_id());
+        self.pending
+            .retain(|(_, prior)| !prior.replaced_by(command));
+        let token = self.next_token();
+        self.pending.push((token, command.clone()));
+        match command {
+            Command::ListDir { .. } | Command::FindFiles { .. } => {
+                self.entries = Read::Loading;
+            }
+            Command::ReadFile { path, .. } => {
+                self.selected_path = Some(path.clone());
+                self.open_status = None;
+                self.preview = Read::Loading;
+            }
+            Command::LoadVcsDiff {
+                mode: RevisionMode::Working,
+                ..
+            } => self.working_diff = Read::Loading,
+            Command::LoadVcsDiff {
+                mode: RevisionMode::Branch,
+                ..
+            } => self.branch_diff = Read::Loading,
+            Command::StageRevert { .. }
+            | Command::CommitRevert { .. }
+            | Command::ClearRevert { .. } => {
+                self.restore_busy = true;
+                self.restore_status = None;
+                self.restore_error = None;
+            }
+            Command::LoadMcpApp { target, .. } => {
+                self.mcp_target = Some(target.clone());
+                self.mcp_view = Read::Loading;
+            }
+            Command::OpenHtml { .. } | Command::LoadVcsDiff { .. } => {}
+        }
+        Some(token)
+    }
+
     pub fn reset_for_scope(&mut self, revision: Revision, session_id: &str) {
         if self.revision == Some(revision) && self.session_id.as_deref() == Some(session_id) {
             return;
         }
+        self.pending.retain(|(_, prior)| prior.is_mutation());
+        let restore_busy = self.pending.iter().any(|(_, prior)| {
+            prior.revision() == revision
+                && prior.session_id() == session_id
+                && !matches!(prior, Command::OpenHtml { .. })
+        });
         *self = Self {
+            pending: std::mem::take(&mut self.pending),
+            restore_busy,
             revision: Some(revision),
             session_id: Some(session_id.to_owned()),
             token: self.token.wrapping_add(1),
@@ -329,6 +384,31 @@ pub enum Command {
 }
 
 impl Command {
+    fn conflicts(&self, next: &Self) -> bool {
+        if self.revision() != next.revision() || self.session_id() != next.session_id() {
+            return false;
+        }
+        match (self, next) {
+            (Self::OpenHtml { .. }, _) | (_, Self::OpenHtml { .. }) => self == next,
+            _ => self.is_mutation() && next.is_mutation(),
+        }
+    }
+
+    fn replaced_by(&self, next: &Self) -> bool {
+        match (self, next) {
+            (
+                Self::ListDir { .. } | Self::FindFiles { .. },
+                Self::ListDir { .. } | Self::FindFiles { .. },
+            )
+            | (Self::ReadFile { .. }, Self::ReadFile { .. })
+            | (Self::LoadMcpApp { .. }, Self::LoadMcpApp { .. }) => true,
+            (Self::LoadVcsDiff { mode, .. }, Self::LoadVcsDiff { mode: other, .. }) => {
+                mode == other
+            }
+            _ => false,
+        }
+    }
+
     pub const fn is_mutation(&self) -> bool {
         matches!(
             self,
@@ -554,6 +634,19 @@ pub fn managed_artifact_links(
                 MessagePart::Text(text) | MessagePart::Reply { text, .. } => {
                     push_from_text(text);
                 }
+                MessagePart::Tool {
+                    status,
+                    content,
+                    result,
+                    ..
+                } if status == "completed" => {
+                    for text in content {
+                        push_from_text(text);
+                    }
+                    if let Some(text) = result {
+                        push_from_text(text);
+                    }
+                }
                 _ => {}
             }
         }
@@ -681,7 +774,7 @@ pub fn parse_vcs_diff(
         .map(str::to_owned);
     let mut by_path: std::collections::BTreeMap<String, DiffFile> =
         std::collections::BTreeMap::new();
-    for item in status {
+    for item in status.iter().filter(|_| mode == RevisionMode::Working) {
         let Some(path) = item.get("file").and_then(Value::as_str) else {
             continue;
         };
@@ -951,11 +1044,25 @@ pub fn apply_outcome(
     token: u64,
     outcome: Outcome,
 ) -> bool {
-    if active_revision != Some(command_revision)
-        || active_session != Some(command_session)
-        || state.revision != Some(command_revision)
+    let Some(index) = state.pending.iter().position(|(id, command)| {
+        *id == token
+            && command.revision() == command_revision
+            && command.session_id() == command_session
+    }) else {
+        return false;
+    };
+    if active_revision != Some(command_revision) || active_session != Some(command_session) {
+        state.pending.swap_remove(index);
+        if state.revision == Some(command_revision)
+            && state.session_id.as_deref() == Some(command_session)
+        {
+            state.revision = None;
+        }
+        return false;
+    }
+    state.pending.swap_remove(index);
+    if state.revision != Some(command_revision)
         || state.session_id.as_deref() != Some(command_session)
-        || state.token != token
     {
         return false;
     }
@@ -980,6 +1087,9 @@ pub fn apply_outcome(
             };
         }
         Outcome::HtmlOpened { path, result } => {
+            if state.selected_path.as_deref() != Some(path.as_str()) {
+                return false;
+            }
             state.open_status = Some(match result {
                 Ok(()) => format!("Opened {path} on this machine."),
                 Err(error) => error,
@@ -1643,6 +1753,51 @@ mod tests {
     }
 
     #[test]
+    fn branch_comparison_never_inherits_working_status_when_the_branch_has_no_patch() {
+        let branches = json!({"current":"main","default":"main"});
+        let status =
+            [json!({"file":"working.rs","additions":12,"deletions":1,"status":"modified"})];
+        let branch = parse_vcs_diff(RevisionMode::Branch, &branches, &status, &[]);
+        assert!(branch.files.is_empty());
+        let working = parse_vcs_diff(RevisionMode::Working, &branches, &status, &[]);
+        assert_eq!(working.files[0].additions, Some(12));
+    }
+
+    #[test]
+    fn artifact_shelf_collects_completed_tool_outputs_once_and_excludes_unfinished_results() {
+        let tool = |status: &str, path: &str| MessagePart::Tool {
+            id: "call".into(),
+            name: "build".into(),
+            status: status.into(),
+            input: String::new(),
+            content: vec![path.into()],
+            executed: Some(true),
+            time: ToolTime::default(),
+            structured: None,
+            result: Some(path.into()),
+            error: None,
+        };
+        let messages = [Message {
+            id: "msg_build".into(),
+            created: 1,
+            streaming: false,
+            author: "assistant".into(),
+            text: String::new(),
+            from_user: false,
+            delivery: DeliveryStatus::Sent,
+            rating: None,
+            parts: vec![
+                tool("completed", "/work/report.html"),
+                tool("running", "/work/draft.html"),
+            ],
+        }];
+        assert_eq!(
+            managed_artifact_links(&messages, Some("/work")),
+            ["/work/report.html"]
+        );
+    }
+
+    #[test]
     fn revert_guards_block_running_stale_and_empty_boundaries() {
         assert!(validate_stage(true, None, None, "msg_1").is_err());
         assert!(validate_stage(false, None, None, "").is_err());
@@ -1763,17 +1918,137 @@ mod tests {
     }
 
     #[test]
+    fn files_restore_and_preview_settle_independently_without_duplicate_mutations() {
+        let mut state = State::default();
+        let restore = Command::CommitRevert {
+            revision: 5,
+            session_id: "ses_a".into(),
+            expected_revert: "msg_1".into(),
+        };
+        let preview = Command::ReadFile {
+            revision: 5,
+            session_id: "ses_a".into(),
+            path: "one.html".into(),
+        };
+        let first = state.begin(&restore).unwrap();
+        let second = state.begin(&preview).unwrap();
+        assert_eq!(state.begin(&restore), None);
+        let failed = Outcome::RevertCommitted {
+            result: Err("Boundary changed".into()),
+        };
+        assert!(apply_outcome(
+            &mut state,
+            Some(5),
+            Some("ses_a"),
+            5,
+            "ses_a",
+            first,
+            failed.clone()
+        ));
+        assert!(!state.restore_busy);
+        assert_eq!(state.restore_error.as_deref(), Some("Boundary changed"));
+        assert!(!apply_outcome(
+            &mut state,
+            Some(5),
+            Some("ses_a"),
+            5,
+            "ses_a",
+            first,
+            failed
+        ));
+        assert!(apply_outcome(
+            &mut state,
+            Some(5),
+            Some("ses_a"),
+            5,
+            "ses_a",
+            second,
+            Outcome::FilePreview {
+                path: "one.html".into(),
+                result: Err("Unreadable".into())
+            }
+        ));
+        assert!(matches!(state.preview, Read::Failed(_)));
+        assert!(state.begin(&restore).is_some());
+    }
+
+    #[test]
+    fn files_open_once_across_session_switch_and_allow_an_independent_owner() {
+        let mut state = State::default();
+        let open = |id: &str| Command::OpenHtml {
+            revision: 5,
+            session_id: id.into(),
+            path: "one.html".into(),
+        };
+        let first = state.begin(&open("ses_a")).unwrap();
+        assert!(state.begin(&open("ses_b")).is_some());
+        assert_eq!(state.begin(&open("ses_a")), None);
+        assert!(!apply_outcome(
+            &mut state,
+            Some(5),
+            Some("ses_b"),
+            5,
+            "ses_a",
+            first,
+            Outcome::HtmlOpened {
+                path: "one.html".into(),
+                result: Ok(())
+            }
+        ));
+        assert!(state.open_status.is_none());
+        assert!(state.begin(&open("ses_a")).is_some());
+    }
+
+    #[test]
+    fn files_branch_and_working_reads_do_not_leave_each_other_loading() {
+        let mut state = State::default();
+        let diff = |mode| Command::LoadVcsDiff {
+            revision: 5,
+            session_id: "ses_a".into(),
+            mode,
+        };
+        let prior = state.begin(&diff(RevisionMode::Working)).unwrap();
+        let branch = state.begin(&diff(RevisionMode::Branch)).unwrap();
+        let working = state.begin(&diff(RevisionMode::Working)).unwrap();
+        let fail = |state: &mut State, token, mode| {
+            apply_outcome(
+                state,
+                Some(5),
+                Some("ses_a"),
+                5,
+                "ses_a",
+                token,
+                Outcome::VcsDiff {
+                    mode,
+                    result: Err("Unavailable".into()),
+                },
+            )
+        };
+        assert!(!fail(&mut state, prior, RevisionMode::Working));
+        assert!(fail(&mut state, branch, RevisionMode::Branch));
+        assert!(fail(&mut state, working, RevisionMode::Working));
+        assert!(matches!(state.working_diff, Read::Failed(_)));
+        assert!(matches!(state.branch_diff, Read::Failed(_)));
+    }
+
+    #[test]
     fn apply_outcome_drops_stale_revision_session_or_token() {
         let mut state = State::default();
         state.reset_for_scope(5, "ses_a");
-        let tok = state.next_token();
+        let tok = state
+            .begin(&Command::ListDir {
+                revision: 5,
+                session_id: "ses_a".into(),
+                subpath: "src".into(),
+            })
+            .unwrap();
         let outcome = Outcome::Entries {
             folder: "src".into(),
             query: String::new(),
             result: Ok(vec![]),
         };
         assert!(!apply_outcome(
-            &mut state,
+            &mut state.clone(),
             Some(6),
             Some("ses_a"),
             5,
@@ -1782,7 +2057,7 @@ mod tests {
             outcome.clone()
         ));
         assert!(!apply_outcome(
-            &mut state,
+            &mut state.clone(),
             Some(5),
             Some("ses_b"),
             5,

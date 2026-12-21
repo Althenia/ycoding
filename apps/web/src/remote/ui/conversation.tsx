@@ -37,7 +37,6 @@ import { escapeDisplayText, toolDisplayName, toolSourceLabel } from "../presenta
 import {
   canUndoOrEditMessage,
   capturedChangesVisible,
-  draftWithEditedMessage,
   dotSteerReceipt,
   familyTaskActivity,
   latestPromptProcessing,
@@ -73,7 +72,7 @@ import { LifecycleEntryView, RecallEntryView } from "./recall-entry"
 import { ImagePreview, UserImage } from "./image"
 import { AttachmentDownload } from "./attachment-download"
 import { LoadingPlaceholder } from "./loading"
-import { McpAppResult } from "./mcp-app-result"
+import { currentAppSource, McpAppResult, type AppSource } from "./mcp-app-result"
 import { groupAssistantParts, summarizeToolGroup } from "./tool-grouping"
 import { workspaceDisplay } from "./workspace-display"
 import "./transcript.css"
@@ -249,7 +248,6 @@ function ShellOutputSection(props: {
 function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID: string; readonly longest: () => number | undefined }): JSX.Element {
   const remote = useRemote()
   const evidence = useContext(EvidenceContext)
-  const appScope = () => JSON.stringify([remote.state().activeDeviceID, remote.state().generation, remote.state().activeSessionID])
   const [touched, setTouched] = createSignal(false)
   const [manual, setManual] = createSignal(false)
   const bodyID = createUniqueId()
@@ -290,6 +288,16 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
     const component = toolComponent(part.name, part.input, part.structured, part.content.flatMap(block => block.kind === "text" ? [block.text] : []).join("\n"))
     return component.kind !== "tool" && (component.rows.length || component.text) ? component : undefined
   })
+  const appSource = createMemo((): AppSource | undefined => {
+    const part = props.part()
+    const state = remote.state()
+    if (!expanded() || part.status !== "completed" || !state.activeDeviceID || !state.activeSessionID || state.view?.id !== state.activeSessionID) return undefined
+    return {
+      deviceID: state.activeDeviceID, generation: state.generation, sessionID: state.activeSessionID, sourceEpoch: state.view.sourceEpoch,
+      messageID: props.messageID, callID: part.callID, name: part.name, completed: part.completed,
+    }
+  }, undefined, { equals: (a, b) => a === b || a !== undefined && b !== undefined && a.deviceID === b.deviceID && a.generation === b.generation &&
+    a.sessionID === b.sessionID && a.sourceEpoch === b.sourceEpoch && a.messageID === b.messageID && a.callID === b.callID && a.name === b.name && a.completed === b.completed })
   const duration = () => props.part().completed === undefined ? undefined : formatPartDuration(props.part().completed! - (props.part().ran ?? props.part().started ?? props.part().completed!))
   const share = () => {
     const elapsed = toolElapsed(props.part())
@@ -324,16 +332,23 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
       <Collapsible open={expanded()} id={bodyID} class="transcript-tool__body">
         <div class="transcript-tool__content">
         <Show when={native()}>{item => <NativeCard item={item()} />}</Show>
-        <Show when={expanded() && props.part().status === "completed" && remote.state().activeDeviceID !== undefined && remote.state().activeSessionID !== undefined}>
-          <McpAppResult scope={appScope()} text={output().content.flatMap((block) => block.kind === "text" ? [block.text] : []).join("\n")}
-            load={() => remote.store.loadMcpApp(remote.state().activeSessionID!, props.messageID, props.part().callID)}
+        <Show when={appSource()} keyed>{source => {
+          const current = () => currentAppSource(source, remote.state())
+          const scope = JSON.stringify([source.deviceID, source.generation, source.sessionID])
+          return <McpAppResult scope={scope} text={output().content.flatMap(block => block.kind === "text" ? [block.text] : []).join("\n")}
+            load={async () => current() ? remote.store.loadMcpApp(source.sessionID, source.messageID, source.callID) : undefined}
             handlers={{
-              callTool: (tool, args) => remote.store.callMcpAppTool(remote.state().activeSessionID!, props.messageID, props.part().callID, tool, args),
-              readResource: (uri) => remote.store.readMcpAppResource(remote.state().activeSessionID!, props.messageID, props.part().callID, uri),
-              sendMessage: async (text) => { await remote.store.sendPrompt({ text, delivery: "queue" }) },
+              callTool: async (tool, args) => current() ? remote.store.callMcpAppTool(source.sessionID, source.messageID, source.callID, tool, args) : undefined,
+              readResource: async uri => current() ? remote.store.readMcpAppResource(source.sessionID, source.messageID, source.callID, uri) : undefined,
+              sendMessage: async text => {
+                if (!current() || !await remote.store.sendPrompt({ text, delivery: "queue", evidenceCurrent: current })) throw new Error("The message was not confirmed for this tool result.")
+              },
             }}
-            onOpen={(app) => window.dispatchEvent(new CustomEvent("ycoding:companion-app", { detail: app }))} />
-        </Show>
+            onOpen={app => {
+              if (!current()) return
+              window.dispatchEvent(new CustomEvent("ycoding:companion-app", { detail: { ...app, get scope() { return current() ? scope : undefined } } }))
+            }} />
+        }}</Show>
         <Show when={inputDisplay() !== undefined}>
           <BoundedText text={inputDisplay()!} />
         </Show>
@@ -511,7 +526,7 @@ function TurnHead(props: { readonly children: JSX.Element }): JSX.Element {
 
 function QueuedMessageActions(props: {
   readonly onUndo: () => Promise<string | undefined>
-  readonly onEdit: () => Promise<string | undefined>
+  readonly onEdit?: () => void
 }): JSX.Element {
   const [busy, setBusy] = createSignal(false)
   const [error, setError] = createSignal<string>()
@@ -522,7 +537,7 @@ function QueuedMessageActions(props: {
     setError(await action().finally(() => setBusy(false)))
   }
   return <span class="message-queued-actions">
-    <button type="button" class="message-queued-action" aria-label="Edit queued message" data-tooltip="Edit queued message" disabled={busy()} onClick={(event) => { event.stopPropagation(); void run(props.onEdit) }}><Icon name="edit" size={16} /></button>
+    <Show when={props.onEdit}><button type="button" class="message-queued-action" aria-label="Edit queued message" data-tooltip="Edit queued message" disabled={busy()} onClick={(event) => { event.stopPropagation(); props.onEdit?.() }}><Icon name="edit" size={16} /></button></Show>
     <button type="button" class="message-queued-action" aria-label="Undo queued message" data-tooltip="Undo queued message" disabled={busy()} onClick={(event) => { event.stopPropagation(); void run(props.onUndo) }}><Icon name="undo" size={16} /></button>
     <Show when={error()}>{(text) => <span class="message-queued-actions__error" role="alert">{text()}</span>}</Show>
   </span>
@@ -737,21 +752,19 @@ export function MessageRow(props: { readonly preview?: (target: PreviewTarget) =
     return steer() !== undefined && message.kind === "synthetic" && message.pending ? (message.delivery ?? "steer") : undefined
   }
   const undoQueued = () => remote.store.settlePendingInput("remove", props.message().id)
-  const editQueued = async () => {
+  const editQueued = () => {
     const message = props.message()
-    const sessionID = remote.state().activeSessionID
-    const result = await remote.store.settlePendingInput("remove", message.id)
-    if (result === undefined && message.kind === "user" && sessionID !== undefined) {
-      remote.store.setDraft(sessionID, draftWithEditedMessage(remote.state().drafts[sessionID] ?? "", message.text))
-      window.dispatchEvent(new Event("ycoding:composer-expand"))
-    }
-    return result
+    if (message.kind !== "user" || message.editRevision === undefined) return undefined
+    const state = remote.state()
+    const detail = { id: message.id, editRevision: message.editRevision, sessionID: state.activeSessionID,
+      deviceID: state.activeDeviceID, generation: state.generation, epoch: state.view?.sourceEpoch }
+    return () => window.dispatchEvent(new CustomEvent("ycoding:edit-pending", { detail }))
   }
   return (
     <Show when={kind() !== "notice"} fallback={<p class="notice">{noticeText(props.message())}</p>}>
       <Show when={!hiddenEmptySteer()}>
       <MarkdownLinkContext.Provider value={{ baseDirectory: sessionDirectory, onOpenFile: handleOpenFile }}>
-      <SharedMessageTurn kind={kind()} bubble={steer() !== undefined} origin={dotOrigin() ? "chatgpt" : undefined} steer={steer() !== undefined || dotsDelivery() === "steer"} reactions={<Show when={settledReply()}>{(reply) => <ReplyReactions rating={reply().rating} regenerate={regenerateState(reply().id)} onRate={(rating) => remote.store.rateReply(reply().id, rating)} onRegenerate={() => remote.store.regenerateReply(reply().id)} />}</Show>} copyText={shownCopyText()} actions={<><Show when={canUndoEdit()}><QueuedMessageActions onUndo={undoQueued} onEdit={editQueued} /></Show><Show when={ownMessage()}><MessageDelete eligible={userState(props.message()) === "promoted"} onDelete={() => remote.store.deleteMessage(props.message().id)} /></Show></>} articleLabel={steer() !== undefined ? "Dot steer prompt" : undefined} deliveryState={steerDeliveryState()} markdownText={steer()?.text ?? (display().text || undefined)} bubbleAttachments={display().references || display().images.length > 0 || display().files.length > 0 ? <>
+      <SharedMessageTurn kind={kind()} bubble={steer() !== undefined} origin={dotOrigin() ? "chatgpt" : undefined} steer={steer() !== undefined || dotsDelivery() === "steer"} reactions={<Show when={settledReply()}>{(reply) => <ReplyReactions rating={reply().rating} regenerate={regenerateState(reply().id)} onRate={(rating) => remote.store.rateReply(reply().id, rating)} onRegenerate={() => remote.store.regenerateReply(reply().id)} />}</Show>} copyText={shownCopyText()} actions={<><Show when={canUndoEdit()}><QueuedMessageActions onUndo={undoQueued} onEdit={editQueued()} /></Show><Show when={ownMessage()}><MessageDelete eligible={userState(props.message()) === "promoted"} onDelete={() => remote.store.deleteMessage(props.message().id)} /></Show></>} articleLabel={steer() !== undefined ? "Dot steer prompt" : undefined} deliveryState={steerDeliveryState()} markdownText={steer()?.text ?? (display().text || undefined)} bubbleAttachments={display().references || display().images.length > 0 || display().files.length > 0 ? <>
             <SentContext references={display().references} />
             <Show when={display().images.length > 0}><span class="transcript-message__images" aria-label={`${display().images.length} attached image${display().images.length === 1 ? "" : "s"}`} role="group">
               <For each={imageKeys()}>{(key) => {

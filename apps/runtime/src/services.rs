@@ -247,9 +247,19 @@ pub struct CatalogServices {
     pub roots: ycoding_core::resources::config::Roots,
     pub diagnostics: Vec<ycoding_core::ycoding_schema::config::Diagnostic>,
     pub plugins: Vec<ycoding_core::ycoding_schema::plugin::Info>,
+    pub activation: Option<Arc<ycoding_core::extension::Activation>>,
     pub ready: CatalogTask,
     pub refresh: CatalogTask,
     pub generate: Arc<ycoding_core::resources::generate::Service>,
+}
+
+impl CatalogServices {
+    pub async fn plugin_list(&self) -> Vec<ycoding_core::ycoding_schema::plugin::Info> {
+        match &self.activation {
+            Some(activation) => activation.plugin_list().await,
+            None => self.plugins.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]

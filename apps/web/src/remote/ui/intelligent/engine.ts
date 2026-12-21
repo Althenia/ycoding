@@ -77,8 +77,12 @@ export function schemaOf(spec: Spec): Schema {
 export function memoryFor(spec: Spec, scope: string): BlockState {
   const stored = blockState(scope)
   const schema = schemaOf(spec)
-  if (!stored.schema) return { ...stored, schema }
   const previous = stored.schema
-  const keep = (values: Values) => Object.fromEntries(Object.entries(values).filter(entry => previous[entry[0]] === schema[entry[0]]))
-  return { ...stored, schema, values: keep(stored.values), baseline: stored.baseline && keep(stored.baseline), history: stored.history.map(keep) }
+  const keep = (values: Values) => previous ? Object.fromEntries(Object.entries(values).filter(entry => previous[entry[0]] === schema[entry[0]])) : values
+  const exists = (id: string) => spec.scene?.parts.some(part => part.id === id || part.group === id)
+  const selected = stored.selected && exists(stored.selected) ? stored.selected : undefined
+  return {
+    ...stored, schema, selected, hidden: stored.hidden.filter(exists), isolated: !!selected && stored.isolated,
+    values: keep(stored.values), baseline: stored.baseline && keep(stored.baseline), history: stored.history.map(keep),
+  }
 }

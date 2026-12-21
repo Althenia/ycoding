@@ -1159,6 +1159,94 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
             &text,
             TEXT,
         );
+        if let Some((total, limit)) = window
+            .and_then(|value| {
+                Some((
+                    value["context"]["total"].as_f64()?,
+                    value["context"]["limit"].as_f64()?,
+                ))
+            })
+            .filter(|(total, limit)| total.is_finite() && limit.is_finite() && *limit > 0.0)
+        {
+            let slots = row_width.clamp(8, 32);
+            let segments: [(Color, f64); 4] = [
+                (
+                    INFO,
+                    value["tokens"]["input"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(0.0),
+                ),
+                (
+                    SUCCESS,
+                    step_cache_count(value, "readReported", "cacheRead").unwrap_or(0.0)
+                        + step_cache_count(value, "writeReported", "cacheWrite").unwrap_or(0.0),
+                ),
+                (
+                    WARNING,
+                    value["tokens"]["output"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(0.0),
+                ),
+                (
+                    SUBDUED,
+                    value["tokens"]["reasoning"]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(0.0),
+                ),
+            ];
+            let reported_sum: f64 = segments.iter().map(|(_, v)| *v).sum();
+            let mut canvas = Canvas::new(builder.cols);
+            let mut col = 3;
+            if reported_sum > 0.0 {
+                for i in 0..slots {
+                    let threshold = (i as f64) * limit / (slots as f64);
+                    if threshold >= total.min(reported_sum) {
+                        canvas.put(col, "░", LABEL, false);
+                    } else {
+                        let mut acc = 0.0;
+                        let color = segments
+                            .iter()
+                            .find_map(|(ink, v)| {
+                                acc += *v;
+                                (acc > threshold).then_some(*ink)
+                            })
+                            .unwrap_or(LABEL);
+                        canvas.put(col, "█", color, false);
+                    }
+                    col += 1;
+                }
+            } else {
+                let filled = ((total / limit).clamp(0.0, 1.0) * slots as f64).round() as usize;
+                for i in 0..slots {
+                    let (glyph, ink) = if i < filled {
+                        ("█", INFO)
+                    } else {
+                        ("░", LABEL)
+                    };
+                    canvas.put(col, glyph, ink, false);
+                    col += 1;
+                }
+            }
+            builder.rows.push(canvas);
+            let left = (limit - total).max(0.0);
+            builder.row(
+                &format!("{} used", grouped(total)),
+                &format!("{} left", grouped(left)),
+                SUCCESS,
+            );
+        }
+        let compacted = app
+            .transcript
+            .messages
+            .iter()
+            .filter(|message| message["type"] == "compaction" && message["status"] == "completed")
+            .count();
+        if compacted > 0 {
+            builder.row("Compacted", &compacted.to_string(), LABEL);
+        }
     }
     match hit {
         Some(hit) => builder.row("Step cache", &format!("{}%", number(hit)), SUCCESS),
@@ -2093,5 +2181,57 @@ mod tests {
         assert_eq!(fit_summary("40% · 80% hit", 9.0), "40% · +1");
         assert_eq!(fit_summary("40% · 80% hit", 3.0), "40%");
         assert_eq!(fit_summary("40% · 80% hit", 2.0), "+2");
+    }
+
+    #[test]
+    fn context_section_renders_segmented_meter_and_compaction_count() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/sample/context".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_ctx".into()),
+        );
+        app.transcript.info = serde_json::json!({
+            "id": "ses_ctx",
+            "title": "Context check",
+            "model": {"providerID": "test", "id": "test-model"},
+        });
+        app.transcript.messages = vec![
+            serde_json::json!({"id": "c1", "type": "compaction", "status": "completed"}),
+            serde_json::json!({"id": "c2", "type": "compaction", "status": "completed"}),
+        ];
+        app.diagnostics = Some(serde_json::json!({
+            "model": {"providerID": "test", "id": "test-model"},
+            "context": {"total": 50_000.0, "limit": 200_000.0, "percent": 25.0},
+            "tokens": {"input": 40_000.0, "output": 10_000.0},
+            "cache": {"readReported": false, "writeReported": false}
+        }));
+        let rendered = render(&app, 44, 44.0, 40)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains('█'),
+            "missing filled meter cells:\n{rendered}"
+        );
+        assert!(
+            rendered.contains('░'),
+            "missing empty meter cells:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("150,000 left"),
+            "missing remaining count:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Compacted"),
+            "missing compaction mark:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("no counts"),
+            "missing unreported cache state:\n{rendered}"
+        );
     }
 }

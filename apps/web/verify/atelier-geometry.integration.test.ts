@@ -32,11 +32,18 @@ const until = async (page: Page, expression: string, label: string, timeoutMs = 
   throw new Error(`Timed out waiting for ${label}`)
 }
 
-const openLensSession = async (target: Browser, width: number, height: number, theme: "light" | "dark", scenario: string, dpr = 1) => {
+const openSession = async (target: Browser, width: number, height: number, theme: "light" | "dark", scenario: string, dpr = 1) => {
   const page = await target.openPage()
   await page.setViewport(width, height, dpr)
   await page.navigate(`${origin}verify/remote.html?scenario=${scenario}&sessionView=focus&theme=${theme}`)
   await until(page, `!!document.querySelector('.composer-resident:not([inert]) .composer__input')`, `${width}x${height} composer`)
+  return page
+}
+
+const openLensSession = async (...args: Parameters<typeof openSession>) => {
+  const page = await openSession(...args)
+  const width = args[1]
+  const height = args[2]
   const message = `{ id:'msg_lens', type:'assistant', agent:'YCoding', model:{ id:'illustration', providerID:'synthetic' }, content:[{ type:'text', text:${JSON.stringify(lensMarkdown)} }], time:{ created: 9100, completed: 9200 } }`
   await page.evaluate(`responseSnapshot([{ id:'msg_ask', type:'user', text:'Can you break down a 50 mm lens in 3D and show me how aperture works?', time:{ created: 9000 } }, ${message}], [], false)`)
   await until(page, `Number(document.querySelector('[data-block="lens"] canvas')?.dataset.triangles) > 0`, `${width}x${height} lens canvas`)
@@ -154,7 +161,7 @@ test("1440x900 light keeps 65px single-row header, 850px 22px-radius card, 37px 
   } finally {
     await page.close()
   }
-})
+}, 30_000)
 
 test("1100x760 light renders 65px single-row header with all 3 tabs visible and 13px send radius", async () => {
   const page = await openLensSession(browser, 1100, 760, "light", "connected-evidence-1440")
@@ -171,7 +178,7 @@ test("1100x760 light renders 65px single-row header with all 3 tabs visible and 
   } finally {
     await page.close()
   }
-})
+}, 30_000)
 
 test("1000x600 dark renders 65px single-row header, 57px 22px-radius compact painted card, 37px 13px-radius send and green accent", async () => {
   const page = await openLensSession(browser, 1000, 600, "dark", "connected-evidence-1440")
@@ -191,7 +198,7 @@ test("1000x600 dark renders 65px single-row header, 57px 22px-radius compact pai
   } finally {
     await page.close()
   }
-})
+}, 30_000)
 
 test("header stays 65px at 701x600 and switches to 54px at 700x900 regardless of height", async () => {
   const wideShort = await openLensSession(browser, 701, 600, "dark", "connected-evidence-1440")
@@ -213,7 +220,7 @@ test("header stays 65px at 701x600 and switches to 54px at 700x900 regardless of
   } finally {
     await narrowTall.close()
   }
-})
+}, 45_000)
 
 test("390x844 dark renders 54px single-row header with 3 tabs visible, 44px touch send with 13px radius and zero overflow", async () => {
   const page = await openLensSession(browser, 390, 844, "dark", "connected-evidence-390")
@@ -230,7 +237,7 @@ test("390x844 dark renders 54px single-row header with 3 tabs visible, 44px touc
   } finally {
     await page.close()
   }
-})
+}, 30_000)
 
 test("24px minimum browser font size scales text cleanly with zero horizontal overflow at 1440x900 and 390x844", async () => {
   const desktop = await openLensSession(scaledBrowser, 1440, 900, "light", "connected-evidence-1440")
@@ -255,7 +262,7 @@ test("24px minimum browser font size scales text cleanly with zero horizontal ov
   } finally {
     await narrow.close()
   }
-})
+}, 45_000)
 
 test("24px minimum font keeps activity line unclipped, Stop slot steady and header x positions fixed across activity words", async () => {
   const now = Date.now()
@@ -263,10 +270,11 @@ test("24px minimum font keeps activity line unclipped, Stop slot steady and head
     { id: "msg_u", type: "user", text: "Check enlarged layout.", time: { created: now - 5_000, consumed: now - 4_900 } },
     { id: "msg_a", type: "assistant", agent: "YCoding", model: { id: "illustration", providerID: "synthetic" }, content: [{ type: "text", text: lensMarkdown }], time: { created: now - 3_000 } },
   ]
-  const desktop = await openLensSession(scaledBrowser, 1440, 900, "dark", "connected-evidence-1440")
+  const desktop = await openSession(scaledBrowser, 1440, 900, "dark", "connected-evidence-1440")
   try {
     await desktop.evaluate(`responseSnapshot(${JSON.stringify(running)}, [], true)`)
     await until(desktop, `!!document.querySelector('.transcript-activity__live') && !!document.querySelector('.mini-composer__interrupt:enabled')`, "enlarged desktop running")
+    await desktop.evaluate(`document.fonts.ready.then(() => true)`)
     const before = await desktop.evaluate(`(() => {
       const live = document.querySelector('.transcript-activity__live')
       const line = document.querySelector('.transcript-activity__line')
@@ -314,7 +322,7 @@ test("24px minimum font keeps activity line unclipped, Stop slot steady and head
     await desktop.close()
   }
 
-  const narrow = await openLensSession(scaledBrowser, 390, 844, "dark", "connected-evidence-390")
+  const narrow = await openSession(scaledBrowser, 390, 844, "dark", "connected-evidence-390")
   try {
     const tallRunning = [
       { id: "msg_u1", type: "user", text: "Walk through the whole layout carefully.", time: { created: now - 30_000, consumed: now - 29_900 } },

@@ -142,9 +142,15 @@ describe("meeting experience model (23–27, 42, 47)", () => {
       () => scope,
     )
     expect(await desk.start(scope, workspaceID, {}, "", { meet: "abc-defg-hij", mode: "when-addressed", speaking_enabled: false }, () => {})).toBe(true)
-    expect(await desk.act({ operation: "meeting.control", input: { action: "pause" } })).toBe(true)
+    const pause = desk.act({ operation: "meeting.control", input: { action: "pause" } })
+    const pending = renderToString(() => <MeetingSurface meeting={desk} connected generation={1} initialScreen="live" notes={sampleNotes} />)
+    expect(pending).toContain("Pausing")
+    expect(pending).not.toContain("meeting-meter--moving")
+    expect(await pause).toBe(true)
     expect(isPausedSnapshot(desk.room()!.snapshot)).toBe(true)
+    expect(await desk.act({ operation: "meeting.control", input: { action: "pause" } })).toBe(false)
     expect(await desk.act({ operation: "meeting.control", input: { action: "resume" } })).toBe(true)
+    expect(await desk.act({ operation: "meeting.control", input: { action: "resume" } })).toBe(false)
     expect(isPausedSnapshot(desk.room()!.snapshot)).toBe(false)
     expect(await desk.act({ operation: "meeting.control", input: { action: "retry" } })).toBe(true)
     expect(isDisconnectedSnapshot(desk.room()!.snapshot)).toBe(true)
@@ -383,7 +389,7 @@ describe("meeting experience model (23–27, 42, 47)", () => {
       expect(homeHtml).toContain("System audio")
       expect(homeHtml).toContain("Mic on")
       expect(homeHtml).toContain("System audio and microphone")
-      expect(homeHtml).toContain("browser capture uses Meet tab")
+      expect(homeHtml).toContain("Browser capture uses Meet tab")
 
       const liveHtml = renderToString(() => (
         <MeetingSurface

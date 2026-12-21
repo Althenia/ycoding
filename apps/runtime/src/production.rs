@@ -778,6 +778,7 @@ impl Core {
                     .cloned()
                     .collect(),
                 plugins: composed.plugins.clone(),
+                activation: Some(composed.activation.clone()),
                 ready,
                 refresh,
                 generate: composed.generate.clone(),

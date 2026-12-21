@@ -6,7 +6,8 @@ use crate::{
         Canvas, DELEGATED_CATEGORIES, ERROR, INFO, Master, NOTIFICATION_KINDS, Outcome, Project,
         Projects, QUIET, SELECTED, SELECTED_TEXT, TEXT, THUMB, TRACK, WARNING, Write,
         created_label, delegation_summary, master_choices, middle, narrowing_error,
-        parse_concurrency, parse_expiry, parse_list, picker_rows, recent_directories, wrap,
+        parse_concurrency, parse_expiry, parse_list, parse_outcome, picker_rows,
+        recent_directories, wrap,
     },
     terminal::Key,
 };
@@ -40,6 +41,7 @@ pub(crate) struct Recovery {
 #[derive(Default)]
 pub(crate) struct Draft {
     pub name: String,
+    pub outcome: String,
     pub fresh: bool,
     pub master: Option<String>,
     pub search: String,
@@ -152,6 +154,16 @@ impl Projects {
                 draft.master.as_deref(),
             ));
         }
+        rows.push(
+            Row::item("outcome", "Outcome")
+                .edit(draft.outcome.clone())
+                .value(draft.outcome.clone())
+                .disabled(locked),
+        );
+        rows.push(Row::info(
+            "outcome:help",
+            "optional · shown on Project Home (up to 2000 UTF-16 units)",
+        ));
         let label = if self
             .recovery
             .as_ref()
@@ -386,6 +398,14 @@ impl Projects {
             self.form.focus(&rows, "name");
             return Outcome::None;
         }
+        let outcome = match parse_outcome(&self.draft.outcome) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                self.failure = Some(error);
+                self.form.focus(&rows, "outcome");
+                return Outcome::None;
+            }
+        };
         let master = if self.draft.fresh {
             if self.draft.directory.trim().is_empty() {
                 self.failure = Some("Choose a directory".into());
@@ -417,7 +437,11 @@ impl Projects {
             }
             Master::Session(master)
         };
-        self.run(Write::Create { name, master })
+        self.run(Write::Create {
+            name,
+            master,
+            outcome,
+        })
     }
 
     fn remove_project(&mut self) {
@@ -448,6 +472,10 @@ impl Projects {
                 "find" => self.draft.search = text,
                 "directory" => self.draft.directory = text,
                 "title" => self.draft.title = text,
+                "outcome" => {
+                    self.draft.outcome = text;
+                    self.failure = parse_outcome(&self.draft.outcome).err();
+                }
                 _ => {}
             }
             let _ = rows;

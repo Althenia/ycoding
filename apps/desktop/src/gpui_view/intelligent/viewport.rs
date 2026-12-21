@@ -24,15 +24,40 @@ pub(crate) struct Surface {
     image: Arc<RenderImage>,
     pub frame: Frame,
     pub camera: Camera,
-    origin: Point<Pixels>,
-    scale: f32,
+    bounds: Bounds<Pixels>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Drag {
+    button: MouseButton,
     last: Point<Pixels>,
-    travel: f32,
+    moved: bool,
     pan: bool,
+}
+
+impl Drag {
+    fn advance(&mut self, position: Point<Pixels>, store: &Store, key: &str, built: &Built) {
+        let delta = position - self.last;
+        let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+        if (dx == 0. && dy == 0.) || (!self.moved && dx.hypot(dy) <= 5.) {
+            return;
+        }
+        self.last = position;
+        self.moved = true;
+        let rows = store
+            .0
+            .borrow()
+            .surfaces
+            .get(key)
+            .map_or(320., |surface| f32::from(surface.bounds.size.height));
+        inspect(store, key, built, |inspection, home, _| {
+            if self.pan {
+                inspection.pan(home, dx, dy, rows);
+            } else {
+                inspection.orbit(home, dx, -dy);
+            }
+        });
+    }
 }
 
 fn luminance(color: u32) -> f32 {
@@ -150,8 +175,7 @@ pub(crate) fn dial(
                                 image,
                                 frame,
                                 camera,
-                                origin: bounds.origin,
-                                scale: window.scale_factor(),
+                                bounds,
                             },
                         );
                         if let Some(previous) = previous {
@@ -434,24 +458,22 @@ pub(crate) fn viewport(
     view: &super::block::BlockView,
     built: Rc<Built>,
     height: f32,
-    window: &mut Window,
-    cx: &mut App,
-) -> impl IntoElement {
+    focus: gpui::FocusHandle,
+) -> impl IntoElement + gpui::Styled {
     let (store, key, title, palette) = (
         &view.store,
         view.key.as_str(),
         view.block.spec.title.as_str(),
         stage(view.palette),
     );
-    let focus = window
-        .use_keyed_state(format!("scene-focus-{key}"), cx, |_, cx| {
-            cx.focus_handle().tab_stop(true)
-        })
-        .read(cx)
-        .clone();
     let raster = Palette {
         background: channels(palette.recess),
         accent: channels(palette.accent_graphic),
+    };
+    let escape = if store.expanded(key) {
+        "Escape returns to the answer."
+    } else {
+        "Escape clears the selection."
     };
     let keys = (store.clone(), key.to_owned(), built.clone());
     let wheel = (keys.clone(), focus.clone());
@@ -467,7 +489,7 @@ pub(crate) fn viewport(
         .track_focus(&focus)
         .role(Role::Group)
         .aria_label(format!(
-            "{title}: 3D view. Drag to rotate, Shift-drag to pan. Click the view or hold Command to zoom with scrolling; otherwise scrolling moves past it. Arrow keys rotate, plus and minus zoom, right and left brackets select the next or previous part, F fits the selected part, 0 resets the view, Escape clears the selection."
+            "{title}: 3D view. Drag to rotate, Shift-drag to pan. Click the view or hold Command to zoom with scrolling; otherwise scrolling moves past it. Arrow keys rotate, plus and minus zoom, right and left brackets select the next or previous part, F fits the selected part, 0 resets the view. {escape}"
         ))
         .relative()
         .w_full()
@@ -478,7 +500,7 @@ pub(crate) fn viewport(
         .border_1()
         .border_color(rgb(palette.divider))
         .focus(move |style| style.border_color(rgb(palette.focus)))
-        .on_key_down(move |event, window, _| {
+        .on_key_down(move |event, window, cx| {
             let (store, key, built) = &keys;
             let shift = event.keystroke.modifiers.shift;
             let handled = match event.keystroke.key.as_str() {
@@ -568,7 +590,7 @@ pub(crate) fn viewport(
                         false
                     }
                 }
-                "escape" => {
+                "escape" if !store.expanded(key) => {
                     let mut chosen = false;
                     inspect(store, key, built, |inspection, _, _| {
                         chosen = inspection.selected.is_some();
@@ -579,6 +601,7 @@ pub(crate) fn viewport(
                 _ => false,
             };
             if handled {
+                cx.stop_propagation();
                 window.refresh();
             }
         })
@@ -648,8 +671,7 @@ pub(crate) fn viewport(
                                 image,
                                 frame,
                                 camera,
-                                origin: bounds.origin,
-                                scale,
+                                bounds,
                             },
                         );
                         if let Some(previous) = previous {
@@ -661,8 +683,7 @@ pub(crate) fn viewport(
                         let Some(surface) = blocks.surfaces.get_mut(&key) else {
                             return;
                         };
-                        surface.origin = bounds.origin;
-                        surface.scale = scale;
+                        surface.bounds = bounds;
                         (
                             surface.image.clone(),
                             surface.camera,
@@ -695,7 +716,11 @@ pub(crate) fn viewport(
                             };
                             let anchor = built.assembly.anchor(index, inspection.explode)?;
                             let [x, y, _] = camera.project(anchor, frame_size.0, frame_size.1)?;
-                            Some((text, point(px(x / scale), px(y / scale)), selected))
+                            let at = point(
+                                bounds.size.width * (x / frame_size.0 as f32),
+                                bounds.size.height * (y / frame_size.1 as f32),
+                            );
+                            Some((text, at, selected))
                         })
                         .collect();
                     let shaped_callouts: Vec<(gpui::ShapedLine, CalloutInput)> = raw_callouts
@@ -771,14 +796,18 @@ pub(crate) fn viewport(
                     let down = (store.clone(), key.clone(), hitbox.clone(), focus);
                     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                         let (store, key, hitbox, focus) = &down;
-                        if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                        if phase != DispatchPhase::Bubble || !hitbox.is_hovered_at(event.position, window) {
+                            return;
+                        }
+                        if store.0.borrow().drags.contains_key(key) {
                             return;
                         }
                         store.0.borrow_mut().drags.insert(
                             key.clone(),
                             Drag {
+                                button: event.button,
                                 last: event.position,
-                                travel: 0.,
+                                moved: false,
                                 pan: event.button != MouseButton::Left || event.modifiers.shift,
                             },
                         );
@@ -791,34 +820,20 @@ pub(crate) fn viewport(
                         if phase != DispatchPhase::Bubble {
                             return;
                         }
-                        let Some(drag) = store.0.borrow().drags.get(key).copied() else {
+                        let Some(mut drag) = store.0.borrow().drags.get(key).copied() else {
                             return;
                         };
-                        let delta = event.position - drag.last;
-                        let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
-                        let travel = drag.travel + dx.abs() + dy.abs();
-                        store.0.borrow_mut().drags.insert(
-                            key.clone(),
-                            Drag {
-                                last: event.position,
-                                travel,
-                                pan: drag.pan,
-                            },
-                        );
-                        if travel <= 3. {
+                        if event.pressed_button != Some(drag.button) {
                             return;
                         }
-                        let rows = store.0.borrow().surfaces.get(key).map_or(320., |surface| {
-                            surface.frame.height as f32 / surface.scale
-                        });
-                        inspect(store, key, built, |inspection, home, _| {
-                            if drag.pan {
-                                inspection.pan(home, dx, dy, rows);
-                            } else {
-                                inspection.orbit(home, dx, -dy);
-                            }
-                        });
-                        window.refresh();
+                        if drag.last == event.position {
+                            return;
+                        }
+                        drag.advance(event.position, store, key, built);
+                        if drag.moved {
+                            store.0.borrow_mut().drags.insert(key.clone(), drag);
+                            window.refresh();
+                        }
                     });
                     let up = (store, key, built);
                     window.on_mouse_event(move |event: &MouseUpEvent, phase, window, _| {
@@ -826,18 +841,25 @@ pub(crate) fn viewport(
                         if phase != DispatchPhase::Bubble {
                             return;
                         }
-                        let Some(drag) = store.0.borrow_mut().drags.remove(key) else {
+                        let Some(mut drag) = store.0.borrow().drags.get(key).copied() else {
                             return;
                         };
+                        if drag.button != event.button {
+                            return;
+                        }
+                        store.0.borrow_mut().drags.remove(key);
                         window.release_pointer();
-                        if drag.travel > 3. {
+                        drag.advance(event.position, store, key, built);
+                        if drag.moved || drag.button != MouseButton::Left {
+                            window.refresh();
                             return;
                         }
                         let picked = store.0.borrow().surfaces.get(key).and_then(|surface| {
-                            let local = event.position - surface.origin;
+                            let local = event.position - surface.bounds.origin;
+                            let area = surface.bounds.size;
                             surface.frame.part_at(
-                                f32::from(local.x) * surface.scale,
-                                f32::from(local.y) * surface.scale,
+                                f32::from(local.x) / f32::from(area.width) * surface.frame.width as f32,
+                                f32::from(local.y) / f32::from(area.height) * surface.frame.height as f32,
                             )
                         });
                         let id = picked

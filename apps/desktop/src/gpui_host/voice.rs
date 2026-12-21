@@ -27,7 +27,7 @@ pub(super) enum Action {
     Lab(super::voice_lab::Action),
     Mute(u64, bool),
     Interrupt(u64),
-    Confirm,
+    Confirm(Destination),
     Dismiss,
     Retry,
     UseCloud(Cloud),
@@ -42,13 +42,17 @@ pub(super) enum Disclosure {
 
 struct Active {
     conversation: Box<dyn Conversation>,
+    route: crate::voice_audio::VoiceRoute,
     _reader: gpui::Task<()>,
 }
 
 pub(super) struct Voice {
     scope: Option<Scope>,
     preview_scope: Option<Scope>,
+    preference_path: Option<PathBuf>,
+    initial_prefs: Prefs,
     preview_revision: Option<u64>,
+    preview_route: Option<crate::voice_audio::VoiceRoute>,
     pub(super) cue: Option<crate::appkit::audition::Player>,
     pub(super) cued: Vec<crate::voice_audio::CueKind>,
     silent: bool,
@@ -72,7 +76,10 @@ impl Voice {
         Self {
             scope: None,
             preview_scope: None,
+            preference_path: None,
+            initial_prefs: prefs.clone(),
             preview_revision: None,
+            preview_route: None,
             cue: None,
             cued: Vec::new(),
             silent: offscreen_fixture(cx),
@@ -256,6 +263,10 @@ impl Desktop {
         }
     }
 
+    pub(super) fn voice_route(&self) -> Option<crate::voice_audio::VoiceRoute> {
+        self.voice.prefs.resolve_route(self.voice_capabilities()?)
+    }
+
     pub(super) fn voice_ready(&self) -> bool {
         self.voice_capabilities()
             .is_some_and(crate::meeting::Capabilities::voice_ready)
@@ -299,12 +310,49 @@ impl Desktop {
         }
     }
 
+    pub(super) fn voice_preference_path(&self) -> PathBuf {
+        if self.voice.silent {
+            return self.layout_path.with_file_name("voice.json");
+        }
+        crate::voice_audio::runtime_path(
+            &self.layout_path,
+            self.state
+                .connection
+                .mode
+                .unwrap_or(self.state.settings.mode),
+            self.state.settings.shared_endpoint.as_deref(),
+        )
+    }
+
     pub(super) fn sync_voice_scope(&mut self) {
         self.sync_meeting_capabilities();
         let revision = self.state.connection.revision();
-        if self.voice.preview_revision != revision {
+        if revision.is_some() && self.voice.preview_revision != revision {
+            let path = self.voice_preference_path();
+            if self.voice.preference_path.as_ref() != Some(&path) {
+                self.stop_auditions();
+                self.voice.gate = None;
+                self.voice.confirmed = None;
+                self.voice.lab = None;
+                self.voice.prefs = Prefs::load_runtime(&path, &self.voice.initial_prefs)
+                    .unwrap_or_else(|message| {
+                        self.notice = Some(message.to_owned());
+                        Prefs::default()
+                    });
+                self.voice.preference_path = Some(path);
+            }
+        }
+        let route = self.voice_capabilities().and_then(|caps| {
+            self.voice
+                .lab
+                .as_ref()
+                .map_or(&self.voice.prefs, |host| &host.lab.draft)
+                .resolve_route(caps)
+        });
+        if self.voice.preview_revision != revision || self.voice.preview_route != route {
             self.stop_auditions();
             self.voice.preview_revision = revision;
+            self.voice.preview_route = route;
         }
         if self
             .voice
@@ -321,6 +369,16 @@ impl Desktop {
         }
         if self.voice.open() && self.voice.scope != scope {
             self.voice.close();
+        } else if self.voice.active.as_ref().is_some_and(|active| {
+            !self
+                .voice_capabilities()
+                .is_some_and(|caps| active.route.available(caps))
+        }) {
+            self.voice.stop();
+            self.voice.confirmed = None;
+            self.voice.state = Some(VoiceState::Failed(
+                "The voice account is unavailable. Choose an account in Voice & audio.".into(),
+            ));
         }
         let Some((gate_scope, disclosure)) = &self.voice.gate else {
             return;
@@ -358,13 +416,25 @@ impl Desktop {
         let Some(revision) = self.state.connection.revision() else {
             return Gate::Blocked(self.voice_setup_issue().to_owned());
         };
-        let Some((server_cloud, profile)) = self
-            .voice_capabilities()
-            .filter(|c| c.voice_ready())
-            .and_then(|c| Some((c.voice_cloud()?, c.voice_profile.as_deref())))
-        else {
-            return Gate::Blocked(self.voice_setup_issue().to_owned());
+        let Some(route) = self.voice_route() else {
+            return Gate::Blocked(if self.voice_ready() {
+                "Choose an available account in Voice & audio.".into()
+            } else {
+                self.voice_setup_issue().to_owned()
+            });
         };
+        if route.token.is_some() {
+            let mut prefs = self.voice.prefs.clone();
+            prefs.bind_route(&route);
+            let destination =
+                prefs.destination_with_profile(self.voice_machine(), route.label.as_deref());
+            return if confirmed && self.voice.confirmed_destination(revision) == Some(&destination)
+            {
+                Gate::Start(destination)
+            } else {
+                Gate::Confirm(destination)
+            };
+        }
         let failed = match &self.state.voice_integrations {
             ui::Read::Failed(message) => Some(view::safe_text(message)),
             _ => None,
@@ -380,8 +450,8 @@ impl Desktop {
             confirmed
                 .then(|| self.voice.confirmed_destination(revision))
                 .flatten(),
-            server_cloud,
-            profile,
+            route.cloud,
+            route.label.as_deref(),
         )
     }
 
@@ -439,8 +509,10 @@ impl Desktop {
                     None => self.begin_voice(scope, window, cx),
                 }
             }
-            Action::Confirm => {
-                if let Some((scope, Disclosure::Confirm(destination))) = self.voice.gate.take()
+            Action::Confirm(shown) => {
+                if self.voice.gate.as_ref().is_some_and(
+                    |(_, gate)| matches!(gate, Disclosure::Confirm(current) if *current == shown),
+                ) && let Some((scope, Disclosure::Confirm(destination))) = self.voice.gate.take()
                     && self.voice_scope().as_ref() == Some(&scope)
                     && !self.live_holds_voice()
                 {
@@ -460,14 +532,22 @@ impl Desktop {
             }
             Action::UseCloud(cloud) => {
                 if let Some((scope, _)) = self.voice.gate.take() {
+                    if self
+                        .voice_capabilities()
+                        .is_some_and(|caps| caps.voice_routes.is_some())
+                    {
+                        let screen = match cloud {
+                            Cloud::GeminiLive => 28,
+                            Cloud::OpenaiRealtime => 29,
+                        };
+                        self.open_voice_screen(screen, window, cx);
+                        return;
+                    }
                     self.voice.prefs.set_source(match cloud {
                         Cloud::GeminiLive => crate::voice_audio::Source::GeminiLive,
                         Cloud::OpenaiRealtime => crate::voice_audio::Source::OpenaiRealtime,
                     });
-                    let saved = self
-                        .voice
-                        .prefs
-                        .save(&self.layout_path.with_file_name("voice.json"));
+                    let saved = self.voice.prefs.save(&self.voice_preference_path());
                     self.voice.confirmed = None;
                     self.show_gate(scope, self.gate_for(false));
                     if saved.is_err() {
@@ -480,7 +560,7 @@ impl Desktop {
                     }
                 }
             }
-            Action::Close if self.voice.open() => {
+            Action::Close if self.voice.open() || self.voice.state.is_some() => {
                 self.voice.close();
                 window.focus(&self.voice.entry_focus, cx);
             }
@@ -512,11 +592,7 @@ impl Desktop {
     }
 
     fn start_voice(&mut self, window: &mut Window, cx: &mut Context<Root>) {
-        let Some((cloud, profile)) = self
-            .voice_capabilities()
-            .filter(|c| c.voice_ready())
-            .and_then(|c| Some((c.voice_cloud()?, c.voice_profile.clone())))
-        else {
+        let Some(route) = self.voice_route() else {
             self.set_voice_state(VoiceState::Failed(self.voice_setup_issue().to_owned()), cx);
             return;
         };
@@ -525,8 +601,10 @@ impl Desktop {
         }) else {
             return;
         };
-        let effective = self.voice.prefs.server_prefs(cloud);
-        let expected = effective.destination_with_profile(self.voice_machine(), profile.as_deref());
+        let mut effective = self.voice.prefs.clone();
+        effective.bind_route(&route);
+        let expected =
+            effective.destination_with_profile(self.voice_machine(), route.label.as_deref());
         if self.voice.confirmed_destination(scope.revision) != Some(&expected) {
             self.voice.confirmed = None;
             self.voice.scope = None;
@@ -537,8 +615,7 @@ impl Desktop {
         self.voice.saved = None;
         self.stop_auditions();
         let mut selection = effective.selection();
-        selection.provider = cloud.provider();
-        selection.profile = profile;
+        selection.bind(&route);
         selection.voice = expected.voice;
         self.voice.generation = self.voice.generation.wrapping_add(1);
         let generation = self.voice.generation;
@@ -574,6 +651,7 @@ impl Desktop {
             }
         });
         self.voice.active = Some(Active {
+            route,
             conversation,
             _reader: reader,
         });
@@ -745,7 +823,11 @@ impl Desktop {
         )
     }
 
-    fn gate_strip(&self, disclosure: &Disclosure, palette: presentation::ShellPalette) -> Div {
+    pub(super) fn gate_strip(
+        &self,
+        disclosure: &Disclosure,
+        palette: presentation::ShellPalette,
+    ) -> Div {
         let (text, actions): (String, Vec<(&str, &str, Action)>) = match disclosure {
             Disclosure::Checking => (
                 "Checking the API key profile before the microphone opens…".into(),
@@ -782,16 +864,20 @@ impl Desktop {
             Disclosure::Confirm(destination) => (
                 destination.disclosure(),
                 vec![
-                    ("voice-gate-confirm", "Start voice chat", Action::Confirm),
+                    (
+                        "voice-gate-confirm",
+                        "Start voice chat",
+                        Action::Confirm(destination.clone()),
+                    ),
                     ("voice-gate-cancel", "Cancel", Action::Dismiss),
                 ],
             ),
         };
         div()
             .scene_probe("voice-gate")
-            .absolute()
-            .left_0()
-            .bottom(gpui::relative(1.))
+            .when(!self.lab_open(), |strip| {
+                strip.absolute().left_0().bottom(gpui::relative(1.))
+            })
             .mb_2()
             .max_w_full()
             .flex()
@@ -829,7 +915,7 @@ impl Desktop {
 
     pub(super) fn voice_strip(&self, palette: presentation::ShellPalette) -> Option<Div> {
         if let Some((_, disclosure)) = &self.voice.gate {
-            return Some(self.gate_strip(disclosure, palette));
+            return (!self.lab_open()).then(|| self.gate_strip(disclosure, palette));
         }
         let saved = self
             .voice
@@ -903,7 +989,17 @@ impl Desktop {
                             Action::Interrupt(generation),
                         ))
                     },
-                ),
+                )
+                .when(open && !self.voice.stopping, |strip| {
+                    let (label, action) = if self.voice.failed() {
+                        ("Dismiss", Action::Close)
+                    } else if let Some(scope) = self.voice_scope() {
+                        (entry_label(true), Action::Toggle(scope))
+                    } else {
+                        (entry_label(true), Action::Close)
+                    };
+                    strip.child(control("voice-end", label, None, action))
+                }),
         )
     }
 }

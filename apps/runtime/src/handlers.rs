@@ -191,6 +191,7 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     dispatcher.handle("session.message", session_message)?;
     dispatcher.handle("session.deleteMessage", session_delete_message)?;
     dispatcher.handle("session.pending.list", session_pending_list)?;
+    dispatcher.handle("session.pending.edit", session_pending_edit)?;
     dispatcher.handle("session.pending.remove", session_pending_remove)?;
     dispatcher.handle("session.pending.steer", session_pending_steer)?;
     dispatcher.handle("session.log", session_log)?;
@@ -850,10 +851,57 @@ async fn session_pending_list(
         data: v5::SessionPendingListResultData {
             items: records
                 .iter()
-                .map(message::pending)
+                .map(|row| message::pending(row, request.include_edit_revision.unwrap_or(false)))
                 .collect::<Result<_, _>>()
                 .map_err(unrepresentable)?,
         },
+    })
+}
+
+fn pending_failure(error: Error, session: &session::Id, message: &session_message::Id) -> Failure {
+    match error {
+        Error::Domain {
+            kind: "pending_input_not_found",
+            ..
+        } => Failure::PendingInputNotFound {
+            session: session.as_lossless().clone(),
+            message: message.as_lossless().clone(),
+        },
+        Error::Domain {
+            kind: "pending_input_invalid",
+            ..
+        } => Failure::PendingInputInvalid(message.as_lossless().clone()),
+        Error::Domain {
+            kind: kind @ ("pending_edit_stale" | "pending_edit_invalid"),
+            message,
+        } => Failure::InvalidRequest {
+            kind,
+            message: message.into(),
+        },
+        error => store_failure(error, session),
+    }
+}
+
+async fn session_pending_edit(
+    invocation: Invocation,
+    request: v5::SessionPendingEditRequest,
+) -> Result<v5::SessionPendingEditResult, Failure> {
+    let core = invocation.core()?;
+    let session = invocation.session(&request.params.session_id)?;
+    let message = convert::identifier(&request.params.message_id)?;
+    let edit_revision = core
+        .sessions
+        .edit_pending(
+            &session,
+            &message,
+            request.payload.expected_revision,
+            convert::domain(&request.payload.text)?,
+            ids::now_millis(),
+        )
+        .await
+        .map_err(|error| pending_failure(error, &session, &message))?;
+    Ok(v5::SessionPendingEditResult {
+        data: v5::SessionPendingEditResultData { edit_revision },
     })
 }
 
@@ -874,20 +922,7 @@ async fn control_pending(
         .sessions
         .control_pending(&session, &message, control, now)
         .await
-        .map_err(|error| match error {
-            ycoding_core::ycoding_store::Error::Domain {
-                kind: "pending_input_not_found",
-                ..
-            } => Failure::PendingInputNotFound {
-                session: session.as_lossless().clone(),
-                message: message.as_lossless().clone(),
-            },
-            ycoding_core::ycoding_store::Error::Domain {
-                kind: "pending_input_invalid",
-                ..
-            } => Failure::PendingInputInvalid(message.as_lossless().clone()),
-            error => store_failure(error, &session),
-        })?;
+        .map_err(|error| pending_failure(error, &session, &message))?;
     if changed && control == ycoding_core::session::pending::Control::Steer {
         core.execution
             .wake(&session)

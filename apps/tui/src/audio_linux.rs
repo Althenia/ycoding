@@ -10,8 +10,14 @@ use symphonia::core::{
 };
 
 #[cfg(any(target_os = "linux", test))]
+enum Audio {
+    Mp3(&'static [u8]),
+    Wav(Vec<u8>),
+}
+
+#[cfg(any(target_os = "linux", test))]
 enum Request {
-    Play(&'static [u8], f64),
+    Play(Audio, f64),
     Stop,
 }
 
@@ -30,10 +36,13 @@ impl Default for Player {
             };
             let mut next = None;
             while let Some(request) = next.take().or_else(|| receiver.recv().ok()) {
-                let Request::Play(bytes, volume) = request else {
+                let Request::Play(audio, volume) = request else {
                     continue;
                 };
-                let Ok(wav) = decode(bytes, volume) else {
+                let Ok(wav) = (match audio {
+                    Audio::Mp3(bytes) => decode(bytes, volume),
+                    Audio::Wav(bytes) => scale_wav(&bytes, volume),
+                }) else {
                     continue;
                 };
                 let rate = u32::from_le_bytes(wav[24..28].try_into().unwrap());
@@ -100,7 +109,14 @@ impl Default for Player {
 #[cfg(any(target_os = "linux", test))]
 impl Player {
     pub(crate) fn play(&self, bytes: &'static [u8], volume: f64) -> bool {
-        self.sender.send(Request::Play(bytes, volume)).is_ok()
+        self.sender
+            .send(Request::Play(Audio::Mp3(bytes), volume))
+            .is_ok()
+    }
+    pub(crate) fn play_wav(&self, bytes: Vec<u8>, volume: f64) -> bool {
+        self.sender
+            .send(Request::Play(Audio::Wav(bytes), volume))
+            .is_ok()
     }
     pub(crate) fn stop(&self) {
         let _ = self.sender.send(Request::Stop);
@@ -196,6 +212,43 @@ impl Drop for Pulse {
     }
 }
 
+fn scale_wav(bytes: &[u8], volume: f64) -> io::Result<Vec<u8>> {
+    if bytes.len() < 44
+        || &bytes[..4] != b"RIFF"
+        || &bytes[8..16] != b"WAVEfmt "
+        || &bytes[36..40] != b"data"
+    {
+        return Err(io::Error::other("Invalid WAV header"));
+    }
+    let fmt_len = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+    let format = u16::from_le_bytes(bytes[20..22].try_into().unwrap());
+    let channels = u16::from_le_bytes(bytes[22..24].try_into().unwrap());
+    let rate = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+    let bits = u16::from_le_bytes(bytes[34..36].try_into().unwrap());
+    let data_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+    if fmt_len != 16
+        || format != 1
+        || channels == 0
+        || rate == 0
+        || bits != 16
+        || !data_len.is_multiple_of(2)
+        || bytes.len() < 44 + data_len
+    {
+        return Err(io::Error::other("Unsupported WAV format"));
+    }
+    let mut out = Vec::with_capacity(44 + data_len);
+    out.extend_from_slice(&bytes[..44]);
+    let gain = volume.clamp(0.0, 1.0);
+    for chunk in bytes[44..44 + data_len].as_chunks::<2>().0 {
+        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+        let scaled = (f64::from(sample) * gain)
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX))
+            .round() as i16;
+        out.extend_from_slice(&scaled.to_le_bytes());
+    }
+    Ok(out)
+}
+
 fn decode(bytes: &'static [u8], volume: f64) -> io::Result<Vec<u8>> {
     let source = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
     let mut hint = Hint::new();
@@ -267,6 +320,25 @@ fn decode(bytes: &'static [u8], volume: f64) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn canonical_wav_scales_without_mp3_decoder() {
+        let samples = ycoding_client::voice_device::cue_samples(
+            ycoding_client::voice_device::Cue::Glass,
+            ycoding_client::voice_device::CueKind::Listen,
+        );
+        let bytes =
+            ycoding_client::voice_device::wav(&samples, ycoding_client::voice_device::CUE_RATE);
+        let silent = scale_wav(&bytes, 0.0).unwrap();
+        let half = scale_wav(&bytes, 0.5).unwrap();
+        assert_eq!(&half[..44], &bytes[..44]);
+        assert!(silent[44..].iter().all(|v| *v == 0));
+        assert!(half[44..].iter().any(|v| *v != 0));
+        assert!(scale_wav(b"not-a-wav", 1.0).is_err());
+        let player = Player::default();
+        player.stop();
+        let _play_wav = Player::play_wav;
+    }
+
     #[test]
     fn bundled_mp3_decodes_to_scaled_wave_without_player() {
         let bytes = include_bytes!("../assets/audio/bip-bop-01.mp3");

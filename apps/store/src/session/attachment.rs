@@ -237,6 +237,7 @@ mod tests {
                         time_created: 1,
                         time_updated: 1,
                         time_archived: None,
+                        time_removed: None,
                         time_active: None,
                         time_pinned: None,
                         time_suspended: None,

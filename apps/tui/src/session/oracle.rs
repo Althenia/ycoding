@@ -267,7 +267,7 @@ async fn meeting_private_composer_reconciles_a_lost_wake_without_replay_or_cross
             peer.answer(json!({"enabled":true,"configured":true,"default_provider":"openai","default_profile":"work-openai"}))
         );
         assert_eq!(name, "meeting.capabilities");
-        assert_eq!(body, json!({"query":{}}));
+        assert_eq!(body, json!({"include_voice_routes":true,"query":{}}));
         assert!(meeting::apply(&mut app, outcome).is_none());
         let job = meeting::due(&mut app, Instant::now()).unwrap();
         let (outcome, (name, body)) = futures_util::join!(
@@ -275,7 +275,7 @@ async fn meeting_private_composer_reconciles_a_lost_wake_without_replay_or_cross
             peer.answer(json!({"phase":"idle","mode":"when-addressed","muted":false,"speaking_enabled":false,"speaking":false,"dropped_audio_ms":0,"revision":0}))
         );
         assert_eq!(name, "meeting.snapshot");
-        assert_eq!(body, json!({"query":{}}));
+        assert_eq!(body, json!({"include_transcript_channels":true,"query":{}}));
         assert!(meeting::apply(&mut app, outcome).is_none());
         app.edit(Key::Enter, SIZE);
         let job = meeting::due(&mut app, Instant::now()).unwrap();
@@ -378,7 +378,10 @@ async fn meeting_private_composer_reconciles_a_lost_wake_without_replay_or_cross
         let (outcome, (name, body)) =
             futures_util::join!(job.perform(&client), peer.answer(room("listening", 3)));
         assert_eq!(name, "meeting.snapshot");
-        assert_eq!(body, json!({"query":{},"meeting_id":"meet_fixture"}));
+        assert_eq!(
+            body,
+            json!({"include_transcript_channels":true,"query":{},"meeting_id":"meet_fixture"})
+        );
         assert!(meeting::apply(&mut app, outcome).is_none());
         sync(
             &mut app,

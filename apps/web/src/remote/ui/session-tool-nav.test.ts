@@ -93,7 +93,7 @@ test("resolveTranscriptScreenTarget picks visible prompt tick, failed tool first
   }), 78)).toEqual({ element: firstTick, shouldClick: false })
 
   expect(resolveTranscriptScreenTarget(fakeRoot({
-    ".transcript-tool--failed .transcript-tool__toggle": failedTool,
+    ".transcript-tool--error .transcript-tool__toggle": failedTool,
     ".transcript-tool__toggle": firstTool,
   }), 79)).toEqual({ element: failedTool, shouldClick: true })
 
@@ -102,7 +102,7 @@ test("resolveTranscriptScreenTarget picks visible prompt tick, failed tool first
   }), 79)).toEqual({ element: firstTool, shouldClick: false })
 
   expect(resolveTranscriptScreenTarget(fakeRoot({
-    ".transcript-recall .transcript-notice__toggle": recall,
+    ".transcript-recall[data-outcome] .transcript-notice__toggle": recall,
   }), 80)).toEqual({ element: recall, shouldClick: true })
 
   expect(resolveTranscriptScreenTarget(fakeRoot({}), 78)).toBeUndefined()

@@ -255,6 +255,8 @@
 
 .usage-dock__quota {
   display: grid;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
   gap: var(--yc-space-1);
 }
 
@@ -322,6 +324,8 @@
 .usage-dock__project-btn,
 .usage-dock__context-link {
   display: flex;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
   align-items: center;
   justify-content: space-between;
   gap: var(--yc-space-2);

@@ -386,6 +386,7 @@ async fn quiet_handback_wakes_once_and_leaves_the_goal_waiting_for_its_supervisi
                         delegated_decisions: None,
                         time_created: 1,
                         time_updated: 1,
+                        outcome: None,
                     },
                 )?;
                 MemberTable::insert(

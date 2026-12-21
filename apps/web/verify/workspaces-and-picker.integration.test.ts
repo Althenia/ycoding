@@ -1,7 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { launchBrowser, decodeArray, decodeBoolean, decodeNumber, decodeRecord, decodeString } from "./cdp"
+import { freePort } from "./free-port"
 
-const port = 4219
+let port = 0
 const browserPath = process.env.YCODING_WEB_CHROME
 if (!browserPath) throw new Error("Set YCODING_WEB_CHROME to an installed Chromium or Chrome executable.")
 let server: ReturnType<typeof Bun.spawn> | undefined
@@ -9,6 +10,7 @@ let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
 type Page = Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>
 
 beforeAll(async () => {
+  port = await freePort()
   server = Bun.spawn(["bun", "run", "dev", "--", "--host", "127.0.0.1", "--port", `${port}`, "--strictPort"], {
     cwd: new URL("..", import.meta.url).pathname,
     env: { ...process.env, YCODING_WEB_VERIFY: "1" },
@@ -19,12 +21,19 @@ beforeAll(async () => {
     const ok = await fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((result) => result.ok, () => false)
     if (ok) {
       browser = await launchBrowser(browserPath, 1440, 900)
+      const warmup = await browser.openPage()
+      try {
+        await warmup.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=workspaces`)
+        await until(warmup, `!!document.querySelector('.workspaces-page')`, 42_000)
+      } finally {
+        await warmup.close()
+      }
       return
     }
     await Bun.sleep(100)
   }
   throw new Error("Workspaces fixture did not start")
-})
+}, 55_000)
 
 afterAll(async () => {
   await browser?.close()
@@ -38,7 +47,8 @@ async function until(page: Page, expression: string, timeout = 8_000) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(40)
   }
-  throw new Error(`Workspaces did not settle: ${expression}`)
+  const surface = await page.evaluate(`document.querySelector('.app')?.className ?? 'no app'`, decodeString)
+  throw new Error(`Workspaces did not settle: ${expression} (${surface})`)
 }
 
 async function capture(page: Page, name: string) {
@@ -59,6 +69,29 @@ async function openWorkspaces(width: number, height: number, theme: "dark" | "li
   await until(page, `document.querySelectorAll('.workspaces-page .workspace-nav__item').length > 0`)
   return page
 }
+
+test("Workspaces keyboard selection respects the filtered catalog and a zero-match search exposes no stale actions", async () => {
+  const page = await openWorkspaces(1440, 900, "dark")
+  try {
+    await page.evaluate(`(() => {
+      const button = document.querySelector('.workspace-nav__inspect')
+      button.focus()
+      button.dispatchEvent(new KeyboardEvent('keydown', {key: 'End', bubbles: true, cancelable: true}))
+    })()`)
+    expect(await page.evaluate(`document.activeElement === [...document.querySelectorAll('.workspace-nav__inspect')].at(-1)`, decodeBoolean)).toBe(true)
+    expect(await page.evaluate(`document.activeElement.getAttribute('aria-current')`, decodeString)).toBe("true")
+    expect(await page.evaluate(`document.querySelector('.workspaces-row__status').textContent`, decodeString)).toContain("Registered")
+    await page.evaluate(`(() => {
+      const input = document.querySelector('input[aria-label="Filter workspaces"]')
+      input.value = 'does-not-match-any-root'
+      input.dispatchEvent(new InputEvent('input', {bubbles: true}))
+    })()`)
+    expect(await page.evaluate(`!document.querySelector('.workspaces-detail')`, decodeBoolean)).toBe(true)
+    expect((await mutations(page, "workspace.open")).length).toBe(0)
+  } finally {
+    await page.close()
+  }
+}, 30_000)
 
 test("long Workspaces labels and paths stay inside their rail rows at enlarged text", async () => {
   const page = await browser!.openPage()
@@ -240,8 +273,10 @@ describe("Workspaces responsive redesign and arbitrary remote/local path picker"
     try {
       await page.setViewport(1440, 900)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-1440&theme=dark`)
-      await until(page, `document.querySelector('.composer__browse-path:not([disabled])') !== null`)
-      await page.evaluate(`document.querySelector('.composer__browse-path').click()`)
+      await until(page, `!!document.querySelector('button[aria-label="Add to conversation"]')`)
+      await page.evaluate(`document.querySelector('button[aria-label="Add to conversation"]').click()`)
+      await until(page, `[...document.querySelectorAll('[role="menu"]:popover-open button:not(:disabled)')].some(b => b.textContent.trim() === 'Browse machine files or folders')`)
+      await page.evaluate(`[...document.querySelectorAll('[role="menu"]:popover-open button')].find(b => b.textContent.trim() === 'Browse machine files or folders').click()`)
       await until(page, `document.querySelectorAll('.overlay--path-picker .path-picker__row[data-kind="file"]').length > 0`)
       const state = await page.evaluate(
         `(() => ({
@@ -281,7 +316,9 @@ describe("Workspaces responsive redesign and arbitrary remote/local path picker"
           if (width < 768) await page.setCoarsePointer(true)
           const scenarioWidth = width < 768 ? 390 : width < 1024 ? 768 : 1440
           await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=coordination-projects-${scenarioWidth}&theme=${theme}`)
-          await until(page, `document.querySelectorAll('.project-card').length === 2`)
+          await until(page, `document.querySelectorAll('.project-box').length === 2`)
+          await page.evaluate(`document.querySelector('.project-box__link--accent').click()`)
+          await until(page, `document.querySelectorAll('.project-card').length === 2 && !!document.querySelector('.projects-detail')`)
           await page.evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}; document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove()`)
           expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
           await capture(page, `projects-${width}-${theme}`)

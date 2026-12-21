@@ -1,3 +1,5 @@
+mod output;
+mod rows;
 use super::{
     desk::{self, MONO, Status, Tone},
     *,
@@ -20,10 +22,45 @@ struct Selection {
     ops: team::OpsState,
     blockers: bool,
     scope: Option<(u64, String)>,
-    output: team::ShellOutputBuffer,
+    applied_team_jump: Option<u64>,
+    output: output::Output,
+    agent_runs: BTreeMap<String, (Option<u64>, bool)>,
     message_drafts: BTreeMap<String, String>,
     message_delivery: BTreeMap<String, &'static str>,
-    message_seq: u64,
+    followed_restart: u64,
+    message_error: Option<String>,
+    return_focus: Option<FocusHandle>,
+    navigation: Rc<std::cell::RefCell<rows::Navigation>>,
+}
+
+impl Selection {
+    fn observe_agents(&mut self, team: &Team) {
+        let runs: BTreeMap<_, _> = team
+            .children
+            .iter()
+            .map(|child| {
+                (
+                    child.session_id.clone(),
+                    (child.created, team::is_child_active(&child.status)),
+                )
+            })
+            .collect();
+        for (id, (created, active)) in &self.agent_runs {
+            if runs
+                .get(id)
+                .is_some_and(|(start, running)| start == created && (*active || !*running))
+            {
+                continue;
+            }
+            self.message_drafts.remove(id);
+            self.message_delivery.remove(id);
+            if matches!(&self.ops.detail, Some((team::OpsDetail::Agent, Some(selected))) if selected == id)
+            {
+                self.ops.detail = None;
+            }
+        }
+        self.agent_runs = runs;
+    }
 }
 
 #[derive(IntoElement)]
@@ -39,8 +76,8 @@ fn state_status(status: &str) -> Status {
     match status {
         "running" | "starting" => Status::Running,
         "waiting" => Status::Waiting,
-        "failed" | "lost" => Status::Failed,
-        "completed" => Status::Done,
+        "failed" | "lost" | "timeout" | "memory-limit" => Status::Failed,
+        "completed" | "exited" => Status::Done,
         _ => Status::Quiet,
     }
 }
@@ -58,7 +95,12 @@ impl RenderOnce for Page {
             .min_h_0()
             .gap_4()
             .pt_6();
-        let master_id = self.state.chat.session.as_ref().map(|session| &session.id);
+        let master_id = self
+            .state
+            .chat
+            .selected_session
+            .as_ref()
+            .or_else(|| self.state.chat.session.as_ref().map(|session| &session.id));
         let display_source = master_id.filter(|_| {
             matches!(
                 self.state.connection.phase,
@@ -70,12 +112,52 @@ impl RenderOnce for Page {
             .flatten()
             .filter(|(team, _)| Some(&team.session_id) == master_id);
         let data = team_data.map(|(team, _)| team);
-        let actionable_revision = team_data.and_then(|(_, revision)| revision);
+        let actionable_revision = team::current(&self.state).map(|(_, revision)| revision);
         let selection = display_source.map(|id| {
             window.use_keyed_state(SharedString::from(format!("team-{id}")), cx, |_, _| {
                 Selection::default()
             })
         });
+        if let (Some(data), Some(selection)) = (data, &selection) {
+            selection.update(cx, |state, _| {
+                let scope = (self.state.connection.generation, data.session_id.clone());
+                if state.scope.as_ref() != Some(&scope) {
+                    *state = Selection {
+                        scope: Some(scope),
+                        ..Default::default()
+                    };
+                }
+                if let Some(jump) = &self.state.project_home.team_jump
+                    && jump.generation == self.state.connection.generation
+                    && jump.root_session_id == data.session_id
+                    && state.applied_team_jump != Some(jump.nonce)
+                {
+                    state.applied_team_jump = Some(jump.nonce);
+                    state.ops.view = team::OpsView::Tree;
+                    state.ops.detail = None;
+                    state.ops.filters.project_id = Some(jump.group_id.clone());
+                    state.ops.filters.state = team::StateFilter::All;
+                    state.ops.filters.machine_id = None;
+                }
+                if let Some(screen_id) = self.jump {
+                    let chosen = state
+                        .view
+                        .selected(data)
+                        .map(|child| child.session_id.clone());
+                    state.ops.apply_jump(screen_id, data, chosen.as_deref());
+                    if matches!(screen_id, 9 | 11) {
+                        state.view.layout = team::Layout::List;
+                    }
+                    if state.ops.view == team::OpsView::Running {
+                        state.ops.filters.state = team::StateFilter::All;
+                    }
+                }
+            });
+        }
+        let view = selection
+            .as_ref()
+            .map(|selection| selection.read(cx).ops.view)
+            .unwrap_or_default();
         let heading = div()
             .flex()
             .flex_wrap()
@@ -85,12 +167,32 @@ impl RenderOnce for Page {
             .pb_4()
             .border_b_1()
             .border_color(rgb(palette.divider))
-            .child(desk::page_title("Team · Session family", "Team", palette).flex_none());
+            .child(
+                desk::page_title(
+                    "Session family",
+                    if view == team::OpsView::Tree {
+                        "Team"
+                    } else {
+                        view.label()
+                    },
+                    palette,
+                )
+                .flex_none(),
+            );
         let summary = div()
             .text_size(px(crate::presentation::tokens::LABEL.size))
             .line_height(px(16.))
             .text_color(rgb(palette.secondary_ink))
-            .child(team::summary(data));
+            .child(
+                if selection
+                    .as_ref()
+                    .is_some_and(|selected| selected.read(cx).ops.filters.is_active())
+                {
+                    "Filtered results".to_string()
+                } else {
+                    team::summary(data)
+                },
+            );
         let mut controls = div().flex().flex_wrap().gap_3().items_center();
         if let Some(selection) = &selection {
             let current_ops = selection.read(cx).ops.view;
@@ -105,10 +207,12 @@ impl RenderOnce for Page {
                             let activate: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
                                 select.update(cx, |state, cx| {
                                     state.view.layout = layout;
+                                    state.ops.detail = None;
                                     cx.notify();
                                 });
                             });
                             let key = match layout {
+                                team::Layout::List => "list",
                                 team::Layout::Table => "table",
                                 team::Layout::Grid => "grid",
                             };
@@ -163,6 +267,7 @@ impl RenderOnce for Page {
             return root.child(
                 div()
                     .id("team-read-status")
+                    .debug_selector(|| "team-read-status".into())
                     .role(role)
                     .text_size(px(14.))
                     .text_color(rgb(palette.secondary_ink))
@@ -170,42 +275,38 @@ impl RenderOnce for Page {
             );
         };
 
-        let current_scope = (self.state.connection.generation, data.session_id.clone());
-        selection.update(cx, |state, _| {
-            if state.scope.as_ref() != Some(&current_scope) {
-                state.scope = Some(current_scope);
-                state.ops.reset_for_scope();
-                state.output = team::ShellOutputBuffer::default();
-                state.message_drafts.clear();
-                state.message_delivery.clear();
-            }
-            if let Some(screen_id) = self.jump {
-                let chosen = state
-                    .view
-                    .selected(data)
-                    .map(|child| child.session_id.clone());
-                state.ops.apply_jump(screen_id, data, chosen.as_deref());
-            }
-            if let Some((loaded_id, Read::Ready(page))) = &self.state.team_shell_output {
-                state.output.merge_page(loaded_id, page);
-            }
+        let receipts: Vec<_> = actionable_revision
+            .into_iter()
+            .flat_map(|revision| {
+                self.state
+                    .team_shell_controls
+                    .scoped(revision, &data.session_id)
+            })
+            .collect();
+        let archives: Vec<_> = actionable_revision
+            .into_iter()
+            .flat_map(|revision| self.state.team_archives.scoped(revision, data))
+            .collect();
+        let mut data = data.clone();
+        data.children.retain(|child| {
+            !archives
+                .iter()
+                .any(|r| r.removed() && r.child_id == child.session_id)
         });
-
-        let data = Arc::new(data.clone());
-        let ops_snapshot = selection.read(cx).ops.clone();
-        let active_machine_id = self
-            .state
-            .connection
-            .revision()
-            .map(|rev| format!("conn-{rev}"));
-        let active_machine_label = match &self.state.connection.phase {
-            ui::ConnectionPhase::Ready { version, .. } => format!("This machine · v{version}"),
-            ui::ConnectionPhase::Reconnecting => "This machine · reconnecting".to_owned(),
-            _ => "This machine".to_owned(),
-        };
+        data.shells.retain(|shell| {
+            !receipts.iter().any(|result| {
+                result.removed
+                    && !team::is_shell_running(&shell.status)
+                    && result.request.shell_id == shell.id
+                    && result.request.owner_id == shell.owner_session_id
+            })
+        });
+        let data = Arc::new(data);
+        let mut ops_snapshot = selection.read(cx).ops.clone();
+        let active_machine_label = rows::machine(&self.state);
         let projects: Vec<(String, String, BTreeSet<String>)> =
-            crate::view::displayable_at(&self.state.projects, &self.state.connection)
-                .map(|(groups, _)| {
+            crate::view::visible(&self.state.projects, actionable_revision)
+                .map(|groups| {
                     groups
                         .iter()
                         .map(|group| {
@@ -219,27 +320,104 @@ impl RenderOnce for Page {
                         .collect()
                 })
                 .unwrap_or_default();
-        let project_sessions = ops_snapshot.filters.project_id.as_deref().and_then(|pid| {
+        let empty_project = BTreeSet::new();
+        let project_sessions = ops_snapshot.filters.project_id.as_deref().map(|pid| {
             projects
                 .iter()
                 .find(|(id, _, _)| id == pid)
                 .map(|(_, _, members)| members)
+                .unwrap_or(&empty_project)
         });
-        let (running_children, running_shells) = team::running_groups(&data, &ops_snapshot);
-        let running_total = running_children.len() + running_shells.len();
-        let visible_children = team::filter_children(
-            &data,
-            &ops_snapshot,
-            project_sessions,
-            active_machine_id.as_deref(),
-        );
-        let visible_shells = team::filter_shells(
-            &data,
-            &ops_snapshot,
-            project_sessions,
-            active_machine_id.as_deref(),
-        );
+        let in_project = |owner: &str| {
+            project_sessions
+                .is_none_or(|members| members.contains(owner) || members.contains(&data.session_id))
+        };
+        let visible_children = team::filter_children(&data, &ops_snapshot, project_sessions, None);
+        let visible_shells = team::filter_shells(&data, &ops_snapshot, project_sessions, None);
 
+        selection.update(cx, |state, cx| {
+            if self.jump.is_some() {
+                match &mut state.ops.detail {
+                    Some((team::OpsDetail::Shell, selected)) => {
+                        *selected = visible_shells.first().map(|shell| shell.id.clone());
+                    }
+                    Some((team::OpsDetail::Agent, selected))
+                        if !visible_children
+                            .iter()
+                            .any(|child| Some(&child.session_id) == selected.as_ref()) =>
+                    {
+                        *selected = visible_children
+                            .first()
+                            .map(|child| child.session_id.clone());
+                    }
+                    Some((team::OpsDetail::Agent, _)) | None => {}
+                }
+            }
+            state.observe_agents(&data);
+            let mut awaiting_replacement = false;
+            for receipt in &receipts {
+                let request = &receipt.request;
+                let inspecting = matches!(&state.ops.detail,
+                    Some((team::OpsDetail::Shell, Some(id))) if id == &request.shell_id
+                );
+                if inspecting && receipt.removed {
+                    state.ops.detail = None;
+                }
+                if let Some(replacement) = &receipt.replacement
+                    && request.ticket > state.followed_restart
+                {
+                    if inspecting {
+                        if !data.shells.iter().any(|shell| {
+                            &shell.id == replacement && shell.owner_session_id == request.owner_id
+                        }) {
+                            awaiting_replacement = true;
+                            continue;
+                        }
+                        state.ops.detail =
+                            Some((team::OpsDetail::Shell, Some(replacement.clone())));
+                    }
+                    state.followed_restart = request.ticket;
+                }
+            }
+            if let Some((kind, Some(id))) = &state.ops.detail {
+                let outside_project = match kind {
+                    team::OpsDetail::Agent => !in_project(id),
+                    team::OpsDetail::Shell => data
+                        .shells
+                        .iter()
+                        .find(|shell| &shell.id == id)
+                        .is_some_and(|shell| !in_project(&shell.owner_session_id)),
+                };
+                if outside_project {
+                    state.ops.detail = None;
+                }
+            }
+            let shell = match &state.ops.detail {
+                Some((team::OpsDetail::Shell, Some(id))) => {
+                    data.shells.iter().find(|shell| &shell.id == id)
+                }
+                Some((team::OpsDetail::Agent, Some(id))) => {
+                    state.view.select(&data, id);
+                    None
+                }
+                _ => None,
+            };
+            let missing = shell.is_none()
+                && !awaiting_replacement
+                && matches!(state.ops.detail, Some((team::OpsDetail::Shell, Some(_))));
+            if !state
+                .output
+                .sync(shell, &self.state, actionable_revision, &self.submit, cx)
+                || missing
+            {
+                state.ops.detail = Some((team::OpsDetail::Shell, None));
+            }
+        });
+
+        ops_snapshot.detail = selection.read(cx).ops.detail.clone();
+        let (running_children, running_shells) =
+            team::running_for_scope(&data, &ops_snapshot, project_sessions, None);
+        let running_total = running_children.len() + running_shells.len();
         let nav_bar = desk::segmented(
             "team-ops-views",
             team::OpsView::ALL
@@ -256,6 +434,9 @@ impl RenderOnce for Page {
                     let activate: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
                         select.update(cx, |state, cx| {
                             state.ops.view = view;
+                            if view == team::OpsView::Running {
+                                state.ops.filters.state = team::StateFilter::All;
+                            }
                             state.ops.detail = None;
                             state.ops.machine_menu_open = false;
                             cx.notify();
@@ -270,15 +451,9 @@ impl RenderOnce for Page {
 
         let machine_toggle = {
             let select = selection.clone();
-            let menu_label = ops_snapshot
-                .filters
-                .machine_id
-                .as_deref()
-                .map(|_| active_machine_label.clone())
-                .unwrap_or_else(|| "All machines".to_owned());
             desk::pill_with_context(
                 "team-machine-filter-toggle".into(),
-                &format!("Machine: {menu_label}"),
+                &format!("Machine: {active_machine_label}"),
                 if ops_snapshot.machine_menu_open {
                     Tone::Primary
                 } else {
@@ -311,6 +486,7 @@ impl RenderOnce for Page {
                     });
                 }),
             )
+            .debug_selector(|| "team-filters-clear".into())
         });
 
         let state_chips = (ops_snapshot.view != team::OpsView::Running).then(|| {
@@ -333,6 +509,7 @@ impl RenderOnce for Page {
                         palette,
                         Rc::new(move |cx| {
                             select.update(cx, |state, cx| {
+                                state.ops.detail = None;
                                 state.ops.filters.state = filter;
                                 cx.notify();
                             });
@@ -341,7 +518,7 @@ impl RenderOnce for Page {
                 }))
         });
 
-        let project_chips = (projects.len() > 1 || !projects.is_empty()).then(|| {
+        let project_chips = (!projects.is_empty()).then(|| {
             let all_select = selection.clone();
             let all_active = ops_snapshot.filters.project_id.is_none();
             div()
@@ -364,6 +541,8 @@ impl RenderOnce for Page {
                     palette,
                     Rc::new(move |cx| {
                         all_select.update(cx, |state, cx| {
+                            state.ops.detail = None;
+                            state.ops.machine_menu_open = false;
                             state.ops.filters.project_id = None;
                             cx.notify();
                         });
@@ -381,6 +560,8 @@ impl RenderOnce for Page {
                         palette,
                         Rc::new(move |cx| {
                             select.update(cx, |state, cx| {
+                                state.ops.detail = None;
+                                state.ops.machine_menu_open = false;
                                 state.ops.filters.project_id = Some(pid.clone());
                                 cx.notify();
                             });
@@ -390,118 +571,78 @@ impl RenderOnce for Page {
         });
 
         let machine_menu = ops_snapshot.machine_menu_open.then(|| {
-            let all_select = selection.clone();
-            let all_active = ops_snapshot.filters.machine_id.is_none();
-            let mut menu = div()
+            div()
                 .id("team-machine-menu")
-                .role(Role::Menu)
-                .aria_label("Machine filter")
+                .debug_selector(|| "team-machine-single-source".into())
+                .role(Role::Status)
                 .p_2()
-                .flex()
-                .flex_wrap()
-                .gap_2()
                 .rounded(px(8.))
                 .border_1()
                 .border_color(rgb(palette.divider))
                 .bg(rgb(palette.chrome))
-                .shadow(desk::raised(palette))
-                .child(desk::pill_with_context(
-                    "team-machine-option-all".into(),
-                    "All machines",
-                    if all_active {
-                        Tone::Primary
-                    } else {
-                        Tone::Quiet
-                    },
-                    28.,
+                .child(line(
+                    "Team shows one runtime. A machine list is unavailable.",
+                    false,
                     palette,
-                    Rc::new(move |cx| {
-                        all_select.update(cx, |state, cx| {
-                            state.ops.filters.machine_id = None;
-                            state.ops.machine_menu_open = false;
-                            cx.notify();
-                        });
-                    }),
-                ));
-            if let Some(mid) = active_machine_id.clone() {
-                let select = selection.clone();
-                let active = ops_snapshot.filters.machine_id.as_deref() == Some(mid.as_str());
-                menu = menu.child(desk::pill_with_context(
-                    "team-machine-option-active".into(),
-                    &active_machine_label,
-                    if active { Tone::Primary } else { Tone::Quiet },
-                    28.,
-                    palette,
-                    Rc::new(move |cx| {
-                        select.update(cx, |state, cx| {
-                            state.ops.filters.machine_id = Some(mid.clone());
-                            state.ops.machine_menu_open = false;
-                            cx.notify();
-                        });
-                    }),
-                ));
-            }
-            menu
+                ))
         });
 
-        let undo_bar = actionable_revision
-            .and_then(|rev| {
-                ops_snapshot
-                    .latest_undo(&data.session_id, rev)
-                    .map(|group| (rev, group.label.clone()))
-            })
-            .map(|(rev, label)| {
-                let select = selection.clone();
-                let master_id = data.session_id.clone();
+        let undo_bar = actionable_revision.and_then(|revision| {
+            let master_id = data.session_id.clone();
+            let send = self.submit.clone();
+            let (label, intent) = if let Some(receipt) = receipts
+                .iter()
+                .filter(|r| in_project(&r.request.owner_id) && r.permits(ShellAction::Restore))
+                .max_by_key(|r| r.request.ticket)
+            {
+                let shell_id = receipt.request.shell_id.clone();
+                (
+                    format!("Removed shell {}", safe_text(&shell_id)),
+                    Intent::TeamShellControl {
+                        revision,
+                        master_id,
+                        shell_id,
+                        action: ShellAction::Restore,
+                        expected_pid: None,
+                    },
+                )
+            } else {
+                let receipt = archives
+                    .iter()
+                    .filter(|r| {
+                        in_project(&r.child_id)
+                            && r.removed()
+                            && matches!(
+                                r.phase,
+                                crate::team_control::Phase::Confirmed
+                                    | crate::team_control::Phase::Failed(_)
+                            )
+                    })
+                    .max_by_key(|r| r.ticket)?;
+                (
+                    format!("Removed subagent {}", safe_text(&receipt.title)),
+                    receipt.restore(),
+                )
+            };
+            Some(
                 div()
                     .id("team-ops-undo")
                     .role(Role::Status)
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .justify_between()
                     .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgb(palette.divider))
-                    .bg(rgb(palette.chrome))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette.ink))
-                            .child(format!("Removed {}", safe_text(&label))),
-                    )
-                    .child(desk::pill_with_context(
+                    .child(line(&label, false, palette))
+                    .child(desk::pill(
                         "team-ops-undo-button".into(),
                         "Undo",
                         Tone::Quiet,
-                        28.,
+                        tokens::CONTROL_DENSE,
                         palette,
-                        {
-                            let send = self.submit.clone();
-                            Rc::new(move |cx| {
-                                let mut restored_shells = Vec::new();
-                                select.update(cx, |state, cx| {
-                                    if let Some(group) = state.ops.restore_last(&master_id, rev) {
-                                        restored_shells = group.shell_ids;
-                                    }
-                                    cx.notify();
-                                });
-                                for shell_id in restored_shells {
-                                    send(Intent::TeamShellControl {
-                                        revision: rev,
-                                        master_id: master_id.clone(),
-                                        shell_id,
-                                        action: ShellAction::Restore,
-                                        expected_pid: None,
-                                    });
-                                }
-                            })
-                        },
-                    ))
-            });
+                        Rc::new(move || send(intent.clone())),
+                    )),
+            )
+        });
 
         root = root
             .child(
@@ -525,7 +666,44 @@ impl RenderOnce for Page {
             .children(machine_menu)
             .children(state_chips)
             .children(project_chips)
-            .children(undo_bar);
+            .children(undo_bar)
+            .children(
+                archives
+                    .iter()
+                    .filter(|entry| in_project(&entry.child_id))
+                    .filter_map(|entry| {
+                        let message = match &entry.phase {
+                            crate::team_control::Phase::Failed(error)
+                            | crate::team_control::Phase::NotConfirmed(error) => error.as_str(),
+                            crate::team_control::Phase::Requested if entry.archived => "Removing…",
+                            crate::team_control::Phase::Requested => "Restoring…",
+                            crate::team_control::Phase::Confirmed => return None,
+                        };
+                        Some(line(
+                            &format!("{} · {}", safe_text(&entry.title), safe_text(message)),
+                            false,
+                            palette,
+                        ))
+                    }),
+            )
+            .children(
+                receipts
+                    .iter()
+                    .filter(|r| in_project(&r.request.owner_id))
+                    .filter_map(|r| match &r.phase {
+                        crate::team_control::Phase::Failed(error)
+                        | crate::team_control::Phase::NotConfirmed(error) => Some(line(
+                            &format!(
+                                "{} · {}: {error}",
+                                r.request.shell_id,
+                                r.request.action.wire()
+                            ),
+                            false,
+                            palette,
+                        )),
+                        _ => None,
+                    }),
+            );
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -537,7 +715,7 @@ impl RenderOnce for Page {
             .as_ref()
             .map(|session| safe_text(&session.title));
 
-        if let Some((detail_kind, detail_id)) = ops_snapshot.detail.clone() {
+        let details = if let Some((detail_kind, detail_id)) = ops_snapshot.detail.clone() {
             let message_focus = match (&detail_kind, detail_id.as_deref()) {
                 (team::OpsDetail::Agent, Some(cid)) => Some(
                     window
@@ -551,7 +729,7 @@ impl RenderOnce for Page {
                 ),
                 _ => None,
             };
-            let output_snapshot = selection.read(cx).output.clone();
+            let output_snapshot = selection.read(cx).output.pane(&selection, palette);
             let draft_snapshot = detail_id
                 .as_deref()
                 .and_then(|cid| selection.read(cx).message_drafts.get(cid).cloned())
@@ -582,94 +760,121 @@ impl RenderOnce for Page {
                     master_title.as_deref(),
                     actionable_revision,
                     &self.state,
-                    &output_snapshot,
+                    output_snapshot,
                     &selection,
                     &self.submit,
                     palette,
                 )
                 .into_any_element(),
             };
-            return root.child(
+            let focus = window.use_keyed_state(
+                format!("team-focus-{detail_kind:?}-{detail_id:?}"),
+                cx,
+                |window, cx| {
+                    let handle = cx.focus_handle();
+                    let previous = window.focused(cx);
+                    selection.update(cx, |state, _| {
+                        if state.return_focus.is_none() {
+                            state.return_focus = previous;
+                        }
+                    });
+                    window.focus(&handle, cx);
+                    handle
+                },
+            );
+            Some(
                 div()
                     .id("team-detail-scroll")
-                    .flex_1()
+                    .track_focus(focus.read(cx))
+                    .debug_selector(|| "team-detail-scroll".into())
                     .min_h_0()
+                    .min_w_0()
                     .overflow_y_scroll()
-                    .child(detail_view),
-            );
+                    .when(wide, |panel| panel.flex_none().w(px(358.)))
+                    .when(!wide, |panel| panel.flex_1())
+                    .child(detail_view)
+                    .when_some(
+                        selection.read(cx).message_error.as_deref(),
+                        |panel, error| panel.child(line(error, false, palette)),
+                    ),
+            )
+        } else {
+            if let Some(previous) = selection.update(cx, |state, _| state.return_focus.take()) {
+                window.focus(&previous, cx);
+            }
+            None
+        };
+        if details.is_some() || ops_snapshot.machine_menu_open {
+            let close = selection.clone();
+            root = root.on_key_down(move |event, _, cx| {
+                if event.keystroke.key == "escape" {
+                    close.update(cx, |state, cx| {
+                        if state.ops.machine_menu_open {
+                            state.ops.machine_menu_open = false;
+                        } else {
+                            state.ops.detail = None;
+                        }
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                }
+            });
         }
-
-        match ops_snapshot.view {
-            team::OpsView::Tree => {
-                let tree = team::build_team_tree(
-                    &data,
-                    &ops_snapshot,
-                    project_sessions,
-                    active_machine_id.as_deref(),
-                );
-                let view = render_tree_view(
-                    &data,
-                    &tree,
-                    master_title.as_deref(),
-                    actionable_revision,
-                    &self.state,
-                    &selection,
-                    &self.submit,
+        if details.is_some()
+            || ops_snapshot.view != team::OpsView::Subagents
+            || selection.read(cx).view.layout == team::Layout::List
+        {
+            let mut body = div().flex().flex_1().min_w_0().min_h_0().gap_4();
+            if wide || details.is_none() {
+                let navigation = selection.read(cx).navigation.clone();
+                navigation.borrow_mut().begin();
+                let scroll = window
+                    .use_keyed_state(
+                        format!(
+                            "team-scroll-{}-{}",
+                            data.session_id,
+                            ops_snapshot.view.key()
+                        ),
+                        cx,
+                        |_, _| ScrollHandle::new(),
+                    )
+                    .read(cx)
+                    .clone();
+                let rows = rows::Rows {
+                    navigation: navigation.clone(),
+                    cx,
+                    data: &data,
+                    page: &self,
+                    revision: actionable_revision,
+                    ops: &ops_snapshot,
+                    selection: &selection,
                     now,
-                    palette,
-                );
-                return root.child(
+                };
+                let tree = team::build_team_tree(&data, &ops_snapshot, project_sessions, None);
+                let list = if ops_snapshot.view == team::OpsView::Running {
+                    rows.render(&tree, &running_children, &running_shells)
+                } else {
+                    rows.render(&tree, &visible_children, &visible_shells)
+                };
+                navigation.borrow_mut().finish();
+                body = body.child(
                     div()
-                        .id("team-tree-scroll")
+                        .id(SharedString::from(format!(
+                            "team-{}-scroll",
+                            ops_snapshot.view.key()
+                        )))
                         .flex_1()
+                        .min_w_0()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .child(view),
+                        .track_scroll(&scroll)
+                        .on_key_down(move |event, window, cx| {
+                            navigation.borrow().navigate(event, window, cx, &scroll)
+                        })
+                        .child(list),
                 );
             }
-            team::OpsView::Shells => {
-                let view = render_shells_view(
-                    &data,
-                    &visible_shells,
-                    master_title.as_deref(),
-                    actionable_revision,
-                    &self.state,
-                    &selection,
-                    &self.submit,
-                    palette,
-                );
-                return root.child(
-                    div()
-                        .id("team-shells-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(view),
-                );
-            }
-            team::OpsView::Running => {
-                let view = render_running_view(
-                    &data,
-                    &running_children,
-                    &running_shells,
-                    master_title.as_deref(),
-                    actionable_revision,
-                    &self.state,
-                    &selection,
-                    &self.submit,
-                    now,
-                    palette,
-                );
-                return root.child(
-                    div()
-                        .id("team-running-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(view),
-                );
-            }
-            team::OpsView::Subagents => {}
+            return root.child(body.children(details));
         }
 
         let state = selection.read(cx);
@@ -697,7 +902,7 @@ impl RenderOnce for Page {
         }
         let blockers: Vec<&ui::TeamChild> = team::blockers(&data)
             .into_iter()
-            .filter(|child| !ops_snapshot.removed_tasks.contains(&child.session_id))
+            .filter(|child| visible_children.contains(child))
             .collect();
         let show_blockers = state.blockers;
         let toggle = selection.clone();
@@ -1245,181 +1450,6 @@ fn master_card(
         )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_tree_view(
-    data: &Arc<Team>,
-    tree: &team::TeamTree<'_>,
-    master_title: Option<&str>,
-    revision: Option<u64>,
-    state: &ui::State,
-    selection: &Entity<Selection>,
-    submit: &Rc<dyn Fn(Intent)>,
-    now: u64,
-    palette: ShellPalette,
-) -> Stateful<Div> {
-    let mut col = div()
-        .id("team-ops-tree")
-        .role(Role::Group)
-        .aria_label("Team tree")
-        .flex()
-        .flex_col()
-        .gap_3();
-    let session = state.chat.session.as_ref();
-    let (m_label, m_status) = match session {
-        Some(row) if row.waiting => ("waiting", Status::Waiting),
-        Some(row) if row.running => ("running", Status::Running),
-        _ => ("idle", Status::Quiet),
-    };
-    col = col.child(master_card(
-        &data.session_id,
-        session,
-        m_label,
-        m_status,
-        palette,
-    ));
-    if tree.nodes.is_empty() && tree.root_shells.is_empty() {
-        return col.child(
-            div()
-                .text_size(px(13.))
-                .text_color(rgb(palette.secondary_ink))
-                .child("No team tasks or shells match the current filters."),
-        );
-    }
-    let mut branch = div()
-        .ml(px(16.))
-        .pl(px(16.))
-        .border_l_1()
-        .border_color(rgb(palette.divider))
-        .flex()
-        .flex_col()
-        .gap_3();
-    for (child, shells) in &tree.nodes {
-        let sel = selection.clone();
-        let cid = child.session_id.clone();
-        let mut node = desk::sheet_card(palette)
-            .p_3()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.ink))
-                                    .child(safe_text(team::agent(child))),
-                            )
-                            .child(line(
-                                &format!(
-                                    "{} · {} · {}",
-                                    child.title,
-                                    team::model(child),
-                                    team::elapsed(child, now)
-                                ),
-                                false,
-                                palette,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(desk::status_chip(
-                                &child.session_id,
-                                &team::state_label(&child.status).to_lowercase(),
-                                state_status(&child.status),
-                                palette,
-                            ))
-                            .child(desk::pill_with_context(
-                                format!("tree-agent-detail-{}", child.session_id),
-                                "Detail",
-                                Tone::Quiet,
-                                28.,
-                                palette,
-                                Rc::new(move |cx| {
-                                    sel.update(cx, |s, cx| {
-                                        s.ops.view = team::OpsView::Subagents;
-                                        s.ops.detail =
-                                            Some((team::OpsDetail::Agent, Some(cid.clone())));
-                                        cx.notify();
-                                    });
-                                }),
-                            ))
-                            .child(open_child(
-                                "tree-agent-open",
-                                "Open",
-                                child,
-                                data,
-                                revision,
-                                submit,
-                                palette,
-                            )),
-                    ),
-            )
-            .children(control(
-                format!("tree-cancel-{}", child.session_id),
-                "Stop",
-                Target::Subagent(child.session_id.clone()),
-                data,
-                revision,
-                state,
-                submit,
-                palette,
-            ));
-        if !shells.is_empty() {
-            let mut sub_shells = div()
-                .ml(px(14.))
-                .pl(px(14.))
-                .border_l_1()
-                .border_color(rgb(palette.divider))
-                .flex()
-                .flex_col()
-                .gap_2();
-            for shell in shells {
-                sub_shells = sub_shells.child(shell_row_card(
-                    shell,
-                    data,
-                    master_title,
-                    revision,
-                    state,
-                    selection,
-                    submit,
-                    palette,
-                ));
-            }
-            node = node.child(sub_shells);
-        }
-        branch = branch.child(node);
-    }
-    if !tree.root_shells.is_empty() {
-        branch = branch.child(desk::stat_label("Independent shells", palette));
-        for shell in &tree.root_shells {
-            branch = branch.child(shell_row_card(
-                shell,
-                data,
-                master_title,
-                revision,
-                state,
-                selection,
-                submit,
-                palette,
-            ));
-        }
-    }
-    col.child(branch)
-}
-
 fn shell_records_for(state: &ui::State) -> &[team::ShellRecord] {
     crate::view::displayable_at(&state.team_shell_records, &state.connection)
         .map(|(records, _)| records.as_slice())
@@ -1427,408 +1457,69 @@ fn shell_records_for(state: &ui::State) -> &[team::ShellRecord] {
 }
 
 fn shell_action_buttons(
-    id_prefix: &str,
     shell: &ui::TeamShell,
-    data: &Arc<Team>,
+    data: &Team,
     revision: Option<u64>,
+    state: &ui::State,
     submit: &Rc<dyn Fn(Intent)>,
     palette: ShellPalette,
 ) -> Vec<AnyElement> {
-    let Some(rev) = revision else {
+    let Some(revision) = revision else {
         return Vec::new();
     };
+    let result = state
+        .team_shell_controls
+        .result(revision, &data.session_id, &shell.id);
     let mut buttons = Vec::new();
-    if crate::team_control::shell_action_allowed(
-        &shell.status,
-        ShellAction::Stop,
-        shell.pid,
-        shell.pid,
-    ) {
-        let send = submit.clone();
-        let master = data.session_id.clone();
-        let sid = shell.id.clone();
-        let pid = shell.pid;
-        buttons.push(
-            desk::pill(
-                format!("{id_prefix}-stop-{}", shell.id),
-                "Stop",
-                Tone::Danger,
-                26.,
-                palette,
-                Rc::new(move || {
-                    send(Intent::TeamShellControl {
-                        revision: rev,
-                        master_id: master.clone(),
-                        shell_id: sid.clone(),
-                        action: ShellAction::Stop,
-                        expected_pid: pid,
-                    });
-                }),
-            )
-            .into_any_element(),
-        );
+    if let Some(result) = result {
+        if result.phase == crate::team_control::Phase::Requested {
+            buttons.push(
+                line(
+                    &format!(
+                        "{} requested…",
+                        team::state_label(result.request.action.wire())
+                    ),
+                    false,
+                    palette,
+                )
+                .into_any_element(),
+            );
+        }
+        if let Some(id) = &result.replacement {
+            buttons.push(line(&format!("Restarted as {id}"), true, palette).into_any_element());
+        }
     }
-    if crate::team_control::shell_action_allowed(
-        &shell.status,
-        ShellAction::Restart,
-        shell.pid,
-        shell.pid,
-    ) {
+    for (action, label, tone) in [
+        (ShellAction::Stop, "Stop", Tone::Danger),
+        (ShellAction::Restart, "Restart", Tone::Primary),
+        (ShellAction::Remove, "Remove", Tone::Quiet),
+    ] {
+        if !crate::team_control::shell_action_allowed(&shell.status, action, shell.pid, shell.pid)
+            || result.is_some_and(|r| !r.permits(action))
+        {
+            continue;
+        }
         let send = submit.clone();
-        let master = data.session_id.clone();
-        let sid = shell.id.clone();
-        let pid = shell.pid;
+        let intent = Intent::TeamShellControl {
+            revision,
+            master_id: data.session_id.clone(),
+            shell_id: shell.id.clone(),
+            action,
+            expected_pid: shell.pid,
+        };
         buttons.push(
             desk::pill(
-                format!("{id_prefix}-restart-{}", shell.id),
-                "Restart",
-                Tone::Primary,
-                26.,
+                format!("team-shell-detail-{}-{}", action.wire(), shell.id),
+                label,
+                tone,
+                tokens::CONTROL_SMALL,
                 palette,
-                Rc::new(move || {
-                    send(Intent::TeamShellControl {
-                        revision: rev,
-                        master_id: master.clone(),
-                        shell_id: sid.clone(),
-                        action: ShellAction::Restart,
-                        expected_pid: pid,
-                    });
-                }),
-            )
-            .into_any_element(),
-        );
-    }
-    if crate::team_control::shell_action_allowed(
-        &shell.status,
-        ShellAction::Remove,
-        shell.pid,
-        shell.pid,
-    ) {
-        let send = submit.clone();
-        let master = data.session_id.clone();
-        let sid = shell.id.clone();
-        let pid = shell.pid;
-        buttons.push(
-            desk::pill(
-                format!("{id_prefix}-remove-{}", shell.id),
-                "Remove",
-                Tone::Quiet,
-                26.,
-                palette,
-                Rc::new(move || {
-                    send(Intent::TeamShellControl {
-                        revision: rev,
-                        master_id: master.clone(),
-                        shell_id: sid.clone(),
-                        action: ShellAction::Remove,
-                        expected_pid: pid,
-                    });
-                }),
+                Rc::new(move || send(intent.clone())),
             )
             .into_any_element(),
         );
     }
     buttons
-}
-
-#[allow(clippy::too_many_arguments)]
-fn shell_row_card(
-    shell: &ui::TeamShell,
-    data: &Arc<Team>,
-    master_title: Option<&str>,
-    revision: Option<u64>,
-    state: &ui::State,
-    selection: &Entity<Selection>,
-    submit: &Rc<dyn Fn(Intent)>,
-    palette: ShellPalette,
-) -> Div {
-    let record = team::shell_record_for(shell_records_for(state), &shell.id);
-    let owner = safe_text(&team::shell_owner_label(
-        data,
-        master_title,
-        &shell.owner_session_id,
-    ));
-    let pid_text = shell
-        .pid
-        .map(|pid| format!(" · PID {pid}"))
-        .unwrap_or_default();
-    let exit_text = record
-        .and_then(|rec| rec.exit)
-        .map(|exit| format!(" · Exit {exit}"))
-        .unwrap_or_default();
-    let shell_bin = record
-        .and_then(|rec| rec.shell.as_deref())
-        .map(|bin| format!(" · {}", safe_text(bin)))
-        .unwrap_or_default();
-    let command_text = record
-        .map(|rec| safe_text(&rec.command))
-        .filter(|cmd| !cmd.trim().is_empty())
-        .unwrap_or_else(|| safe_text(&shell.id));
-    let sel = selection.clone();
-    let sid = shell.id.clone();
-    desk::sheet_card(palette)
-        .p_3()
-        .gap_2()
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .font_family(MONO)
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.ink))
-                                .truncate()
-                                .child(command_text),
-                        )
-                        .child(line(
-                            &format!("{} · {owner}{shell_bin}{pid_text}{exit_text}", shell.id),
-                            true,
-                            palette,
-                        ))
-                        .child(line(&shell.directory, true, palette)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(desk::status_chip(
-                            &shell.id,
-                            &shell.status,
-                            state_status(&shell.status),
-                            palette,
-                        ))
-                        .child(desk::pill_with_context(
-                            format!("shell-open-output-{}", shell.id),
-                            "Output",
-                            Tone::Quiet,
-                            26.,
-                            palette,
-                            Rc::new(move |cx| {
-                                sel.update(cx, |s, cx| {
-                                    s.ops.view = team::OpsView::Shells;
-                                    s.ops.detail =
-                                        Some((team::OpsDetail::Shell, Some(sid.clone())));
-                                    cx.notify();
-                                });
-                            }),
-                        )),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .children(shell_action_buttons(
-                    "shell", shell, data, revision, submit, palette,
-                )),
-        )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_shells_view(
-    data: &Arc<Team>,
-    shells: &[&ui::TeamShell],
-    master_title: Option<&str>,
-    revision: Option<u64>,
-    state: &ui::State,
-    selection: &Entity<Selection>,
-    submit: &Rc<dyn Fn(Intent)>,
-    palette: ShellPalette,
-) -> Stateful<Div> {
-    let mut col = div()
-        .id("team-ops-shells")
-        .role(Role::Group)
-        .aria_label("Shells")
-        .flex()
-        .flex_col()
-        .gap_3();
-    if shells.is_empty() {
-        col = col.child(
-            div()
-                .text_size(px(14.))
-                .text_color(rgb(palette.secondary_ink))
-                .child(if data.shells.is_empty() {
-                    "No shells reported for this family."
-                } else {
-                    "No shells match the current filters."
-                }),
-        );
-    } else {
-        for shell in shells {
-            col = col.child(shell_row_card(
-                shell,
-                data,
-                master_title,
-                revision,
-                state,
-                selection,
-                submit,
-                palette,
-            ));
-        }
-    }
-    if data.unattributed_shells > 0 {
-        col = col.child(
-            div()
-                .text_size(px(12.))
-                .text_color(rgb(palette.secondary_ink))
-                .child(format!(
-                    "{} shells do not report an owning Session.",
-                    team::count(data.unattributed_shells as u64)
-                )),
-        );
-    }
-    col
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_running_view(
-    data: &Arc<Team>,
-    children: &[&ui::TeamChild],
-    shells: &[&ui::TeamShell],
-    master_title: Option<&str>,
-    revision: Option<u64>,
-    state: &ui::State,
-    selection: &Entity<Selection>,
-    submit: &Rc<dyn Fn(Intent)>,
-    now: u64,
-    palette: ShellPalette,
-) -> Stateful<Div> {
-    let mut col = div()
-        .id("team-ops-running")
-        .role(Role::Group)
-        .aria_label("Running tasks")
-        .flex()
-        .flex_col()
-        .gap_4();
-    if children.is_empty() && shells.is_empty() {
-        return col.child(
-            div()
-                .text_size(px(14.))
-                .text_color(rgb(palette.secondary_ink))
-                .child("Nothing is running right now."),
-        );
-    }
-    col = col.child(desk::stat_label(
-        &format!("Active subagents · {}", children.len()),
-        palette,
-    ));
-    if children.is_empty() {
-        col = col.child(line("No active subagents.", false, palette));
-    } else {
-        for child in children {
-            let sel = selection.clone();
-            let cid = child.session_id.clone();
-            col = col.child(
-                desk::sheet_card(palette)
-                    .p_3()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .text_size(px(14.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(palette.ink))
-                                            .child(safe_text(team::agent(child))),
-                                    )
-                                    .child(line(
-                                        &format!("{} · {}", child.title, team::elapsed(child, now)),
-                                        false,
-                                        palette,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(desk::pill_with_context(
-                                        format!("running-agent-detail-{}", child.session_id),
-                                        "Detail",
-                                        Tone::Quiet,
-                                        26.,
-                                        palette,
-                                        Rc::new(move |cx| {
-                                            sel.update(cx, |s, cx| {
-                                                s.ops.view = team::OpsView::Subagents;
-                                                s.ops.detail = Some((
-                                                    team::OpsDetail::Agent,
-                                                    Some(cid.clone()),
-                                                ));
-                                                cx.notify();
-                                            });
-                                        }),
-                                    ))
-                                    .child(open_child(
-                                        "running-agent-open",
-                                        "Open",
-                                        child,
-                                        data,
-                                        revision,
-                                        submit,
-                                        palette,
-                                    )),
-                            ),
-                    )
-                    .children(control(
-                        format!("running-cancel-{}", child.session_id),
-                        "Stop",
-                        Target::Subagent(child.session_id.clone()),
-                        data,
-                        revision,
-                        state,
-                        submit,
-                        palette,
-                    )),
-            );
-        }
-    }
-    col = col.child(desk::stat_label(
-        &format!("Running shells · {}", shells.len()),
-        palette,
-    ));
-    if shells.is_empty() {
-        col = col.child(line("No running shells.", false, palette));
-    } else {
-        for shell in shells {
-            col = col.child(shell_row_card(
-                shell,
-                data,
-                master_title,
-                revision,
-                state,
-                selection,
-                submit,
-                palette,
-            ));
-        }
-    }
-    col
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1850,7 +1541,7 @@ fn render_agent_detail(
     let back_sel = selection.clone();
     let back = desk::pill_with_context(
         "team-agent-back".into(),
-        "Back to Subagents",
+        "Close detail",
         Tone::Quiet,
         30.,
         palette,
@@ -1879,93 +1570,96 @@ fn render_agent_detail(
         .iter()
         .filter(|shell| shell.owner_session_id == child.session_id)
         .collect();
-    let (subtree_tasks, subtree_shells) = team::collect_owned_subtree(data, &child.session_id);
-    let stop_subtree = revision.map(|rev| {
-        let send = submit.clone();
-        let master = data.session_id.clone();
-        let shell_pids: Vec<(String, Option<u64>)> = subtree_shells
+    let stop_subtree = revision.and_then(|revision| {
+        let mut intents: Vec<_> = linked_shells
             .iter()
-            .filter_map(|sid| {
-                data.shells
-                    .iter()
-                    .find(|s| &s.id == sid && team::is_shell_running(&s.status))
-                    .map(|s| (s.id.clone(), s.pid))
-            })
+            .filter_map(|shell| rows::stop_shell(state, data, shell, revision))
             .collect();
-        desk::pill(
+        if intents.is_empty() {
+            return None;
+        }
+        let target = Target::Subagent(child.session_id.clone());
+        if state.team_controls.can_request(data, revision, &target) {
+            intents.push(Intent::TeamControl {
+                revision,
+                master_id: data.session_id.clone(),
+                target,
+            });
+        }
+        let send = submit.clone();
+        Some(desk::pill(
             format!("team-stop-subtree-{}", child.session_id),
             "Stop subtree",
             Tone::Danger,
+            tokens::CONTROL_SMALL,
+            palette,
+            Rc::new(move || {
+                for intent in &intents {
+                    send(intent.clone());
+                }
+            }),
+        ))
+    });
+    let settled = matches!(
+        child.status.as_str(),
+        "completed" | "cancelled" | "failed" | "lost"
+    );
+    let revision = revision.filter(|rev| {
+        !state.team_archives.scoped(*rev, data).any(|entry| {
+            entry.child_id == child.session_id
+                && matches!(
+                    entry.phase,
+                    crate::team_control::Phase::Requested
+                        | crate::team_control::Phase::NotConfirmed(_)
+                )
+        })
+    });
+    let created = child.created;
+    let resume_agent = settled.then_some(revision).flatten().map(|rev| {
+        let send = submit.clone();
+        let master = data.session_id.clone();
+        let cid = child.session_id.clone();
+        desk::pill(
+            format!("team-resume-agent-{}", child.session_id),
+            "Restart",
+            Tone::Primary,
             30.,
             palette,
             Rc::new(move || {
-                for (sid, pid) in &shell_pids {
-                    send(Intent::TeamShellControl {
-                        revision: rev,
-                        master_id: master.clone(),
-                        shell_id: sid.clone(),
-                        action: ShellAction::Stop,
-                        expected_pid: *pid,
-                    });
-                }
-                for cid in &subtree_tasks {
-                    send(Intent::TeamControl {
-                        revision: rev,
-                        master_id: master.clone(),
-                        target: Target::Subagent(cid.clone()),
-                    });
-                }
-            }),
-        )
-    });
-    let resume_agent = (!team::is_child_active(&child.status))
-        .then_some(revision)
-        .flatten()
-        .map(|rev| {
-            let send = submit.clone();
-            let master = data.session_id.clone();
-            let cid = child.session_id.clone();
-            desk::pill(
-                format!("team-resume-agent-{}", child.session_id),
-                "Restart",
-                Tone::Primary,
-                30.,
-                palette,
-                Rc::new(move || {
-                    send(Intent::SubagentResume {
-                        revision: rev,
-                        master_id: master.clone(),
-                        child_id: cid.clone(),
-                    });
-                }),
-            )
-        });
-    let remove_agent = revision.map(|rev| {
-        let sel = selection.clone();
-        let master = data.session_id.clone();
-        let cid = child.session_id.clone();
-        let label = child.title.clone();
-        desk::pill_with_context(
-            format!("team-remove-agent-{}", child.session_id),
-            "Remove",
-            Tone::Quiet,
-            30.,
-            palette,
-            Rc::new(move |cx| {
-                sel.update(cx, |s, cx| {
-                    s.ops.remove_group(team::RemovedGroup {
-                        label: label.clone(),
-                        master_id: master.clone(),
-                        revision: rev,
-                        task_ids: vec![cid.clone()],
-                        shell_ids: Vec::new(),
-                    });
-                    s.ops.detail = None;
-                    cx.notify();
+                send(Intent::SubagentResume {
+                    created,
+                    revision: rev,
+                    master_id: master.clone(),
+                    child_id: cid.clone(),
                 });
             }),
         )
     });
+    let remove_agent = revision
+        .filter(|_| {
+            settled
+                && linked_shells
+                    .iter()
+                    .all(|shell| !team::is_shell_running(&shell.status))
+        })
+        .map(|rev| {
+            let send = submit.clone();
+            let intent = Intent::ArchiveTeamChild {
+                revision: rev,
+                master_id: data.session_id.clone(),
+                child_id: child.session_id.clone(),
+                created: child.created,
+                archived: true,
+            };
+            desk::pill(
+                format!("team-remove-agent-{}", child.session_id),
+                "Remove from list",
+                Tone::Quiet,
+                30.,
+                palette,
+                Rc::new(move || send(intent.clone())),
+            )
+        });
     let mut card = desk::sheet_card(palette).p_5().gap_3();
     card = card.child(
         div()
@@ -1982,21 +1676,40 @@ fn render_agent_detail(
                 palette,
             )),
     );
+    card = card.children(rows::project_link(
+        state,
+        data,
+        &child.session_id,
+        revision,
+        submit,
+        palette,
+    ));
+    if let Some(revision) = revision {
+        let session_id = data.session_id.clone();
+        let open = submit.clone();
+        card = card.child(desk::pill(
+            format!("team-detail-lead-{}", child.session_id),
+            "Open team lead Session",
+            Tone::Quiet,
+            tokens::CONTROL_DENSE,
+            palette,
+            Rc::new(move || {
+                open(Intent::SelectSession {
+                    revision,
+                    session_id: session_id.clone(),
+                })
+            }),
+        ));
+    }
+    card = card.child(fact("Machine", &rows::machine(state), palette));
+    if let Some(directory) = crate::view::displayable(&state.sessions, &state.connection)
+        .and_then(|page| page.items.iter().find(|row| row.id == child.session_id))
+        .and_then(|row| row.directory.as_deref())
+    {
+        card = card.child(fact("Directory", directory, palette));
+    }
     for (label, value) in team::detail(master_title, child, now) {
-        card = card.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(desk::stat_label(label, palette))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .line_height(px(20.))
-                        .text_color(rgb(palette.ink))
-                        .child(safe_text(&value)),
-                ),
-        );
+        card = card.child(fact(label, &value, palette));
     }
     if let Some(rev) = revision
         && let Some(open) = open_request
@@ -2051,18 +1764,56 @@ fn render_agent_detail(
             palette,
         ));
     if let Some(rev) = revision
-        && team::is_child_active(&child.status)
+        && matches!(
+            child.status.as_str(),
+            "running" | "starting" | "waiting" | "supervising"
+        )
         && let Some(focus) = message_focus
     {
         let cid_key = child.session_id.clone();
-        let cid_enter = child.session_id.clone();
-        let cid_send = child.session_id.clone();
-        let master_enter = data.session_id.clone();
-        let master_send = data.session_id.clone();
+        let child_id = child.session_id.clone();
+        let master_id = data.session_id.clone();
         let sel_key = selection.clone();
         let sel_send = selection.clone();
-        let send_enter = submit.clone();
-        let send_btn = submit.clone();
+        let submit = submit.clone();
+        let deliver: Rc<dyn Fn(&mut App)> = Rc::new(move |cx| {
+            let intent = sel_send.update(cx, |state, cx| {
+                let text = state.message_drafts.get(&child_id)?.trim().to_owned();
+                if text.is_empty() {
+                    return None;
+                }
+                let message_id = match crate::application::new_id("msg_") {
+                    Ok(id) => id,
+                    Err(error) => {
+                        state.message_error = Some(error.to_string());
+                        cx.notify();
+                        return None;
+                    }
+                };
+                let delivery = state
+                    .message_delivery
+                    .get(&child_id)
+                    .copied()
+                    .unwrap_or("steer")
+                    .to_owned();
+                state.message_error = None;
+                state.message_drafts.remove(&child_id);
+                cx.notify();
+                Some(Intent::SubagentMessage {
+                    created,
+                    revision: rev,
+                    master_id: master_id.clone(),
+                    child_id: child_id.clone(),
+                    message_id,
+                    text,
+                    delivery,
+                })
+            });
+            if let Some(intent) = intent {
+                submit(intent);
+            }
+        });
+        let enter = deliver.clone();
         let focus_click = focus.clone();
         let can_send = !draft_text.trim().is_empty();
         let display_text = if draft_text.is_empty() {
@@ -2102,6 +1853,9 @@ fn render_agent_detail(
                     .child(
                         div()
                             .id(format!("team-agent-message-input-{}", child.session_id))
+                            .debug_selector(|| {
+                                format!("team-agent-message-input-{}", child.session_id)
+                            })
                             .role(Role::TextInput)
                             .aria_label(format!("Message {}", safe_text(&child.title)))
                             .track_focus(&focus)
@@ -2141,39 +1895,7 @@ fn render_agent_detail(
                                     return;
                                 }
                                 if key == "enter" {
-                                    let mut payload = None;
-                                    sel_key.update(cx, |s, cx| {
-                                        let text = s
-                                            .message_drafts
-                                            .get(&cid_enter)
-                                            .map(|t| t.trim().to_owned())
-                                            .unwrap_or_default();
-                                        if text.is_empty() {
-                                            return;
-                                        }
-                                        s.message_seq = s.message_seq.wrapping_add(1);
-                                        let delivery = s
-                                            .message_delivery
-                                            .get(&cid_enter)
-                                            .copied()
-                                            .unwrap_or("steer")
-                                            .to_owned();
-                                        let message_id =
-                                            team::subagent_message_id(&cid_enter, s.message_seq);
-                                        s.message_drafts.remove(&cid_enter);
-                                        payload = Some((message_id, text, delivery));
-                                        cx.notify();
-                                    });
-                                    if let Some((message_id, text, delivery)) = payload {
-                                        send_enter(Intent::SubagentMessage {
-                                            revision: rev,
-                                            master_id: master_enter.clone(),
-                                            child_id: cid_enter.clone(),
-                                            message_id,
-                                            text,
-                                            delivery,
-                                        });
-                                    }
+                                    enter(cx);
                                     cx.stop_propagation();
                                     return;
                                 }
@@ -2205,56 +1927,28 @@ fn render_agent_detail(
                         if can_send { Tone::Primary } else { Tone::Quiet },
                         30.,
                         palette,
-                        Rc::new(move |cx| {
-                            let mut payload = None;
-                            sel_send.update(cx, |s, cx| {
-                                let text = s
-                                    .message_drafts
-                                    .get(&cid_send)
-                                    .map(|t| t.trim().to_owned())
-                                    .unwrap_or_default();
-                                if text.is_empty() {
-                                    return;
-                                }
-                                s.message_seq = s.message_seq.wrapping_add(1);
-                                let delivery = s
-                                    .message_delivery
-                                    .get(&cid_send)
-                                    .copied()
-                                    .unwrap_or("steer")
-                                    .to_owned();
-                                let message_id =
-                                    team::subagent_message_id(&cid_send, s.message_seq);
-                                s.message_drafts.remove(&cid_send);
-                                payload = Some((message_id, text, delivery));
-                                cx.notify();
-                            });
-                            if let Some((message_id, text, delivery)) = payload {
-                                send_btn(Intent::SubagentMessage {
-                                    revision: rev,
-                                    master_id: master_send.clone(),
-                                    child_id: cid_send.clone(),
-                                    message_id,
-                                    text,
-                                    delivery,
-                                });
-                            }
-                        }),
+                        deliver,
                     )),
             );
     }
     if !linked_shells.is_empty() {
         card = card.child(desk::stat_label("Linked shells", palette));
         for shell in linked_shells {
-            card = card.child(shell_row_card(
-                shell,
-                data,
-                master_title,
-                revision,
-                state,
-                selection,
-                submit,
+            let sel = selection.clone();
+            let id = shell.id.clone();
+            let label = rows::record(state, shell).map_or("Shell output", |r| r.command.as_str());
+            card = card.child(desk::pill_with_context(
+                format!("team-linked-shell-{id}"),
+                &safe_text(label),
+                Tone::Quiet,
+                tokens::CONTROL_SMALL,
                 palette,
+                Rc::new(move |cx| {
+                    sel.update(cx, |s, cx| {
+                        s.ops.detail = Some((team::OpsDetail::Shell, Some(id.clone())));
+                        cx.notify();
+                    })
+                }),
             ));
         }
     }
@@ -2268,7 +1962,7 @@ fn render_shell_detail(
     master_title: Option<&str>,
     revision: Option<u64>,
     state: &ui::State,
-    output_buffer: &team::ShellOutputBuffer,
+    output_pane: Div,
     selection: &Entity<Selection>,
     submit: &Rc<dyn Fn(Intent)>,
     palette: ShellPalette,
@@ -2276,7 +1970,7 @@ fn render_shell_detail(
     let back_sel = selection.clone();
     let back = desk::pill_with_context(
         "team-shell-back".into(),
-        "Back to Shells",
+        "Close detail",
         Tone::Quiet,
         30.,
         palette,
@@ -2318,18 +2012,38 @@ fn render_shell_detail(
             palette,
             Rc::new(move |cx| {
                 sel.update(cx, |s, cx| {
-                    s.ops.view = team::OpsView::Subagents;
                     s.ops.detail = Some((team::OpsDetail::Agent, Some(owner_id.clone())));
                     cx.notify();
                 });
             }),
         )
     });
-    let record = team::shell_record_for(shell_records_for(state), &shell.id);
+    let owner_btn = owner_btn.or_else(|| {
+        let revision = revision?;
+        if shell.owner_session_id != data.session_id {
+            return None;
+        }
+        let session_id = data.session_id.clone();
+        let open = submit.clone();
+        Some(desk::pill(
+            format!("team-shell-open-owner-{}", shell.id),
+            "Open team lead Session",
+            Tone::Quiet,
+            tokens::CONTROL_DENSE,
+            palette,
+            Rc::new(move || {
+                open(Intent::SelectSession {
+                    revision,
+                    session_id: session_id.clone(),
+                })
+            }),
+        ))
+    });
+    let record = rows::record(state, shell);
     let pid_text = shell
         .pid
         .map(|pid| pid.to_string())
-        .unwrap_or_else(|| "Not reported".to_owned());
+        .unwrap_or_else(|| "No PID".to_owned());
     let exit_text = record
         .and_then(|rec| rec.exit)
         .map(|exit| format!("Exit {exit}"));
@@ -2338,158 +2052,6 @@ fn render_shell_detail(
         .map(|rec| safe_text(&rec.command))
         .filter(|cmd| !cmd.trim().is_empty())
         .unwrap_or_else(|| safe_text(&shell.id));
-    let (output_loading, output_error, output_ready) = match &state.team_shell_output {
-        Some((loaded_id, Read::Loading)) if loaded_id == &shell.id => (true, None, false),
-        Some((loaded_id, Read::Failed(err))) if loaded_id == &shell.id => {
-            (false, Some(safe_text(err)), false)
-        }
-        Some((loaded_id, Read::Ready(_))) if loaded_id == &shell.id => (false, None, true),
-        _ => (false, None, false),
-    };
-    let has_buffer = output_buffer.shell_id == shell.id && output_buffer.initialized;
-    let cursor = if has_buffer { output_buffer.cursor } else { 0 };
-    let has_more = has_buffer && output_buffer.cursor < output_buffer.size;
-    let load_btn = revision.map(|rev| {
-        let send = submit.clone();
-        let owner_id = shell.owner_session_id.clone();
-        let sid = shell.id.clone();
-        let label = if output_error.is_some() {
-            "Retry output"
-        } else if has_buffer {
-            "Refresh output"
-        } else {
-            "Load output"
-        };
-        desk::pill(
-            format!("team-shell-output-load-{}", shell.id),
-            label,
-            Tone::Quiet,
-            28.,
-            palette,
-            Rc::new(move || {
-                send(Intent::LoadTeamShellOutput {
-                    revision: rev,
-                    owner_id: owner_id.clone(),
-                    shell_id: sid.clone(),
-                    cursor,
-                    limit: team::SHELL_OUTPUT_PAGE_LIMIT,
-                });
-            }),
-        )
-    });
-    let more_btn = has_more.then_some(revision).flatten().map(|rev| {
-        let send = submit.clone();
-        let owner_id = shell.owner_session_id.clone();
-        let sid = shell.id.clone();
-        let next_cursor = output_buffer.cursor;
-        desk::pill(
-            format!("team-shell-output-more-{}", shell.id),
-            "Load more output",
-            Tone::Quiet,
-            28.,
-            palette,
-            Rc::new(move || {
-                send(Intent::LoadTeamShellOutput {
-                    revision: rev,
-                    owner_id: owner_id.clone(),
-                    shell_id: sid.clone(),
-                    cursor: next_cursor,
-                    limit: team::SHELL_OUTPUT_PAGE_LIMIT,
-                });
-            }),
-        )
-    });
-    let output_pane: AnyElement = if let Some(err) = output_error {
-        div()
-            .id("team-shell-output-error")
-            .role(Role::Alert)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(palette.divider))
-            .bg(rgb(palette.recess))
-            .text_size(px(12.))
-            .text_color(rgb(palette.danger_ink))
-            .child(err)
-            .into_any_element()
-    } else if output_loading && !has_buffer {
-        div()
-            .id("team-shell-output-loading")
-            .role(Role::Status)
-            .p_3()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(palette.divider))
-            .bg(rgb(palette.recess))
-            .font_family(MONO)
-            .text_size(px(12.))
-            .text_color(rgb(palette.secondary_ink))
-            .child("Loading output…")
-            .into_any_element()
-    } else if !has_buffer && !output_ready {
-        div()
-            .id("team-shell-output-idle")
-            .role(Role::Status)
-            .p_3()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(palette.divider))
-            .bg(rgb(palette.recess))
-            .font_family(MONO)
-            .text_size(px(12.))
-            .text_color(rgb(palette.secondary_ink))
-            .child("Output not loaded yet.")
-            .into_any_element()
-    } else if has_buffer && output_buffer.text.is_empty() {
-        div()
-            .id("team-shell-output-empty")
-            .role(Role::Status)
-            .p_3()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(palette.divider))
-            .bg(rgb(palette.recess))
-            .font_family(MONO)
-            .text_size(px(12.))
-            .text_color(rgb(palette.secondary_ink))
-            .child("No output reported.")
-            .into_any_element()
-    } else {
-        div()
-            .id("team-shell-output-pane")
-            .p_3()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(rgb(palette.divider))
-            .bg(rgb(palette.recess))
-            .font_family(MONO)
-            .text_size(px(12.))
-            .line_height(px(18.))
-            .text_color(rgb(palette.ink))
-            .child(safe_text(&output_buffer.text))
-            .when(has_buffer && output_buffer.dropped_prefix, |pane| {
-                pane.child(
-                    div()
-                        .pt_2()
-                        .text_size(px(11.))
-                        .text_color(rgb(palette.tertiary_ink))
-                        .child("Earlier output trimmed to keep memory bounded."),
-                )
-            })
-            .when(has_buffer && output_buffer.truncated, |pane| {
-                pane.child(
-                    div()
-                        .pt_1()
-                        .text_size(px(11.))
-                        .text_color(rgb(palette.tertiary_ink))
-                        .child("Output was truncated on the device."),
-                )
-            })
-            .into_any_element()
-    };
     desk::sheet_card(palette)
         .id("team-shell-detail")
         .role(Role::Group)
@@ -2511,43 +2073,7 @@ fn render_shell_detail(
                     palette,
                 )),
         )
-        .child(desk::stat_label("Command", palette))
         .child(line(&command_text, true, palette))
-        .child(desk::stat_label("Shell ID", palette))
-        .child(line(&shell.id, true, palette))
-        .child(desk::stat_label("Owner", palette))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(line(&owner, false, palette))
-                .children(owner_btn),
-        )
-        .child(desk::stat_label("Working directory", palette))
-        .child(line(&shell.directory, true, palette))
-        .when_some(shell_bin, |card, bin| {
-            card.child(desk::stat_label("Shell", palette))
-                .child(line(&bin, true, palette))
-        })
-        .child(desk::stat_label("PID", palette))
-        .child(line(&pid_text, true, palette))
-        .when_some(exit_text, |card, exit| {
-            card.child(desk::stat_label("Exit status", palette))
-                .child(line(&exit, true, palette))
-        })
-        .child(desk::stat_label("Output", palette))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .children(load_btn)
-                .children(more_btn),
-        )
-        .child(output_pane)
         .child(
             div()
                 .flex()
@@ -2555,13 +2081,71 @@ fn render_shell_detail(
                 .items_center()
                 .gap_2()
                 .children(shell_action_buttons(
-                    "team-shell-detail",
                     shell,
                     data,
-                    revision,
+                    revision.filter(|_| record.is_some()),
+                    state,
                     submit,
                     palette,
                 )),
+        )
+        .children(rows::project_link(
+            state,
+            data,
+            &shell.owner_session_id,
+            revision,
+            submit,
+            palette,
+        ))
+        .when_some(owner_btn, |card, button| card.child(button))
+        .when(!owner_is_child, |card| {
+            card.child(fact("Owner", &owner, palette))
+        })
+        .child(fact("Machine", &rows::machine(state), palette))
+        .child(fact("Directory", &shell.directory, palette))
+        .when_some(shell_bin, |card, bin| {
+            card.child(fact("Shell", &bin, palette))
+        })
+        .child(fact("Process", &pid_text, palette))
+        .child(fact("Shell ID", &shell.id, palette))
+        .when_some(
+            record.and_then(|r| {
+                rows::elapsed(
+                    r,
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |time| time.as_millis() as u64),
+                )
+            }),
+            |card, time| card.child(fact("Elapsed", &time, palette)),
+        )
+        .when_some(exit_text, |card, text| {
+            card.child(fact("Status", &text, palette).debug_selector(|| {
+                format!(
+                    "team-shell-exit-{}-{}",
+                    shell.id,
+                    text.trim_start_matches("Exit ")
+                )
+            }))
+        })
+        .child(output_pane)
+}
+
+fn fact(label: &str, value: &str, palette: ShellPalette) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .justify_between()
+        .min_w_0()
+        .gap_2()
+        .child(desk::stat_label(label, palette))
+        .child(
+            div()
+                .min_w_0()
+                .text_size(px(tokens::BODY.size))
+                .line_height(px(tokens::BODY.line))
+                .text_color(rgb(palette.ink))
+                .child(safe_text(value)),
         )
 }
 
@@ -2754,3 +2338,6 @@ fn button(
     .text_color(rgb(palette.current_ink))
     .hover(move |style| crate::gpui_host::shell::raise(style, palette))
 }
+
+#[cfg(test)]
+mod tests;

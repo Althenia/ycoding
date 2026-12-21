@@ -1,9 +1,8 @@
 import { createMutation } from "@tanstack/solid-query"
 import { useStore } from "@tanstack/solid-store"
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Show, Suspense, createEffect, createMemo, createSignal, lazy, onCleanup, onMount, type JSX } from "solid-js"
 import { deviceAliasLimit, type RemoteLatencySample } from "@ycoding-ai/remote"
 import { Icon, type IconName } from "../../ui/icon"
-import { Link } from "../../ui/link"
 import { CustomSelect } from "../../ui/custom-select"
 import { Collapsible } from "../../ui/collapsible"
 import { Modal } from "../../ui/modal"
@@ -13,7 +12,12 @@ import { useTheme } from "../../theme/theme-store"
 import { normalizeSchemePreference, type ThemePreference } from "../../theme/theme"
 import { SCHEMES, SCHEME_IDS } from "../../theme/schemes"
 import { useRemote } from "../context"
-import { VoiceAudioPage } from "./voice-audio-page"
+import { connectionStatusView, readCapabilityMap } from "./shell-model"
+import { macCapabilityRows } from "../interaction-control"
+import { accessCapabilities } from "./access-capabilities"
+import { isAllowedSettingsUrl } from "./interaction-control"
+import { VoiceAudioPage, type VoicePageScreen } from "./voice-audio-page"
+import { VoiceAudioSettingsSection } from "./voice-audio-settings-section"
 import { filterSummary, pushFilterWire, readFilter } from "../coordination"
 import { createRemoteQuery } from "../query"
 import { keepAwakeBatteryCaution, keepAwakeView } from "../keep-awake"
@@ -62,10 +66,28 @@ const monitoringCounts = (entries: readonly (readonly [string, number | undefine
 const [machineAliasScope, setMachineAliasScope] = createSignal("")
 const [machineAliasState, setMachineAliasState] = createSignal<{ readonly editing?: string; readonly drafts: Readonly<Record<string, string>> }>({ drafts: {} })
 
-export function MachineSettings(props: { readonly phoneLayout: boolean }): JSX.Element {
+export function MachineSettings(props: {
+  readonly phoneLayout: boolean
+  readonly recovery?: boolean
+  readonly compact?: boolean
+  readonly filterQuery?: string
+  readonly statusFilter?: "all" | "online" | "offline" | "revoked"
+  readonly showRefresh?: boolean
+}): JSX.Element {
   const [safetyOpen, setSafetyOpen] = createSignal(false)
+  const [refreshing, setRefreshing] = createSignal(false)
   const remote = useRemote()
   const state = () => remote.state()
+  const collapseSafety = () => props.phoneLayout || Boolean(props.compact)
+  const showRefresh = () => props.showRefresh ?? Boolean(props.compact)
+  const statusFilter = () => props.statusFilter ?? "all"
+  const queryTerm = () => (props.filterQuery ?? "").trim().toLowerCase()
+  const hasFilter = () => queryTerm().length > 0 || statusFilter() !== "all"
+  const refreshMachines = async () => {
+    if (refreshing()) return
+    setRefreshing(true)
+    await remote.store.load().finally(() => setRefreshing(false))
+  }
   const scopeKey = () => `${state().owner?.id ?? ""}:${state().generation}`
   const syncedAliasState = () => machineAliasScope() === scopeKey() ? machineAliasState() : { drafts: {} }
   const editing = () => syncedAliasState().editing
@@ -94,7 +116,20 @@ export function MachineSettings(props: { readonly phoneLayout: boolean }): JSX.E
   })
   const [savingAlias, setSavingAlias] = createSignal(false)
   const [aliasError, setAliasError] = createSignal<string>()
-  const machineIDs = createMemo(() => state().devices.filter((device) => device.status === "active" || device.id === state().activeDeviceID).map((device) => device.id))
+  const machineIDs = createMemo(() => state().devices
+    .filter((device) => {
+      const mode = statusFilter()
+      if (mode === "all") return device.status === "active" || device.id === state().activeDeviceID
+      if (mode === "online") return device.status === "active" && device.online
+      if (mode === "offline") return device.status === "active" && !device.online
+      return device.status === "revoked"
+    })
+    .filter((device) => {
+      const term = queryTerm()
+      if (!term) return true
+      return `${remote.deviceName(device)} ${device.name} ${device.id}`.toLowerCase().includes(term)
+    })
+    .map((device) => device.id))
   const reachable = () => state().activeDeviceID !== undefined && state().transport.kind === "open" && state().connection.kind === "connected"
   const keepAwake = createRemoteQuery(remote.store.queryClient, () => remote.queries.keepAwake(remote.scope(), reachable()))
   const monitoring = createRemoteQuery(remote.store.queryClient, () => remote.queries.monitoring(remote.scope(), reachable()))
@@ -148,14 +183,48 @@ export function MachineSettings(props: { readonly phoneLayout: boolean }): JSX.E
     stopEditing(item, id)
   }
   const connection = () => summarizeConnection(state().connection)
+  const recovery = () => connectionStatusView({
+    connection: state().connection,
+    transportKind: state().transport.kind,
+    activeDeviceID: state().activeDeviceID,
+    advertised: state().advertised.length,
+    lastRelayDrop: state().lastRelayDrop,
+  })
+  const pending = () => state().mutations.filter(item => item.sessionID === state().activeSessionID && item.state !== "failed")
   return <Section id="machine-settings" category="Machine" title="Machine">
     <div class="defs__row machine-selected">
       <span class="defs__key machine-selected__label" id="machine-selected-label">Selected machine</span>
       <span id="machine-selected-name" class="machine-selected__name" aria-labelledby="machine-selected-label">{selectedMachineName()}</span>
       <span class="machine-selected__status" data-tone={connection().tone}>{connection().label}<Show when={connection().tone === "online"}><Icon name="check" size={16} /></Show></span>
+      <Show when={showRefresh()}>
+        <button
+          type="button"
+          class="button button--secondary button--small machine-selected__refresh"
+          aria-label="Refresh"
+          disabled={refreshing()}
+          aria-busy={refreshing()}
+          onClick={() => void refreshMachines()}
+        >
+          <Icon name="refresh" size={14} />
+          {refreshing() ? "Refreshing…" : "Refresh"}
+        </button>
+      </Show>
     </div>
+    <Show when={props.recovery}>
+      <div data-connection-recovery role="status">
+        <p class="settings__hint">{recovery()?.body ?? "The connection is active."}</p>
+        <Show when={pending().length}>
+          <p class="settings__hint">{pending().length} pending in this Session. Check the Session for a receipt before retrying.</p>
+        </Show>
+        <Show when={recovery()?.showReconnect && state().activeDeviceID} keyed>{device =>
+          <button type="button" class="button button--secondary" onClick={() => {
+            if (recovery()?.showReconnect && state().activeDeviceID === device) remote.store.connect(device)
+          }}>Reconnect</button>
+        }</Show>
+      </div>
+    </Show>
     <p class="settings__hint machine-selected__hint">Choose an online machine to access its Sessions.</p>
-    <Show when={machineIDs().length > 0} fallback={<p class="machine-row__empty field__hint" role="status">{availability().placeholder}</p>}>
+    <Show when={machineIDs().length > 0} fallback={<p class="machine-row__empty field__hint" role="status">{hasFilter() ? "No devices match the current filter." : availability().placeholder}</p>}>
       <ul class="machine-row" role="list" aria-label="Machines">
         <For each={machineIDs()}>
           {(id) => {
@@ -193,7 +262,7 @@ export function MachineSettings(props: { readonly phoneLayout: boolean }): JSX.E
                     </Show>
                     <button type="button" class="button button--secondary machine-row__connect" disabled={!eligible() || current() || editing() !== undefined}
                       aria-label={current() && eligible() ? `Connected to ${name()}` : eligible() ? `Connect to ${name()}` : `${name()} is ${stateLabel().toLowerCase()}`}
-                      onClick={() => void remote.store.connect(id)}>{connectLabel()}</button>
+                      onClick={() => remote.store.connect(id)}>{connectLabel()}</button>
                   </>
                 }}
               </Show>
@@ -208,7 +277,7 @@ export function MachineSettings(props: { readonly phoneLayout: boolean }): JSX.E
       <div class="machine-awake__heading">
         <span class="defs__key" id="machine-awake-label">Keep machine awake</span>
         <label class="switch">
-          <input type="checkbox" role="switch" aria-labelledby="machine-awake-label" aria-describedby={`machine-awake-status ${props.phoneLayout ? "machine-awake-summary" : "machine-awake-caveat"}`}
+          <input type="checkbox" role="switch" aria-labelledby="machine-awake-label" aria-describedby={`machine-awake-status ${collapseSafety() ? "machine-awake-summary" : "machine-awake-caveat"}`}
             checked={awake().checked} disabled={awake().disabled}
             onChange={(event) => {
               setKeepAwake.mutate(event.currentTarget.checked)
@@ -222,14 +291,14 @@ export function MachineSettings(props: { readonly phoneLayout: boolean }): JSX.E
         </Show>
       </div>
       <p id="machine-awake-status" class="field__hint machine-awake__status" data-tone={awake().tone} role="status" aria-live="polite">{awake().detail}</p>
-      <Show when={props.phoneLayout}>
+      <Show when={collapseSafety()}>
         <p id="machine-awake-summary" class="field__hint machine-awake__caveat">{keepAwakeBatteryCaution}</p>
         <button type="button" class="button button--ghost machine-awake__help" aria-expanded={safetyOpen()} aria-controls="machine-awake-safety"
           onClick={() => setSafetyOpen((open) => !open)}>
           Keep-awake safety details<Icon name="chevron-down" size={16} />
         </button>
       </Show>
-      <Collapsible id="machine-awake-safety" open={!props.phoneLayout || safetyOpen()}>
+      <Collapsible id="machine-awake-safety" open={!collapseSafety() || safetyOpen()}>
         <p id="machine-awake-caveat" class="field__hint machine-awake__caveat">{awake().caveat}</p>
       </Collapsible>
     </div>
@@ -284,6 +353,21 @@ export function MachineSettings(props: { readonly phoneLayout: boolean }): JSX.E
   </Section>
 }
 
+const ExternalNotificationsProjectsLink = lazy(() =>
+  import("../../ui/link").then((mod) => ({
+    default: () => (
+      <mod.Link
+        to="/remote/projects"
+        class="button button--secondary button--small"
+        ariaLabel="Choose external notifications in Projects"
+        aria-describedby="external-notifications-summary"
+      >
+        Choose in Projects
+      </mod.Link>
+    ),
+  })),
+)
+
 export function ExternalNotificationSettings(): JSX.Element {
   const remote = useRemote()
   return <Section id="external-notification-settings" category="Notifications" title="External notifications" hint="Limits System alerts and closed-app push by Session. In-app notices, pending requests and decisions are never hidden.">
@@ -292,7 +376,9 @@ export function ExternalNotificationSettings(): JSX.Element {
         <span class="defs__key" id="external-notifications-label">Currently</span>
         <span class="defs__value">
           <span id="external-notifications-summary" data-filter-summary>{filterSummary(remote.state().notificationFilter)}</span>
-          <Link to="/remote/projects" class="button button--secondary button--small" ariaLabel="Choose external notifications in Projects" aria-describedby="external-notifications-summary">Choose in Projects</Link>
+          <Suspense fallback={<a href="/remote/projects" class="button button--secondary button--small" aria-label="Choose external notifications in Projects" aria-describedby="external-notifications-summary">Choose in Projects</a>}>
+            <ExternalNotificationsProjectsLink />
+          </Suspense>
         </span>
       </div>
     </div>
@@ -316,17 +402,159 @@ export function AppSettings(): JSX.Element {
   </Section>
 }
 
-export function PermissionSettings(): JSX.Element {
+export function PermissionSettings(props: {
+  readonly capabilities?: Readonly<Record<string, unknown>>
+  readonly machine?: string
+  readonly onOpenDiagnostics?: (source?: HTMLElement) => void
+  readonly onOpenSettingsUrl?: (url: string) => void
+} = {}): JSX.Element {
+  const remote = useRemote()
   const [open, setOpen] = createSignal(false)
-  return <Section id="permission-settings" category="Permissions" title="Permissions" hint="Rules you saved with Always allow.">
-    <div class="settings__actions settings__actions--compact">
-      <button type="button" class="settings__action" aria-expanded={open()} aria-controls="permission-settings-rules" onClick={() => setOpen(!open())}>Review saved rules</button>
-    </div>
-    <div id="permission-settings-rules" class="settings__disclosure" hidden={!open()}>
-      <p>Saved permissions are managed in YCoding on the enrolled machine.</p>
-      <p class="field__hint">Session requests are answered in the conversation.</p>
-    </div>
-  </Section>
+  const [checking, setChecking] = createSignal(false)
+  const [report, setReport] = createSignal(readCapabilityMap(undefined))
+  const accessSource = () => {
+    const scope = remote.scope()
+    const owner = remote.state().owner?.id
+    const sessionID = remote.state().activeSessionID
+    if (!scope || !owner || !sessionID || remote.state().transport.kind !== "open") return undefined
+    return { ...scope, owner, sessionID }
+  }
+  const access = accessCapabilities(accessSource, (next) => {
+    setReport(next)
+    setChecking(false)
+  })
+  const recheck = () => {
+    if (props.capabilities !== undefined) return
+    if (!accessSource()) {
+      setChecking(false)
+      access.clear()
+      return
+    }
+    setChecking(true)
+    void access.refresh(remote.store.link.request).finally(() => setChecking(false))
+  }
+  createEffect(() => {
+    if (props.capabilities !== undefined) return
+    const target = accessSource()
+    if (!target) {
+      access.clear()
+      return
+    }
+    recheck()
+  })
+  onMount(() => {
+    if (props.capabilities !== undefined) return
+    const onVisible = () => {
+      if (document.visibilityState === "visible") recheck()
+    }
+    window.addEventListener("focus", recheck)
+    document.addEventListener("visibilitychange", onVisible)
+    onCleanup(() => {
+      window.removeEventListener("focus", recheck)
+      document.removeEventListener("visibilitychange", onVisible)
+      access.clear()
+    })
+  })
+  const capabilities = () => props.capabilities ?? report().capabilities
+  const machineName = () => props.machine ?? report().machine ?? remote.state().devices.find((device) => device.id === remote.state().activeDeviceID)?.name
+  const grantRows = createMemo(() =>
+    macCapabilityRows(capabilities(), { macControl: true, voice: true }).map((row) => ({
+      ...row,
+      statusLabel: row.status === "unknown" ? (checking() ? "Checking…" : "Not checked") : row.statusLabel,
+    })),
+  )
+  const consent = () => remote.state().telemetryConsent
+  const consentChecked = () => consent().consent?.enabled ?? consent().status === "enabled"
+  const consentStatusLabel = () => {
+    if (consentChecked()) return "On"
+    if (consent().status === "disabled" || consent().consent?.enabled === false) return "Off"
+    if (consent().status === "undecided") return "Not decided"
+    return "Status not received"
+  }
+  const consentStatusDetail = () => {
+    if (consent().error) return consent().error
+    if (consent().status === "unsupported") return "Update YCoding on this machine to manage local measurements."
+    if (consent().status === "failed") return "Could not confirm the local measurements setting."
+    return ""
+  }
+  return <>
+    <Section id="privacy-mac-grants" category="On this Mac" title="On this Mac" hint={machineName() ? `Actual device grants reported by ${machineName()}.` : "Actual device grants reported by the connected machine."}>
+      <div class="defs">
+        <For each={grantRows()}>{(row) => (
+          <div class="defs__row" data-status={row.status}>
+            <span class="defs__key">
+              <strong>{row.label}</strong>
+              <span class="field__hint">{row.detail}</span>
+            </span>
+            <span class="defs__value">
+              <span role="status">{row.statusLabel}</span>
+              <Show when={row.status === "missing" && props.onOpenSettingsUrl && isAllowedSettingsUrl(row.settingsUrl)}>
+                <button
+                  type="button"
+                  class="button button--secondary button--small"
+                  aria-label={`Open Settings for ${row.label}`}
+                  onClick={() => {
+                    if (isAllowedSettingsUrl(row.settingsUrl)) props.onOpenSettingsUrl?.(row.settingsUrl)
+                  }}
+                >
+                  Open Settings
+                </button>
+              </Show>
+            </span>
+          </div>
+        )}</For>
+      </div>
+      <div class="settings__actions settings__actions--compact">
+        <button type="button" class="settings__action" disabled={checking() || (props.capabilities === undefined && !accessSource())} onClick={recheck}>
+          {checking() ? "Checking…" : "Recheck access"}
+        </button>
+      </div>
+    </Section>
+    <Section id="privacy-data-settings" category="Data" title="Data" hint="Local measurement preferences and diagnostics for this machine.">
+      <div class="defs">
+        <div class="defs__row" aria-busy={consent().status === "loading"}>
+          <span class="defs__key" id="privacy-local-measurements-label">Save local measurements</span>
+          <span class="defs__value">
+            <label class="switch">
+              <input
+                type="checkbox"
+                aria-labelledby="privacy-local-measurements-label"
+                aria-describedby="privacy-local-measurements-help privacy-local-measurements-status"
+                checked={consentChecked()}
+                disabled={remote.state().transport.kind !== "open" || ["loading", "unsupported", "failed"].includes(consent().status)}
+                onChange={(event) => {
+                  void remote.store.setTelemetryConsent(event.currentTarget.checked)
+                }}
+              />
+              <span>{consentStatusLabel()}</span>
+            </label>
+            <span class="field__hint" id="privacy-local-measurements-help">Store timing data without prompts or replies on this machine only.</span>
+            <span class="field__hint" id="privacy-local-measurements-status" role="status" aria-live="polite">{consentStatusDetail()}</span>
+          </span>
+        </div>
+        <Show when={props.onOpenDiagnostics}>
+          <div class="defs__row">
+            <span class="defs__key">Diagnostics</span>
+            <span class="defs__value">
+              <span class="field__hint">Connection and latency details.</span>
+              <button type="button" class="button button--secondary button--small" onClick={(event) => props.onOpenDiagnostics?.(event.currentTarget)}>
+                Open diagnostics
+              </button>
+            </span>
+          </div>
+        </Show>
+      </div>
+    </Section>
+    <Section id="permission-settings" category="Permissions" title="Permissions" hint="Rules you saved with Always allow.">
+      <div class="settings__actions settings__actions--compact">
+        <button type="button" class="settings__action" aria-expanded={open()} aria-controls="permission-settings-rules" onClick={() => setOpen(!open())}>Review saved rules</button>
+      </div>
+      <div id="permission-settings-rules" class="settings__disclosure" hidden={!open()}>
+        <p>Saved permissions are managed in YCoding on the enrolled machine.</p>
+        <p class="field__hint">Session requests are answered in the conversation.</p>
+      </div>
+    </Section>
+  </>
 }
 
 export function LatencySettings(): JSX.Element {
@@ -460,6 +688,8 @@ const sectionIcons = {
   Devices: "devices",
   App: "monitor",
   Permissions: "shield",
+  "On this Mac": "monitor",
+  Data: "shield",
   Diagnostics: "zap",
   Appearance: "sparkles",
   Office: "office",
@@ -472,6 +702,7 @@ function Section(props: {
   readonly category: keyof typeof sectionIcons
   readonly title: string
   readonly hint?: string
+  readonly headAction?: JSX.Element
   readonly children: JSX.Element
 }): JSX.Element {
   return (
@@ -479,6 +710,7 @@ function Section(props: {
       <div class="settings__head">
         <Icon name={sectionIcons[props.category]} size={16} />
         <h2 id={props.id}>{props.title}</h2>
+        <Show when={props.headAction}>{props.headAction}</Show>
         <Show when={props.hint}><p class="settings__hint">{props.hint}</p></Show>
       </div>
       <div class="settings__body">{props.children}</div>
@@ -561,148 +793,107 @@ export function AccountSettings(): JSX.Element {
  * on a command line: the enroll command carries only the enrollment identifier and the
  * relay origin, because the CLI reads the code from a hidden prompt.
  */
-export function DeviceSettings(): JSX.Element {
+export function DeviceSettings(props: {
+  readonly pairingCard?: boolean
+  readonly showRefresh?: boolean
+  readonly onCancelPairing?: () => void
+} = {}): JSX.Element {
   const remote = useRemote()
   const http = createRemoteHttp()
   const [enrollment, setEnrollment] = createSignal<EnrollmentInstructions | undefined>(undefined)
+  const [issuing, setIssuing] = createSignal(false)
+  const [refreshing, setRefreshing] = createSignal(false)
   const [error, setError] = createSignal<string | undefined>(undefined)
   const [removal, setRemoval] = createSignal<{ readonly id?: string; readonly name: string; readonly trigger: HTMLButtonElement }>()
   const [removing, setRemoving] = createSignal(false)
   const [removalError, setRemovalError] = createSignal<string>()
   let enrollmentTrigger: HTMLButtonElement | undefined
   const state = () => remote.state()
+  const showRefresh = () => props.showRefresh ?? Boolean(props.pairingCard)
+  const refreshDevices = async () => {
+    if (refreshing()) return
+    setRefreshing(true)
+    await remote.store.load().finally(() => setRefreshing(false))
+  }
   const devices = () => deviceAvailabilityView(accountReadState({ connection: state().connection, owner: state().owner }), state().devices.length)
+  const owner = createMemo(() => state().owner?.id)
+  let revision = 0
+  createEffect(() => {
+    owner()
+    props.pairingCard
+    revision++
+    setEnrollment(undefined)
+    setIssuing(false)
+    setError(undefined)
+    setRemoval(undefined)
+    setRemoving(false)
+    setRemovalError(undefined)
+    onCleanup(() => { revision++ })
+  })
+  const current = (issued: EnrollmentInstructions) => {
+    if (issued !== enrollment()) return false
+    if (issued.expiresAt > Date.now()) return true
+    const restore = document.activeElement?.closest("[data-enrollment-expires]")
+    setEnrollment(undefined)
+    setError("Enrollment code expired. Create a new code to pair a device.")
+    if (restore) queueMicrotask(() => enrollmentTrigger?.focus({ preventScroll: true }))
+    return false
+  }
+  createEffect(() => {
+    const issued = enrollment()
+    if (!issued) return
+    const expire = () => { current(issued) }
+    const timer = window.setTimeout(expire, Math.max(0, issued.expiresAt - Date.now()))
+    document.addEventListener("visibilitychange", expire)
+    window.addEventListener("pageshow", expire)
+    onCleanup(() => {
+      window.clearTimeout(timer)
+      document.removeEventListener("visibilitychange", expire)
+      window.removeEventListener("pageshow", expire)
+    })
+  })
+  const issue = async () => {
+    if (!owner() || issuing()) return
+    const request = revision
+    setIssuing(true)
+    setError(undefined)
+    setEnrollment(undefined)
+    const result = await remote.store.createEnrollment()
+    if (revision !== request) return
+    setIssuing(false)
+    if (!result.ok) {
+      setError(result.message)
+      return
+    }
+    const issued = enrollmentInstructions(result.value, window.location.origin)
+    if (!(issued.expiresAt > Date.now())) {
+      setError("Enrollment code expired. Create a new code to pair a device.")
+      return
+    }
+    setEnrollment(issued)
+  }
   const remove = async (dismiss: () => void) => {
     const selected = removal()
     if (!selected || removing()) return
+    const request = revision
     setRemoving(true)
     const result = await http.removeRevokedDevices(selected.id)
+    if (revision !== request) return
     if (!result.ok) {
       setRemovalError(result.message)
       setRemoving(false)
       return
     }
     await remote.store.load()
+    if (revision !== request) return
     setRemoving(false)
     setRemovalError(undefined)
     dismiss()
     queueMicrotask(() => (document.querySelector<HTMLButtonElement>('button[aria-label="Remove all revoked devices"]') ??
       document.querySelector<HTMLButtonElement>('.settings__section[aria-labelledby="device-settings"] .defs button'))?.focus())
   }
-  return (
-    <Section
-      id="device-settings"
-      category="Devices"
-      title="Devices"
-      hint={
-        devices().hint.length > 0
-          ? devices().hint
-          : "A machine appears here after the CLI enrolls it with a one-use code."
-      }
-    >
-      <p class="device-access-note">
-        <Icon name="shield" size={16} />
-        All existing and future Sessions are accessible while this device is connected.
-      </p>
-      <Show when={state().devices.length > 0}>
-        <div class="device-table" role="table" aria-label="Registered devices">
-          <div class="device-table__head" role="row">
-            <span role="columnheader">Device name</span>
-            <span role="columnheader">Registration</span>
-            <span role="columnheader">Connection</span>
-            <span role="columnheader">Last seen</span>
-            <span role="columnheader">Action</span>
-          </div>
-          <For each={state().devices}>
-            {(device) => (
-              <div class="device" role="row">
-                <div class="device__body" role="cell">
-                  <span class="device__name" data-tooltip={device.name}>{remote.deviceName(device)}</span>
-                </div>
-                <span class="device__registration" role="cell">{device.status === "revoked" ? "Revoked" : "Enrolled"}</span>
-                <span class="device__connection" role="cell">
-                  <span class={`status-dot status-dot--${device.status === "active" && device.online ? "online" : "offline"}`} aria-hidden="true" />
-                  {device.status === "revoked" ? "Disconnected" : device.online ? "Online" : "Offline"}
-                </span>
-                <span class="device__last-seen" role="cell">
-                  {device.lastSeenAt === undefined ? "Never seen" : new Date(device.lastSeenAt).toLocaleString()}
-                </span>
-                <Show when={device.status === "active"}>
-                  <span class="device__action" role="cell">
-                    <button
-                      type="button"
-                      class="button button--danger button--small"
-                      onClick={() => void remote.store.revokeDevice(device.id)}
-                    >
-                      Revoke
-                    </button>
-                  </span>
-                </Show>
-                <Show when={device.status === "revoked"}>
-                  <span class="device__action" role="cell">
-                    <button type="button" class="button button--secondary button--small" aria-label={`Remove ${device.name}`}
-                      disabled={removing()} onClick={(event) => { setRemovalError(undefined); setRemoval({ id: device.id, name: device.name, trigger: event.currentTarget }) }}>
-                      Remove
-                    </button>
-                  </span>
-                </Show>
-              </div>
-            )}
-          </For>
-        </div>
-      </Show>
-      <Show when={state().devices.some((device) => device.status === "revoked")}>
-        <div class="device-cleanup-actions">
-          <button type="button" class="button button--secondary button--small" aria-label="Remove all revoked devices"
-            disabled={removing()} onClick={(event) => { setRemovalError(undefined); setRemoval({ name: "all revoked devices", trigger: event.currentTarget }) }}>
-            Remove all revoked devices
-          </button>
-        </div>
-      </Show>
-      <Show when={removalError() && removal() === undefined}><p class="settings__hint" role="alert">{removalError()}</p></Show>
-      <Show when={removal()} keyed>
-        {(selected) => {
-          let close: (() => void) | undefined
-          return <Modal class="overlay--confirm overlay--device-cleanup" label={selected.id === undefined ? "Remove all revoked devices" : "Remove revoked device"}
-            returnFocus={selected.trigger} onClose={() => setRemoval(undefined)} requestClose={(handoff) => { close = handoff }}>
-            <p>{selected.id === undefined
-              ? "Remove all revoked machines from this account? Enrolled machines stay registered."
-              : `Remove ${selected.name} from this account? This cannot be undone.`}</p>
-            <Show when={removalError()}><p class="settings__hint" role="alert">{removalError()}</p></Show>
-            <div class="device-cleanup-actions">
-              <button type="button" class="button button--secondary" onClick={() => close?.()}>Cancel</button>
-              <button type="button" class="button button--danger" data-confirm-remove disabled={removing()} onClick={() => void remove(() => close?.())}>
-                {removing() ? "Removing…" : selected.id === undefined ? "Remove revoked devices" : "Remove device"}
-              </button>
-            </div>
-          </Modal>
-        }}
-      </Show>
-      <div class="defs">
-        <div class="defs__row">
-          <span class="defs__key">Enrollment</span>
-          <span class="defs__value">
-            <button
-              ref={enrollmentTrigger}
-              type="button"
-              class="button button--secondary button--small"
-              onClick={() => {
-                setError(undefined)
-                void remote.store.createEnrollment().then((result) => {
-                  if (!result.ok) {
-                    setError(result.message)
-                    return
-                  }
-                  setEnrollment(enrollmentInstructions(result.value, window.location.origin))
-                })
-              }}
-            >
-              <Icon name="key" size={16} />
-              Create enrollment code
-            </button>
-          </span>
-        </div>
-      </div>
+  const enrollmentHandoff = () => (
+    <>
       <Show when={error()}>
         <p class="settings__hint" role="status">
           {error()}
@@ -710,14 +901,14 @@ export function DeviceSettings(): JSX.Element {
       </Show>
       <Show when={enrollment()}>
         {(handoff) => (
-          <>
+          <div data-enrollment-expires={handoff().expiresAt}>
             <figure class="code-block">
               <figcaption class="code-block__head">
                 <span class="code-block__label">On the machine running YCoding</span>
                 <button
                   type="button"
                   class="button button--ghost button--small code-block__copy"
-                  onClick={() => void navigator.clipboard?.writeText(handoff().command)}
+                  onClick={() => { if (current(handoff())) void navigator.clipboard?.writeText(handoff().command) }}
                 >
                   <Icon name="copy" size={16} />
                   Copy command
@@ -739,7 +930,7 @@ export function DeviceSettings(): JSX.Element {
                   <button
                     type="button"
                     class="button button--ghost button--small"
-                    onClick={() => void navigator.clipboard?.writeText(handoff().code)}
+                    onClick={() => { if (current(handoff())) void navigator.clipboard?.writeText(handoff().code) }}
                   >
                     <Icon name="copy" size={16} />
                     Copy code
@@ -757,12 +948,195 @@ export function DeviceSettings(): JSX.Element {
             </div>
             <p class="settings__hint">
               Enter this code at the command's hidden prompt before {new Date(handoff().expiresAt).toLocaleTimeString()}. The
-              command never carries it, and the code cannot be displayed again.
+              command never carries it, and the code cannot be displayed again. Hiding or leaving this screen does not revoke an
+              active code; it expires automatically.
             </p>
-          </>
+          </div>
         )}
       </Show>
-    </Section>
+    </>
+  )
+  const cancelPairing = () => {
+    revision++
+    setIssuing(false)
+    setEnrollment(undefined)
+    setError(undefined)
+    props.onCancelPairing?.()
+  }
+  return (
+    <Show
+      when={props.pairingCard}
+      fallback={
+        <Section
+          id="device-settings"
+          category="Devices"
+          title="Devices"
+          hint={
+            devices().hint.length > 0
+              ? devices().hint
+              : "A machine appears here after the CLI enrolls it with a one-use code."
+          }
+        >
+          <p class="device-access-note">
+            <Icon name="shield" size={16} />
+            All existing and future Sessions are accessible while this device is connected.
+          </p>
+          <Show when={state().devices.length > 0}>
+            <div class="device-table" role="table" aria-label="Registered devices">
+              <div class="device-table__head" role="row">
+                <span role="columnheader">Device name</span>
+                <span role="columnheader">Registration</span>
+                <span role="columnheader">Connection</span>
+                <span role="columnheader">Last seen</span>
+                <span role="columnheader">Action</span>
+              </div>
+              <For each={state().devices}>
+                {(device) => (
+                  <div class="device" role="row">
+                    <div class="device__body" role="cell">
+                      <span class="device__name" data-tooltip={device.name}>{remote.deviceName(device)}</span>
+                    </div>
+                    <span class="device__registration" role="cell">{device.status === "revoked" ? "Revoked" : "Enrolled"}</span>
+                    <span class="device__connection" role="cell">
+                      <span class={`status-dot status-dot--${device.status === "active" && device.online ? "online" : "offline"}`} aria-hidden="true" />
+                      {device.status === "revoked" ? "Disconnected" : device.online ? "Online" : "Offline"}
+                    </span>
+                    <span class="device__last-seen" role="cell">
+                      {device.lastSeenAt === undefined ? "Never seen" : new Date(device.lastSeenAt).toLocaleString()}
+                    </span>
+                    <Show when={device.status === "active"}>
+                      <span class="device__action" role="cell">
+                        <button
+                          type="button"
+                          class="button button--danger button--small"
+                          onClick={() => void remote.store.revokeDevice(device.id)}
+                        >
+                          Revoke
+                        </button>
+                      </span>
+                    </Show>
+                    <Show when={device.status === "revoked"}>
+                      <span class="device__action" role="cell">
+                        <button type="button" class="button button--secondary button--small" aria-label={`Remove ${device.name}`}
+                          disabled={removing()} onClick={(event) => { setRemovalError(undefined); setRemoval({ id: device.id, name: device.name, trigger: event.currentTarget }) }}>
+                          Remove
+                        </button>
+                      </span>
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
+          <Show when={state().devices.some((device) => device.status === "revoked")}>
+            <div class="device-cleanup-actions">
+              <button type="button" class="button button--secondary button--small" aria-label="Remove all revoked devices"
+                disabled={removing()} onClick={(event) => { setRemovalError(undefined); setRemoval({ name: "all revoked devices", trigger: event.currentTarget }) }}>
+                Remove all revoked devices
+              </button>
+            </div>
+          </Show>
+          <Show when={removalError() && removal() === undefined}><p class="settings__hint" role="alert">{removalError()}</p></Show>
+          <Show when={removal()} keyed>
+            {(selected) => {
+              let close: (() => void) | undefined
+              return <Modal class="overlay--confirm overlay--device-cleanup" label={selected.id === undefined ? "Remove all revoked devices" : "Remove revoked device"}
+                returnFocus={selected.trigger} onClose={() => setRemoval(undefined)} requestClose={(handoff) => { close = handoff }}>
+                <p>{selected.id === undefined
+                  ? "Remove all revoked machines from this account? Enrolled machines stay registered."
+                  : `Remove ${selected.name} from this account? This cannot be undone.`}</p>
+                <Show when={removalError()}><p class="settings__hint" role="alert">{removalError()}</p></Show>
+                <div class="device-cleanup-actions">
+                  <button type="button" class="button button--secondary" onClick={() => close?.()}>Cancel</button>
+                  <button type="button" class="button button--danger" data-confirm-remove disabled={removing()} onClick={() => void remove(() => close?.())}>
+                    {removing() ? "Removing…" : selected.id === undefined ? "Remove revoked devices" : "Remove device"}
+                  </button>
+                </div>
+              </Modal>
+            }}
+          </Show>
+          <div class="defs">
+            <div class="defs__row">
+              <span class="defs__key">Enrollment</span>
+              <span class="defs__value">
+                <button
+                  ref={enrollmentTrigger}
+                  type="button"
+                  class="button button--secondary button--small"
+                  disabled={issuing() || !owner()}
+                  aria-busy={issuing()}
+                  onClick={() => void issue()}
+                >
+                  <Icon name="key" size={16} />
+                  {issuing() ? "Creating enrollment code…" : "Create enrollment code"}
+                </button>
+                <Show when={showRefresh()}>
+                  <button
+                    type="button"
+                    class="button button--secondary button--small"
+                    aria-label="Refresh"
+                    disabled={refreshing()}
+                    aria-busy={refreshing()}
+                    onClick={() => void refreshDevices()}
+                  >
+                    <Icon name="refresh" size={14} />
+                    {refreshing() ? "Refreshing…" : "Refresh"}
+                  </button>
+                </Show>
+              </span>
+            </div>
+          </div>
+          {enrollmentHandoff()}
+        </Section>
+      }
+    >
+      <div class="device-pairing-stage" data-pairing-stage>
+        <section class="device-pairing-card" data-pairing-card aria-labelledby="device-pairing-title">
+          <div class="device-pairing-card__head">
+            <h2 id="device-pairing-title" class="device-pairing-card__title">Pair this device</h2>
+            <p class="settings__hint">Create a one-use enrollment code and enter it at the CLI prompt. Codes expire automatically and never appear in URLs.</p>
+          </div>
+          <p class="device-access-note">
+            <Icon name="shield" size={16} />
+            All existing and future Sessions are accessible while this device is connected.
+          </p>
+          <div class="device-pairing-card__actions">
+            <button
+              ref={enrollmentTrigger}
+              type="button"
+              class="button button--primary device-pairing-card__primary"
+              disabled={issuing() || !owner()}
+              aria-busy={issuing()}
+              onClick={() => void issue()}
+            >
+              <Icon name="key" size={16} />
+              {issuing() ? "Creating enrollment code…" : enrollment() ? "Replace enrollment code" : "Create enrollment code"}
+            </button>
+            <button
+              type="button"
+              class="button button--ghost device-pairing-card__cancel"
+              onClick={cancelPairing}
+            >
+              {enrollment() ? "Back to devices" : "Cancel"}
+            </button>
+            <Show when={showRefresh()}>
+              <button
+                type="button"
+                class="button button--ghost button--small device-pairing-card__refresh"
+                aria-label="Refresh"
+                disabled={refreshing()}
+                aria-busy={refreshing()}
+                onClick={() => void refreshDevices()}
+              >
+                <Icon name="refresh" size={14} />
+                {refreshing() ? "Refreshing…" : "Refresh"}
+              </button>
+            </Show>
+          </div>
+          {enrollmentHandoff()}
+        </section>
+      </div>
+    </Show>
   )
 }
 
@@ -774,13 +1148,29 @@ export function DeviceSettings(): JSX.Element {
  */
 export function AppearanceSettings(props: { readonly accentRow?: JSX.Element; readonly showAnimations?: boolean } = {}): JSX.Element {
   const theme = useTheme()
+  const [helpOpen, setHelpOpen] = createSignal(false)
   return (
     <Section
       id="appearance-settings"
       category="Appearance"
       title="Color scheme"
-      hint="Dark, light or follow your device. One Dark Pro paints dark mode only. With System and the default scheme, a system request for more contrast applies High contrast."
+      headAction={
+        <button
+          type="button"
+          class="preferences__help-toggle"
+          aria-label="Color scheme help"
+          aria-expanded={helpOpen()}
+          aria-controls="appearance-help"
+          data-tooltip="Theme and contrast details"
+          onClick={() => setHelpOpen((open) => !open)}
+        >
+          <Icon name="help" size={16} />
+        </button>
+      }
     >
+      <p id="appearance-help" class="settings__hint preferences__help-copy" hidden={!helpOpen()}>
+        Dark, light or follow your device. Color schemes apply on top of Light, Dark, or System; One Dark Pro paints dark mode only. With System and the default scheme, a system request for more contrast applies High contrast.
+      </p>
       <div class="list appearance-segments">
         <span class="preferences__sr-only" id="theme-label">Theme</span>
         <div class="preferences__themes" role="radiogroup" aria-labelledby="theme-label">
@@ -817,11 +1207,9 @@ export function AppearanceSettings(props: { readonly accentRow?: JSX.Element; re
             }}
           </For>
         </div>
-        <div class="list__row">
-          <span class="list__label">
-            Named theme
-            <small>Applies on top of Dark, Light, or System.</small>
-          </span>
+        <Show when={props.accentRow}>{props.accentRow}</Show>
+        <div class="list__row preferences__scheme-row">
+          <span class="list__label">Named theme</span>
           <span class="list__control">
             <CustomSelect
               class="scheme-select"
@@ -835,7 +1223,6 @@ export function AppearanceSettings(props: { readonly accentRow?: JSX.Element; re
             />
           </span>
         </div>
-        <Show when={props.accentRow}>{props.accentRow}</Show>
         <Show when={props.showAnimations !== false}>
           <div class="list__row">
             <span class="list__label">Animations</span>
@@ -864,10 +1251,6 @@ const bubbleOptions: readonly { readonly id: OfficePreferences["bubbles"]; reado
   { id: "status", label: "Status" },
   { id: "excerpt", label: "Completed text" },
 ]
-const switchOptions: readonly { readonly id: boolean; readonly label: string }[] = [
-  { id: true, label: "On" },
-  { id: false, label: "Off" },
-]
 const qualityOptions: readonly { readonly id: OfficePreferences["quality"]; readonly label: string }[] = [
   { id: "standard", label: "Standard · 30 FPS" },
   { id: "battery", label: "Battery · 20 FPS" },
@@ -884,15 +1267,15 @@ export function OfficeSettings(props: { readonly office: OfficeSettingsStore }):
       hint="Presentation choices for the Office view, stored in this browser. They never change Sessions, drafts, requests, or your account."
     >
       <div class="list office-settings">
-        <ChoiceRow id="office-view" label="Workspace view" detail="Conversation stays the default. Office shows the same Session, requests, and composer." options={presentationOptions} value={props.office.presentation()} onChange={props.office.present} />
-        <ChoiceRow id="office-motion" label="Motion" detail="Your system's reduced-motion setting always applies." options={motionOptions} value={preferences().motion} onChange={(motion) => props.office.update({ motion })} />
-        <ChoiceRow id="office-bubbles" label="Bubbles" detail="Status describes reported activity. Completed text shows short excerpts of finished replies above characters." options={bubbleOptions} value={preferences().bubbles} onChange={(bubbles) => props.office.update({ bubbles })} />
-        <ChoiceRow id="office-labels" label="Character labels" detail="The office session list always stays labelled." options={switchOptions} value={preferences().labels} onChange={(labels) => props.office.update({ labels })} />
-        <ChoiceRow id="office-follow" label="Follow selected character" detail="Panning pauses following until you select a character again." options={switchOptions} value={preferences().followSelected} onChange={(followSelected) => props.office.update({ followSelected })} />
+        <ChoiceRow id="office-view" label="Workspace view" detail="Conversation stays the default. Office shows the same Session, requests, and composer, using the Office floor on phones and the detailed map on wider screens." options={presentationOptions} value={props.office.presentation()} onChange={props.office.present} />
+        <OfficeSwitchRow id="office-labels" label="Character labels" detail="The office session list always stays labelled." checked={preferences().labels} onChange={(labels) => props.office.update({ labels })} />
+        <OfficeSwitchRow id="office-follow" label="Follow selected character" detail="Panning pauses following until you select a character again." checked={preferences().followSelected} onChange={(followSelected) => props.office.update({ followSelected })} />
+        <ChoiceRow id="office-bubbles" label="Speech bubbles" detail="Status shows activity; Completed text shows short reply excerpts." options={bubbleOptions} value={preferences().bubbles} onChange={(bubbles) => props.office.update({ bubbles })} />
         <ChoiceRow id="office-quality" label="Rendering quality" detail="Changing quality restarts only the office renderer, not the connection." options={qualityOptions} value={preferences().quality} onChange={(quality) => props.office.update({ quality })} />
+        <ChoiceRow id="office-motion" label="Motion" detail="Your system's reduced-motion setting always applies." options={motionOptions} value={preferences().motion} onChange={(motion) => props.office.update({ motion })} />
         <div class="list__row">
-          <span class="list__label" id="office-reset">
-            Reset office appearance
+          <span class="list__label">
+            <span id="office-reset">Reset office appearance</span>
             <span class="list__detail" id="office-reset-detail">Restores these defaults and recenters the office. Sessions, drafts, and your account stay unchanged.</span>
           </span>
           <span class="list__control">
@@ -917,8 +1300,43 @@ export function OfficeSettings(props: { readonly office: OfficeSettingsStore }):
   )
 }
 
-export function VoiceSettings(): JSX.Element {
-  return <VoiceAudioPage />
+export function VoiceSettings(props: {
+  readonly screen: VoicePageScreen
+  readonly registerReset: (handler: (() => void) | undefined) => void
+}): JSX.Element {
+  return <Show when={props.screen === 56} fallback={<VoiceAudioPage screen={props.screen} />}>
+    <VoiceAudioSettingsSection registerReset={props.registerReset} />
+  </Show>
+}
+
+function OfficeSwitchRow(props: {
+  readonly id: string
+  readonly label: string
+  readonly detail: string
+  readonly checked: boolean
+  readonly onChange: (value: boolean) => void
+}): JSX.Element {
+  return (
+    <div class="list__row">
+      <span class="list__label">
+        <span id={`${props.id}-label`}>{props.label}</span>
+        <span class="list__detail" id={`${props.id}-detail`}>{props.detail}</span>
+      </span>
+      <span class="list__control">
+        <button
+          type="button"
+          class="preferences__switch"
+          role="switch"
+          aria-labelledby={`${props.id}-label`}
+          aria-describedby={`${props.id}-detail`}
+          aria-checked={props.checked}
+          onClick={() => props.onChange(!props.checked)}
+        >
+          <span class="preferences__switch-track" aria-hidden="true" />
+        </button>
+      </span>
+    </div>
+  )
 }
 
 function ChoiceRow<Value extends string | boolean>(props: {

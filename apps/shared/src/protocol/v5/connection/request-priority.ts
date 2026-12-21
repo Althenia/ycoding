@@ -81,6 +81,7 @@ export function requestPriority(operation: string): RequestPriority {
     case "session.command":
     case "session.turn.start":
     case "session.turn.steer":
+    case "session.pending.edit":
     case "session.pending.steer":
     case "session.pending.remove":
       return "intent"

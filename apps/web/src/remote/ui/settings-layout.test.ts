@@ -83,7 +83,35 @@ describe("icon-led Settings sections", () => {
     expect(declared(css, ".settings__section")["counter-increment"]).toBeUndefined()
     expect(declared(css, ".settings__ordinal::before")).toEqual({})
     const tsx = await read("settings.tsx")
-    expect(tsx.match(/<Section\b/g)?.length).toBe(10)
+    const sectionStarts = [...tsx.matchAll(/<Section\b/g)].map((match) => match.index)
+    const sectionIDs = sectionStarts.map((start) => {
+      let depth = 0
+      let end = start
+      while (end < tsx.length) {
+        const ch = tsx[end]
+        if (ch === "{") depth += 1
+        else if (ch === "}") depth -= 1
+        else if (ch === ">" && depth === 0) break
+        end += 1
+      }
+      const openTag = tsx.slice(start, end + 1)
+      return openTag.match(/\bid="([^"]+)"/)?.[1]
+    })
+    expect(sectionIDs.every((id): id is string => Boolean(id))).toBe(true)
+    expect(sectionIDs).toEqual([
+      "machine-settings",
+      "external-notification-settings",
+      "app-settings",
+      "privacy-mac-grants",
+      "privacy-data-settings",
+      "permission-settings",
+      "latency-settings",
+      "account-settings",
+      "device-settings",
+      "appearance-settings",
+      "office-settings",
+      "notification-settings",
+    ])
     const shell = await read("settings-page.tsx")
     expect(shell).toContain("<OfficeSettings office={props.office} />")
     expect(shell).not.toMatch(/settings-accordion|aria-expanded[^\n]*settings__section/)
@@ -214,7 +242,14 @@ describe("v3 Settings page W102, W25, and presentation contracts", () => {
     expect(pageTsx).toContain("<small>Account & devices</small>")
     expect(pageTsx).toContain('<SwitchControl')
     expect(pageTsx).toMatch(/label="Sandbox"[\s\S]{0,180}disabled=\{!enabled\(\)\}/)
-    expect(pageTsx).toContain("current().id === 49 || current().id === 52")
+    const resetGuard = pageTsx.match(/<Show when=\{([^}]+)\}>\s*<button type="button" class="preferences__reset"/)?.[1] ?? ""
+    for (const condition of ["current().id === 49", "current().id === 50", "current().id === 52", "voiceOverview()"]) {
+      expect(resetGuard).toContain(condition)
+    }
+    for (const id of [49, 50, 52, 56]) {
+      const arm = pageTsx.match(new RegExp(`<Match when=\\{current\\(\\)\\.id === ${id}\\}>((?:(?!<\\/Match>)[\\s\\S])*)<\\/Match>`))?.[1] ?? ""
+      expect(arm, `Match arm ${id} must register reset handler`).toContain("registerReset={(handler) => { pageReset = handler }}")
+    }
     expect(pageTsx).not.toContain(">Reset shortcuts</button>")
     expect(pageCss).toContain(".preferences__person-avatar")
     expect(pageCss).toContain("#notification-settings")
@@ -223,5 +258,75 @@ describe("v3 Settings page W102, W25, and presentation contracts", () => {
     expect(pageCss).toContain(".preferences .office-settings .filters")
     expect(pageCss).toMatch(/:root\[data-density="Compact"\][\s\S]{0,240}\.preferences \.settings \.list__row/)
     expect(pageCss).toMatch(/:root\[data-density="Compact"\][\s\S]{0,240}\.preferences \.defs__row/)
+  })
+
+  test("aligns Settings rail/button geometry, search input padding, mobile wrapping specificity, and grid containment with v3", async () => {
+    const pageCss = await read("settings-page.css")
+    expect(pageCss).toMatch(/\.preferences__rail\s+input\s*\{[^}]*padding:\s*0/)
+    expect(pageCss).toMatch(/\.preferences__themes\s*\{[^}]*margin-block-end:\s*8px/)
+    expect(pageCss).toMatch(/\.preferences__rail\s+button[^{]*\{[^}]*border-radius:\s*10px/)
+    expect(pageCss).toMatch(/\.preferences\s+\.settings__body\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/)
+    expect(pageCss).toMatch(/\.preferences\s+\.settings\s+\.preferences__accent-row\s*>\s*\.list__label\s*\{[^}]*flex:\s*1\s+0\s+100%/)
+    expect(pageCss).toMatch(/@media\s*\(max-width:\s*760px\)[\s\S]*\.preferences__themes\s*\{[^}]*gap:\s*14px/)
+    expect(pageCss).toMatch(/@media\s*\(max-width:\s*760px\)[\s\S]*\.preferences__swatches\s*\{[^}]*gap:\s*10px/)
+  })
+
+  test("aligns Appearance order, Office v3 row order and switches, select/key styling, and defs hint wrapping", async () => {
+    const [settingsTsx, pageTsx, pageCss] = await Promise.all([
+      read("settings.tsx"),
+      read("settings-page.tsx"),
+      read("settings-page.css"),
+    ])
+    const appearance = settingsTsx.slice(settingsTsx.indexOf("export function AppearanceSettings("), settingsTsx.indexOf("const presentationOptions:"))
+    expect(appearance.indexOf("<Show when={props.accentRow}>")).toBeGreaterThan(-1)
+    expect(appearance.indexOf("Named theme")).toBeGreaterThan(appearance.indexOf("<Show when={props.accentRow}>"))
+
+    const office = settingsTsx.slice(settingsTsx.indexOf("export function OfficeSettings("), settingsTsx.indexOf("export function VoiceSettings("))
+    const ids = ["office-view", "office-labels", "office-follow", "office-bubbles", "office-quality", "office-motion"]
+    const positions = ids.map((id) => office.indexOf(`id="${id}"`))
+    expect(positions.every((pos) => pos > -1)).toBe(true)
+    expect([...positions].sort((a, b) => a - b)).toEqual(positions)
+    expect(office).toContain('label="Speech bubbles"')
+    expect(office).toMatch(/<OfficeSwitchRow[^>]*id="office-labels"/)
+    expect(office).toMatch(/<OfficeSwitchRow[^>]*id="office-follow"/)
+
+    expect(pageTsx).toContain('class="preferences__link-action"')
+    expect(pageCss).toMatch(/\.preferences__theme\s*\{[^}]*1\.45/)
+    expect(pageCss).toMatch(/\.preferences\s+select\s*\{[^}]*background:\s*var\(--pref-field\)/)
+    expect(pageCss).toMatch(/\.preferences__key-button\s*\{[^}]*var\(--yc-font-mono\)/)
+    expect(pageCss).toMatch(/\.preferences\s+\.defs__row\s*>\s*\.defs__value\s*>\s*\.field__hint\s*\{[^}]*flex-basis:\s*100%/)
+  })
+
+  test("shows usable Office settings at phone width while keeping Office floor vs detailed map distinct", async () => {
+    const [settingsTsx, pageTsx] = await Promise.all([read("settings.tsx"), read("settings-page.tsx")])
+    const officeMatch = pageTsx.match(/<Match when=\{current\(\)\.id === 53\}>[\s\S]*?<\/Match>/)?.[0] ?? ""
+    expect(officeMatch).toContain("<OfficeSettings office={props.office} />")
+    expect(officeMatch).not.toContain("Office view is available on wider screens.")
+    expect(officeMatch).not.toMatch(/when=\{!props\.phoneLayout\}/)
+    expect(officeMatch).toMatch(/Office floor/i)
+    expect(officeMatch).toMatch(/wider screens/i)
+    expect(settingsTsx).toContain("detailed map")
+    expect(settingsTsx).toContain("Office floor")
+  })
+
+  test("omits standalone status footer on Settings, aligns breadcrumb header, uses dynamic account footer, and keeps Appearance help/named-theme non-displacing", async () => {
+    const [shellTsx, settingsTsx, pageTsx, pageCss] = await Promise.all([
+      read("shell.tsx"),
+      read("settings.tsx"),
+      read("settings-page.tsx"),
+      read("settings-page.css"),
+    ])
+    expect(shellTsx).toContain("!audioScreen() && !composerHostsFooter() && !settingsVisible()")
+    expect(pageTsx).not.toContain(">Personal<small>")
+    expect(pageTsx).toContain('<Icon name="chevron-left" size={17} />')
+    expect(pageTsx).toContain('<Icon name="chevron-right" size={16} />')
+    expect(settingsTsx).toContain('aria-controls="appearance-help"')
+    expect(settingsTsx).toContain('id="appearance-help"')
+    expect(settingsTsx).toContain('class="list__row preferences__scheme-row"')
+    expect(pageCss).toContain(".app--settings:not(.app--meetings) .top-bar .top-bar__wordmark")
+    expect(pageCss).toContain(".app--settings:not(.app--meetings) .top-bar .top-bar__slash")
+    expect(pageCss).toContain(".app--settings:not(.app--meetings) .top-bar .top-bar__menu")
+    expect(pageCss).toContain(".app--settings:not(.app--meetings) .top-bar .top-bar__caret")
+    expect(pageCss).toContain(".preferences .settings .list__row.preferences__scheme-row")
   })
 })

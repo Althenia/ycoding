@@ -294,3 +294,92 @@ fn panel_clears_ink_and_draw_mode_on_stop_pause_or_revocation() {
     assert!(panel.ink.strokes.is_empty());
     assert!(!panel.draw_mode);
 }
+
+#[test]
+fn pill_visual_state_blocks_non_clean_stops_and_mid_run_revocation() {
+    let mid_run_revoked = view(
+        active(),
+        Some(Report::parse(&json!({
+            "pill": false,
+            "capabilities": {
+                "accessibility": "granted",
+                "screenRecording": "missing"
+            }
+        }))),
+    );
+    assert_eq!(
+        pill_visual_state(&mid_run_revoked),
+        PillVisual::Blocked,
+        "mid-run capability revocation must switch pill visual state to Blocked immediately"
+    );
+    assert!(pill_status_copy(&mid_run_revoked).contains("Screen Recording"));
+
+    for reason in [
+        crate::interaction::StopReason::Rejected,
+        crate::interaction::StopReason::Expired,
+        crate::interaction::StopReason::Disconnected,
+        crate::interaction::StopReason::TargetLost,
+        crate::interaction::StopReason::Shutdown,
+    ] {
+        let stopped = view(
+            Read::Ready(Status::Stopped {
+                platform: Platform::Macos,
+                generation: generation(),
+                reason,
+                cleanup: crate::interaction::Cleanup::Complete,
+            }),
+            Some(pill_report(true)),
+        );
+        assert_eq!(
+            pill_visual_state(&stopped),
+            PillVisual::Blocked,
+            "non-clean stop reason {reason:?} must never render as Done"
+        );
+    }
+}
+
+#[test]
+fn panel_sync_scope_clears_draw_mode_and_strokes_on_display_or_scale_change() {
+    let mut panel = Panel::default();
+    panel.sync_scope(Some("gen-1"), (0.0, 0.0), 2.0, (1280.0, 800.0));
+    panel.draw_mode = true;
+    panel
+        .ink
+        .begin(crate::live_control::Point { x: 0.2, y: 0.3 });
+    panel
+        .ink
+        .extend(crate::live_control::Point { x: 0.6, y: 0.7 });
+    panel.ink.end();
+    assert_eq!(panel.ink.strokes.len(), 1);
+    assert!(panel.draw_mode);
+
+    panel.sync_scope(Some("gen-1"), (0.0, 0.0), 2.0, (1280.0, 800.0));
+    assert_eq!(panel.ink.strokes.len(), 1);
+    assert!(panel.draw_mode);
+
+    panel.sync_scope(Some("gen-1"), (1440.0, 0.0), 1.0, (1280.0, 800.0));
+    assert!(
+        panel.ink.strokes.is_empty(),
+        "moving to a secondary display with different origin/scale must clear stale strokes"
+    );
+    assert!(!panel.draw_mode);
+}
+
+#[test]
+fn mac_takeover_distinguishes_an_unverified_step_from_a_target_and_ignores_unrelated_grants() {
+    let mut paused = view(
+        Read::Ready(Status::Paused {
+            platform: Platform::Macos,
+            generation: generation(),
+            label: "Editor".into(),
+            reason: PauseReason::UserTakeover,
+        }),
+        Some(Report::parse(
+            &json!({"capabilities":{"microphone":"missing","extensionAttended":"missing"}}),
+        )),
+    );
+    assert_eq!(pill_visual_state(&paused), PillVisual::Takeover);
+    assert!(pill_status_copy(&paused).contains("Sent, not verified"));
+    paused.live = None;
+    assert!(!pill_status_copy(&paused).contains("Last step"));
+}

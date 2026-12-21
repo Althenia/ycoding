@@ -437,6 +437,7 @@ fn record(id: &str) -> session::Session {
         time_created: i64::MIN,
         time_updated: i64::MAX,
         time_archived: None,
+        time_removed: None,
         time_active: None,
         time_pinned: None,
         time_suspended: None,
@@ -799,6 +800,92 @@ fn session_delete_cascades_messages_but_not_nonreferences() {
             .unwrap()
             .is_some()
     );
+}
+
+#[test]
+fn session_table_versioned_codec_decodes_v1_rows_and_round_trips_time_removed() {
+    let archived_v2 = session::Session {
+        time_created: 10,
+        time_updated: 15,
+        time_archived: Some(12),
+        time_removed: None,
+        ..record("s_v1")
+    };
+    let encoded_v2 = session::SessionTable::encode(&archived_v2).unwrap();
+    assert_eq!(encoded_v2[0], 2);
+    assert_eq!(encoded_v2.last(), Some(&0));
+
+    let mut legacy_v1 = encoded_v2[..encoded_v2.len() - 1].to_vec();
+    legacy_v1[0] = 1;
+    let decoded_v1 = session::SessionTable::decode(&legacy_v1).unwrap();
+    assert_eq!(decoded_v1, archived_v2);
+    assert_eq!(decoded_v1.time_archived, Some(12));
+    assert_eq!(decoded_v1.time_removed, None);
+
+    let removed_v2 = session::Session {
+        time_created: 10,
+        time_updated: 15,
+        time_archived: Some(12),
+        time_removed: Some(20),
+        ..record("s_removed")
+    };
+    let encoded_removed = session::SessionTable::encode(&removed_v2).unwrap();
+    assert_eq!(
+        session::SessionTable::decode(&encoded_removed).unwrap(),
+        removed_v2
+    );
+
+    let invalid = session::Session {
+        time_archived: None,
+        time_removed: Some(20),
+        ..record("s_invalid")
+    };
+    assert!(matches!(
+        session::SessionTable::encode(&invalid),
+        Err(Error::Domain {
+            kind: "check",
+            message: "session_removed_archived_check",
+        })
+    ));
+
+    let path = std::env::temp_dir().join(format!(
+        "ycoding-session-time-removed-{}.redb",
+        std::process::id()
+    ));
+    let catalog = ycoding_store::native::catalog(ycoding_store::native::DatabaseKind::Core);
+    let store =
+        Store::initialize(&path, Options::core(), catalog, Metadata::new([9; 16], 1)).unwrap();
+    store
+        .submit({
+            let removed_v2 = removed_v2.clone();
+            move |tx| {
+                project::ProjectTable::put(tx, &root())?;
+                session::SessionTable::insert(tx, &removed_v2)
+            }
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let cleanup = session::cleanup_sessions(&store.snapshot().unwrap(), 100, None).unwrap();
+    assert_eq!(
+        cleanup,
+        vec![session::CleanupSession {
+            updated: 15,
+            id: "s_removed".into(),
+        }]
+    );
+    store.shutdown().unwrap();
+
+    let reopened = Store::open(&path, Options::core(), catalog).unwrap();
+    let reloaded = reopened
+        .snapshot()
+        .unwrap()
+        .get::<session::SessionTable>(&s("s_removed"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded, removed_v2);
+    reopened.shutdown().unwrap();
+    let _ = std::fs::remove_file(path);
 }
 
 fn k(parts: &[KeyPart<'_>]) -> Vec<u8> {

@@ -647,3 +647,21 @@ message BackendPaths {
   required LosslessString worktree = 3;
   required LosslessString config = 4;
 }
+
+enum ConfigurationScope {
+  CONFIGURATIONSCOPE_GLOBAL = 1 [(ycoding.v5.domain_label) = "global"];
+  CONFIGURATIONSCOPE_PROJECT = 2 [(ycoding.v5.domain_label) = "project"];
+}
+
+enum Skill_Source {
+  SKILL_SOURCE_BUILTIN = 1 [(ycoding.v5.domain_label) = "builtin"];
+  SKILL_SOURCE_PROJECT = 2 [(ycoding.v5.domain_label) = "project"];
+  SKILL_SOURCE_GLOBAL = 3 [(ycoding.v5.domain_label) = "global"];
+  SKILL_SOURCE_DIRECTORY = 4 [(ycoding.v5.domain_label) = "directory"];
+  SKILL_SOURCE_URL = 5 [(ycoding.v5.domain_label) = "url"];
+}
+
+enum Plugin_Kind {
+  PLUGIN_KIND_BUILTIN = 1 [(ycoding.v5.domain_label) = "builtin"];
+  PLUGIN_KIND_EXTENSION = 2 [(ycoding.v5.domain_label) = "extension"];
+}

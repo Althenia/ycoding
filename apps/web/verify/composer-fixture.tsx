@@ -3,6 +3,7 @@ import { Tooltips } from "../src/ui/tooltip"
 import { createSignal, For, Show } from "solid-js"
 import { useStore } from "@tanstack/solid-store"
 import { RemoteProvider } from "../src/remote/context"
+import { SessionManageActions } from "../src/remote/ui/session-actions"
 import { Composer } from "../src/remote/ui/composer"
 import { SessionStatusDetails } from "../src/remote/ui/status-bar"
 import { MessageRow, TranscriptActivityRow } from "../src/remote/ui/conversation"
@@ -98,7 +99,7 @@ Object.assign(window, {
 let workspaceGate: Promise<void> | undefined
 let releaseWorkspaces: (() => void) | undefined
 const link: RemoteLink = {
-  request: async (_scope, operation, request) => {
+  request: async (_scope, operation) => {
     if (operation !== "workspace.list") return { status: "unavailable", reason: "not-connected" }
     await workspaceGate
     return { status: "ok", value: { data: [workspace, other] } }
@@ -158,6 +159,11 @@ const store: RemoteStore = {
 Object.assign(window, { composerUseCommandMutation: () => update({ ...state(), mutations: state().mutations.map((mutation) => ({ ...mutation, kind: "command", operation: "session.command", input: { id: mutation.id, command: "review" } })) }) })
 Object.assign(window, { composerRequests: () => requests, composerState: () => state(), composerSetMutation: (status: "sending" | "unknown" | "failed" | "sent" | null, sessionID = "ses_fixture") => update({ ...state(), mutations: status === null || status === "sent" ? [] : [{ id: "msg_fixture", kind: "prompt", label: "Prompt", state: status, sessionID, operation: "session.prompt", input: { text: "Review" }, detail: status === "failed" ? "Send failed" : status === "unknown" ? "The outcome is unknown" : undefined }], mutationToasts: status === "failed" || status === "unknown" ? [{ id: "msg_fixture", label: "Prompt", state: status, sessionID: "ses_fixture", detail: status === "failed" ? "Send failed" : "The outcome is unknown" }] : [] }), composerSetPending: (delivery: "steer" | "queue", text = "Review") => update({ ...state(), view: { ...state().view!, messages: [{ kind: "user", id: "msg_fixture", text, delivery, state: "pending", created: 1 }] } }), composerSetUpload: (percent: number) => update({ ...state(), upload: { sessionID: "ses_fixture", name: "capture.png", percent } }), composerSetStatus: (status: "idle" | "running" | "tool" | "tool-auto" | "family-auto" | "waiting" | "goal" | "goal-auto" | "auto") => update({ ...state(), view: { ...state().view!, status: status === "running" || status === "tool" || status === "tool-auto" || status === "waiting" ? "running" : "idle", executionStarted: status === "running" ? Date.now() - 6000 : undefined, messages: status === "tool" || status === "tool-auto" ? [{ kind: "assistant", id: "msg_tool", created: Date.now(), parts: [{ kind: "tool", callID: "call_tool", name: "shell", status: "running", content: [], started: Date.now() }] }] : [], requests: status === "waiting" ? [{ kind: "permission", id: "p", action: "read", resources: [], askedAt: Date.now() }] : [], autonomy: fixtureAutonomy(status === "goal-auto" || status === "auto" || status === "tool-auto" || status === "family-auto" ? { permissions: "auto", guardrails: "auto", answers: "manual" } as const : modesManual, status === "goal" || status === "goal-auto" ? { text: "Finish task", status: "active", iteration: 2, noProgress: 0, maxNoProgress: 3 } : undefined) }, sessionStatus: status === "family-auto" ? { running: new Set(["ses_fixture"]), attention: new Set<string>(), outstanding: new Set<string>(), failed: new Set<string>(), lost: new Set<string>() } : undefined }) })
 Object.assign(window, { composerSetMessages: (messages: NonNullable<RemoteStoreState["view"]>["messages"]) => update({ ...state(), view: { ...state().view!, messages } }) })
+Object.assign(window, {
+  composerCatalogOrder: (remove?: string) => update({ ...state(), catalogs: { ...state().catalogs, [catalogKey({ sessionID: "ses_fixture" })]: { ...catalog, models: catalog.models.filter(model => model.id !== remove).reverse() } } }),
+  composerWorkspaceList: (both: boolean) => update({ ...state(), sessionGroups: both ? [workspace, other] : [workspace] }),
+  composerForgetRepository: () => base.queryClient.setQueryData(remoteKeys.workspaces({ deviceID: "dev_fixture", generation: 0 }), [other]),
+})
 Object.assign(window, { composerClearCatalogs: () => update({ ...state(), catalogs: {} }) })
 Object.assign(window, { composerFailCatalogs: () => update({ ...state(), catalogs: Object.fromEntries(Object.keys(state().catalogs).map((key) => [key, { ...catalog, status: "error", message: "Catalog could not be loaded" }])) }) })
 Object.assign(window, { composerSwitchSession: () => update({ ...state(), activeSessionID: "ses_other", live: { sessionID: "ses_other", status: "live", verified: true }, view: createSessionView("ses_other") }) })
@@ -208,6 +214,7 @@ function Fixture() {
   return <RemoteProvider createStore={() => store}>
     <main class="composer-fixture" style={{ "max-width": "900px", margin: "auto", padding: "16px" }}>
       <button type="button" onClick={() => setRunning(!running())}>Toggle running</button>
+      <Show when={new URLSearchParams(location.search).has("manage")}><SessionManageActions session={current().selectedSessionInfo!} /></Show>
       <Composer sessionID={current().activeSessionID} running={running()} canSend={predictionEnabled()} />
       <aside id="session-companion-panel" aria-label="Session companion"><SessionStatusDetails /></aside>
       <ToastLayer sessionID="ses_fixture" onOpenSession={() => {}} />

@@ -298,3 +298,92 @@
   font-size: var(--yc-size-sm);
   line-height: var(--yc-leading-sm);
 }
+
+.machine-selected__refresh {
+  margin-inline-start: auto;
+}
+
+.device-pairing-stage {
+  display: grid;
+  justify-items: center;
+  padding-block: clamp(var(--yc-space-3), 3vh, var(--yc-space-10)) var(--yc-space-4);
+}
+
+.device-pairing-card {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  inline-size: min(100%, 475px);
+  gap: var(--yc-space-4);
+  padding: var(--yc-space-8);
+  border: var(--yc-border-width) solid var(--yc-line-divider);
+  border-radius: var(--yc-radius-sheet);
+  background: var(--yc-plane-sheet);
+  box-shadow: var(--yc-elevation-sheet);
+  animation: device-pairing-enter var(--yc-motion-effect-dur) var(--yc-motion-ease) both;
+}
+
+.device-pairing-card__head {
+  display: grid;
+  gap: var(--yc-space-2);
+  justify-items: center;
+}
+
+.device-pairing-card__title {
+  margin: 0;
+  color: var(--yc-ink);
+  font: var(--yc-weight-semibold) var(--yc-size-lg)/var(--yc-leading-lg) var(--yc-font-sans);
+  letter-spacing: var(--yc-tracking-tight);
+}
+
+.device-pairing-card .device-access-note {
+  inline-size: 100%;
+  text-align: start;
+}
+
+.device-pairing-card__actions {
+  display: grid;
+  justify-items: center;
+  gap: var(--yc-space-2);
+  inline-size: 100%;
+}
+
+.device-pairing-card__primary {
+  min-block-size: var(--yc-control-h);
+  padding-inline: var(--yc-control-pad-x);
+  border-radius: var(--yc-radius-control);
+}
+
+.device-pairing-card__cancel,
+.device-pairing-card__refresh {
+  min-block-size: var(--yc-control-h-dense);
+  border-radius: var(--yc-radius-control);
+}
+
+.device-pairing-card [data-enrollment-expires] {
+  inline-size: 100%;
+  text-align: start;
+}
+
+@keyframes device-pairing-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (max-width: 767px) {
+  .device-pairing-card {
+    padding: var(--yc-space-5);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .device-pairing-card {
+    animation: none;
+  }
+}

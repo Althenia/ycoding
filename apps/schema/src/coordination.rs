@@ -11,6 +11,46 @@ use crate::{
 pub const MAX_MEMBERS: usize = 64;
 pub const MAX_PENDING: usize = 50;
 pub const MAX_ESCALATION_REASONS: usize = 4;
+pub const MAX_OUTCOME_LENGTH: usize = 2000;
+
+fn is_js_whitespace(unit: u16) -> bool {
+    matches!(
+        unit,
+        0x0009..=0x000d
+            | 0x0020
+            | 0x00a0
+            | 0x1680
+            | 0x2000..=0x200a
+            | 0x2028
+            | 0x2029
+            | 0x202f
+            | 0x205f
+            | 0x3000
+            | 0xfeff
+    )
+}
+
+pub fn is_valid_outcome(value: &LosslessString) -> bool {
+    (1..=MAX_OUTCOME_LENGTH).contains(&value.len())
+        && value.code_units().any(|unit| !is_js_whitespace(unit))
+}
+
+fn decode_optional_outcome(
+    object: &ObjectDecoder<'_>,
+    path: &JsonPath,
+) -> Result<Option<LosslessString>, DecodeError> {
+    object
+        .optional::<JsonValue>("outcome")?
+        .map(|value| {
+            let outcome_path = path.key("outcome");
+            let outcome = bounded_string(&value, 1, MAX_OUTCOME_LENGTH, &outcome_path)?;
+            if !outcome.code_units().any(|unit| !is_js_whitespace(unit)) {
+                return Err(outcome_path.error(DecodeErrorKind::Expected("non-whitespace outcome")));
+            }
+            Ok(outcome)
+        })
+        .transpose()
+}
 
 crate::schema::record_type!(AttachInput {
     session_id: SessionId => "sessionID",
@@ -250,6 +290,7 @@ pub struct CreateInput {
     pub name: LosslessString,
     pub master_session_id: SessionId,
     pub member_session_ids: Vec<SessionId>,
+    pub outcome: Option<LosslessString>,
 }
 
 impl DomainDecode for CreateInput {
@@ -264,6 +305,7 @@ impl DomainDecode for CreateInput {
                 MAX_MEMBERS,
                 &path.key("memberSessionIDs"),
             )?,
+            outcome: decode_optional_outcome(&object, path)?,
         })
     }
 }
@@ -274,6 +316,7 @@ impl DomainEncode for CreateInput {
             .field("name", &self.name)
             .field("masterSessionID", &self.master_session_id)
             .field("memberSessionIDs", &self.member_session_ids)
+            .optional("outcome", &self.outcome)
             .finish()
     }
 }
@@ -425,6 +468,7 @@ pub struct Info {
     pub members: Vec<Participant>,
     pub settings: GroupSettings,
     pub time: Time,
+    pub outcome: Option<LosslessString>,
 }
 
 impl DomainDecode for Info {
@@ -440,6 +484,7 @@ impl DomainDecode for Info {
             members: object.field("members")?,
             settings: object.field("settings")?,
             time: object.field("time")?,
+            outcome: decode_optional_outcome(&object, path)?,
         })
     }
 }
@@ -456,6 +501,7 @@ impl DomainEncode for Info {
             .field("members", &self.members)
             .field("settings", &self.settings)
             .field("time", &self.time)
+            .optional("outcome", &self.outcome)
             .finish()
     }
 }
@@ -516,8 +562,10 @@ impl DomainDecode for EscalationReason {
     fn decode_at(value: &JsonValue, path: &JsonPath) -> Result<Self, DecodeError> {
         let object = ObjectDecoder::new(value, path)?;
         let reason = bounded_string(&object.field("reason")?, 1, 500, &path.key("reason"))?;
-        if !reason.code_units().any(|unit| !matches!(unit, 0x0009..=0x000d | 0x0020 | 0x00a0 | 0x1680 | 0x2000..=0x200a | 0x2028 | 0x2029 | 0x202f | 0x205f | 0x3000 | 0xfeff)) {
-            return Err(path.key("reason").error(DecodeErrorKind::Expected("non-whitespace reason")));
+        if !reason.code_units().any(|unit| !is_js_whitespace(unit)) {
+            return Err(path
+                .key("reason")
+                .error(DecodeErrorKind::Expected("non-whitespace reason")));
         }
         Ok(Self {
             session_id: object.field("sessionID")?,

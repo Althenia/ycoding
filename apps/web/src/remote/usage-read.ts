@@ -34,16 +34,45 @@ export function readPromptCosts(value: unknown): RemoteUsagePromptCostsValue["da
 
 export type SessionUsageTotal = Pick<RemoteUsageMetrics, "cost" | "costCoverage" | "usageReportedRequests"> & { readonly tokens?: number; readonly logical?: number }
 
-/** The open Session's own total from a `session.usageReport` read; descendant scopes and malformed coverage read as absent. */
-export function readSessionUsage(value: unknown): SessionUsageTotal | undefined {
-  if (!record(value) || !record(value.data) || value.data.scope !== "session" || !record(value.data.total)) return undefined
+export type SessionUsageFailure = {
+  readonly code: string
+  readonly message: string
+}
+
+export type SessionUsageReadResult =
+  | { readonly status: "ok"; readonly total: SessionUsageTotal }
+  | { readonly status: "invalid"; readonly failure: SessionUsageFailure }
+
+export function readSessionUsageResult(value: unknown): SessionUsageReadResult {
+  if (!record(value) || !record(value.data) || !record(value.data.total)) {
+    return { status: "invalid", failure: { code: "missing_data", message: "The device returned no Session usage total." } }
+  }
+  if (value.data.scope !== "session") {
+    return { status: "invalid", failure: { code: "unexpected_scope", message: "The device returned usage for a different scope." } }
+  }
   const cost = value.data.total.cost, coverage = value.data.total.costCoverage
-  if (cost !== undefined && !amount(cost) || coverage !== undefined && !(record(coverage) && count(coverage.pricedRequests) && count(coverage.unpricedRequests))) return undefined
+  if (cost !== undefined && !amount(cost) || coverage !== undefined && !(record(coverage) && count(coverage.pricedRequests) && count(coverage.unpricedRequests))) {
+    return { status: "invalid", failure: { code: "invalid_metrics", message: "The device returned unreadable Session usage metrics." } }
+  }
   const total = value.data.total
   const tokens = record(total.tokens) && record(total.tokens.cache) && [total.tokens.input, total.tokens.output, total.tokens.reasoning, total.tokens.cache.read, total.tokens.cache.write].every(count)
     ? Number(total.tokens.input) + Number(total.tokens.output) + Number(total.tokens.reasoning) + Number(total.tokens.cache.read) + Number(total.tokens.cache.write) : undefined
-  return { ...(typeof cost === "number" ? { cost } : {}), ...(record(coverage) ? { costCoverage: { pricedRequests: Number(coverage.pricedRequests), unpricedRequests: Number(coverage.unpricedRequests) } } : {}),
-    ...(tokens === undefined ? {} : { tokens }), ...(count(total.logical) ? { logical: total.logical } : {}), ...(count(total.usageReportedRequests) ? { usageReportedRequests: total.usageReportedRequests } : {}) }
+  return {
+    status: "ok",
+    total: {
+      ...(typeof cost === "number" ? { cost } : {}),
+      ...(record(coverage) ? { costCoverage: { pricedRequests: Number(coverage.pricedRequests), unpricedRequests: Number(coverage.unpricedRequests) } } : {}),
+      ...(tokens === undefined ? {} : { tokens }),
+      ...(count(total.logical) ? { logical: total.logical } : {}),
+      ...(count(total.usageReportedRequests) ? { usageReportedRequests: total.usageReportedRequests } : {}),
+    },
+  }
+}
+
+/** The open Session's own total from a `session.usageReport` read; descendant scopes and malformed coverage read as absent. */
+export function readSessionUsage(value: unknown): SessionUsageTotal | undefined {
+  const result = readSessionUsageResult(value)
+  return result.status === "ok" ? result.total : undefined
 }
 
 export function readTaskCosts(value: unknown): RemoteUsageTaskCostsValue["data"] | undefined {

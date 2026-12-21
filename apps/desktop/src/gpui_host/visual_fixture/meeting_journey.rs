@@ -4,12 +4,107 @@ use std::path::Path;
 
 const PUBLIC: &str = "Could you repeat the last question?";
 
+struct Launcher {
+    main: Fixture,
+    private: Rc<Fixture>,
+}
+
+impl Application for Launcher {
+    fn meeting_window(&self) -> Option<Rc<dyn Application>> {
+        Some(self.private.clone())
+    }
+    fn submit(&self, intent: Intent) -> Result<(), &'static str> {
+        if matches!(intent, Intent::MeetingWindow(_) | Intent::Meeting(_)) {
+            return Err("Main controller received a private Meeting action");
+        }
+        self.main.submit(intent)
+    }
+    fn snapshot(&self) -> Arc<State> {
+        self.main.snapshot()
+    }
+    fn drain_attention(&self) -> (ui::Connection, Vec<serde_json::Value>) {
+        self.main.drain_attention()
+    }
+    fn shutdown(&self) {}
+}
+
+fn launch_private(cx: &mut gpui::AsyncApp, output: &Path) -> Result<(), String> {
+    let private = Rc::new(Fixture::new(Scene::MeetingReady.state()));
+    let mut state = Scene::AtelierFocus.state();
+    let session = state.chat.session.as_mut().ok_or("Missing main Session")?;
+    session.id = "ses_main".into();
+    session.directory = Some(private.snapshot().meeting.directory.clone());
+    state.chat.selected_session = Some(session.id.clone());
+    let app = Rc::new(Launcher {
+        main: Fixture::new(state),
+        private: private.clone(),
+    });
+    let layout = output.join("launch").join("layout.json");
+    let bounds = cx.update(|cx| Bounds::centered(None, size(px(1200.), px(800.)), cx));
+    let main = cx
+        .open_window(scene_window(bounds), move |window, cx| {
+            cx.new(|cx| {
+                Root(Some(
+                    Desktop::new(app, layout, window, cx).expect("main meeting fixture"),
+                ))
+            })
+        })
+        .map_err(|error| error.to_string())?;
+    let child = main
+        .update(cx, |root, window, cx| {
+            let main = root.0.as_mut().unwrap();
+            main.draft.edit("Keep my main draft".into());
+            main.draft_sync = true;
+            main.update_inputs();
+            main.handle(Action::ComposerDestination(23), window, cx);
+            let child = main.meeting_window.ok_or("Meeting window missing")?;
+            main.handle(
+                Action::ScreenIndex(screen_index::Action::Step(24)),
+                window,
+                cx,
+            );
+            if main.meeting_window.map(|window| window.window_id()) != Some(child.window_id())
+                || main.meeting.is_some()
+                || main.state.chat.selected_session.as_deref() != Some("ses_main")
+                || main.draft.text() != "Keep my main draft"
+                || main.composer.text() != "Keep my main draft"
+            {
+                return Err(
+                    "Meeting launch duplicated the window or changed the main Session".to_owned(),
+                );
+            }
+            Ok(child)
+        })
+        .map_err(|error| error.to_string())??;
+    child.update(cx, |root,window,cx| {
+        let desktop = root.0.as_mut().ok_or("Missing private Meeting host")?;
+        if desktop.meeting.is_none() || desktop.state.chat.selected_session != private.snapshot().chat.selected_session || !private.admissions.borrow().is_empty() {
+            return Err("Meeting launch selected the wrong Session or acted before a user action".to_owned());
+        }
+        desktop.handle(Action::Meeting(meeting::Action::Submit(Box::new(crate::meeting::Request {
+            revision: desktop.state.connection.revision().unwrap(),
+            directory: desktop.state.meeting.directory.clone(),
+            id: desktop.state.meeting.id().map(str::to_owned),
+            epoch: desktop.state.meeting.epoch,
+            command: Command::Leave,
+        }))),window,cx);
+        if !matches!(private.admissions.borrow().as_slice(), [Intent::Meeting(request)] if matches!(request.command, Command::Leave)) {
+            return Err("Expected exactly one private Meeting action".to_owned());
+        }
+        window.remove_window();
+        Ok(())
+    }).map_err(|e| e.to_string())??;
+    main.update(cx, |_, window, _| window.remove_window())
+        .map_err(|error| error.to_string())
+}
+
 pub(super) async fn run(
     cx: &mut gpui::AsyncApp,
     handle: gpui::WindowHandle<Root>,
     source: Rc<Fixture>,
     output: &Path,
 ) -> Result<(), String> {
+    launch_private(cx, output)?;
     let draw = |cx: &mut gpui::AsyncApp| draw_scene(handle.into(), cx);
     let save = |cx: &mut gpui::AsyncApp, label: &str| {
         draw(cx)?;

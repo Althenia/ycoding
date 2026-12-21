@@ -10,7 +10,8 @@ test("settings index resolves all fifteen settings categories and all eleven dis
   expect(managementIDs.map(settingsDestination)).toEqual(managementIDs)
   expect(settingsDestination(103)).toBe(103)
   expect(settingsDestination(110)).toBe(110)
-  expect([48, 64, 100, 112, Number.NaN].map(settingsDestination)).toEqual([undefined, undefined, undefined, undefined, undefined])
+  expect([64, 65, 66, 67, 68].map(settingsDestination)).toEqual([59, 63, 63, 63, 59])
+  expect([48, 69, 100, 112, Number.NaN].map(settingsDestination)).toEqual([undefined, undefined, undefined, undefined, undefined])
 })
 
 test("management pages match Acceptance.csv titles with unique slugs", () => {
@@ -40,6 +41,15 @@ test("search finds settings and management pages without matching unrelated valu
   expect(managementMatches("rollback").map((page) => page.id)).toEqual([111])
   expect(managementMatches("browser").map((page) => page.id)).toEqual([108])
   expect(managementMatches("unmatched-phrase")).toEqual([])
+})
+
+test("search covers v3 setting labels across #49-63", () => {
+  expect(settingsMatches("session goal").map((page) => page.id)).toContain(50)
+  expect(settingsMatches("long pastes").map((page) => page.id)).toContain(50)
+  expect(settingsMatches("collapse").map((page) => page.id)).toContain(50)
+  expect(settingsMatches("attention").map((page) => page.id)).toContain(51)
+  expect(settingsMatches("emergency stop").map((page) => page.id)).toContain(52)
+  expect(settingsMatches("recap").map((page) => page.id)).toContain(57)
 })
 
 test("voice review, pairing and connection recovery open their owning settings instead of Appearance", () => {

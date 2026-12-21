@@ -1,3 +1,5 @@
+pub mod controls;
+
 use ycoding_client::project::{Brief, Entry};
 
 use crate::{
@@ -5,12 +7,25 @@ use crate::{
     view::{displayable_at, visible},
 };
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TeamJump {
+    pub generation: u64,
+    pub group_id: String,
+    pub root_session_id: String,
+    pub nonce: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Home {
     pub selected: Option<String>,
     pub conversation: Option<String>,
     pub catalog_error: Option<String>,
     pub projection: Option<Projection>,
+    pub controls: controls::ProjectControls,
+    pub overview: bool,
+    pub overview_epoch: u64,
+    pub team_jump: Option<TeamJump>,
+    team_jump_nonce: u64,
     epoch: u64,
     source: u64,
 }
@@ -140,6 +155,31 @@ impl Home {
         }
     }
 
+    pub(crate) fn show_overview(&mut self) {
+        self.overview = true;
+        self.overview_epoch = self.overview_epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn show_detail(&mut self) {
+        self.overview = false;
+        self.overview_epoch = self.overview_epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn record_team_jump(
+        &mut self,
+        generation: u64,
+        group_id: String,
+        root_session_id: String,
+    ) {
+        self.team_jump_nonce = self.team_jump_nonce.wrapping_add(1);
+        self.team_jump = Some(TeamJump {
+            generation,
+            group_id,
+            root_session_id,
+            nonce: self.team_jump_nonce,
+        });
+    }
+
     pub(crate) fn select(state: &mut State, group_id: String) -> bool {
         if !displayable_at(&state.projects, &state.connection)
             .is_some_and(|(groups, _)| groups.iter().any(|group| group.id == group_id))
@@ -147,13 +187,14 @@ impl Home {
             return false;
         }
         let different = state.project_home.selected.as_ref() != Some(&group_id);
-        if state.page == Page::Projects && !different {
+        if state.page == Page::Projects && !different && !state.project_home.overview {
             return false;
         }
         state.page = Page::Projects;
         state.project_panel = false;
         state.project_board = None;
         state.project_home.selected = Some(group_id);
+        state.project_home.show_detail();
         state.project_home.invalidate();
         if different {
             state.project_home.projection = None;

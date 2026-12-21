@@ -2,6 +2,7 @@ use super::{
     Change, Duration, Error, MeetingRuntime, Mode, Phase, STORE, Shared, State, TaskHandle,
     attendee, credential, exec, json, lock, now, records, setup, to_store,
 };
+use crate::meeting::transcription::Translation;
 use async_channel::{Receiver, Sender, bounded};
 use futures_util::{FutureExt, select_biased};
 use std::{sync::Arc, time::Instant};
@@ -114,7 +115,9 @@ impl Turn {
 }
 
 struct Final {
+    id: String,
     text: String,
+    translation: Option<Translation>,
     start: u64,
     end: u64,
 }
@@ -122,6 +125,7 @@ struct Final {
 async fn persist(
     runtime: Arc<MeetingRuntime>,
     id: String,
+    provider: String,
     model: String,
     finals: Receiver<Final>,
 ) -> Result<(), Error> {
@@ -129,13 +133,16 @@ async fn persist(
     let mut sequence = 0;
     while let Ok(segment) = finals.recv().await {
         sequence += 1;
-        let value = to_store(&json!({
-            "id": format!("{id}:{sequence}"), "meetingID":id, "sequence":sequence,
+        let mut value = json!({
+            "id": segment.id, "meetingID":id, "sequence":sequence,
             "source":"remote", "speakerID":"remote-unknown",
             "startMs":segment.start, "endMs":segment.end, "rawText":segment.text,
-            "text":segment.text, "state":"final", "model":model, "createdAt":now()
-        }))
-        .map_err(|_| STORE)?;
+            "text":segment.text, "state":"final", "model":model, "provider":provider, "createdAt":now()
+        });
+        if let Some(translation) = segment.translation {
+            translation.record(&mut value, &segment.text);
+        }
+        let value = to_store(&value).map_err(|_| STORE)?;
         db.write(move |tx| ycoding_store::meeting::put_segment(tx, &value))
             .await
             .map_err(|_| STORE)?;
@@ -177,7 +184,6 @@ where
         state.fence();
         state.wake = None;
         state.snapshot.speaking_enabled = false;
-        state.snapshot.partial_transcript = None;
         let (phase, reason) = match result {
             Err(error) => (Phase::Failed, Some(error)),
             Ok(Phase::Denied) => (Phase::Denied, Some("Admission denied; no automatic rejoin")),
@@ -230,6 +236,7 @@ where
         let writer = exec::spawn_local(persist(
             self.runtime.clone(),
             self.id.clone(),
+            selection.provider,
             selection.model,
             transcript,
         ));
@@ -308,6 +315,7 @@ where
         finals: &Sender<Final>,
     ) -> Result<Phase, &'static str> {
         let origin = Instant::now();
+        let mut segment_number = 0_u64;
         let mut retries = 0;
         let mut turn = Turn::default();
         let mut generation = 0;
@@ -358,13 +366,11 @@ where
                     if let Some(previous) = voice.take() {
                         let _ = previous.tx.try_send(live::Command::Cancel);
                     }
-                    state.snapshot.partial_transcript = None;
                     continue;
                 }
                 if let Some(previous) = voice.take() {
                     let _ = previous.tx.try_send(live::Command::Cancel);
                     state.snapshot.phase = Phase::Reconnecting;
-                    state.snapshot.partial_transcript = None;
                     drop(state);
                     voice = Some(self.voice(Duration::ZERO));
                     continue;
@@ -420,7 +426,6 @@ where
                     generation = state.generation;
                     state.snapshot.phase = Phase::Reconnecting;
                     state.snapshot.reason = Some("Audio source disconnected; retrying");
-                    state.snapshot.partial_transcript = None;
                     clear(bot, generation)?;
                     turn = Turn::default();
                     drop(state);
@@ -456,31 +461,58 @@ where
                             if matches!(event, live::Event::SpeechStarted) {
                                 turn.start = Some(Instant::now())
                             }
-                            state.snapshot.partial_transcript = None;
                         }
-                        live::Event::Transcript { text, finalized } => {
+                        live::Event::Transcript { .. } | live::Event::Translation { .. } => {
                             if state.paused {
                                 continue;
                             }
-                            let text = text.trim();
+                            let (raw, finalized, translation) = match event {
+                                live::Event::Transcript { text, finalized } => {
+                                    (text, finalized, None)
+                                }
+                                live::Event::Translation {
+                                    original,
+                                    text,
+                                    target_language,
+                                } => (
+                                    text,
+                                    true,
+                                    Some(Translation {
+                                        original,
+                                        target_language,
+                                    }),
+                                ),
+                                _ => unreachable!(),
+                            };
+                            let text = raw.trim();
                             if text.is_empty() {
                                 continue;
                             }
                             let start = *turn.start.get_or_insert_with(Instant::now);
                             state.snapshot.revision += 1;
+                            let segment_id =
+                                state.snapshot.partial_segment_id.take().unwrap_or_else(|| {
+                                    segment_number += 1;
+                                    format!("{}:{segment_number}", self.id)
+                                });
+                            let start_ms = start.duration_since(origin).as_millis() as u64;
                             if !finalized {
                                 state.snapshot.partial_transcript =
                                     Some(text.chars().take(2048).collect());
+                                state.snapshot.partial_segment_id = Some(segment_id);
+                                state.snapshot.partial_start_ms = Some(start_ms);
                                 continue;
                             }
                             if text.encode_utf16().count() > 16384 {
                                 return Err(CAPACITY);
                             }
-                            state.snapshot.partial_transcript = None;
+                            state.snapshot.clear_partial();
                             finals
                                 .try_send(Final {
+                                    id: segment_id,
                                     text: text.into(),
-                                    start: start.duration_since(origin).as_millis() as u64,
+                                    translation,
+                                    start: start_ms,
                                     end: origin.elapsed().as_millis() as u64,
                                 })
                                 .map_err(|_| CAPACITY)?;
@@ -500,7 +532,8 @@ where
                         }
                         live::Event::TurnEnd { generation: source } => {
                             if socket.explicit.unwrap_or(0) == source {
-                                if state.snapshot.partial_transcript.take().is_some() {
+                                if state.snapshot.partial_transcript.is_some() {
+                                    state.snapshot.clear_partial();
                                     state.snapshot.revision += 1;
                                 }
                                 if turn.played {

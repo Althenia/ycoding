@@ -680,3 +680,41 @@ test("Stats coalesces publications during its first read into one lookup without
     expect(stats.map((entry) => field(entry, "input", "refresh"))).toEqual([true, false])
   } finally { await page.close() }
 }, 30_000)
+
+test("repeated preparing reports preserve retry budget across loading, stop after 3 retries with actionable retry, recover manually, never refetch quota-only, and clean up on scope switch", async () => {
+  const page = await browser!.openPage()
+  try {
+    await enterManually(page)
+    await page.evaluate("stageNext({ omitBreakdown: true }); stageNext({ omitBreakdown: true }); stageNext({ omitBreakdown: true }); stageNext({ omitBreakdown: true }); stageEnter()")
+    await until(page, "stageRequests().length === 4 && stageRequests()[3]?.settledAt && stageSnapshot().sections.breakdown.retry === 1 && stageSnapshot().sections.breakdown.busy === false", 12_000)
+    await Bun.sleep(600)
+    const afterExhaustion = await snapshot(page)
+    const exhaustedRequests = await requests(page)
+    expect(exhaustedRequests).toHaveLength(4)
+    expect(exhaustedRequests.map((entry) => field(entry, "input", "refresh"))).toEqual([true, false, false, false])
+    expect(exhaustedRequests.slice(1).map((entry) => entry["slots"])).toEqual([["breakdown"], ["breakdown"], ["breakdown"]])
+    expect(field(afterExhaustion, "sections", "breakdown", "busy")).toBe(false)
+    expect(placeholders(afterExhaustion, "breakdown")).toBe(0)
+    expect(field(afterExhaustion, "sections", "breakdown", "retry")).toBe(1)
+
+    await page.evaluate("document.querySelector('#usage-breakdown-panel button')?.click()")
+    await until(page, "stageRequests().length === 5 && stageRequests()[4]?.settledAt && stageSnapshot().sections.breakdown.content > 0 && stageSnapshot().sections.breakdown.retry === 0")
+    const recoveredRequests = await requests(page)
+    expect(recoveredRequests).toHaveLength(5)
+    expect(field(recoveredRequests[4], "input", "refresh")).toBe(true)
+    expect(recoveredRequests[4]?.["slots"]).toEqual(["breakdown"])
+
+    await leaveAndEnter(page, "{ prepareQuota: true }")
+    await until(page, "stageRequests().length === 6 && stageRequests()[5]?.settledAt && stageSnapshot().refresh?.busy === false")
+    await Bun.sleep(450)
+    expect(await count(page)).toBe(6)
+
+    await leaveAndEnter(page, "{ omitBreakdown: true }")
+    await until(page, "stageRequests().length === 7 && stageRequests()[6]?.settledAt")
+    await page.evaluate("stageSwitch()")
+    await until(page, "document.querySelector('[data-provider-id=openai] h3')?.textContent.includes('Second machine provider') && stageSnapshot().sections.breakdown.content > 0")
+    await Bun.sleep(450)
+    const finalRequests = await requests(page)
+    expect(finalRequests.slice(6).map((entry) => [entry["deviceID"], field(entry, "input", "refresh")])).toEqual([["dev_fixture", true], ["dev_other", true]])
+  } finally { await page.close() }
+}, 30_000)

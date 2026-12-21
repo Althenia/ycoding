@@ -486,6 +486,7 @@ enum Telemetry_RequestSample_operation {
   TELEMETRY_REQUESTSAMPLE_OPERATION_SESSION_PENDING_REMOVE = 115 [(ycoding.v5.domain_label) = "session.pending.remove"];
   TELEMETRY_REQUESTSAMPLE_OPERATION_SESSION_DELETEMESSAGE = 123 [(ycoding.v5.domain_label) = "session.deleteMessage"];
   TELEMETRY_REQUESTSAMPLE_OPERATION_SESSION_PENDING_STEER = 116 [(ycoding.v5.domain_label) = "session.pending.steer"];
+  TELEMETRY_REQUESTSAMPLE_OPERATION_SESSION_PENDING_EDIT = 132 [(ycoding.v5.domain_label) = "session.pending.edit"];
   TELEMETRY_REQUESTSAMPLE_OPERATION_SESSION_ATTACHMENT_READ = 17 [(ycoding.v5.domain_label) = "session.attachment.read"];
   TELEMETRY_REQUESTSAMPLE_OPERATION_SESSION_INTERACTION_STATUS = 117 [(ycoding.v5.domain_label) = "session.interaction.status"];
   TELEMETRY_REQUESTSAMPLE_OPERATION_SESSION_INTERACTION_PREVIEW = 118 [(ycoding.v5.domain_label) = "session.interaction.preview"];

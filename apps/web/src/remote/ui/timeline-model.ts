@@ -21,6 +21,7 @@ export type TimelineNode = {
   readonly state: LaneState
   /** Milliseconds since the unit started, when both times are reported. */
   readonly at?: number
+  readonly timestamp?: number
   readonly messageID?: string
   readonly gateKey?: string
   readonly sessionID?: string
@@ -245,9 +246,10 @@ export function swimlanes(input: SwimlaneInput): Swimlanes {
       active.delete(event.child)
     }
     const column = event.kind === "gate" && lane !== undefined && !lane.merged ? lane.column : 0
+    const timestamp = event.kind === "prompt" ? unit.started : event.time
     const at = event.time !== undefined && unit.started !== undefined && event.time >= unit.started ? event.time - unit.started : undefined
     const summary = event.kind === "tool" ? [`Tool ${++toolNumber}`, event.summary].filter(Boolean).join(" · ") : event.summary
-    return { id: event.id, kind: event.kind, unitID: unit.id, column, label: event.label, state: event.state, ...(event.check ? { check: true } : {}), ...(event.attachments?.length ? { attachments: event.attachments } : {}), ...(summary === undefined ? {} : { summary }), ...(at === undefined ? {} : { at }), ...(event.messageID === undefined ? {} : { messageID: event.messageID }), ...(event.gateKey === undefined ? {} : { gateKey: event.gateKey }), ...(event.sessionID === undefined ? {} : { sessionID: event.sessionID }), ...(event.answer === undefined ? {} : { answer: event.answer }) }
+    return { id: event.id, kind: event.kind, unitID: unit.id, column, label: event.label, state: event.state, ...(event.check ? { check: true } : {}), ...(event.attachments?.length ? { attachments: event.attachments } : {}), ...(summary === undefined ? {} : { summary }), ...(at === undefined ? {} : { at }), ...(timestamp === undefined || !Number.isFinite(new Date(timestamp).getTime()) ? {} : { timestamp }), ...(event.messageID === undefined ? {} : { messageID: event.messageID }), ...(event.gateKey === undefined ? {} : { gateKey: event.gateKey }), ...(event.sessionID === undefined ? {} : { sessionID: event.sessionID }), ...(event.answer === undefined ? {} : { answer: event.answer }) }
   })
   return {
     nodes,

@@ -13,6 +13,20 @@ use crate::{
 pub(crate) const MIN_SEGMENT: usize = 4;
 pub(crate) const MAX_LIVE_SEGMENT: usize = 24;
 pub(crate) const LANES: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComparisonRow {
+    pub label: String,
+    pub before: String,
+    pub after: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SavedComparison {
+    pub left: String,
+    pub right: String,
+    pub rows: Vec<ComparisonRow>,
+}
 const GUTTER: usize = 6;
 const GAP: usize = 3;
 const LANE: usize = 3;
@@ -629,13 +643,20 @@ pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) ->
         width
     };
     if inspecting && split == width {
+        let index = cursor.unwrap_or(chronology.items.len() - 1);
+        let (at, step) = chronology.items[index];
+        let comparison = chronology.rows[at][step]
+            .message
+            .as_deref()
+            .and_then(|id| crate::answer::compare_saved(app, id));
         inspector(
             canvas,
             spots,
             board,
             &chronology,
-            cursor.unwrap_or(chronology.items.len() - 1),
+            index,
             (0, width, height),
+            comparison.as_ref(),
         );
         return live_on_screen;
     }
@@ -721,13 +742,20 @@ pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) ->
         }
     }
     if inspecting {
+        let index = cursor.unwrap_or(chronology.items.len() - 1);
+        let (at, step) = chronology.items[index];
+        let comparison = chronology.rows[at][step]
+            .message
+            .as_deref()
+            .and_then(|id| crate::answer::compare_saved(app, id));
         inspector(
             canvas,
             spots,
             board,
             &chronology,
-            cursor.unwrap_or(chronology.items.len() - 1),
+            index,
             (split, width, height),
+            comparison.as_ref(),
         );
     }
     live_on_screen
@@ -740,6 +768,7 @@ fn inspector(
     chronology: &Chronology,
     index: usize,
     (split, width, height): (usize, usize, usize),
+    comparison: Option<&SavedComparison>,
 ) {
     let units = &board.units;
     let (at, step) = chronology.items[index];
@@ -771,6 +800,11 @@ fn inspector(
         intent: Intent::Panel(crate::rail::Panel::Evidence),
     });
     canvas.text(width - 2, heading, width, "›", INFO, true);
+    if split == 0 && right.saturating_sub(left) >= 28 {
+        let back = "← Esc";
+        let col = right.saturating_sub(terminal::cell_width(back) + 1);
+        canvas.text(col, heading, right, back, SUBDUED, false);
+    }
     canvas.text(
         left,
         heading,
@@ -804,10 +838,28 @@ fn inspector(
     } else {
         &event.label
     };
+    let actor = if let Some(child) = event.child.and_then(|at| unit.children.get(at)) {
+        Some(match &child.model {
+            Some(model) => format!("{} · {} · {model}", child.agent, child.session),
+            None => format!("{} · {}", child.agent, child.session),
+        })
+    } else if let Some(gate) = event.gate.and_then(|at| board.gates.get(at)) {
+        unit.children
+            .iter()
+            .find(|child| child.session == gate.input.session)
+            .map(|child| format!("{} · {}", child.agent, gate.input.session))
+            .or_else(|| (!gate.input.session.is_empty()).then(|| gate.input.session.clone()))
+    } else {
+        unit.agent.clone()
+    };
     let mut y = heading + 2;
     let body = terminal::wrap(label, inner);
-    let rows = body.len().min(5).min(height.saturating_sub(y + 2));
-    for row in y..y + rows + 2 {
+    let actor_rows = usize::from(actor.is_some());
+    let rows = body
+        .len()
+        .min(5)
+        .min(height.saturating_sub(y + 2 + actor_rows));
+    for row in y..y + rows + 2 + actor_rows {
         canvas.band(left, row, right - left, dialog::PANEL);
     }
     canvas.text(
@@ -819,6 +871,19 @@ fn inspector(
         true,
     );
     y += 1;
+    if let Some(actor) = &actor
+        && y < height
+    {
+        canvas.text(
+            left + 2,
+            y,
+            right,
+            &terminal::trim_cells(&format!("ACTOR   ·   {actor}"), inner),
+            LABEL,
+            false,
+        );
+        y += 1;
+    }
     for line in body.iter().take(rows) {
         canvas.text(left + 2, y, right, line, TEXT, false);
         y += 1;
@@ -832,6 +897,14 @@ fn inspector(
             LABEL,
             false,
         );
+    }
+    if event.message.is_some() {
+        let cue = "↵ Open in Focus";
+        let cue_width = terminal::cell_width(cue);
+        let col = right.saturating_sub(cue_width + 1);
+        if col > left + 16 {
+            canvas.text(col, y, right, cue, INFO, false);
+        }
     }
     if let Some(message) = &event.message {
         for row in heading + 2..=y {
@@ -905,6 +978,37 @@ fn inspector(
                 ink,
                 false,
             );
+        }
+        y += 2;
+    }
+    if let Some(cmp) = comparison
+        && y + 2 <= height
+    {
+        canvas.band(left, y, right - left, dialog::PANEL);
+        canvas.text(
+            left + 2,
+            y,
+            right,
+            &terminal::trim_cells(
+                &format!("COMPARE   ·   {} vs {}", cmp.left, cmp.right),
+                inner,
+            ),
+            INFO,
+            true,
+        );
+        y += 1;
+        for row in cmp.rows.iter().take(height.saturating_sub(y)) {
+            canvas.band(left, y, right - left, dialog::PANEL);
+            let line = format!("{}: {} → {}", row.label, row.before, row.after);
+            canvas.text(
+                left + 2,
+                y,
+                right,
+                &terminal::trim_cells(&line, inner),
+                TEXT,
+                false,
+            );
+            y += 1;
         }
     }
 }
@@ -1302,6 +1406,189 @@ mod tests {
         assert!(
             all.last().is_some_and(|row| row.mark == Mark::Gate),
             "no now row after a gate"
+        );
+    }
+
+    #[test]
+    fn narrow_inspector_shows_open_in_focus_cue_for_message_events() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/sample/timeline".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_river".into()),
+        );
+        app.rail.inspector = true;
+        let mut item = unit(1, Outcome::Done, Some((1_000, 5_000)));
+        item.title = Some("Fix overflow".into());
+        item.events = vec![Event {
+            message: "msg_a1".into(),
+            kind: EventKind::Tool,
+            label: "edit src/parse.rs".into(),
+            status: "completed".into(),
+            start: Some(2_000),
+            end: Some(3_000),
+            child: None,
+        }];
+        let board = Board {
+            units: vec![item],
+            gates: Vec::new(),
+            columns: Vec::new(),
+            wires: Vec::new(),
+            older: false,
+        };
+        let mut canvas = Canvas::filled((80, 24), BACKGROUND);
+        let mut spots = Vec::new();
+        draw(
+            &mut canvas,
+            &mut spots,
+            Draw {
+                app: &app,
+                board: &board,
+                size: (80, 24),
+                pulse: Pulse::STILL,
+                older: false,
+            },
+        );
+        let text = canvas
+            .frame(None)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Open in Focus"), "{text}");
+        assert!(
+            spots
+                .iter()
+                .any(|spot| spot.intent == Intent::Event("msg_a1".into())),
+            "expected Event hotspot for inspector card"
+        );
+    }
+
+    #[test]
+    fn inspector_renders_saved_state_comparison_when_present() {
+        let mut item = unit(1, Outcome::Done, Some((1_000, 5_000)));
+        item.title = Some("Tune pool size".into());
+        item.events = vec![Event {
+            message: "msg_a1".into(),
+            kind: EventKind::Reply,
+            label: "Interactive answer".into(),
+            status: "completed".into(),
+            start: Some(2_000),
+            end: Some(3_000),
+            child: None,
+        }];
+        let board = Board {
+            units: vec![item],
+            gates: Vec::new(),
+            columns: Vec::new(),
+            wires: Vec::new(),
+            older: false,
+        };
+        let chronology = chronology(&board);
+        let comparison = SavedComparison {
+            left: "Scenario 1 · rev 1".into(),
+            right: "Scenario 2 · rev 2".into(),
+            rows: vec![ComparisonRow {
+                label: "Latency".into(),
+                before: "120 ms".into(),
+                after: "45 ms".into(),
+            }],
+        };
+        let mut canvas = Canvas::filled((100, 24), BACKGROUND);
+        let mut spots = Vec::new();
+        inspector(
+            &mut canvas,
+            &mut spots,
+            &board,
+            &chronology,
+            1,
+            (50, 100, 24),
+            Some(&comparison),
+        );
+        let text = canvas
+            .frame(None)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("COMPARE"), "{text}");
+        assert!(text.contains("Scenario 1 · rev 1"), "{text}");
+        assert!(text.contains("Scenario 2 · rev 2"), "{text}");
+        assert!(text.contains("Latency"), "{text}");
+        assert!(text.contains("120 ms → 45 ms"), "{text}");
+    }
+
+    #[test]
+    fn narrow_inspector_preserves_child_actor_identity_and_return_cue() {
+        let mut item = unit(1, Outcome::Done, Some((1_000, 5_000)));
+        item.title = Some("Verify subagent merge".into());
+        item.children = vec![Child {
+            message: "msg_merge".into(),
+            started: Some(1_500),
+            ended: Some(4_000),
+            session: "ses_child_9".into(),
+            agent: "verifier".into(),
+            description: "Run targeted checks".into(),
+            model: Some("gemini-helium".into()),
+            state: "completed".into(),
+            result: Some("All green".into()),
+        }];
+        let board = Board {
+            units: vec![item],
+            gates: Vec::new(),
+            columns: Vec::new(),
+            wires: Vec::new(),
+            older: false,
+        };
+        let chronology = chronology(&board);
+        let merge_index = chronology
+            .items
+            .iter()
+            .position(|(at, step)| chronology.rows[*at][*step].mark == Mark::Merge)
+            .expect("expected merge row");
+        let mut canvas = Canvas::filled((72, 24), BACKGROUND);
+        let mut spots = Vec::new();
+        inspector(
+            &mut canvas,
+            &mut spots,
+            &board,
+            &chronology,
+            merge_index,
+            (0, 72, 24),
+            None,
+        );
+        let text = canvas
+            .frame(None)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("← Esc"), "missing narrow return cue:\n{text}");
+        assert!(text.contains("ACTOR"), "missing actor line:\n{text}");
+        assert!(
+            text.contains("verifier"),
+            "missing child agent role:\n{text}"
+        );
+        assert!(
+            text.contains("ses_child_9"),
+            "missing child session id:\n{text}"
+        );
+        assert!(text.contains("Open in Focus"), "{text}");
+        assert!(
+            spots
+                .iter()
+                .any(|spot| spot.intent == Intent::Panel(crate::rail::Panel::Evidence)),
+            "expected close/return panel hotspot"
+        );
+        assert!(
+            spots
+                .iter()
+                .any(|spot| spot.intent == Intent::Event("msg_merge".into())),
+            "expected Event hotspot for merge row"
         );
     }
 }

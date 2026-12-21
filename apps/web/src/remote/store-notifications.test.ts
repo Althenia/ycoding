@@ -230,6 +230,7 @@ function createStoreHarness(options: StoreHarnessOptions = {}) {
           close: () => {
             currentStatus = { kind: "closed", code: 1000, reason: "closed", retryable: false }
           },
+          hasMatchingContract: () => true,
           request: async (operation, request = {}) => {
             const call: FakeRequestCall = { deviceID, operation, request }
             calls.push(call)
@@ -927,14 +928,14 @@ describe("browser-side memory & listener bounds (Section 3.4)", () => {
       conn.emitEvents("ses_seal", [
         { type: "session.text.delta", data: { assistantMessageID: "msg_old_599", ordinal: 0, delta: "suppressed" } },
       ])
-      await h.advance(1)
+      await h.advance(50)
       expect(h.store.state().view?.messages.some((m) => m.id === "msg_old_599")).toBe(false)
 
       // Oldest covered ID (msg_old_0, evicted past the 512 cap) is no longer retained.
       conn.emitEvents("ses_seal", [
         { type: "session.text.delta", data: { assistantMessageID: "msg_old_0", ordinal: 0, delta: "accepted" } },
       ])
-      await h.advance(1)
+      await h.advance(50)
       expect(h.store.state().view?.messages.some((m) => m.id === "msg_old_0")).toBe(true)
     } finally {
       h.store.dispose()

@@ -36,10 +36,16 @@ fn group_valid(row: &Group) -> Result<(), Error> {
             "unknown coordination delegated policy field",
         )?;
     }
+    if let Some(outcome) = &row.outcome {
+        check(
+            coordination::is_valid_outcome(outcome),
+            "coordination group outcome",
+        )?;
+    }
     Ok(())
 }
 
-table!(GroupTable, Group, "coordination_group", {
+table!(versioned 2, GroupTable, Group, "coordination_group", {
     id: LosslessString,
     name: LosslessString,
     revision: i64,
@@ -48,6 +54,8 @@ table!(GroupTable, Group, "coordination_group", {
     delegated_decisions: Option<Document<coordination::DelegatedDecisions>>,
     time_created: i64,
     time_updated: i64
+}, {
+    2 => outcome: Option<LosslessString>
 }, row, key(&row.id), &[
     IndexDefinition::unique("coordination_group_master_idx"),
     IndexDefinition::secondary("coordination_group_updated_idx")

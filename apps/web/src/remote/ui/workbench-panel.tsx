@@ -58,6 +58,7 @@ export function WorkbenchPanelFrame(props: {
   readonly side: WorkbenchPanel
   readonly workarea: () => Workarea | undefined
   readonly title?: string
+  readonly heading?: string
   readonly actions?: JSX.Element
   readonly id?: string
   readonly class?: string
@@ -70,6 +71,7 @@ export function WorkbenchPanelFrame(props: {
   const room = props.room
   const close = () => props.onClose ? props.onClose() : room.close(props.side)
   const label = () => props.title ?? room.label(props.side)
+  const heading = () => props.heading ?? label()
   const layout = () => room.panel(props.side)
   const [live, setLive] = createSignal<{ readonly rect?: Rect; readonly size?: number }>()
   const [drop, setDrop] = createSignal<{ readonly target: DropTarget; readonly rect: Rect }>()
@@ -233,7 +235,7 @@ export function WorkbenchPanelFrame(props: {
       }}>
       <header class="reader-panel__bar" data-cursor={moving() ? "panning" : "pan"} onPointerDown={startMove}>
         <button type="button" class="reader-panel__grip" data-cursor={moving() ? "panning" : "pan"} aria-label={`Move ${label()} panel`} aria-description="Arrow keys move a floating panel or resize a docked panel. Shift with arrow keys resizes a floating panel." data-tooltip={`Move ${label()} panel`} onKeyDown={keyMove}><Icon name="hand" size={14} /></button>
-        <h2>{label()}</h2>
+        <h2>{heading()}</h2>
         {props.actions}
         <div class="reader-panel__menu">
           <button ref={menuButton} type="button" class="reader-panel__menu-button" aria-label={`${label()} panel layout`} data-tooltip={`${label()} panel layout`} aria-haspopup="menu" aria-expanded={menu()} onClick={() => {

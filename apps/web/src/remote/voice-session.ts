@@ -9,7 +9,7 @@ export function voiceScope(session: Pick<SessionInfoView, "id" | "parentID" | "a
 }
 
 export type VoiceChoice = "geminiLive" | "openaiRealtime"
-export type VoiceSelection = Pick<VoiceOptions, "voice" | "persona" | "locale" | "speedPercent" | "profile">
+export type VoiceSelection = Pick<VoiceOptions, "voice" | "persona" | "locale" | "speedPercent" | "profile" | "routeToken">
 
 export type VoiceSessionState =
   | { readonly kind: "idle" | "permission" | "connecting" }
@@ -94,7 +94,7 @@ export function createVoiceSession(options: Options) {
     const attempt = active
     if (!attempt?.stream || state.kind !== "live") return
     const cursor = attempt.audio?.interrupt()
-    if (!cursor) return
+    if (!cursor || attempt.interrupted.has(cursor.outputID)) return
     if (attempt.interrupted.size === 64) attempt.interrupted.delete(attempt.interrupted.values().next().value!)
     attempt.interrupted.add(cursor.outputID)
     if (state.playing) update({ ...state, playing: false })
@@ -123,6 +123,7 @@ export function createVoiceSession(options: Options) {
         },
         lost: () => failed(attempt, "Microphone access was lost. Check your device or permission, then start again."),
         playback: (id) => {
+          if (id !== undefined && attempt.interrupted.has(id)) return
           if (active === attempt && state.kind === "live" && state.playing !== (id !== undefined)) update({ ...state, playing: id !== undefined })
         },
       }, signal).catch((cause: unknown) => { failed(attempt, microphoneMessage(cause)); return undefined })

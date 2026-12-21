@@ -12,6 +12,7 @@ use ycoding_core::{
     process::guardrails::{Guardrails, Limits, Reservation, Settings},
     session::{
         autonomy::{Goal, Service as Autonomy},
+        lifecycle::Change,
         orchestration::{
             Error, Execution, Launch, LaunchInput, Prepared, Service, Settlement, TEAM_VIEW_BYTES,
             ToolCall, render_team_view, reserve,
@@ -1176,6 +1177,19 @@ async fn live_task_owner_survives_startup() {
 
 struct TaskDatabase(std::path::PathBuf);
 
+impl TaskDatabase {
+    fn new(name: &str) -> Self {
+        Self(std::env::temp_dir().join(format!(
+            "ycoding-{name}-{}-{}.redb",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )))
+    }
+}
+
 impl Drop for TaskDatabase {
     fn drop(&mut self) {
         std::fs::remove_file(&self.0).unwrap();
@@ -1271,14 +1285,7 @@ fn restart_events(harness: &Harness) -> Vec<ycoding_store::session::Event> {
 #[cfg(unix)]
 #[compio::test]
 async fn live_external_task_owner_survives_reopen_and_is_lost_after_exit() {
-    let path = TaskDatabase(std::env::temp_dir().join(format!(
-            "ycoding-owner-fence-{}-{}.redb",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        )));
+    let path = TaskDatabase::new("owner-fence");
     let mut owner = compio::process::Command::new("sleep")
         .arg("60")
         .spawn()
@@ -2089,6 +2096,142 @@ fn names(tasks: &[ycoding_schema::session_orchestration::Task]) -> Vec<String> {
 }
 
 #[compio::test]
+async fn archived_terminal_child_leaves_the_team_until_restored_without_restarting_work() {
+    let path = TaskDatabase::new("archive-child");
+    let parent = id("ses_one");
+    let harness = persistent_harness(&path.0, true);
+    let child = launched(&harness, "call_archive").await;
+    let sibling = launched(&harness, "call_sibling").await;
+    harness.service.cancel(&parent, &child).await.unwrap();
+    pin(&harness, &child, "evt_archive_pinned", 100).await;
+    let task = harness.service.get(&parent, &child).unwrap();
+    let original = harness.service.page(&parent, Some(1), None).unwrap();
+    assert_eq!(original.data.as_slice(), std::slice::from_ref(&task));
+    assert!(original.next.is_some());
+    let sibling_task = harness.service.get(&parent, &sibling).unwrap();
+    let stored = task_row(&harness.store, &child);
+    let notices = notifications(&harness.store);
+    let wakes = harness.recorder.woken();
+    let events = harness
+        .sessions
+        .log(&child, None, 100)
+        .unwrap()
+        .events
+        .len();
+    for _ in 0..2 {
+        assert!(
+            harness
+                .sessions
+                .change(&child, Change::Archive)
+                .await
+                .unwrap()
+        );
+        let visible = harness
+            .service
+            .page_staged_async(&parent, Some(1), None)
+            .await
+            .unwrap();
+        assert_eq!(visible.data.as_slice(), std::slice::from_ref(&sibling_task));
+        assert_eq!(visible.summary.total.get(), 1);
+        assert_eq!(visible.summary.running.get(), 1);
+        assert_eq!(visible.summary.active.get(), 1);
+        assert!(visible.next.is_none() && visible.previous.is_none());
+    }
+    assert_eq!(harness.recorder.woken(), wakes);
+    assert_eq!(harness.recorder.interrupted.lock().unwrap().len(), 1);
+    close(harness);
+
+    let harness = persistent_harness(&path.0, false);
+    assert_eq!(
+        harness.service.list(&parent).unwrap().as_slice(),
+        std::slice::from_ref(&sibling_task)
+    );
+    assert_eq!(
+        harness.service.team_view(&parent).unwrap(),
+        render_team_view(&[sibling_task], TEAM_VIEW_BYTES).unwrap()
+    );
+    assert!(harness.service.managed(&child).unwrap());
+    assert_eq!(harness.service.get(&parent, &child).unwrap(), task);
+    assert!(matches!(
+        harness.service.get(&id("ses_two"), &child),
+        Err(Error::Forbidden { .. })
+    ));
+    for _ in 0..2 {
+        assert!(
+            harness
+                .sessions
+                .change(&child, Change::Unarchive)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            harness.service.page(&parent, Some(1), None).unwrap(),
+            original
+        );
+    }
+    assert_eq!(task_row(&harness.store, &child), stored);
+    assert_eq!(notifications(&harness.store), notices);
+    assert_eq!(
+        harness
+            .sessions
+            .log(&child, None, 100)
+            .unwrap()
+            .events
+            .len(),
+        events + 2
+    );
+    assert!(harness.recorder.woken().is_empty());
+    assert!(harness.recorder.interrupted.lock().unwrap().is_empty());
+    close(harness);
+}
+
+#[compio::test]
+async fn archiving_a_running_session_keeps_owned_work_visible_until_it_settles() {
+    let harness = harness();
+    let parent = id("ses_one");
+    let child = launched(&harness, "call_running").await;
+    let running = harness.service.page(&parent, None, None).unwrap();
+    assert_eq!(running.summary.running.get(), 1);
+    assert!(
+        harness
+            .sessions
+            .change(&child, Change::Archive)
+            .await
+            .unwrap()
+    );
+    assert_eq!(harness.service.page(&parent, None, None).unwrap(), running);
+    let settled = harness
+        .service
+        .settle(
+            &child,
+            Settlement::Completed {
+                excerpt: Some("Done".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(harness.service.team_observation(&parent).unwrap().is_none());
+    assert_eq!(
+        harness
+            .service
+            .page(&parent, None, None)
+            .unwrap()
+            .summary
+            .total
+            .get(),
+        0
+    );
+    assert!(
+        harness
+            .sessions
+            .change(&child, Change::Unarchive)
+            .await
+            .unwrap()
+    );
+    assert_eq!(harness.service.list(&parent).unwrap(), [settled]);
+}
+
+#[compio::test]
 async fn pages_rank_pinned_then_waiting_starting_running_cancelling_and_settled_with_symmetric_cursors()
  {
     let harness = harness();
@@ -2790,6 +2933,7 @@ fn own_member(harness: &Harness, owner: &session::Id, member: &str, owned: bool)
                         delegated_decisions: None,
                         time_created: 1,
                         time_updated: 1,
+                        outcome: None,
                     },
                 )?;
             }
@@ -3591,6 +3735,7 @@ async fn coordination_notice_resume_tolerates_concurrent_revival_of_supervising_
             name: "Concurrent revival".into(),
             master_session_id: master.clone(),
             member_session_ids: vec![alpha.clone()],
+            outcome: None,
         })
         .await
         .unwrap();

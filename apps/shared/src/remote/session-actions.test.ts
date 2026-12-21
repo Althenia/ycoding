@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { decodeCompatible, decodeLossless } from "../protocol/v5/index"
+import { decodeCompatible, decodeLossless, session_pending_edit_RequestSchema } from "../protocol/v5/index"
 import {
   isRemoteOperation,
   isRemoteSessionOperation,
@@ -25,6 +25,21 @@ import {
 import { prepareRemoteRequest } from "./wire"
 
 describe("shared remote session action bindings and validators", () => {
+  test("pending edits use message params and an explicit revision with unchanged multiline text", () => {
+    const input = { messageID: "msg_pending", expectedRevision: 0, text: "First\n  second " }
+    expect(validRemoteInput("session.pending.edit", input)).toBe(true)
+    for (const override of [{ expectedRevision: undefined }, { expectedRevision: -1 }, { expectedRevision: 0.2 }, { text: "  " }, { messageID: "" }, { delivery: "queue" }]) {
+      expect(validRemoteInput("session.pending.edit", { ...input, ...override })).toBe(false)
+    }
+    const request = prepareRemoteRequest("session.pending.edit", { sessionID: "ses_fixture", input })
+    const decoded = decodeCompatible(session_pending_edit_RequestSchema, request.payload)
+    if (!decoded.params?.sessionID || !decoded.params.messageID || !decoded.payload?.text) throw new Error("Missing pending edit fields")
+    expect(decodeLossless(decoded.params.sessionID)).toBe("ses_fixture")
+    expect(decodeLossless(decoded.params.messageID)).toBe(input.messageID)
+    expect(Number(decoded.payload.expectedRevision)).toBe(0)
+    expect(decodeLossless(decoded.payload.text)).toBe(input.text)
+  })
+
   test("never exposes local session.move and binds move to session.relocate", () => {
     expect(remoteSessionActionOperation("rename")).toBe("session.rename")
     expect(remoteSessionActionOperation("fork")).toBe("session.fork")
@@ -72,6 +87,13 @@ describe("shared remote session action bindings and validators", () => {
     expect(validRemoteInput("session.relocate", { workspaceID: "ws_123", directory: "/tmp/repo" })).toBe(false)
     expect(validRemoteInput("session.relocate", {})).toBe(false)
     expect(validRemoteInput("session.relocate", undefined)).toBe(false)
+
+    expect(validRemoteInput("session.archive", undefined)).toBe(true)
+    expect(validRemoteInput("session.archive", {})).toBe(true)
+    expect(validRemoteInput("session.archive", { removed: true })).toBe(true)
+    expect(validRemoteInput("session.archive", { removed: false })).toBe(true)
+    expect(validRemoteInput("session.archive", { removed: "yes" })).toBe(false)
+    expect(validRemoteInput("session.archive", { removed: true, extra: true })).toBe(false)
   })
 
   test("enforces idle root eligibility for rename, fork and relocate", () => {
@@ -123,6 +145,17 @@ describe("shared remote session action bindings and validators", () => {
     const decodedFork = decodeCompatible(session_fork_RequestSchema, fork.payload)
     expect(decodeLossless(decodedFork.params!.sessionID!)).toBe("ses_1")
     expect(decodeLossless(decodedFork.payload!.messageID!)).toBe("msg_1")
+
+    const archivePlain = prepareRemoteRequest("session.archive", { sessionID: "ses_1" })
+    const decodedArchivePlain = decodeCompatible(remotePayloadCodecs.get("session.archive")!.request.schema, archivePlain.payload)
+    expect("payload" in decodedArchivePlain ? decodedArchivePlain.payload : undefined).toBeUndefined()
+
+    const archiveRemoved = prepareRemoteRequest("session.archive", { sessionID: "ses_1", input: { removed: true } })
+    const archiveSchema = remotePayloadCodecs.get("session.archive")!.request.schema
+    const decodedArchiveRemoved = decodeCompatible(archiveSchema, archiveRemoved.payload)
+    if (archiveSchema.fields.some((field) => field.name === "payload")) {
+      expect(Reflect.get(decodedArchiveRemoved, "payload")).toMatchObject({ removed: true })
+    }
 
     const relocate = prepareRemoteRequest("session.relocate", { sessionID: "ses_1", input: { workspaceID: "ws_1" } })
     const decodedRelocate = decodeCompatible(session_relocate_RequestSchema, relocate.payload)

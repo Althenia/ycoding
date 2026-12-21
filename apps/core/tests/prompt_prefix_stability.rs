@@ -5157,3 +5157,93 @@ data: {"type":"response.completed","response":{"id":"resp_get","status":"complet
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
 }
+
+#[compio::test]
+async fn editing_the_queue_during_preparation_discards_stale_skill_activation_and_sends_once() {
+    use ycoding_core::instructions::{Observation, Source};
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    let message = session_message::Id::new("msg_edit_race").unwrap();
+    let editor = service.clone();
+    let edited = message.clone();
+    let edit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let source = Source {
+        key: ycoding_schema::instruction::Key::decode(
+            &parse_json(r#""core/instructions""#).unwrap(),
+        )
+        .unwrap(),
+        read: Arc::new(move || {
+            let edit = edit.clone();
+            let service = editor.clone();
+            let message = edited.clone();
+            Box::pin(async move {
+                if !edit.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    service
+                        .edit_pending(
+                            &session::Id::new("ses_one").unwrap(),
+                            &message,
+                            0,
+                            "Corrected draft".into(),
+                            2,
+                        )
+                        .await
+                        .unwrap();
+                }
+                Ok(Observation::Value(ycoding_schema::JsonValue::String(
+                    "Static guidance".into(),
+                )))
+            })
+        }),
+        initial: Arc::new(|value| match value {
+            ycoding_schema::JsonValue::String(value) => Some(value.clone()),
+            _ => None,
+        }),
+        changed: Arc::new(|_, value| match value {
+            ycoding_schema::JsonValue::String(value) => Some(value.clone()),
+            _ => None,
+        }),
+        removed: None,
+    };
+    let (endpoint, requests, mut server) = server_unlimited(RESPONSES_TEXT).await;
+    let mut services = responses_services_custom(
+        &store,
+        &endpoint,
+        registry(),
+        vec![agent_allowing_skills("build")],
+        vec![source],
+        Arc::new(SteadyClock::new()),
+        false,
+        true,
+    );
+    services.skill_resolver = Some(Arc::new(SkillFixture(demo_skill())));
+    let local = Local::new(services);
+    let draft = session_pending::Message::decode(
+        &parse_json(r#"{"type":"user","data":{"text":"Old draft $demo","metadata":{"inputOrigin":"direct"}},"delivery":"queue"}"#).unwrap(),
+    ).unwrap();
+    let input = ycoding_core::session::execution::Runner::prepare_input(&local, draft)
+        .await
+        .unwrap();
+    service
+        .admit(ycoding_core::session::pending::Request {
+            id: message,
+            session_id: id.clone(),
+            input,
+            event_id: ycoding_schema::event::Id::new("evt_edit_race").unwrap(),
+            created: 1,
+        })
+        .await
+        .unwrap();
+    let coordinator = Coordinator::new(Arc::new(local));
+    coordinator.run(&id).await.unwrap();
+    let first = to_serde(&requests.recv().await.unwrap());
+    let extra = requests.try_recv().ok();
+    server.abort();
+    coordinator.shutdown().await.unwrap();
+    let input = first["input"].to_string();
+    assert_eq!(input.matches("Corrected draft").count(), 1);
+    assert!(!input.contains("Old draft"));
+    assert!(!input.contains("Demo skill instructions"));
+    assert!(extra.is_none());
+}

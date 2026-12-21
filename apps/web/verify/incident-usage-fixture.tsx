@@ -98,6 +98,7 @@ const store = createRemoteStore({
     close: () => {},
     setPriority: () => {},
     status: () => ({ kind: "open" }),
+    hasMatchingContract: () => true,
     request: answer,
   }),
 })

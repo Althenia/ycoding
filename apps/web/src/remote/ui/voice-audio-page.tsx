@@ -1,6 +1,6 @@
-import { createEffect, createSignal, For, on, onCleanup, onMount, Show, type JSX } from "solid-js"
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
-import { classifyAuditionError, localVoices, type AuditionState, type CueMoment } from "../voice-audition"
+import { classifyAuditionError, localVoices, type CueMoment } from "../voice-audition"
 import {
   chooseVoicePreferences,
   clampVoicePreferences,
@@ -14,11 +14,14 @@ import {
   voicePreferences,
   voiceReadiness,
   voiceRoute,
-  voiceSources,
+  availableVoiceSources,
+  voiceAccount,
+  voiceSourceChange,
   type VoicePreferences,
   type VoiceReadiness,
 } from "../voice-preference"
-import { cloudPreviewDisclosure, cloudPreviewIssue, createVoicePreviewController, parseScreenEvent, voiceSummary } from "./voice-audio-settings"
+import { VoiceAccountPicker, cloudPreviewDisclosure, cloudPreviewIssue, createVoicePreviewController, parseScreenEvent, voiceSummary } from "./voice-audio-settings"
+import { voicePreviewRoute, voiceSessionlessPreviewRoute } from "../voice-preference"
 import "./voice-audio-page.css"
 
 export type VoicePageScreen = 28 | 29 | 30 | 46 | 56
@@ -33,6 +36,11 @@ export type VoicePageTarget = {
 type Row = { readonly id: string; readonly label: string; readonly detail: string }
 
 const bars = 96
+const idleBarLevel = (index: number) => {
+  const a = index / bars
+  const t = a * Math.PI
+  return 0.06 + 0.54 * Math.sqrt(Math.sin(t)) * (0.35 + 0.65 * Math.sin(t * 2.7) ** 2) * (0.3 + 0.7 * Math.sin(13 * index) ** 2)
+}
 const providerNames = { geminiLive: "Gemini Live", openaiRealtime: "OpenAI Realtime" } as const
 const moments: readonly { readonly id: CueMoment; readonly label: string; readonly caption: string }[] = [
   { id: "listen", label: "Listen", caption: "Listening starts." },
@@ -80,7 +88,7 @@ function initialDraft(
 ): VoicePreferences {
   const seed = base ?? voicePreferences()
   const next = target?.provider
-    ? { ...seed, source: target.provider, chat: target.provider, provider: target.provider }
+    ? { ...seed, ...(seed.source === target.provider ? {} : voiceSourceChange(target.provider, readiness)) }
     : seed
   return clampVoicePreferences(next, readiness)
 }
@@ -110,6 +118,12 @@ export function VoiceAudioPage(props: {
     isCueMode: cueMode,
     onCueMode: setCueMode,
   })
+  createEffect(on(() => voiceConnection()?.runtime, () => {
+    preview.cancel()
+    preview.resetVisuals()
+    setNotice("")
+    setDraft(initialDraft(props.initial, currentTarget(), serverReadiness()))
+  }, { defer: true }))
   const audition = preview.audition
   const levels = preview.levels
   const measuredKey = preview.measuredKey
@@ -125,11 +139,12 @@ export function VoiceAudioPage(props: {
 
   const applyTarget = (target: VoicePageTarget) => {
     preview.cancel()
-    if (target.provider) {
+    const provider = target.provider
+    if (provider) {
       preview.resetVisuals()
       setCueMode(false)
       setDraft((current) => clampVoicePreferences(
-        { ...current, source: target.provider!, chat: target.provider!, provider: target.provider! },
+        { ...current, ...(current.source === provider ? {} : voiceSourceChange(provider, serverReadiness())) },
         serverReadiness(),
       ))
     }
@@ -138,7 +153,7 @@ export function VoiceAudioPage(props: {
 
   createEffect(() => {
     const current = serverReadiness()
-    if (!current?.choice) return
+    if (!current?.choice && !current?.voiceRoutes) return
     setDraft((previous) => {
       const clamped = clampVoicePreferences(previous, current)
       if (clamped !== previous) {
@@ -149,9 +164,10 @@ export function VoiceAudioPage(props: {
     })
   })
 
-  createEffect(on(activeVoiceScreen, (screen) => {
+  createEffect(on(() => props.screen ?? activeVoiceScreen(), (screen) => {
     const target = resolveVoicePageScreen(screen)
     if (target) applyTarget(target)
+    else preview.cancel()
   }, { defer: true }))
 
   onMount(() => {
@@ -180,24 +196,22 @@ export function VoiceAudioPage(props: {
     setDraft((current) => ({ ...current, ...change }))
   }
 
-  const route = () => voiceRoute(draft().source)
+  const voiceSource = createMemo(() => draft().source)
+  const route = () => voiceRoute(voiceSource())
   const cloudSource = () => {
     const source = draft().source
     return source === "device" ? undefined : source
   }
-  const availableSources = () => {
-    const allowed = serverReadiness()?.choice
-    return allowed ? voiceSources.filter((source) => source.id === "device" || source.id === allowed) : voiceSources
-  }
+  const availableSources = () => availableVoiceSources(serverReadiness())
   const mismatchNotice = () => {
     const requested = currentTarget()?.provider
     const allowed = serverReadiness()?.choice
-    if (!requested || !allowed || requested === allowed) return undefined
-    return `This machine is configured for ${providerNames[allowed]}. Switch voice.<provider> in ycoding.json to use ${providerNames[requested]}.`
+    if (!requested || !allowed || requested === allowed || availableSources().some(source => source.id === requested)) return undefined
+    return `This machine is configured for ${providerNames[allowed]}. Switch voice.provider in ycoding.json to use ${providerNames[requested]}.`
   }
   const setupIssue = () => {
     const source = cloudSource()
-    return source ? cloudPreviewIssue(source, serverReadiness()) : undefined
+    return source ? cloudPreviewIssue(source, serverReadiness(), draft().routeToken) : undefined
   }
   const setupFailed = () => !cueMode() && cloudSource() !== undefined && serverReadiness() !== undefined && setupIssue() !== undefined
   const cloudBlocked = () => !cueMode() && cloudSource() !== undefined && setupIssue() !== undefined
@@ -205,10 +219,10 @@ export function VoiceAudioPage(props: {
     const source = cloudSource()
     if (!source) return undefined
     const readiness = serverReadiness()
+    if (readiness?.voiceRoutes) return voiceAccount(readiness, source, draft().routeToken)?.label
     if (readiness?.choice && readiness.choice !== source) return undefined
     return readiness?.profile
   }
-  const disclosureKey = () => preview.disclosureKey()
 
   const voiceID = () => draft().source === "device"
     ? draft().voices.device
@@ -224,7 +238,7 @@ export function VoiceAudioPage(props: {
   const savedVoiceLabel = () => saved().source === "device"
     ? (deviceVoices().find((item) => item.voiceURI === saved().voices.device)?.name ?? (saved().voices.device || "No device voice"))
     : saved().voices[saved().source]
-  const draftMatchesSaved = () => saved().source === draft().source && saved().voices[saved().source] === voiceID()
+  const draftMatchesSaved = () => saved().source === draft().source && saved().routeToken === draft().routeToken && saved().voices[saved().source] === voiceID()
 
   const refreshDevices = () => {
     const available = localVoices(localeTag())
@@ -244,8 +258,9 @@ export function VoiceAudioPage(props: {
     preview.loadCueLevels(cue, selectedMoment, () => cueMode() && draft().cue === cue && moment() === selectedMoment)
   }
 
+  const canSave = () => speaks() && (draft().source === "device" || !(serverReadiness()?.voiceRoutes || draft().routeToken) || !!voiceAccount(serverReadiness(), draft().source, draft().routeToken))
   const save = () => {
-    if (!speaks()) return
+    if (!canSave()) return
     const result = preview.save(chooseVoicePreferences, true, "save")
     if (voiceBusy()) {
       setNotice("Saved for the next voice chat. End the current call to try the new voice.")
@@ -255,6 +270,7 @@ export function VoiceAudioPage(props: {
   }
 
   const openConversation = () => {
+    preview.cancel()
     if (props.onOpenConversation) {
       props.onOpenConversation()
       return
@@ -264,9 +280,9 @@ export function VoiceAudioPage(props: {
     }
   }
 
-  const voiceRows = (): readonly Row[] => draft().source === "device"
+  const voiceRows = createMemo((): readonly Row[] => voiceSource() === "device"
     ? deviceVoices().map((voice) => ({ id: voice.voiceURI, label: voice.name, detail: `${voice.lang} · On this device` }))
-    : route().voices.map((voice) => ({ id: voice.id, label: voice.id, detail: voice.description }))
+    : route().voices.map((voice) => ({ id: voice.id, label: voice.id, detail: voice.description })))
 
   const progress = () => {
     const state = audition()
@@ -274,7 +290,7 @@ export function VoiceAudioPage(props: {
   }
   const totalSeconds = () => {
     const state = audition()
-    return state.kind === "playing" && state.duration > 0 ? state.duration : 3
+    return state.kind === "playing" && state.duration > 0 ? state.duration : 0
   }
   const elapsedSeconds = () => {
     const state = audition()
@@ -295,18 +311,40 @@ export function VoiceAudioPage(props: {
     if (cueMode() && draft().cue === "off") return "Muted"
     if (state.kind === "error") return "Preview stopped"
     if (voiceBusy()) return "Voice chat active"
-    if (cloudBlocked() && !setupFailed()) return "Checking…"
+    if (!cueMode() && cloudSource() !== undefined && !serverReadiness()) return "Checking…"
+    if (!cueMode() && cloudSource() !== undefined && setupFailed()) return "Preview unavailable"
+    if (!cueMode() && cloudSource() !== undefined && !hasPreviewTransport()) return "Disconnected"
     if (!speaks()) return "No voice"
     return "Ready"
+  }
+  const hasPreviewTransport = () => voiceConnection()?.key !== undefined && (voicePreviewRoute() ?? voiceSessionlessPreviewRoute()) !== undefined
+  const canTryOnSave = () => {
+    if (voiceBusy()) return false
+    if (draft().source === "device") return speaks()
+    return setupIssue() === undefined && hasPreviewTransport()
+  }
+  const saveLabel = () => serverReadiness() !== undefined && !canTryOnSave() ? "Save" : "Save & try"
+  const saveTitle = () => {
+    if (serverReadiness() === undefined || canTryOnSave()) return "Save and preview this voice"
+    if (voiceBusy()) return "Save now. End voice chat to hear samples."
+    if (cloudSource() !== undefined && setupIssue()) return setupIssue()
+    if (cloudSource() !== undefined && !hasPreviewTransport()) return "Save now. Connect a machine to preview this voice."
+    return "Save"
   }
   const playerHeading = () => {
     if (errorMessage()) return "Preview unavailable"
     if (cueMode()) return `${cueEntry().label}${draft().cue === "off" ? "" : ` · ${momentEntry().label}`}`
-    return playingKey() ? `Playing ${voiceName()}` : `${voiceName()} · ${personaEntry().label}`
+    const request = preview.playingRequest()
+    if (!request || request.route === "cue") return `${voiceName()} · ${personaEntry().label}`
+    const name = request.route === "device" ? deviceVoices().find((voice) => voice.voiceURI === request.voice)?.name : request.voice
+    return `${name ?? "Device voice"} · ${personas.find((item) => item.id === request.persona)!.label}`
   }
-  const caption = () => cueMode()
-    ? (draft().cue === "off" ? "Only spoken replies will play." : momentEntry().caption)
-    : sampleLine(draft().persona, draft().locale)
+  const caption = () => {
+    const request = preview.playingRequest()
+    if (request && request.route !== "cue") return request.text
+    if (cueMode()) return draft().cue === "off" ? "Only spoken replies will play." : momentEntry().caption
+    return sampleLine(draft().persona, draft().locale)
+  }
   const heroKey = () => cueMode() ? `cue:${draft().cue}:${moment()}` : `hero:${draft().source}:${voiceID()}:${draft().persona}`
   const disclosureNote = () => {
     if (draft().source === "device") {
@@ -344,7 +382,7 @@ export function VoiceAudioPage(props: {
                   onClick={() => {
                     preview.cancel()
                     setCueMode(false)
-                    update({ source: source.id, chat: source.id })
+                    if (source.id !== draft().source) update(voiceSourceChange(source.id, serverReadiness()))
                     refreshDevices()
                   }}
                 >
@@ -353,7 +391,7 @@ export function VoiceAudioPage(props: {
               )}</For>
             </div>
             <Show when={cloudSource() !== undefined}>
-              <span
+              <Show when={serverReadiness()?.voiceRoutes} fallback={<span
                 class="voice-page__profile"
                 role="textbox"
                 aria-readonly="true"
@@ -364,7 +402,13 @@ export function VoiceAudioPage(props: {
               >
                 <Icon name="user" size={14} />
                 {profile() ?? (serverReadiness() ? "Not set" : "Checking…")}
-              </span>
+              </span>}>
+                <VoiceAccountPicker class="voice-page__profile" draft={draft()} readiness={serverReadiness()} onPick={(routeToken) => {
+                  preview.cancel()
+                  setCueMode(false)
+                  update({ routeToken })
+                }} />
+              </Show>
             </Show>
           </div>
 
@@ -401,6 +445,9 @@ export function VoiceAudioPage(props: {
                       type="button"
                       class="voice-page__disc"
                       aria-label={playing() ? `Stop preview of ${row.label}` : `Preview ${row.label}`}
+                      aria-disabled={cloudBlocked() ? "true" : undefined}
+                      data-tooltip={cloudBlocked() ? setupIssue() : undefined}
+                      title={playing() ? `Stop preview of ${row.label}` : cloudBlocked() ? setupIssue() : `Preview ${row.label}`}
                       onClick={() => preview.previewVoiceRow(row.id)}
                     >
                       <Icon name={playing() ? "stop" : "play"} size={14} />
@@ -446,7 +493,7 @@ export function VoiceAudioPage(props: {
                 when={errorMessage() && preview.canRetry()}
                 fallback={
                   <Show
-                    when={!draftMatchesSaved() && speaks() && !cueMode()}
+                    when={!playingKey() && !draftMatchesSaved() && speaks() && !cueMode()}
                     fallback={
                       <button
                         type="button"
@@ -461,7 +508,7 @@ export function VoiceAudioPage(props: {
                       </button>
                     }
                   >
-                    <button type="button" class="voice-page__btn voice-page__btn--primary" onClick={save}>
+                    <button type="button" class="voice-page__btn voice-page__btn--primary" disabled={!canSave()} onClick={save}>
                       Use {voiceName()}
                     </button>
                   </Show>
@@ -475,6 +522,8 @@ export function VoiceAudioPage(props: {
               type="button"
               class="voice-page__wavebtn"
               aria-label={playingKey() ? "Stop waveform preview" : "Play waveform preview"}
+              aria-disabled={!cueMode() && cloudBlocked() ? "true" : undefined}
+              data-tooltip={!cueMode() && cloudBlocked() ? setupIssue() : undefined}
               disabled={cueMode() ? draft().cue === "off" : !speaks()}
               onClick={() => playingKey() ? preview.cancel() : preview.listen(heroKey())}
             >
@@ -485,7 +534,7 @@ export function VoiceAudioPage(props: {
                     style={{
                       "--i": index % 7,
                       "--bar-color": `hsl(${160 + index * 0.42} 66% 52%)`,
-                      height: `${10 + (levels()?.[index] ?? 0.14) * 84}%`,
+                      height: `${10 + (levels()?.[index] ?? idleBarLevel(index)) * 84}%`,
                     }}
                   />
                 )}</For>
@@ -532,7 +581,7 @@ export function VoiceAudioPage(props: {
                         <div class="voice-page__recovery-head">
                           <strong>No active voice error</strong>
                         </div>
-                        <small>Retry appears here automatically when a real preview or call fails.</small>
+                        <small>If a preview fails, check the message and retry from the player.</small>
                         <div class="voice-page__recovery-states">
                           <span class="voice-page__badge">Service busy</span>
                           <span class="voice-page__badge">Profile error</span>
@@ -548,9 +597,6 @@ export function VoiceAudioPage(props: {
               >
                 <div class="voice-page__recovery-head">
                   <span class="voice-page__badge">{errorLabel(errorKind() ?? "other")}</span>
-                  <Show when={preview.canRetry()}>
-                    <button type="button" class="voice-page__btn" onClick={preview.retry}>Retry</button>
-                  </Show>
                 </div>
                 <p>{errorMessage()}</p>
               </Show>
@@ -591,6 +637,8 @@ export function VoiceAudioPage(props: {
                     type="button"
                     class="voice-page__btn"
                     aria-label={`Preview ${persona.label} persona`}
+                    aria-disabled={cloudSource() !== undefined && setupIssue() !== undefined ? "true" : undefined}
+                    data-tooltip={cloudSource() !== undefined && setupIssue() !== undefined ? setupIssue() : undefined}
                     disabled={!speaks()}
                     onClick={() => {
                       setCueMode(false)
@@ -639,8 +687,8 @@ export function VoiceAudioPage(props: {
                     onClick={() => {
                       setMoment(item.id)
                       setCueMode(true)
-                      loadCueLevels(draft().cue, item.id)
                       preview.previewCueRow(draft().cue, item.id)
+                      loadCueLevels(draft().cue, item.id)
                     }}
                   >
                     <Icon name={playing() ? "stop" : "play"} size={12} />
@@ -707,8 +755,15 @@ export function VoiceAudioPage(props: {
             >
               Reset defaults
             </button>
-            <button type="button" class="voice-page__btn voice-page__btn--primary" disabled={!speaks()} onClick={save}>
-              Save &amp; try
+            <button
+              type="button"
+              class="voice-page__btn voice-page__btn--primary"
+              data-preview-ready={canTryOnSave() ? "true" : "false"}
+              title={saveTitle()}
+              disabled={!canSave()}
+              onClick={save}
+            >
+              {saveLabel()}
             </button>
           </div>
         </div>

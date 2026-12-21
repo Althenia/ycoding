@@ -1029,6 +1029,7 @@ async fn master_conversation(
             name: "Voice roster".into(),
             master_session_id: master.clone(),
             member_session_ids: vec![member.clone()],
+            outcome: None,
         })
         .await
         .unwrap();
@@ -1180,6 +1181,57 @@ async fn master_conversation(
     stream.stop().unwrap();
 }
 
+async fn gemini_audition(
+    client: &Client,
+    speech: &TcpListener,
+    session: &str,
+    epoch: &str,
+    route_token: Option<String>,
+) {
+    let stream = client
+        .start_voice(VoiceStart {
+            session_id: session.into(),
+            provider: VoiceProvider::GeminiLive,
+            client_epoch: epoch.into(),
+            options: ycoding_core::ycoding_schema::voice::VoiceOptions {
+                voice: Some("Puck".into()),
+                persona: Some(VoicePersona::Guide),
+                locale: Some("en-US".into()),
+                preview: true,
+                route_token,
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+    let (tcp, _) = futures_util::select_biased! {
+        _ = stream.recv().fuse() => panic!("{epoch} failed before Gemini handshake"),
+        accepted = speech.accept().fuse() => accepted.unwrap(),
+    };
+    let mut peer = accept_hdr_async(tcp, Headers { openai: false })
+        .await
+        .unwrap();
+    let setup = parse_json(&wire(&mut peer).await).unwrap();
+    let setup = field(&setup, "setup");
+    assert!(!stringify_json(setup).contains("functionDeclarations"));
+    let speech_config = field(field(setup, "generationConfig"), "speechConfig");
+    assert_eq!(text(speech_config, "languageCode"), "en-US");
+    assert!(stringify_json(speech_config).contains("Puck"));
+    send(&mut peer, r#"{"setupComplete":{}}"#).await;
+    let content = wire(&mut peer).await;
+    assert!(
+        content.contains(ycoding_core::ycoding_schema::voice::preview_sample(
+            Some(VoicePersona::Guide),
+            Some("en-US")
+        ))
+    );
+    stream.send_audio(&[0, 0]).unwrap();
+    assert!(matches!(
+        stream.recv().await,
+        Some(VoiceEvent::Error(VoiceError::Invalid))
+    ));
+}
+
 async fn audition_previews(
     client: &Client,
     speech: &TcpListener,
@@ -1295,47 +1347,7 @@ async fn audition_previews(
     ));
     assert!(matches!(stream.recv().await, Some(VoiceEvent::End)));
     write_voice("google", "gemini-4-live", "voice-google");
-    let guide = VoiceOptions {
-        voice: Some("Puck".into()),
-        persona: Some(VoicePersona::Guide),
-        locale: Some("en-US".into()),
-        preview: true,
-        ..Default::default()
-    };
-    let (stream, mut peer) = futures_util::join!(
-        async {
-            client
-                .start_voice(start(VoiceProvider::GeminiLive, "audition_google", guide))
-                .await
-                .unwrap()
-        },
-        async {
-            let (tcp, _) = speech.accept().await.unwrap();
-            let mut peer = accept_hdr_async(tcp, Headers { openai: false })
-                .await
-                .unwrap();
-            let setup = parse_json(&wire(&mut peer).await).unwrap();
-            let setup = field(&setup, "setup");
-            assert!(!stringify_json(setup).contains("functionDeclarations"));
-            let speech_config = field(field(setup, "generationConfig"), "speechConfig");
-            assert_eq!(text(speech_config, "languageCode"), "en-US");
-            assert!(stringify_json(speech_config).contains("Puck"));
-            send(&mut peer, r#"{"setupComplete":{}}"#).await;
-            peer
-        }
-    );
-    let content = wire(&mut peer).await;
-    assert!(
-        content.contains(ycoding_core::ycoding_schema::voice::preview_sample(
-            Some(VoicePersona::Guide),
-            Some("en-US")
-        ))
-    );
-    stream.send_audio(&[0, 0]).unwrap();
-    assert!(matches!(
-        stream.recv().await,
-        Some(VoiceEvent::Error(VoiceError::Invalid))
-    ));
+    gemini_audition(client, speech, SESSION, "audition_google", None).await;
     write_voice("openai", "gpt-realtime-2.1", "voice-key");
     let file = global.join("ycoding.json");
     assert!(!file.exists());
@@ -1376,9 +1388,61 @@ async fn audition_previews(
     std::fs::remove_file(file).unwrap();
 }
 
-async fn sessionless_audition_previews(client: &Client, speech: &TcpListener, global: &Path) {
+async fn voice_routes(client: &Client, project: &Path) -> Vec<JsonValue> {
+    let capabilities = client
+        .call(
+            "meeting.capabilities",
+            ycoding_client::Scope::Location(ycoding_client::Location {
+                directory: project.to_str().unwrap().to_owned(),
+                workspace_id: None,
+            }),
+            ycoding_client::from_json(
+                parse_json(r#"{"query":{},"include_voice_routes":true}"#).unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    let caps = ycoding_client::to_json(capabilities).unwrap();
+    let encoded = stringify_json(&caps);
+    for private in [
+        "credential_voice",
+        "synthetic-",
+        "voice_profile",
+        "@",
+        "sk-",
+    ] {
+        assert!(!encoded.contains(private));
+    }
+    let JsonValue::Array(choices) = field(field(&caps, "voice_routes"), "choices") else {
+        panic!("missing voice route choices")
+    };
+    assert_eq!(
+        field(&caps, "voice_configured"),
+        &JsonValue::Bool(!choices.is_empty())
+    );
+    if !choices.is_empty() {
+        assert!(!encoded.contains("voice_setup_issue"));
+        assert_eq!(text(field(&caps, "voice_routes"), "revision").len(), 64);
+    }
+    choices.clone()
+}
+
+async fn denied_voice_route(client: &Client, request: VoiceStart) {
+    assert!(matches!(
+        client.check_voice(request).await,
+        Err(ycoding_client::Error::Transport("voice denied"))
+    ));
+}
+
+async fn sessionless_audition_previews(
+    core: &Core,
+    client: &Client,
+    speech: &TcpListener,
+    global: &Path,
+    project: &Path,
+) {
     use crate::voice_media::SESSIONLESS_PREVIEW_ID;
-    use ycoding_core::ycoding_schema::voice::VoiceOptions;
+    use ycoding_core::{ycoding_schema::voice::VoiceOptions, ycoding_store::resources::Secret};
     let file = global.join("ycoding.json");
     assert!(!file.exists());
     let write_global = |content: &str| {
@@ -1390,75 +1454,285 @@ async fn sessionless_audition_previews(client: &Client, speech: &TcpListener, gl
         client_epoch: epoch.into(),
         options,
     };
-    write_global(
-        r#"{"voice":{"enable":true,"provider":"openai","openai":{"profile":"voice-key","model":"gpt-realtime-2.1"}}}"#,
-    );
-    let (stream, mut peer) = futures_util::join!(
-        async {
-            client
-                .start_voice(start(
-                    VoiceProvider::OpenAIRealtime,
-                    "sessionless_ok",
-                    VoiceOptions {
-                        preview: true,
-                        profile: Some("voice-key".into()),
-                        ..Default::default()
-                    },
-                ))
-                .await
-                .unwrap()
+    let configured = r#"{"voice":{"enable":true,"provider":"google","openai":{"profile":"voice-key","model":"gpt-realtime-2.1"},"google":{"profile":"voice-google"}}}"#;
+    let alternate = "credential_voice_alternate";
+    core.credentials
+        .create(
+            alternate.into(),
+            "openai".into(),
+            Some("alternate".into()),
+            Secret::new(parse_json(r#"{"type":"key","key":"synthetic-other"}"#).unwrap()).unwrap(),
+            2,
+        )
+        .await
+        .unwrap();
+    write_global(configured);
+    let choices = voice_routes(client, project).await;
+    assert_eq!(choices.len(), 2);
+    let disabled =
+        r#"{"voice":{"enable":false,"provider":"openai","openai":{"profile":"voice-key"}}}"#;
+    write_global(disabled);
+    assert!(voice_routes(client, project).await.is_empty());
+    let local_file = project.join("ycoding.json");
+    let original = std::fs::read_to_string(&local_file).unwrap();
+    for replacement in [r#""profile":"absent""#, r#""model":"gemini-4-live""#] {
+        let profile = r#""profile":"voice-google""#;
+        write_global(&configured.replace(profile, replacement));
+        std::fs::write(
+            &local_file,
+            original.replace(r#""profile":"voice-google","#, ""),
+        )
+        .unwrap();
+        let remaining = voice_routes(client, project).await;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(text(&remaining[0], "provider"), "openai");
+        assert_eq!(field(&remaining[0], "selected"), &JsonValue::Bool(false));
+    }
+    std::fs::write(&local_file, &original).unwrap();
+    write_global(configured);
+    let google = choices
+        .iter()
+        .find(|choice| text(choice, "provider") == "google")
+        .unwrap();
+    assert_eq!(field(google, "selected"), &JsonValue::Bool(true));
+    assert_eq!(text(google, "label"), "voice-google");
+    gemini_audition(
+        client,
+        speech,
+        SESSIONLESS_PREVIEW_ID,
+        "sessionless_google",
+        Some(text(google, "token").into()),
+    )
+    .await;
+    let openai = choices
+        .iter()
+        .find(|choice| text(choice, "provider") == "openai")
+        .unwrap();
+    assert_eq!(text(openai, "model"), "gpt-realtime-2.1");
+    assert_eq!(text(openai, "label"), "voice-key");
+    assert_eq!(field(openai, "selected"), &JsonValue::Bool(false));
+    let token = text(openai, "token");
+    assert_eq!(token.len(), 64);
+    let check = |epoch: &str, provider, session: &str| VoiceStart {
+        session_id: session.to_owned(),
+        provider,
+        client_epoch: epoch.to_owned(),
+        options: VoiceOptions {
+            route_token: Some(token.into()),
+            ..Default::default()
         },
-        async {
-            let (tcp, _) = speech.accept().await.unwrap();
-            let mut peer = accept_hdr_async(tcp, Headers { openai: true })
+    };
+    for (epoch, provider, session) in [
+        ("wrong_vendor", VoiceProvider::GeminiLive, SESSION),
+        ("wrong_policy", VoiceProvider::OpenAIRealtime, DENIED),
+    ] {
+        denied_voice_route(client, check(epoch, provider, session)).await;
+    }
+    let openai_request = |epoch| check(epoch, VoiceProvider::OpenAIRealtime, SESSION);
+    std::fs::write(&local_file, original.replace("voice-key", "alternate")).unwrap();
+    denied_voice_route(client, openai_request("project_changed")).await;
+    for label in [
+        "user@example.test",
+        "sk-fixture",
+        "credential_voice_key",
+        "synthetic-openai",
+    ] {
+        core.credentials
+            .update("credential_voice_key".into(), Some(label.into()), None, 2)
+            .await
+            .unwrap();
+        let config = configured.replace("voice-key", label);
+        write_global(&config);
+        std::fs::write(&local_file, original.replace("voice-key", label)).unwrap();
+        assert!(
+            voice_routes(client, project)
                 .await
-                .unwrap();
-            send(
-                &mut peer,
-                r#"{"type":"session.created","session":{"id":"preview_nosession","type":"realtime"}}"#,
-            )
-            .await;
-            let setup = wire(&mut peer).await;
-            assert!(!setup.contains("tools") && !setup.contains(INSTRUCTIONS));
-            send(
-                &mut peer,
-                r#"{"type":"session.updated","session":{"id":"preview_nosession","type":"realtime"}}"#,
-            )
-            .await;
-            peer
-        }
+                .iter()
+                .all(|route| text(route, "provider") != "openai")
+        );
+    }
+    std::fs::write(&local_file, original).unwrap();
+    core.credentials
+        .update(
+            "credential_voice_key".into(),
+            Some("voice-key".into()),
+            None,
+            2,
+        )
+        .await
+        .unwrap();
+    write_global(configured);
+    core.credentials
+        .update(alternate.into(), Some("voice-key".into()), None, 2)
+        .await
+        .unwrap();
+    assert!(
+        voice_routes(client, project)
+            .await
+            .iter()
+            .all(|route| text(route, "provider") != "openai")
     );
-    assert!(wire(&mut peer).await.contains("conversation.item.create"));
-    assert!(wire(&mut peer).await.contains("response.create"));
-    send(
-        &mut peer,
-        r#"{"type":"response.created","response":{"id":"nosession","status":"in_progress","output":[]}}"#,
-    )
-    .await;
-    send(
-        &mut peer,
-        r#"{"type":"response.output_audio.delta","response_id":"nosession","item_id":"nosession_audio","output_index":0,"content_index":0,"delta":"NBLM7Q=="}"#,
-    )
-    .await;
-    send(
-        &mut peer,
-        r#"{"type":"response.output_audio.done","response_id":"nosession","item_id":"nosession_audio","output_index":0,"content_index":0}"#,
-    )
-    .await;
-    send(
-        &mut peer,
-        r#"{"type":"response.done","response":{"id":"nosession","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":7}}}"#,
-    )
-    .await;
+    denied_voice_route(client, openai_request("duplicate_label")).await;
+    core.credentials
+        .update(alternate.into(), Some("alternate".into()), None, 2)
+        .await
+        .unwrap();
+    assert_eq!(choices, voice_routes(client, project).await);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), configured);
+    for (epoch, config, profile, route_token) in [
+        (
+            "sessionless_ok",
+            r#"{"voice":{"enable":true,"provider":"openai","openai":{"profile":"voice-key","model":"gpt-realtime-2.1"}}}"#,
+            Some("voice-key".into()),
+            None,
+        ),
+        ("sessionless_selected", configured, None, Some(token.into())),
+    ] {
+        write_global(config);
+        let stream = client
+            .start_voice(start(
+                VoiceProvider::OpenAIRealtime,
+                epoch,
+                VoiceOptions {
+                    preview: true,
+                    profile,
+                    route_token,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+        let (tcp, _) = futures_util::select_biased! {
+            _ = stream.recv().fuse() => panic!("{epoch} failed before preview handshake"),
+            accepted = speech.accept().fuse() => accepted.unwrap(),
+        };
+        let mut peer = accept_hdr_async(tcp, Headers { openai: true })
+            .await
+            .unwrap();
+        send(
+            &mut peer,
+            r#"{"type":"session.created","session":{"id":"preview_nosession","type":"realtime"}}"#,
+        )
+        .await;
+        let setup = wire(&mut peer).await;
+        assert!(!setup.contains("tools") && !setup.contains(INSTRUCTIONS));
+        assert!(!setup.contains(token) && !setup.contains("voice-key"));
+        send(
+            &mut peer,
+            r#"{"type":"session.updated","session":{"id":"preview_nosession","type":"realtime"}}"#,
+        )
+        .await;
+        assert!(wire(&mut peer).await.contains("conversation.item.create"));
+        assert!(wire(&mut peer).await.contains("response.create"));
+        for event in [
+            r#"{"type":"response.created","response":{"id":"nosession","status":"in_progress","output":[]}}"#,
+            r#"{"type":"response.output_audio.delta","response_id":"nosession","item_id":"nosession_audio","output_index":0,"content_index":0,"delta":"NBLM7Q=="}"#,
+            r#"{"type":"response.output_audio.done","response_id":"nosession","item_id":"nosession_audio","output_index":0,"content_index":0}"#,
+            r#"{"type":"response.done","response":{"id":"nosession","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":7}}}"#,
+        ] {
+            send(&mut peer, event).await;
+        }
+        assert!(matches!(
+            stream.recv().await,
+            Some(VoiceEvent::Status(VoiceStatus::Speaking))
+        ));
+        assert!(matches!(
+            stream.recv().await,
+            Some(VoiceEvent::Audio { output_id, pcm }) if output_id == "nosession_audio" && pcm == [0x34, 0x12, 0xcc, 0xed]
+        ));
+        assert!(matches!(stream.recv().await, Some(VoiceEvent::End)));
+    }
+
+    client
+        .check_voice(openai_request("selected_chat_check"))
+        .await
+        .unwrap();
+    assert!(
+        exec::timeout(Duration::from_millis(200), speech.accept())
+            .await
+            .is_err()
+    );
+    let chat = client
+        .start_voice(openai_request("selected_chat_start"))
+        .await
+        .unwrap();
+    let _peer = futures_util::select_biased! {
+        _ = chat.recv().fuse() => panic!("voice selection failed before chat handshake"),
+        peer = handshake(speech, true).fuse() => peer,
+    };
     assert!(matches!(
-        stream.recv().await,
-        Some(VoiceEvent::Status(VoiceStatus::Speaking))
+        chat.recv().await,
+        Some(VoiceEvent::Status(VoiceStatus::Listening))
     ));
+    chat.stop().unwrap();
+    assert!(matches!(chat.recv().await, Some(VoiceEvent::End)));
+    let accounts = core.credentials.clone();
+    let active = exec::spawn_blocking(move || accounts.active(&"openai".into()))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.label().as_str(), Some("alternate"));
+    write_global(&configured.replace("gpt-realtime-2.1", "gpt-live-1.1"));
+    let refused = client
+        .start_voice(start(
+            VoiceProvider::OpenAIRealtime,
+            "route_changed",
+            VoiceOptions {
+                preview: true,
+                route_token: Some(token.into()),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
     assert!(matches!(
-        stream.recv().await,
-        Some(VoiceEvent::Audio { output_id, pcm }) if output_id == "nosession_audio" && pcm == [0x34, 0x12, 0xcc, 0xed]
+        refused.recv().await,
+        Some(VoiceEvent::Error(VoiceError::Denied))
     ));
-    assert!(matches!(stream.recv().await, Some(VoiceEvent::End)));
+    write_global(configured);
+    core.credentials.update(
+        "credential_voice_key".into(), None,
+        Some(Secret::new(parse_json(r#"{"type":"oauth","methodID":"chatgpt-browser","access":"synthetic-access","refresh":"synthetic-refresh","expires":9007199254740000,"metadata":{"accountID":"synthetic-account"}}"#).unwrap()).unwrap()), 3,
+    ).await.unwrap();
+    assert!(
+        voice_routes(client, project)
+            .await
+            .iter()
+            .all(|route| text(route, "provider") != "openai")
+    );
+    core.credentials
+        .update(
+            "credential_voice_key".into(),
+            None,
+            Some(
+                Secret::new(parse_json(r#"{"type":"key","key":"synthetic-openai"}"#).unwrap())
+                    .unwrap(),
+            ),
+            4,
+        )
+        .await
+        .unwrap();
+    core.credentials.remove(alternate.into(), 5).await.unwrap();
+    denied_voice_route(client, openai_request("account_changed")).await;
+    let refreshed = voice_routes(client, project).await;
+    let updated = refreshed
+        .iter()
+        .find(|choice| text(choice, "provider") == "openai")
+        .unwrap();
+    assert_ne!(text(updated, "token"), token);
+    let mut next = openai_request("new_revision");
+    next.options.route_token = Some(text(updated, "token").into());
+    client.check_voice(next.clone()).await.unwrap();
+    next.client_epoch = "control_disabled".into();
+    write_global(&configured.replacen('{', r#"{"live_control":{"local_only":true},"#, 1));
+    assert!(voice_routes(client, project).await.is_empty());
+    denied_voice_route(client, next).await;
+    assert!(
+        exec::timeout(Duration::from_millis(200), speech.accept())
+            .await
+            .is_err()
+    );
 
     for (tag, content, options, expected) in [
         (
@@ -2456,7 +2730,8 @@ async fn run(owner: &crate::Handle, root: &Path, store: &Store) {
         .unwrap();
     master_conversation(&core, store, &client, &speech, &requests).await;
     audition_previews(&client, &speech, &roots.config, &directory, &endpoint).await;
-    sessionless_audition_previews(&client, &speech, &roots.config).await;
+    write_project_voice("google");
+    sessionless_audition_previews(&core, &client, &speech, &roots.config, &directory).await;
     let locations = core.locations.clone();
     exec::spawn_blocking(move || locations.reload_current())
         .await

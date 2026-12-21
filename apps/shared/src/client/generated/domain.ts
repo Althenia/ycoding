@@ -189,6 +189,21 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "2": "deleted",
     "3": "modified",
   },
+  "ycoding.v5.ConfigurationScope": {
+    "1": "global",
+    "2": "project",
+  },
+  "ycoding.v5.Skill_Source": {
+    "1": "builtin",
+    "2": "project",
+    "3": "global",
+    "4": "directory",
+    "5": "url",
+  },
+  "ycoding.v5.Plugin_Kind": {
+    "1": "builtin",
+    "2": "extension",
+  },
   "ycoding.v5.Decision_Item_kind": {
     "1": "permission",
     "2": "guardrail",
@@ -2667,6 +2682,7 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "129": "coordination.memberExecution",
     "130": "session.interaction.control",
     "131": "session.interaction.capabilities",
+    "132": "session.pending.edit",
   },
   "ycoding.v5.Telemetry_RequestSample_outcome": {
     "1": "ok",
@@ -3094,10 +3110,6 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
   },
   "ycoding.v5.UsageDashboard_QuotaFailed_status": {
     "1": "error",
-  },
-  "ycoding.v5.ConfigurationScope": {
-    "1": "global",
-    "2": "project",
   },
   "ycoding.v5.ConfigurationWriteError__tag": {
     "1": "ConfigurationWriteError",

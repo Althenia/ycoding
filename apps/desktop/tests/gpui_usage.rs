@@ -286,3 +286,225 @@ fn overview_ledger_draws_seven_day_bars_and_model_rows_and_keeps_their_geometry_
     assert!(cx.debug_bounds("usage-daily").is_none());
     assert!(cx.debug_bounds("usage-day-fill-0").is_none());
 }
+
+struct Sources {
+    state: ui::State,
+    actions: Rc<RefCell<Vec<Intent>>>,
+}
+
+impl Render for Sources {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let actions = self.actions.clone();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .mx(gpui::px(40.))
+                    .text_size(gpui::px(13.))
+                    .line_height(gpui::px(20.))
+                    .child(gpui_view::workspace_rows(
+                        &self.state,
+                        Rc::new(move |intent| actions.borrow_mut().push(intent)),
+                        None,
+                        None,
+                        None,
+                        ycoding_desktop::presentation::shell_palette("dark", true),
+                        false,
+                    )),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "usage-test-footer".into())
+                    .flex_none()
+                    .h(gpui::px(78.))
+                    .child("Connected"),
+            )
+    }
+}
+
+fn sources(view: View, keys: &[&str]) -> Sources {
+    use ycoding_desktop::usage::{Report, ReportBar, ReportSummary, Row, RowDetail, Spend};
+    let mut state = ui::State {
+        page: Page::Usage,
+        ..Default::default()
+    };
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 7,
+        version: "synthetic".into(),
+        pid: 1,
+    };
+    state.usage_query.view = view;
+    let report = Report {
+        summary: Some(ReportSummary {
+            primary_caption: view.label().into(),
+            primary_value: keys.len().to_string(),
+            primary_note: Some("4 steps".into()),
+            secondary_caption: "Total spend".into(),
+            secondary_value: "$0.00".into(),
+            secondary_note: None,
+        }),
+        bars: keys
+            .iter()
+            .map(|&key| ReportBar {
+                label: "Same visible title".into(),
+                input_tokens: 8500,
+                output_tokens: 2000,
+                total_tokens: 10500,
+                tokens_reported: true,
+                cost: Spend::Priced(0.),
+                requests: 4,
+                key: Some(key.into()),
+                workspace: None,
+                session_id: (view == View::Sessions).then(|| key.into()),
+            })
+            .collect(),
+        rows: keys
+            .iter()
+            .map(|&key| Row {
+                label: "Same visible title".into(),
+                lines: vec![],
+                incident: None,
+                quota: None,
+                accounting: None,
+                detail: Some(RowDetail {
+                    key: key.into(),
+                    lines: vec!["Cost $0.00".into()],
+                }),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    state.usage = ui::Read::Ready(ui::AtRevision {
+        revision: 7,
+        value: report,
+    });
+    Sources {
+        state,
+        actions: Default::default(),
+    }
+}
+
+#[gpui::test]
+fn usage_source_action_is_visible_above_the_footer_and_opens_the_exact_session(
+    cx: &mut TestAppContext,
+) {
+    let scene = sources(View::Sessions, &["ses_exact"]);
+    let actions = scene.actions.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| scene);
+    cx.simulate_resize(gpui::size(gpui::px(1363.), gpui::px(746.)));
+    cx.run_until_parked();
+    let open = cx.debug_bounds("usage-chart-open-session").unwrap();
+    let footer = cx.debug_bounds("usage-test-footer").unwrap();
+    assert!(
+        open.bottom() <= footer.top(),
+        "source action {open:?} under footer {footer:?}"
+    );
+    cx.simulate_click(open.center(), Default::default());
+    assert_eq!(
+        *actions.borrow(),
+        [Intent::SelectSession {
+            revision: 7,
+            session_id: "ses_exact".into()
+        }]
+    );
+}
+
+#[gpui::test]
+fn usage_source_retains_the_selected_session_across_resort_and_disables_stale_data(
+    cx: &mut TestAppContext,
+) {
+    let scene = sources(View::Sessions, &["ses_one", "ses_two"]);
+    let actions = scene.actions.clone();
+    let (page, cx) = cx.add_window_view(move |_, _| scene);
+    cx.simulate_resize(gpui::size(gpui::px(1363.), gpui::px(1050.)));
+    cx.run_until_parked();
+    let first = cx.debug_bounds("usage-report-bar-0").unwrap();
+    cx.simulate_click(first.center(), Default::default());
+    page.update(cx, |view, cx| {
+        let ui::Read::Ready(report) = &mut view.state.usage else {
+            unreachable!()
+        };
+        report.value.bars.reverse();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let selected = cx.debug_bounds("usage-chart-open-session").unwrap();
+    cx.simulate_click(selected.center(), Default::default());
+    assert_eq!(
+        *actions.borrow(),
+        [Intent::SelectSession {
+            revision: 7,
+            session_id: "ses_one".into()
+        }]
+    );
+    page.update(cx, |view, cx| {
+        let ui::Read::Ready(report) = &mut view.state.usage else {
+            unreachable!()
+        };
+        report.value.bars.pop();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("usage-chart-open-session").is_none());
+    let remaining = cx.debug_bounds("usage-report-bar-0").unwrap();
+    cx.simulate_click(remaining.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("usage-chart-open-session").is_some());
+    page.update(cx, |view, cx| {
+        let ui::Read::Ready(report) = &mut view.state.usage else {
+            unreachable!()
+        };
+        report.revision = 6;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("usage-chart-open-session").is_none());
+}
+
+#[gpui::test]
+fn usage_source_global_and_regrouped_rows_never_offer_project_navigation(cx: &mut TestAppContext) {
+    for (key, group) in [("global", None), ("not-a-project", Some("model"))] {
+        let mut scene = sources(View::Projects, &[key]);
+        scene.state.usage_query.group = group;
+        let actions = scene.actions.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| scene);
+        cx.simulate_resize(gpui::size(gpui::px(1363.), gpui::px(1500.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("usage-chart-open-project").is_none());
+        let detail = cx.debug_bounds("usage-retained-details-0").unwrap();
+        cx.simulate_click(detail.center(), Default::default());
+        assert!(cx.debug_bounds("usage-close-retained-details").is_some());
+        assert!(cx.debug_bounds("usage-open-project").is_none());
+        assert!(actions.borrow().is_empty());
+    }
+}
+
+#[gpui::test]
+fn usage_source_repository_identity_opens_projects_without_registering_a_directory(
+    cx: &mut TestAppContext,
+) {
+    let scene = sources(View::Projects, &["prj_123"]);
+    let actions = scene.actions.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| scene);
+    cx.simulate_resize(gpui::size(gpui::px(1363.), gpui::px(1500.)));
+    cx.run_until_parked();
+    for id in [
+        "usage-chart-open-project",
+        "usage-retained-details-0",
+        "usage-open-project",
+    ] {
+        let target = cx.debug_bounds(id).unwrap();
+        cx.simulate_click(target.center(), Default::default());
+        cx.run_until_parked();
+    }
+    assert_eq!(
+        *actions.borrow(),
+        [Intent::Show(Page::Projects), Intent::Show(Page::Projects)]
+    );
+}

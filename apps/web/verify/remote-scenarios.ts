@@ -539,7 +539,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
       baseSession({ id: "ses_audit", title: "Audit dashboards", time: time(26) }),
       baseSession({ id: "ses_available", title: "Triage flaky tests", time: time(35) }),
     ],
-    expectedText: ["Projects", "Release train", "Docs sweep", ...(viewport < 768 ? [] : ["Open Master conversation"])],
+    expectedText: ["Projects", "Release train", "Docs sweep", "Project Home", "Release lead", "Spare research session", "TEAM & PROCESSES"],
   }
   const goalText = viewport === 1440 ? "Refactor remote settings pane for responsive review board" : viewport === 768 ? "Refactor telemetry UI" : "Mobile refactor"
   return {

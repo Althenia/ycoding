@@ -23,31 +23,28 @@ beforeAll(async () => {
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
 describe("running Sessions across workspaces", () => {
-  test("Sessions filters and cards put waiting before running and update live at phone and desktop widths", async () => {
+  test("Sessions filters and rows put waiting before running and update live at phone and desktop widths", async () => {
     for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const) {
       const page = await browser!.openPage()
       try {
         await page.setViewport(width, width === 390 ? 844 : 900)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=session-list-waiting-${width}&theme=${theme}&view=sessions`)
-        const ready = `document.querySelectorAll('.sessions-table__select').length === 3 && document.querySelectorAll('.running-sessions__item').length === 3`
+        const ready = `document.querySelectorAll('.sessions-table__name').length === 3 && window.providerAuthState?.().carouselSessions?.length === 3`
         for (let attempt = 0; attempt < 80 && !await page.evaluate(ready); attempt++) await Bun.sleep(50)
         expect(await page.evaluate(ready)).toBe(true)
-        expect(await page.evaluate(`[...document.querySelectorAll('.session-filters button')].map(item => item.textContent.trim())`)).toEqual(["All (3)", "Waiting (1)", "Running (1)", "Idle (1)"])
-        const titles = `[...document.querySelectorAll('.sessions-table__select')].map(item => item.textContent.trim())`
-        const cards = `[...document.querySelectorAll('.running-sessions__title')].map(item => item.textContent.trim())`
+        expect(await page.evaluate(`[...document.querySelectorAll('.session-filters button')].slice(0, 4).map(item => item.textContent.trim())`)).toEqual(["All (3)", "Waiting (1)", "Running (1)", "Idle (1)"])
+        const titles = `[...document.querySelectorAll('.sessions-table__name')].map(item => item.textContent.trim())`
+        const canonical = `(window.providerAuthState?.().carouselSessions ?? []).map(item => item.title)`
         expect(await page.evaluate(titles)).toEqual(["Waiting review", "Running build", "Recent result"])
-        expect(await page.evaluate(cards)).toEqual(["Waiting review", "Running build", "Recent result"])
-        expect(await page.evaluate(`document.querySelector('.running-sessions__status').textContent.trim()`)).toBe("Waiting for you")
-        expect(await page.evaluate(`[...document.querySelectorAll('.running-sessions__item')].slice(0, 2).map(card => card.getAttribute('aria-description'))`)).toEqual(["Waiting for you", "Running"])
-        expect(await page.evaluate(`[...document.querySelectorAll('.running-sessions__item')].map(card => getComputedStyle(card, '::after').animationName)`)).toEqual(["none", "running-session-glow", "none"])
-        expect(await page.evaluate(`(() => { const status = document.querySelector('.running-sessions__status'); const chip = [...document.querySelectorAll('.sessions-table .chip')].find(item => item.textContent === 'Waiting for you'); return getComputedStyle(status).color === getComputedStyle(chip).color && getComputedStyle(status.querySelector('.running-sessions__dot')).backgroundColor === getComputedStyle(chip).color })()`)).toBe(true)
+        expect(await page.evaluate(canonical)).toEqual(["Waiting review", "Running build", "Recent result"])
+        expect(await page.evaluate(`document.querySelector('.sessions-table__row .sessions-table__status .chip')?.textContent?.trim()`)).toBe("Waiting for you")
         await page.evaluate(`document.querySelectorAll('.session-filters button')[1].click()`)
-        for (let attempt = 0; attempt < 80 && await page.evaluate(`document.querySelectorAll('.sessions-table__select').length`) !== 1; attempt++) await Bun.sleep(25)
+        for (let attempt = 0; attempt < 80 && await page.evaluate(`document.querySelectorAll('.sessions-table__name').length`) !== 1; attempt++) await Bun.sleep(25)
         expect(await page.evaluate(titles)).toEqual(["Waiting review"])
         await page.evaluate(`window.remoteStatus(['ses_running'], ['ses_recent']); document.querySelectorAll('.session-filters button')[0].click()`)
-        for (let attempt = 0; attempt < 80 && !(await page.evaluate(`document.querySelectorAll('.sessions-table__select').length === 3 && document.querySelector('.running-sessions__title')?.textContent === 'Recent result'`)); attempt++) await Bun.sleep(25)
+        for (let attempt = 0; attempt < 80 && !(await page.evaluate(`document.querySelectorAll('.sessions-table__name').length === 3 && document.querySelector('.sessions-table__name')?.textContent?.trim() === 'Recent result'`)); attempt++) await Bun.sleep(25)
         expect(await page.evaluate(titles)).toEqual(["Recent result", "Running build", "Waiting review"])
-        expect(await page.evaluate(cards)).toEqual(["Recent result", "Running build", "Waiting review"])
+        expect(await page.evaluate(canonical)).toEqual(["Recent result", "Running build", "Waiting review"])
         expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
       } finally { await page.close() }
     }

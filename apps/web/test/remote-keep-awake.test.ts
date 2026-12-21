@@ -44,6 +44,7 @@ function machine(
         close: () => {},
         setPriority: () => {},
         status: () => ({ kind: "open" }),
+        hasMatchingContract: () => true,
         request: async (operation, request) => {
           calls.push({ operation, request, deviceID })
           if (operation === "session.snapshot")

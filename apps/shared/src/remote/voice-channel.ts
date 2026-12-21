@@ -70,6 +70,7 @@ export function createVoiceChannel(
       speedPercent: options.speedPercent,
       preview: options.preview ? true : undefined,
       profile: options.profile,
+      routeToken: options.routeToken,
       check: options.check ? true : undefined,
     }
     const prefix = `voice/v1/${epoch}/`

@@ -22,6 +22,11 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   browser = await launchBrowser(chrome, 1363, 936)
+  const warm = await browser.openPage()
+  try {
+    await warm.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/appearance`)
+    await until(warm, `!!document.querySelector('.preferences__themes')`, "settings fixture startup", 800)
+  } finally { await warm.close() }
 }, 30_000)
 
 afterAll(async () => {
@@ -221,4 +226,413 @@ describe("Web 49-63 Settings navigation and presentation", () => {
       await page.close()
     }
   }, 45_000)
+
+  test("wraps Accent color swatches on 375px, avoids horizontal overflow on #59, preserves scroll across mobile All settings, clears mobile list on desktop resize, and reveals active rail item", async () => {
+    const page = await openSettings("#screen/49", 375, 812, true)
+    try {
+      const accent = await page.evaluate(`(() => {
+        const row = document.querySelector('.preferences__accent-row')
+        const label = row.querySelector('.list__label')
+        const swatches = row.querySelector('.preferences__swatches')
+        return {
+          labelBasis: getComputedStyle(label).flexBasis,
+          labelBottom: Math.round(label.getBoundingClientRect().bottom),
+          swatchesTop: Math.round(swatches.getBoundingClientRect().top),
+        }
+      })()`, decodeRecord)
+      expect(decodeString(accent["labelBasis"])).toBe("100%")
+      expect(decodeNumber(accent["swatchesTop"])).toBeGreaterThanOrEqual(decodeNumber(accent["labelBottom"]))
+
+      await until(page, `document.querySelector('.preferences__body').scrollHeight > document.querySelector('.preferences__body').clientHeight + 200`, "mobile Appearance scrollable")
+      await page.evaluate(`document.querySelector('.preferences__body').scrollTop = 260`)
+      await page.evaluate(`document.querySelector('.preferences__back').click()`)
+      await until(page, `document.querySelector('.preferences')?.classList.contains('preferences--list') === true`, "mobile list opened")
+      await page.evaluate(`[...document.querySelectorAll('.preferences__rail button')].find(btn => btn.textContent?.trim() === 'Machine & pairing')?.click()`)
+      await until(page, `document.querySelector('.preferences__heading h1')?.textContent?.trim() === 'Machine & pairing'`, "Machine & pairing opened on mobile")
+      await until(page, `document.querySelector('.machine-selected') !== null`, "Machine & pairing mounted")
+      const overflow59 = await page.evaluate(`(() => {
+        const body = document.querySelector('.preferences__body')
+        return { bodySW: body.scrollWidth, bodyCW: body.clientWidth, docOverflow: document.documentElement.scrollWidth > innerWidth + 1 }
+      })()`, decodeRecord)
+      expect(decodeNumber(overflow59["bodySW"])).toBeLessThanOrEqual(decodeNumber(overflow59["bodyCW"]) + 1)
+      expect(overflow59["docOverflow"]).toBe(false)
+
+      await page.evaluate(`document.querySelector('.preferences__back').click()`)
+      await until(page, `document.querySelector('.preferences')?.classList.contains('preferences--list') === true`, "mobile list reopened")
+      await page.evaluate(`[...document.querySelectorAll('.preferences__rail button')].find(btn => btn.textContent?.trim() === 'Appearance')?.click()`)
+      await until(page, `document.querySelector('.preferences__heading h1')?.textContent?.trim() === 'Appearance'`, "returned to Appearance on mobile")
+      await page.evaluate(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      expect(await page.evaluate(`Math.round(document.querySelector('.preferences__body').scrollTop)`, decodeNumber)).toBeGreaterThanOrEqual(200)
+
+      await page.evaluate(`document.querySelector('.preferences__back').click()`)
+      await until(page, `document.querySelector('.preferences')?.classList.contains('preferences--list') === true`, "mobile list open before Escape")
+      await page.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`)
+      await until(page, `document.querySelector('.preferences')?.classList.contains('preferences--list') === false`, "Escape closed mobile list")
+      await page.evaluate(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      expect(await page.evaluate(`Math.round(document.querySelector('.preferences__body').scrollTop)`, decodeNumber)).toBeGreaterThanOrEqual(200)
+
+      await page.evaluate(`document.querySelector('.preferences__back').click()`)
+      await until(page, `document.querySelector('.preferences')?.classList.contains('preferences--list') === true`, "mobile list open before resize")
+      await page.setViewport(1363, 700)
+      await Bun.sleep(100)
+      await page.evaluate(`document.body.focus(); document.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }))`)
+      await Bun.sleep(50)
+      await page.setViewport(375, 812)
+      await Bun.sleep(100)
+      expect(await page.evaluate(`document.querySelector('.preferences')?.classList.contains('preferences--list')`, decodeBoolean)).toBe(false)
+
+      await page.setViewport(1363, 700)
+      await Bun.sleep(100)
+      await page.evaluate(`document.querySelector('.preferences__rail nav').scrollTop = 0; location.hash = '#screen/111'`)
+      await until(page, `document.querySelector('.preferences__heading h1')?.textContent?.trim() === 'Updates'`, "Updates opened")
+      await page.evaluate(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      const railVis = await page.evaluate(`(() => {
+        const nav = document.querySelector('.preferences__rail nav')
+        const cur = nav.querySelector('button[aria-current="page"]')
+        const nr = nav.getBoundingClientRect()
+        const cr = cur.getBoundingClientRect()
+        return cr.top >= nr.top - 1 && cr.bottom <= nr.bottom + 1
+      })()`, decodeBoolean)
+      expect(railVis).toBe(true)
+    } finally {
+      await page.close()
+    }
+  }, 45_000)
+
+  test("matches v3 order and control polish on Appearance (#49), Workspace (#50), Notifications (#51), Keys (#52), Office (#53), and preserves ModelControl (#54)", async () => {
+    const page = await openSettings("#screen/49", 1363, 936)
+    try {
+      await until(page, `document.querySelector('.preferences__themes') !== null`, "Appearance ready")
+      const appearance = await page.evaluate(`(() => {
+        const rows = [...document.querySelectorAll('section[aria-labelledby="appearance-settings"] .list__row')].map(r => r.querySelector('.list__label')?.childNodes[0]?.textContent?.trim() ?? '')
+        const cardH = Math.round(document.querySelector('.preferences__theme')?.getBoundingClientRect().height ?? 0)
+        return { rows, cardH }
+      })()`, decodeRecord)
+      expect(decodeArray(decodeString)(appearance["rows"])).toEqual(["Accent color", "Named theme"])
+      expect(decodeNumber(appearance["cardH"])).toBe(185)
+
+      await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 50 })); true`)
+      await until(page, `document.querySelector('.preferences__heading h1')?.textContent?.trim() === 'Workspace'`, "Workspace ready")
+      const workspace = await page.evaluate(`(() => {
+        const link = [...document.querySelectorAll('.preferences__inner button')].find(b => b.textContent?.trim() === 'Model & reasoning')
+        const sel = document.querySelector('select[aria-label="Collapse long pastes"]')
+        return {
+          linkClass: link?.className ?? '',
+          linkBg: link ? getComputedStyle(link).backgroundColor : '',
+          selectBg: sel ? getComputedStyle(sel).backgroundColor : '',
+          selectH: sel ? Math.round(sel.getBoundingClientRect().height) : 0,
+        }
+      })()`, decodeRecord)
+      expect(decodeString(workspace["linkClass"])).toContain("preferences__link-action")
+      expect(decodeString(workspace["linkBg"])).toBe("rgba(0, 0, 0, 0)")
+      expect(decodeNumber(workspace["selectH"])).toBeGreaterThanOrEqual(36)
+      expect(decodeString(workspace["selectBg"])).not.toBe("rgb(21, 22, 29)")
+
+      await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 51 })); true`)
+      await until(page, `document.querySelector('#push-device-status') !== null`, "Notifications ready")
+      const notifHint = await page.evaluate(`getComputedStyle(document.querySelector('#push-device-status')).flexBasis`, decodeString)
+      expect(notifHint).toBe("100%")
+
+      await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 52 })); true`)
+      await until(page, `document.querySelector('.preferences__key-button') !== null`, "Keyboard shortcuts ready")
+      const keyStyle = await page.evaluate(`(() => {
+        const btn = document.querySelector('.preferences__key-button')
+        const cs = getComputedStyle(btn)
+        return { h: Math.round(btn.getBoundingClientRect().height), pl: cs.paddingLeft, font: cs.fontFamily }
+      })()`, decodeRecord)
+      expect(decodeNumber(keyStyle["h"])).toBeGreaterThanOrEqual(36)
+      expect(decodeString(keyStyle["pl"])).toBe("12px")
+      expect(decodeString(keyStyle["font"]).toLowerCase()).toContain("mono")
+
+      await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 53 })); true`)
+      await until(page, `document.querySelector('.office-settings') !== null`, "Office ready")
+      const officeBefore = await page.evaluate(`(() => {
+        const rows = [...document.querySelectorAll('.office-settings .list__row')]
+        return {
+          labels: rows.map(r => r.querySelector('.list__label > span:first-child')?.textContent?.trim() ?? r.querySelector('.list__label')?.childNodes[0]?.textContent?.trim() ?? ''),
+          labelsRole: rows[1]?.querySelector('button')?.getAttribute('role') ?? '',
+          labelsChecked: rows[1]?.querySelector('button')?.getAttribute('aria-checked') ?? '',
+          followRole: rows[2]?.querySelector('button')?.getAttribute('role') ?? '',
+          bubblesH: Math.round(rows[3]?.getBoundingClientRect().height ?? 0),
+        }
+      })()`, decodeRecord)
+      expect(decodeArray(decodeString)(officeBefore["labels"])).toEqual([
+        "Workspace view",
+        "Character labels",
+        "Follow selected character",
+        "Speech bubbles",
+        "Rendering quality",
+        "Motion",
+        "Reset office appearance",
+      ])
+      expect(decodeString(officeBefore["labelsRole"])).toBe("switch")
+      expect(decodeString(officeBefore["followRole"])).toBe("switch")
+      expect(decodeNumber(officeBefore["bubblesH"])).toBeLessThanOrEqual(84)
+
+      await page.evaluate(`document.querySelectorAll('.office-settings [role="switch"]')[0].click(); true`)
+      await until(page, `document.querySelectorAll('.office-settings [role="switch"]')[0].getAttribute('aria-checked') !== ${JSON.stringify(decodeString(officeBefore["labelsChecked"]))}`, "Character labels toggled")
+      const storedOffice = await page.evaluate(`JSON.parse(localStorage.getItem('ycoding.office') || '{}').labels`)
+      expect(storedOffice).toBe(decodeString(officeBefore["labelsChecked"]) !== "true")
+
+      await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 54 })); true`)
+      await until(page, `document.querySelector('#models-conversation-heading') !== null`, "Models & providers ready")
+      const modelControlCount = await page.evaluate(`document.querySelectorAll('[aria-labelledby="models-conversation-heading"] button').length`, decodeNumber)
+      expect(modelControlCount).toBeGreaterThan(0)
+    } finally {
+      await page.close()
+    }
+  }, 45_000)
+
+  test("shows usable, keyboard-accessible Office settings (#53) on phone width without overflow while preserving desktop-only startup map preference", async () => {
+    const page = await openSettings("#screen/53", 375, 812, true)
+    try {
+      await until(page, `document.querySelector('.office-settings') !== null`, "Office settings rendered at 375px")
+      const initial = await page.evaluate(`(() => {
+        const body = document.querySelector('.preferences__body')
+        const notice = document.querySelector('.preferences__notice')?.textContent?.trim() ?? ''
+        const rows = [...document.querySelectorAll('.office-settings .list__row')].map((row) => {
+          const rect = row.getBoundingClientRect()
+          return {
+            label: row.querySelector('.list__label > span:first-child')?.textContent?.trim() ?? row.querySelector('.list__label')?.childNodes[0]?.textContent?.trim() ?? '',
+            overflow: row.scrollWidth > row.clientWidth + 1,
+            right: Math.round(rect.right),
+          }
+        })
+        const groups = [...document.querySelectorAll('.office-settings .filters')].map((group) => ({
+          label: document.getElementById(group.getAttribute('aria-labelledby') ?? '')?.textContent?.trim() ?? '',
+          overflow: group.scrollWidth > group.clientWidth + 1,
+          right: Math.round(group.getBoundingClientRect().right),
+        }))
+        const bodyRect = body.getBoundingClientRect()
+        return {
+          notice,
+          docOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+          bodyOverflow: body.scrollWidth > body.clientWidth + 1,
+          bodyRight: Math.round(bodyRect.right),
+          rows,
+          groups,
+        }
+      })()`, decodeRecord)
+      const notice = decodeString(initial["notice"])
+      expect(notice).not.toContain("Office view is available on wider screens.")
+      expect(notice).toMatch(/Office floor/i)
+      expect(notice).toMatch(/wider screens/i)
+      expect(initial["docOverflow"]).toBe(false)
+      expect(initial["bodyOverflow"]).toBe(false)
+      const bodyRight = decodeNumber(initial["bodyRight"])
+      const groups = decodeArray(decodeRecord)(initial["groups"])
+      for (const group of groups) {
+        const label = decodeString(group["label"])
+        expect(decodeBoolean(group["overflow"]), `${label} radiogroup overflow`).toBe(false)
+        expect(decodeNumber(group["right"]), `${label} radiogroup clipped`).toBeLessThanOrEqual(bodyRight + 1)
+      }
+
+      const tabOrder = await page.evaluate(`(() => {
+        const controls = [...document.querySelectorAll('.office-settings button')].filter((el) => el.tabIndex >= 0 && getComputedStyle(el).display !== 'none')
+        return controls.map((el) => el.getAttribute('aria-label') || el.textContent?.trim() || el.getAttribute('aria-labelledby') || '')
+      })()`, decodeArray(decodeString))
+      expect(tabOrder.length).toBeGreaterThanOrEqual(7)
+
+      await page.evaluate(`document.querySelector('[aria-labelledby="office-view-label"] [role="radio"][tabindex="0"]').focus(); true`)
+      await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true })); true`)
+      await until(page, `document.querySelector('[aria-labelledby="office-view-label"] [role="radio"][aria-checked="true"]')?.textContent?.trim() === 'Office'`, "Workspace view switched via ArrowRight")
+      const storedPresentation = await page.evaluate(`localStorage.getItem('ycoding.remote.presentation')`, decodeString)
+      expect(storedPresentation).toBe("office")
+
+      const labelsFocus = await page.evaluate(`(() => {
+        const btn = document.querySelectorAll('.office-settings [role="switch"]')[0]
+        btn.focus()
+        return { before: btn.getAttribute('aria-checked'), role: btn.getAttribute('role') }
+      })()`, decodeRecord)
+      await page.evaluate(`document.activeElement.click(); true`)
+      await until(page, `document.querySelectorAll('.office-settings [role="switch"]')[0].getAttribute('aria-checked') !== ${JSON.stringify(decodeString(labelsFocus["before"]))}`, "Character labels toggled")
+      expect(await page.evaluate(`JSON.parse(localStorage.getItem('ycoding.office') || '{}').labels`)).toBe(decodeString(labelsFocus["before"]) !== "true")
+
+      await page.evaluate(`document.querySelector('[aria-labelledby="office-bubbles-label"] [role="radio"][tabindex="0"]').focus(); true`)
+      await page.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true })); true`)
+      await until(page, `document.querySelector('[aria-labelledby="office-bubbles-label"] [role="radio"][aria-checked="true"]')?.textContent?.trim() === 'Completed text'`, "Speech bubbles moved via ArrowRight")
+
+      await page.evaluate(`[...document.querySelectorAll('.office-settings button')].find((b) => b.textContent?.trim() === 'Reset').click(); true`)
+      await until(page, `document.querySelector('[aria-labelledby="office-settings"] [role="status"]')?.textContent === 'Office appearance reset.'`, "Reset status announced")
+      expect(await page.evaluate(`localStorage.getItem('ycoding.remote.presentation')`, decodeString)).toBe("office")
+      expect(await page.evaluate(`JSON.parse(localStorage.getItem('ycoding.office') || '{}').labels`)).toBe(true)
+    } finally {
+      await page.close()
+    }
+  }, 45_000)
+
+  test("omits standalone status footer, aligns Settings breadcrumb header, keeps 14 nav items + dynamic account visible, and prevents Appearance help/named-theme displacement at 375x812 and 1363x936", async () => {
+    const desktop = await openSettings("#screen/49", 1363, 936)
+    try {
+      await desktop.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const f = document.querySelector('.fixture'); if (f) { f.style.height = '100dvh'; f.style.minHeight = '0'; f.style.overflow = 'hidden' } })()`)
+      await desktop.evaluate(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      const desktopState = await desktop.evaluate(`(() => {
+        const footer = document.querySelector('.status-footer--standalone')
+        const wordmark = document.querySelector('.top-bar__wordmark')
+        const slash = document.querySelector('.top-bar__slash')
+        const menu = document.querySelector('.top-bar__menu')
+        const caret = document.querySelector('.top-bar__caret')
+        const title = document.querySelector('.top-bar__title')
+        const note = document.querySelector('.top-bar__settings-note')?.textContent?.trim() ?? ''
+        const nav = document.querySelector('.preferences__rail nav')
+        const navRect = nav.getBoundingClientRect()
+        const appDiag = [...nav.querySelectorAll('button')].find(btn => btn.textContent?.trim() === 'App & diagnostics')
+        const appDiagRect = appDiag?.getBoundingClientRect()
+        const person = document.querySelector('.preferences__person')
+        const personText = person?.querySelector('.preferences__person-copy')?.childNodes[0]?.textContent?.trim() ?? ''
+        const personHasChevron = person?.querySelector('svg') !== null
+        const schemeHeading = document.querySelector('#appearance-settings')
+        const themes = document.querySelector('.preferences__themes')
+        const helpToggle = document.querySelector('button[aria-controls="appearance-help"]')
+        const helpCopy = document.querySelector('#appearance-help')
+        const schemeRow = document.querySelector('.preferences__scheme-row')
+        const ifaceHeading = document.querySelector('#interface-settings')
+        const reset = document.querySelector('.preferences__reset')
+        return {
+          hasStandaloneFooter: footer !== null && footer.getClientRects().length > 0,
+          wordmarkVisible: wordmark !== null && getComputedStyle(wordmark).display !== 'none',
+          slashVisible: slash !== null && getComputedStyle(slash).display !== 'none',
+          menuHidden: menu === null || getComputedStyle(menu).display === 'none',
+          caretHidden: caret === null || getComputedStyle(caret).display === 'none',
+          titleFont: title ? getComputedStyle(title).fontFamily : '',
+          note,
+          appDiagFits: appDiagRect ? appDiagRect.bottom <= navRect.bottom + 1 : false,
+          appDiagBottom: Math.round(appDiagRect?.bottom ?? 9999),
+          personText,
+          personHasChevron,
+          helpInitiallyHidden: helpCopy?.hasAttribute('hidden') === true,
+          helpExpanded: helpToggle?.getAttribute('aria-expanded') ?? '',
+          themesGap: Math.round(themes.getBoundingClientRect().top - schemeHeading.getBoundingClientRect().bottom),
+          schemeRowHeight: Math.round(schemeRow?.getBoundingClientRect().height ?? 999),
+          interfaceTop: Math.round(ifaceHeading.getBoundingClientRect().top),
+          resetHeight: Math.round(reset?.getBoundingClientRect().height ?? 0),
+          overflowX: document.documentElement.scrollWidth > innerWidth + 1,
+        }
+      })()`, decodeRecord)
+      expect(desktopState["hasStandaloneFooter"]).toBe(false)
+      expect(desktopState["wordmarkVisible"]).toBe(true)
+      expect(desktopState["slashVisible"]).toBe(true)
+      expect(desktopState["menuHidden"]).toBe(true)
+      expect(desktopState["caretHidden"]).toBe(true)
+      expect(decodeString(desktopState["titleFont"])).toContain("Geist Pixel Square")
+      expect(decodeString(desktopState["note"])).not.toBe("Local preview")
+      expect(desktopState["appDiagFits"]).toBe(true)
+      expect(decodeNumber(desktopState["appDiagBottom"])).toBeLessThanOrEqual(824)
+      expect(decodeString(desktopState["personText"])).not.toBe("Personal")
+      expect(decodeString(desktopState["personText"]).length).toBeGreaterThan(0)
+      expect(desktopState["personHasChevron"]).toBe(true)
+      expect(desktopState["helpInitiallyHidden"]).toBe(true)
+      expect(desktopState["helpExpanded"]).toBe("false")
+      expect(decodeNumber(desktopState["themesGap"])).toBeLessThanOrEqual(20)
+      expect(decodeNumber(desktopState["schemeRowHeight"])).toBeLessThanOrEqual(56)
+      expect(decodeNumber(desktopState["interfaceTop"])).toBeLessThanOrEqual(610)
+      expect(decodeNumber(desktopState["resetHeight"])).toBeGreaterThanOrEqual(32)
+      expect(desktopState["overflowX"]).toBe(false)
+
+      await desktop.evaluate(`document.querySelector('button[aria-controls="appearance-help"]').click(); true`)
+      await until(desktop, `document.querySelector('#appearance-help')?.hasAttribute('hidden') === false`, "Appearance help revealed")
+      expect(await desktop.evaluate(`document.querySelector('#appearance-help')?.textContent ?? ''`, decodeString)).toContain("One Dark Pro")
+
+      await desktop.evaluate(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true })); true`)
+      await until(desktop, `document.querySelector('dialog.overlay--command-palette[open]') !== null`, "Command palette opens via Ctrl+K from Settings")
+      await desktop.pressEscape()
+      await until(desktop, `document.querySelector('dialog.overlay--command-palette[open]') === null`, "Command palette closes on Escape")
+    } finally {
+      await desktop.close()
+    }
+
+    const mobile = await openSettings("#screen/49", 375, 812, false)
+    try {
+      await mobile.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const f = document.querySelector('.fixture'); if (f) { f.style.height = '100dvh'; f.style.minHeight = '0'; f.style.overflow = 'hidden' } })()`)
+      await mobile.evaluate(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`)
+      const mobileState = await mobile.evaluate(`(() => {
+        const footer = document.querySelector('.status-footer--standalone')
+        const wordmark = document.querySelector('.top-bar__wordmark')
+        const slash = document.querySelector('.top-bar__slash')
+        const menu = document.querySelector('.top-bar__menu')
+        const caret = document.querySelector('.top-bar__caret')
+        const back = document.querySelector('.preferences__back')
+        const schemeHeading = document.querySelector('#appearance-settings')
+        const themes = document.querySelector('.preferences__themes')
+        const schemeRow = document.querySelector('.preferences__scheme-row')
+        const ifaceHeading = document.querySelector('#interface-settings')
+        const inner = document.querySelector('.preferences__inner').getBoundingClientRect()
+        const swatches = [...document.querySelectorAll('.preferences__swatch')].map(el => el.getBoundingClientRect())
+        return {
+          hasStandaloneFooter: footer !== null && footer.getClientRects().length > 0,
+          wordmarkVisible: wordmark !== null && getComputedStyle(wordmark).display !== 'none',
+          slashVisible: slash !== null && getComputedStyle(slash).display !== 'none',
+          menuHidden: menu === null || getComputedStyle(menu).display === 'none',
+          caretHidden: caret === null || getComputedStyle(caret).display === 'none',
+          backText: back?.textContent?.trim() ?? '',
+          backHeight: Math.round(back?.getBoundingClientRect().height ?? 0),
+          themesGap: Math.round(themes.getBoundingClientRect().top - schemeHeading.getBoundingClientRect().bottom),
+          schemeRowHeight: Math.round(schemeRow?.getBoundingClientRect().height ?? 999),
+          interfaceTop: Math.round(ifaceHeading.getBoundingClientRect().top),
+          swatchesFit: swatches.every(r => r.left >= inner.left - 1 && r.right <= inner.right + 1),
+          overflowX: document.documentElement.scrollWidth > innerWidth + 1,
+        }
+      })()`, decodeRecord)
+      expect(mobileState["hasStandaloneFooter"]).toBe(false)
+      expect(mobileState["wordmarkVisible"]).toBe(true)
+      expect(mobileState["slashVisible"]).toBe(true)
+      expect(mobileState["menuHidden"]).toBe(true)
+      expect(mobileState["caretHidden"]).toBe(true)
+      expect(decodeString(mobileState["backText"])).toBe("All settings")
+      expect(decodeNumber(mobileState["backHeight"])).toBeGreaterThanOrEqual(32)
+      expect(decodeNumber(mobileState["themesGap"])).toBeLessThanOrEqual(20)
+      expect(decodeNumber(mobileState["schemeRowHeight"])).toBeLessThanOrEqual(56)
+      expect(decodeNumber(mobileState["interfaceTop"])).toBeLessThanOrEqual(580)
+      expect(mobileState["swatchesFit"]).toBe(true)
+      expect(mobileState["overflowX"]).toBe(false)
+
+      await mobile.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', { detail: 52 })); true`)
+      await until(mobile, `document.querySelector('.preferences__heading h1')?.textContent?.trim() === 'Keyboard shortcuts'`, "Keys ready at 375px")
+      expect(await mobile.evaluate(`document.querySelector('.status-footer--standalone') === null && document.documentElement.scrollWidth <= innerWidth + 1`, decodeBoolean)).toBe(true)
+    } finally {
+      await mobile.close()
+    }
+  }, 45_000)
 })
+
+test("Voice & audio overview keeps one Settings heading, opens Choose a voice, and returns from review deep links without playback", async () => {
+  const page = await openSettings("#screen/56")
+  try {
+    const overview = () => page.evaluate(`(() => {
+      const inner = document.querySelector('.preferences__inner')
+      return [inner.offsetWidth, inner.querySelectorAll('h1').length, inner.querySelectorAll('[data-pid=audition]').length,
+        inner.querySelectorAll('[data-pid=out]').length, [...inner.querySelectorAll('h2')].filter(el => el.textContent === 'Related pages').length]
+    })()`, decodeArray(decodeNumber))
+    expect(await overview()).toEqual([865, 1, 1, 1, 1])
+    await page.evaluate(`(() => {
+      const button = document.querySelector('[aria-label="Open Choose a voice"]')
+      button.focus()
+      button.click()
+    })()`)
+    await until(page, `!!document.querySelector('dialog.voice-lab[open]')`, "Choose a voice")
+    await page.evaluate(`document.querySelector('dialog.voice-lab button[aria-label^="Close"]').click()`)
+    await until(page, `!document.querySelector('dialog[open]')`, "return to voice settings")
+    expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`, decodeString)).toBe("Open Choose a voice")
+    for (const screen of [29, 30, 46]) {
+      await page.evaluate(`location.hash = '#screen/${screen}'`)
+      await until(page, `!!document.querySelector('[data-voice-screen="${screen}"]')`, `voice review ${screen}`)
+    }
+    await page.evaluate(`location.hash = '#settings/voice'`)
+    await until(page, `!!document.querySelector('[data-pid=audition]')`, "back to overview")
+    expect(await overview()).toEqual([865, 1, 1, 1, 1])
+    expect(await page.evaluate(`window.remoteMutationReport().map(item => item.operation)`, decodeArray(decodeString))).toEqual([])
+  } finally { await page.close() }
+}, 45_000)
+
+test("signed-in access destinations identify the machine, account, invitation prerequisite, pairing and recovery without mutation", async () => {
+  const page = await openSettings("#screen/64", 375, 812, true)
+  try {
+    for (const [screen, selector] of [[64, "#machine-settings"], [65, "#account-settings"], [66, "[data-invite-required]"], [67, "[data-pairing-card]"], [68, "[data-connection-recovery]"]] as const) {
+      await page.evaluate(`location.hash = 'screen/${screen}'`)
+      await until(page, `!!document.querySelector('${selector}')?.getClientRects().length`, `access destination ${screen}`)
+      expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`, decodeBoolean)).toBe(true)
+    }
+    expect(await page.evaluate(`!!document.querySelector('[data-invite-required]')`, decodeBoolean)).toBe(false)
+    expect(await page.evaluate(`window.remoteMutationReport().length`, decodeNumber)).toBe(0)
+  } finally { await page.close() }
+}, 30_000)

@@ -16,6 +16,7 @@ use ycoding_core::meeting::runtime::{
 use ycoding_core::meeting::store::{Change, MeetingDatabase, now};
 use ycoding_core::meeting::transcription::{
     ErrorKind, Health, TranscribeContext, Transcript, TranscriptionError, TranscriptionProvider,
+    Translation,
 };
 
 const DEFAULT_MODEL: &str = "gemini-4-live-translate";
@@ -52,18 +53,20 @@ fn said(start_ms: f64, end_ms: f64, text: &str) -> Vec<Transcript> {
         start_ms,
         end_ms,
         text: text.into(),
+        translation: None,
     }]
 }
 
 struct Fake {
     model: String,
+    provider: String,
     healthy: Arc<AtomicBool>,
     script: Script,
 }
 
 impl TranscriptionProvider for Fake {
     fn id(&self) -> &str {
-        "huggingface"
+        &self.provider
     }
 
     fn initialize<'a>(
@@ -173,6 +176,7 @@ async fn open_timed(
         counter.fetch_add(1, Ordering::SeqCst);
         Ok(Arc::new(Fake {
             model: config.model.clone(),
+            provider: config.provider.clone(),
             healthy: Arc::new(AtomicBool::new(true)),
             script: run.clone(),
         }) as Arc<dyn TranscriptionProvider>)
@@ -719,6 +723,53 @@ async fn overlapping_windows_are_reconciled_into_one_continuous_transcript() {
 }
 
 #[compio::test]
+async fn a_translated_chunk_retains_both_provider_channels_across_finalization_and_correction() {
+    bounded(async {
+        let fixture = fixture_with(
+            script(|call| async move {
+                assert_eq!(call.model, DEFAULT_MODEL);
+                assert_eq!(call.chunk.source, AudioSource::Remote);
+                assert_eq!(call.chunk.start_ms, 0.0);
+                Ok(vec![Transcript {
+                    start_ms: 0.0,
+                    end_ms: 900.0,
+                    text: "ปล่อยวันศุกร์".into(),
+                    translation: Some(Translation {
+                        original: Some("Ship on Friday".into()),
+                        target_language: "th".into(),
+                    }),
+                }])
+            }),
+            json!({"transcription":{"provider":"google","model":DEFAULT_MODEL,"language":"th","chunkSeconds":1,"overlapSeconds":0}}),
+        ).await;
+        let runtime = &fixture.runtime;
+        let id = arm(runtime).await;
+        runtime.capture(audio(0, 0.0)).await.unwrap();
+        runtime.settled().await;
+        runtime.control(json!({"action":"stop","meetingID":id})).await.unwrap();
+        let saved = segments(&fixture, &id);
+        assert_eq!(saved.len(), 1);
+        let segment = &saved[0];
+        assert_eq!(segment["state"], "final");
+        assert_eq!(segment["text"], "ปล่อยวันศุกร์");
+        assert_eq!(segment["originalText"], "Ship on Friday");
+        assert_eq!(segment["translatedText"], "ปล่อยวันศุกร์");
+        assert_eq!(segment["targetLanguage"], "th");
+        assert_eq!(segment["model"], DEFAULT_MODEL);
+        assert_eq!(segment["provider"], "google");
+        assert_eq!(segment["source"], "remote");
+        assert_eq!(segment["startMs"].as_f64(), Some(0.0));
+        assert_eq!(segment["endMs"].as_f64(), Some(900.0));
+        fixture.database.correct_segment(segment["id"].as_str().unwrap(), "แก้ไข").await.unwrap();
+        let mut corrected = saved;
+        corrected[0]["text"] = json!("แก้ไข");
+        assert_eq!(segments(&fixture, &id), corrected);
+        assert_eq!(fixture.initializations.load(Ordering::SeqCst), 1);
+        runtime.close().await.unwrap();
+    }).await;
+}
+
+#[compio::test]
 async fn an_explicitly_configured_fallback_model_takes_over_and_is_reported() {
     bounded(async {
         let fixture = fixture_with(
@@ -745,6 +796,9 @@ async fn an_explicitly_configured_fallback_model_takes_over_and_is_reported() {
         let stored = segments(&fixture, &id);
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0]["model"], ALTERNATE_MODEL);
+        assert_eq!(stored[0]["provider"], "huggingface");
+        assert!(stored[0].get("translatedText").is_none());
+        assert!(stored[0].get("targetLanguage").is_none());
         let health = &runtime.status(Some(&id)).unwrap()["health"];
         assert_eq!(health["status"], "fallback");
         assert!(health["warning"].as_str().unwrap().contains(ALTERNATE_MODEL));

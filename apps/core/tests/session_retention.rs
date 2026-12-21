@@ -133,6 +133,7 @@ fn seed(store: &Store, input: Seed) {
                     time_created: input.updated,
                     time_updated: input.updated,
                     time_archived: None,
+                    time_removed: None,
                     time_active: input.active,
                     time_pinned: input.pinned.then_some(input.updated),
                     time_suspended: input.suspended.then_some(input.updated), usage_pruned_through: None, origin: None, scope: "bound".into(),
@@ -721,6 +722,7 @@ async fn keeps_project_families_until_paused_work_closes() {
                     delegated_decisions: None,
                     time_created: OLD,
                     time_updated: OLD,
+                    outcome: None,
                 },
             )?;
             MemberTable::insert(

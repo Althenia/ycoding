@@ -9,9 +9,12 @@ import "./status-footer.css"
 
 export const COMMAND_PALETTE_EVENT = "ycoding:command-palette"
 
+export type CommandPaletteInvocation = HTMLElement | { readonly opener: HTMLElement; readonly catalog?: boolean }
+
 /** Opens the one mounted command palette; the invoking control receives focus back when it closes. */
-export function openCommandPalette(opener: HTMLElement) {
-  window.dispatchEvent(new CustomEvent<HTMLElement>(COMMAND_PALETTE_EVENT, { detail: opener }))
+export function openCommandPalette(opener: HTMLElement, options?: { readonly catalog?: boolean }) {
+  const detail: CommandPaletteInvocation = options?.catalog ? { opener, catalog: true } : opener
+  window.dispatchEvent(new CustomEvent<CommandPaletteInvocation>(COMMAND_PALETTE_EVENT, { detail }))
 }
 
 export type StatusFooterActions = {

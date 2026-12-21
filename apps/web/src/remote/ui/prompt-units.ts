@@ -2,6 +2,7 @@ import { commandPreview } from "@ycoding-ai/remote/atelier"
 import { recordedPrompt } from "../view-model"
 import { dotSteerDisplay, modelLabel, toolShellID, toolSummary, toolTone, visibleTranscriptMessages, type AssistantPart, type MessageAttachment, type RemoteMessageView, type SessionView } from "../projection"
 
+type UnitAnswer = { readonly messageID: string; readonly ordinal: number; readonly text: string }
 type Assistant = Extract<RemoteMessageView, { kind: "assistant" }>
 type ToolPart = Extract<AssistantPart, { kind: "tool" }>
 
@@ -41,7 +42,8 @@ export type PromptUnit = {
   /** Model Steps (assistant messages) in the unit. */
   readonly steps: number
   readonly tools: number
-  readonly final?: { readonly messageID: string; readonly ordinal: number; readonly text: string }
+  readonly final?: UnitAnswer
+  readonly partial?: UnitAnswer
   readonly agent?: string
   readonly model?: string
   readonly error?: string
@@ -83,13 +85,40 @@ export function activityLabel(part: ToolPart): string {
   return `Using ${part.name}`
 }
 
-function finalAnswer(assistants: readonly Assistant[]) {
-  const attempt = assistants.at(-1)?.error !== undefined ? assistants.slice(-1)
-    : assistants.slice(assistants.findLastIndex(message => message.error !== undefined) + 1)
-  const texts = attempt.flatMap((message) => message.parts.flatMap((part) =>
-    part.kind === "text" && part.text.trim() !== "" ? [{ messageID: message.id, ordinal: part.ordinal, text: part.text, phase: part.phase }] : []))
-  const chosen = texts.findLast((entry) => entry.phase === "final_answer") ?? texts.at(-1)
-  return chosen === undefined ? undefined : { messageID: chosen.messageID, ordinal: chosen.ordinal, text: chosen.text }
+function answerAfterTools(message: Assistant | undefined): UnitAnswer | undefined {
+  if (!message) return undefined
+  const afterTool = message.parts.findLastIndex(part => part.kind === "tool") + 1
+  const texts = message.parts.slice(afterTool).filter((part): part is Extract<AssistantPart, { kind: "text" }> =>
+    part.kind === "text" && part.phase !== "commentary" && /[^\s\p{Default_Ignorable_Code_Point}\p{Cc}]/u.test(part.text))
+  const answer = texts.findLast(part => part.phase === "final_answer") ?? texts.at(-1)
+  return answer && { messageID: message.id, ordinal: answer.ordinal, text: answer.text }
+}
+
+function quietNotice(message: RemoteMessageView | undefined) {
+  if (message?.kind !== "synthetic" || message.metadata?.source !== "subagent_notification") return false
+  const type = message.metadata.type
+  return type === "handback" || type === "progress" || type === "completed"
+}
+
+function settledReply(group: readonly RemoteMessageView[]) {
+  let index = group.findLastIndex(message => message.kind === "assistant")
+  while (index >= 0) {
+    const step = group[index]
+    if (step?.kind !== "assistant" || step.error !== undefined || step.completed === undefined) return undefined
+    if (step.parts.length > 0) return answerAfterTools(step)
+    if (!quietNotice(group[index - 1])) return undefined
+    index -= 2
+    while (quietNotice(group[index])) index -= 1
+  }
+  return undefined
+}
+
+export function responseReason(unit: PromptUnit) {
+  if (unit.status === "running") return undefined
+  if (unit.error?.trim()) return unit.error
+  if (unit.status === "interrupted") return "Response interrupted"
+  if (unit.status === "failed") return "Response failed"
+  return unit.final ? undefined : "No answer reported"
 }
 
 function liveActivity(assistants: readonly Assistant[]): string | undefined {
@@ -107,7 +136,7 @@ function liveActivity(assistants: readonly Assistant[]): string | undefined {
  * the next prompt. Pending inputs are not units yet. Derived only from durable message and
  * part kinds; nothing here reads text to classify it.
  */
-export function promptUnits(messages: readonly RemoteMessageView[], session: SessionView["status"] = "idle"): readonly PromptUnit[] {
+export function promptUnits(messages: readonly RemoteMessageView[], session: SessionView["status"] = "idle", failure?: string): readonly PromptUnit[] {
   const groups: RemoteMessageView[][] = []
   for (const message of visibleTranscriptMessages(messages).filter((entry) => !pending(entry))) {
     if (isPrompt(message) || groups.length === 0) groups.push([message])
@@ -119,17 +148,18 @@ export function promptUnits(messages: readonly RemoteMessageView[], session: Ses
     const assistants = group.filter((message): message is Assistant => message.kind === "assistant")
     const tools = assistants.flatMap((message) => message.parts.filter((part): part is ToolPart => part.kind === "tool"))
     const shells = unitShells(group)
-    const final = finalAnswer(assistants)
     const last = index === groups.length - 1
     const lastAssistant = assistants.at(-1)
     const running = last && session === "running"
     const activity = running ? liveActivity(assistants) : undefined
     const status: UnitStatus = running ? "running"
-      : lastAssistant?.error !== undefined ? "failed"
-      : last && session === "failed" ? "failed"
       : last && session === "interrupted" ? "interrupted"
+      : lastAssistant?.error !== undefined || last && session === "failed" ? "failed"
       : assistants.length === 0 ? "interrupted"
       : "done"
+    const answer = status === "done" && lastAssistant?.parts.length === 0 ? settledReply(group) : answerAfterTools(lastAssistant)
+    const error = lastAssistant?.error?.trim() || (last && session === "failed" ? failure?.trim() : undefined)
+    const incomplete = status === "failed" || status === "interrupted" || lastAssistant?.error !== undefined
     const times = group.flatMap((message) => "created" in message && typeof message.created === "number" ? [message.created] : [])
     const ended = running ? undefined : Math.max(...assistants.map((message) => message.completed ?? message.created), ...(times.length ? [times.at(-1)!] : []))
     const compaction = group.findLast((message) => message.kind === "compaction")
@@ -143,10 +173,11 @@ export function promptUnits(messages: readonly RemoteMessageView[], session: Ses
       ...(ended !== undefined && Number.isFinite(ended) ? { ended } : {}),
       steps: assistants.length,
       tools: tools.length,
-      ...(final ? { final } : {}),
+      ...(answer && !incomplete ? { final: answer } : {}),
+      ...(answer && incomplete ? { partial: answer } : {}),
       ...(lastAssistant?.agent ? { agent: lastAssistant.agent } : {}),
       ...(modelLabel(lastAssistant?.model) ? { model: modelLabel(lastAssistant?.model) } : {}),
-      ...(lastAssistant?.error ? { error: lastAssistant.error } : {}),
+      ...(error ? { error } : {}),
       children: tools.flatMap((part) => {
         const sessionID = childSession(part)
         return sessionID === undefined ? [] : [{ sessionID, ...(field(part, "agent") ?? field(part, "subagent_type") ? { agent: field(part, "agent") ?? field(part, "subagent_type") } : {}), ...(field(part, "description") ? { description: field(part, "description") } : {}) }]

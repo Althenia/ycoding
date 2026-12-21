@@ -1118,6 +1118,9 @@ fn latest_events(snapshot: &Snapshot, session: &LosslessString) -> Result<BTreeS
 
 fn deletable(event: &Event, plan: &EventPlan) -> bool {
     let type_ = event.type_.as_str().unwrap_or_default();
+    if type_ == "session.input.edited.1" && event.seq <= plan.floor {
+        return matches!(field(&event.data, "inputID"), Some(JsonValue::String(id)) if plan.admissions.get(id).is_some_and(|seq| *seq < event.seq));
+    }
     if type_ == "session.input.admitted.1" && event.seq <= plan.floor {
         return matches!(field(&event.data, "inputID"), Some(JsonValue::String(id)) if plan.admissions.get(id) == Some(&event.seq));
     }

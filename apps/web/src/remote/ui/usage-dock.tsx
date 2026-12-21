@@ -1,16 +1,17 @@
-import { For, Show, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
 import { usageRead } from "../queries"
 import { createRemoteQuery } from "../query"
 import { compactTokens } from "./focus-context-model"
-import { buildUsageDockSeries, usageDockProjectRows, type UsageDockBar, type UsageDockMetric, type UsageDockRange } from "./usage-dock-model"
-import { money, providerHeading, quotaWindow, relativeFreshness, usageBounds, usageProviderKey, type UsageProvider, type UsageReport, type UsageWindow } from "./usage-model"
+import { buildUsageDockSeries, dockCost, usageDockProjectRows, type UsageDockBar, type UsageDockMetric, type UsageDockRange } from "./usage-dock-model"
+import { money, providerHeading, quotaWindow, relativeFreshness, visibleProviders, sortProvidersActiveFirst, usageBounds, usageProviderKey, type UsageProvider, type UsageReport, type UsageWindow } from "./usage-model"
 import { parseScreenHash } from "./screen-index-model"
 import { resolveUsageDockScreen } from "./usage-screens"
 import "./usage-dock.css"
 
 export type UsageDockProps = {
+  readonly screen?: number
   readonly initialRange?: UsageDockRange
   readonly initialMetric?: UsageDockMetric
   readonly initialOpenQuota?: boolean
@@ -30,6 +31,7 @@ function formatAxisValue(value: number, metric: UsageDockMetric): string {
 }
 
 function quotaPercentLeft(window: UsageWindow, now: number): number | undefined {
+  if (window.unlimited) return undefined
   const info = quotaWindow(window, now)
   if (info.fill !== undefined && Number.isFinite(info.fill)) {
     return Math.max(0, Math.min(100, Math.round(100 - info.fill)))
@@ -45,7 +47,7 @@ function quotaFillClass(left: number | undefined): string {
 }
 
 function quotaResetLabel(window: UsageWindow, timeZone: string | undefined): string | undefined {
-  if (window.resetAt === undefined) return window.label
+  if (window.resetAt === undefined || !Number.isFinite(window.resetAt)) return window.label
   const formatter = new Intl.DateTimeFormat(undefined, {
     month: "short",
     day: "numeric",
@@ -102,7 +104,8 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
 
   const dailyReport = () => props.dailyReport !== undefined ? props.dailyReport : dailyRead().data
   const projectReport = () => props.projectReport !== undefined ? props.projectReport : projectRead().data
-  const providers = () => props.providers !== undefined ? props.providers : providerRead().data ?? []
+  const providers = createMemo(() => sortProvidersActiveFirst(visibleProviders(props.providers ?? providerRead().data ?? []).filter(provider =>
+    provider.windows.length > 0 || provider.status === "stale" || provider.status === "error")))
   const dailyError = () => props.dailyReport === undefined && dailyRead().status === "error" ? dailyRead().message : undefined
   const projectError = () => props.projectReport === undefined && projectRead().status === "error" ? projectRead().message : undefined
   const providerError = () => props.providers === undefined && providerRead().status === "error" ? providerRead().message : undefined
@@ -115,30 +118,38 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
     return index === undefined ? undefined : series().bars[index]
   }
 
+  const partialTokens = () => series().tokensMeasured && series().usageReportedRequests < series().totalRequests
   const headline = () => {
     const current = series()
     if (!current.hasReport) return "—"
     if (metric() === "tokens") {
       if (!current.tokensMeasured) return current.totalRequests > 0 ? "No token counts" : "—"
-      return compactTokens(current.totalTokens)
+      return `${partialTokens() ? "≥" : ""}${compactTokens(current.totalTokens)}`
     }
     if (!current.anyPriced || current.totalCost === undefined) return current.totalRequests > 0 ? "Not priced" : "—"
-    return current.allPriced
-      ? money(current.totalCost)
-      : `${money(current.totalCost)} (${current.unpricedRequests} unpriced)`
+    return dockCost(current.totalCost, current.unpricedRequests)
   }
+
+  const applyPreset = (detail: unknown) => {
+    const preset = resolveUsageDockScreen(detail)
+    if (!preset) return
+    setRange(preset.range)
+    setMetric(preset.metric)
+    setQuotasOpen(preset.quotasOpen)
+    setQuotaOverrides({})
+    setSelectedIndex(undefined)
+  }
+
+  let lastPropScreen: number | undefined
+  createEffect(() => {
+    const next = props.screen
+    if (next === undefined || next === lastPropScreen) return
+    lastPropScreen = next
+    applyPreset(next)
+  })
 
   onMount(() => {
     if (typeof window === "undefined") return
-    const applyPreset = (detail: unknown) => {
-      const preset = resolveUsageDockScreen(detail)
-      if (!preset) return
-      setRange(preset.range)
-      setMetric(preset.metric)
-      setQuotasOpen(preset.quotasOpen)
-      setQuotaOverrides({})
-      setSelectedIndex(undefined)
-    }
     if (typeof window.location?.hash === "string") {
       applyPreset(parseScreenHash(window.location.hash))
     }
@@ -195,7 +206,7 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
       return `${bar.label} · ${compactTokens(bar.totalTokens)}`
     }
     if (bar.cost === undefined) return `${bar.label} · ${bar.requests > 0 ? "not priced" : "no requests"}`
-    return `${bar.label} · ${money(bar.cost)}`
+    return `${bar.label} · ${dockCost(bar.cost, bar.unpricedRequests)}`
   }
 
   return <section id="usage-dock" class="usage-dock" aria-label="Usage summary">
@@ -266,11 +277,12 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
     <div class="usage-dock__unit" role="status" aria-live="polite">
       <Show when={selectedBar()} fallback={
         <Show when={series().tokensMeasured} fallback={<span>{dailyError() ?? (!series().hasReport ? "Waiting for usage report" : series().totalRequests > 0 ? "No token counts reported" : "No requests in this period")}</span>}>
-          <span><span class="usage-dock__swatch usage-dock__swatch--in" aria-hidden="true" />{compactTokens(series().totalInput)} input</span>
-          <span><span class="usage-dock__swatch usage-dock__swatch--out" aria-hidden="true" />{compactTokens(series().totalOutput)} output</span>
+          <span><span class="usage-dock__swatch usage-dock__swatch--in" aria-hidden="true" />{partialTokens() ? "≥" : ""}{compactTokens(series().totalInput)} input</span>
+          <span><span class="usage-dock__swatch usage-dock__swatch--out" aria-hidden="true" />{partialTokens() ? "≥" : ""}{compactTokens(series().totalOutput)} output</span>
+          <Show when={partialTokens()}><span>{series().usageReportedRequests}/{series().totalRequests} reported</span></Show>
         </Show>
       }>
-        {bar => <span>{bar().label} · {bar().tokensMeasured ? `${compactTokens(bar().input)} in · ${compactTokens(bar().output)} out` : bar().requests > 0 ? "no token counts" : "no requests"} · {bar().cost !== undefined ? money(bar().cost!) : bar().requests > 0 ? "not priced" : "no spend"}</span>}
+        {bar => <Show when={series().hasReport} fallback={<span>{dailyError() ?? "Waiting for usage report"}</span>}><span>{bar().label} · {bar().tokensMeasured ? `${compactTokens(bar().input)} in · ${compactTokens(bar().output)} out` : bar().requests > 0 ? "no token counts" : "no requests"} · {bar().cost !== undefined ? dockCost(bar().cost!, bar().unpricedRequests) : bar().requests > 0 ? "not priced" : "no spend"}</span></Show>}
       </Show>
     </div>
 
@@ -300,8 +312,8 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
         >
           <summary>
             <span class="usage-dock__quota-row">
-              <span>{heading.name}</span>
-              <strong>{left !== undefined ? `${left}% left` : provider.status}</strong>
+              <span>{[heading.name, heading.plan].filter(Boolean).join(" · ")}</span>
+              <strong>{left !== undefined ? `${left}% left` : primary?.unlimited ? "Unlimited" : provider.status}</strong>
             </span>
             <span class="usage-dock__quota-track" aria-hidden="true">
               <Show when={left !== undefined} fallback={<span class={quotaFillClass(undefined)} data-quota-state="unknown" />}>
@@ -309,12 +321,15 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
               </Show>
             </span>
           </summary>
-          <p>
-            {primary ? quotaResetLabel(primary, zone()) : provider.message ?? "No limit window reported."}
-            {" · "}
-            {provider.status === "stale" ? "Last success " : provider.status === "available" ? "Synced " : "Checked "}
-            {relativeFreshness(provider.updatedAt, now())}
-          </p>
+          <For each={provider.windows}>{window => {
+            const info = quotaWindow(window, now())
+            const values = window.unlimited ? ["Unlimited"] : [
+              info.used && `${info.used} used`, info.limit && `Limit ${info.limit}`, info.remaining && `${info.remaining} left`,
+              window.unit !== "usd" && window.unit !== "percent" ? window.unit : undefined,
+            ]
+            return <p>{[window.group, quotaResetLabel(window, zone()), ...values].filter(Boolean).join(" · ")}</p>
+          }}</For>
+          <p>{[provider.status, provider.message, `${provider.status === "stale" ? "Last success" : provider.status === "available" ? "Synced" : "Checked"} ${relativeFreshness(provider.updatedAt, now())}`].filter(Boolean).join(" · ")}</p>
         </details>
       }}</For>
     </div>

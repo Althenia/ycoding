@@ -19,10 +19,10 @@ panel 46 18 98 34
 ~3:-/1d2027 13:8c909f/1d2027 82:-/1d2027
 |
 ~98:-/1d2027
-| ▌    Swarm                                                                               ⌃x w
-~1:-/272a32 1:4d8eff/272a32 4:-/272a32 2:adc6ff/272a32b 3:e0e2ed/272a32b 79:-/272a32 2:c2c6d6/272a32 1:-/272a32 1:c2c6d6/272a32 4:-/272a32
-|      Switch session                                                                      ⌃x l
-~6:-/1d2027 2:adc6ff/1d2027b 4:e0e2ed/1d2027 1:-/1d2027 2:adc6ff/1d2027b 5:e0e2ed/1d2027 70:-/1d2027 2:c2c6d6/1d2027 1:-/1d2027 1:c2c6d6/1d2027 4:-/1d2027
+| ▌    Switch session                                                                      ⌃x l
+~1:-/272a32 1:4d8eff/272a32 4:-/272a32 2:adc6ff/272a32b 4:e0e2ed/272a32b 1:-/272a32 2:adc6ff/272a32b 5:e0e2ed/272a32b 70:-/272a32 2:c2c6d6/272a32 1:-/272a32 1:c2c6d6/272a32 4:-/272a32
+|      Swarm                                                                               ⌃x w
+~6:-/1d2027 2:adc6ff/1d2027b 3:e0e2ed/1d2027 79:-/1d2027 2:c2c6d6/1d2027 1:-/1d2027 1:c2c6d6/1d2027 4:-/1d2027
 |      Show tool calls individually
 ~6:-/1d2027 1:adc6ff/1d2027b 2:e0e2ed/1d2027 1:adc6ff/1d2027b 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:adc6ff/1d2027b 1:-/1d2027 12:e0e2ed/1d2027 64:-/1d2027
 |      Isolated browser

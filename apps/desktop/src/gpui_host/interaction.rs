@@ -455,24 +455,9 @@ fn panel(
     let takeover = match &view.status {
         Read::Ready(Status::Paused {
             generation,
-            label,
             reason: PauseReason::UserTakeover,
             ..
-        }) => {
-            let step = view
-                .live
-                .as_ref()
-                .and_then(|live| live.task.as_ref())
-                .and_then(|task| task.step.as_deref())
-                .map(str::to_owned)
-                .or_else(|| {
-                    let text = view::safe_text(&String::from_utf16_lossy(
-                        &label.code_units().collect::<Vec<_>>(),
-                    ));
-                    (!text.is_empty()).then_some(text)
-                });
-            Some((generation.clone(), step))
-        }
+        }) => Some((generation.clone(), super::live_control::task_detail(view))),
         _ => None,
     };
     let mut controls = div().flex().gap_1().flex_wrap();
@@ -497,6 +482,7 @@ fn panel(
         generation, reason, ..
     }) = &view.status
         && view.busy.is_none()
+        && recovery.is_none()
         && *reason != PauseReason::UserTakeover
     {
         controls = controls.child(button(
@@ -644,13 +630,18 @@ fn panel(
                                 .flex()
                                 .gap_1()
                                 .flex_wrap()
-                                .child(button(
-                                    "Resume",
-                                    None,
-                                    send(Command::Resume(generation.clone())),
-                                    &emit,
-                                    palette,
-                                ))
+                                .when(
+                                    view.busy.is_none() && view.missing_control_access().is_empty(),
+                                    |actions| {
+                                        actions.child(button(
+                                            "Resume",
+                                            None,
+                                            send(Command::Resume(generation.clone())),
+                                            &emit,
+                                            palette,
+                                        ))
+                                    },
+                                )
                                 .child(button(
                                     "Stop",
                                     None,

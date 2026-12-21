@@ -41,6 +41,10 @@ pub(super) fn queue_state<'a>(state: &'a State) -> QueueState<'a> {
     }
 }
 
+pub(super) fn current(state: &State, item: &PendingInput) -> bool {
+    matches!(queue_state(state), QueueState::Ready { items, actionable_revision: Some(_) } if items.contains(item))
+}
+
 pub(super) fn can_promote(item: &PendingInput, busy: bool, actionable: bool) -> bool {
     actionable && !busy && item.delivery == PendingDelivery::Queue
 }
@@ -141,12 +145,20 @@ pub(super) fn render(state: &State, draft_locked: bool, buttons: &ToolControls) 
                         },
                     ));
                 }
+                if item.edit_revision.is_some() {
+                    actions = actions.child(buttons.action_id(
+                        format!("pending-edit-{}", item.id),
+                        "Edit",
+                        actionable && !busy,
+                        Event::EditPending(item.clone()),
+                    ));
+                }
                 actions = actions
                     .child(buttons.action_id(
-                        format!("pending-edit-{}", item.id),
-                        "Edit in composer",
-                        !draft_locked && !busy,
-                        Event::EditPendingInComposer(item.text.clone()),
+                        format!("pending-copy-{}", item.id),
+                        "Copy to composer",
+                        actionable && !draft_locked && !busy,
+                        Event::CopyPending(item.clone()),
                     ))
                     .child(buttons.danger_action_id(
                         format!("pending-withdraw-{}", item.id),
@@ -199,7 +211,7 @@ pub(super) fn render(state: &State, draft_locked: bool, buttons: &ToolControls) 
                 div()
                     .text_size(px(12.))
                     .text_color(rgb(palette.tertiary_ink))
-                    .child("Edit copies text to the composer without removing the queued item; withdraw explicitly to avoid duplicate delivery."),
+                    .child("Copy to composer leaves the original queued. Withdraw removes it."),
             );
         }
     }
@@ -241,6 +253,7 @@ mod tests {
         assert_eq!(queue_state(&failed), QueueState::Failed("boom"));
 
         let mut offline = state_with(vec![PendingInput {
+            edit_revision: None,
             id: "m1".into(),
             text: "First".into(),
             delivery: PendingDelivery::Queue,
@@ -258,11 +271,13 @@ mod tests {
         }
 
         let q = PendingInput {
+            edit_revision: None,
             id: "m1".into(),
             text: "Queued".into(),
             delivery: PendingDelivery::Queue,
         };
         let s = PendingInput {
+            edit_revision: None,
             id: "m2".into(),
             text: "Steering".into(),
             delivery: PendingDelivery::Steer,
@@ -274,14 +289,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn stale_pending_queue_cannot_replace_the_composer(cx: &mut gpui::TestAppContext) {
+        struct View;
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let mut state = state_with(vec![PendingInput {
+                    edit_revision: None,
+                    id: "old".into(),
+                    text: "old text".into(),
+                    delivery: PendingDelivery::Queue,
+                }]);
+                state.connection.phase = ui::ConnectionPhase::Reconnecting;
+                render(
+                    &state,
+                    false,
+                    &ToolControls {
+                        palette: presentation::shell_palette("dark", true),
+                        emit: Rc::new(|_| {}),
+                    },
+                )
+            }
+        }
+        let (_, cx) = cx.add_window_view(move |_, _| View);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("pending-item-old").is_some());
+        assert!(cx.debug_bounds("pending-edit-old").is_none());
+    }
+
+    #[gpui::test]
     fn pending_panel_keeps_unique_controls_per_message(cx: &mut gpui::TestAppContext) {
         let state = state_with(vec![
             PendingInput {
                 id: "msg_a".into(),
                 text: "Check macOS fonts".into(),
+                edit_revision: Some(0),
                 delivery: PendingDelivery::Queue,
             },
             PendingInput {
+                edit_revision: None,
                 id: "msg_b".into(),
                 text: "Run clippy".into(),
                 delivery: PendingDelivery::Steer,
@@ -304,6 +349,8 @@ mod tests {
         }
         let (_, cx) = cx.add_window_view(move |_, _| View { state });
         cx.run_until_parked();
+        assert!(cx.debug_bounds("pending-edit-msg_a").is_some());
+        assert!(cx.debug_bounds("pending-edit-msg_b").is_none());
         assert!(cx.debug_bounds("pending-item-msg_a").is_some());
         assert!(cx.debug_bounds("pending-item-msg_b").is_some());
         assert!(cx.debug_bounds("pending-steer-msg_a").is_some());

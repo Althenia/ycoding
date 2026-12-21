@@ -1465,3 +1465,166 @@ async fn coordination_retains_archived_rows_but_revalidates_update_admission() {
     assert_eq!(events(&id), before);
     call("coordination.delete", group_request(&id)).await;
 }
+
+#[compio::test]
+async fn coordination_create_and_get_persist_optional_outcome_atomically_without_dispatch() {
+    let _serial = SERIAL.lock().await;
+    seed(&[
+        ("ses_coord_outcome_master", None, None),
+        ("ses_coord_outcome_member", None, None),
+        ("ses_coord_outcome_other", None, None),
+        (
+            "ses_coord_outcome_child",
+            Some("ses_coord_outcome_master"),
+            None,
+        ),
+    ]);
+    let request_with_outcome = |name: &str, master: &str, members: &[&str], outcome: &str| {
+        object([(
+            "payload",
+            object([
+                ("name", string(name)),
+                ("masterSessionID", string(master)),
+                (
+                    "memberSessionIDs",
+                    Domain::List(members.iter().map(|id| string(id)).collect()),
+                ),
+                ("outcome", string(outcome)),
+            ]),
+        )])
+    };
+    let has_field = |value: &Domain, name: &str| {
+        let Domain::Object(fields) = value else {
+            panic!("expected object, got {value:?}");
+        };
+        let key: Vec<_> = name.encode_utf16().collect();
+        fields.iter().any(|(candidate, _)| *candidate == key)
+    };
+
+    let groups_before = world().core.coordination.list().unwrap().len();
+    refused(
+        "coordination.create",
+        request_with_outcome(
+            "Blank outcome",
+            "ses_coord_outcome_master",
+            &["ses_coord_outcome_member"],
+            " \t\n\u{3000}",
+        ),
+        "Coordination.InvalidInputError",
+    )
+    .await;
+    assert_eq!(
+        world().core.coordination.list().unwrap().len(),
+        groups_before
+    );
+
+    refused(
+        "coordination.create",
+        request_with_outcome(
+            "Rollback outcome",
+            "ses_coord_outcome_master",
+            &["ses_coord_outcome_child"],
+            "Must roll back atomically",
+        ),
+        "Coordination.IneligibleSessionError",
+    )
+    .await;
+    assert_eq!(
+        world().core.coordination.list().unwrap().len(),
+        groups_before
+    );
+
+    let outcome_text = format!("Deliver #82 {}", "😀".repeat(994));
+    let created = call(
+        "coordination.create",
+        request_with_outcome(
+            "Outcome Project",
+            "ses_coord_outcome_master",
+            &["ses_coord_outcome_member"],
+            &outcome_text,
+        ),
+    )
+    .await;
+    let group = field(&created, "data");
+    let id = field(group, "id").clone();
+    assert_eq!(field(group, "outcome"), &string(&outcome_text));
+    assert_eq!(field(group, "active"), &Domain::Bool(false));
+
+    let fetched = call("coordination.get", group_request(&id)).await;
+    assert_eq!(
+        field(field(&fetched, "data"), "outcome"),
+        &string(&outcome_text)
+    );
+
+    let renamed = call("coordination.update", update_request(&id, 0, "Renamed")).await;
+    assert_eq!(
+        field(field(&renamed, "data"), "outcome"),
+        &string(&outcome_text)
+    );
+
+    let Domain::Text(id_units) = &id else {
+        panic!("group ID must be text");
+    };
+    let group_id = coordination::GroupId::new(String::from_utf16(id_units).unwrap()).unwrap();
+    let reopened = ycoding_core::coordination::Service::new(
+        world().store.clone(),
+        world().core.events.clone(),
+    );
+    assert_eq!(
+        reopened
+            .get(&group_id)
+            .unwrap()
+            .outcome
+            .as_ref()
+            .and_then(|value| value.as_str()),
+        Some(outcome_text.as_str())
+    );
+
+    let board = call("coordination.board", group_request(&id)).await;
+    assert_eq!(field(field(&board, "data"), "tasks"), &Domain::List(vec![]));
+    let continuity_view = continuity(&id, None, None).await;
+    assert_eq!(
+        field(field(&continuity_view, "data"), "outcomes"),
+        &Domain::List(vec![])
+    );
+    let snapshot = world().store.snapshot().unwrap();
+    for session_id in ["ses_coord_outcome_master", "ses_coord_outcome_member"] {
+        let prefix = tuple_key(&[KeyPart::String(&session_id.into())]);
+        let pending = snapshot
+            .index_range::<session::PendingTable>(
+                "session_pending_session_admitted_seq_idx",
+                IndexQuery {
+                    lower: std::ops::Bound::Unbounded,
+                    upper: std::ops::Bound::Unbounded,
+                    prefix: Some(&prefix),
+                    order: IndexOrder::Ascending,
+                    after: None,
+                    limit: 4,
+                },
+            )
+            .unwrap();
+        assert!(pending.is_empty());
+        let row = snapshot
+            .get::<session::SessionTable>(&prefix)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.permission, None);
+        assert_eq!(row.autonomy, None);
+        assert_eq!(row.orchestration_revision, 0);
+    }
+    drop(snapshot);
+
+    let unset = call(
+        "coordination.create",
+        create_request("Unset Project", "ses_coord_outcome_other", &[]),
+    )
+    .await;
+    let unset_group = field(&unset, "data");
+    let unset_id = field(unset_group, "id").clone();
+    assert!(!has_field(unset_group, "outcome"));
+    let unset_fetched = call("coordination.get", group_request(&unset_id)).await;
+    assert!(!has_field(field(&unset_fetched, "data"), "outcome"));
+
+    call("coordination.delete", group_request(&id)).await;
+    call("coordination.delete", group_request(&unset_id)).await;
+}

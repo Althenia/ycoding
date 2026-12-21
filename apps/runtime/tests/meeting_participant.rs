@@ -245,6 +245,22 @@ async fn flow(host: &production_owner::Host) {
         )
         .unwrap();
         std::fs::create_dir_all(&home).unwrap();
+        let file = home.join("meetings.redb");
+        exec::spawn_blocking(move || {
+            use ycoding_core::ycoding_store::meeting;
+            let db = meeting::initialize(file, Metadata::new([8; 16], 1)).unwrap();
+            db.submit(|tx| {
+                meeting::create_meeting(tx, &parse_json(r#"{"id":"historical","title":"Past sync","engineeringSessionID":"ses_past","sessionID":"ses_notes"}"#).unwrap(), &ycoding_core::meeting::store::now())?;
+                for row in [
+                    r#"{"id":"legacy","meetingID":"historical","sequence":1,"source":"remote","speakerID":"remote","startMs":10,"endMs":40,"rawText":"Before","text":"Edited","state":"final","model":"gemini-4-live-translate","createdAt":"2026-01-01T00:00:00.000Z"}"#,
+                    r#"{"id":"paired","meetingID":"historical","sequence":2,"source":"remote","speakerID":"remote","startMs":50,"endMs":80,"rawText":"Hello","text":"Corrected","state":"final","model":"gemini-4-live-translate","createdAt":"2026-01-01T00:00:00.000Z","originalText":"สวัสดี","translatedText":"Hello","targetLanguage":"en","provider":"google"}"#,
+                ] {
+                    meeting::put_segment(tx, &parse_json(row).unwrap())?;
+                }
+                Ok(())
+            }).unwrap().wait().unwrap();
+            db.shutdown().unwrap();
+        }).await.unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -306,9 +322,11 @@ async fn flow(host: &production_owner::Host) {
         scope.clone(),
         v5::MeetingCapabilitiesRequest {
             query: query.clone(),
+            include_voice_routes: None,
         },
     )
     .await;
+    assert!(caps.voice_routes.is_none());
     assert!(caps.enabled && caps.configured && caps.setup_issue.is_none());
     let start = v5::MeetingStartRequest {
         query: query.clone(),
@@ -413,6 +431,7 @@ async fn flow(host: &production_owner::Host) {
         v5::MeetingSnapshotRequest {
             query: Default::default(),
             meeting_id: Some(meeting.clone()),
+            include_transcript_channels: None,
         },
     )
     .await;
@@ -505,6 +524,7 @@ async fn flow(host: &production_owner::Host) {
         v5::MeetingIntelligenceRequest {
             query: Default::default(),
             meeting_id: meeting,
+            include_transcript_channels: None,
         },
     )
     .await;
@@ -545,6 +565,35 @@ async fn flow(host: &production_owner::Host) {
     let path = configured_path.to_str().unwrap();
     let query = support::wire::query(path, None);
     let scope = location_scope(path);
+    for opt_in in [None, Some(false), Some(true)] {
+        let history: v5::MeetingIntelligence = invoke(
+            &env,
+            "meeting.intelligence",
+            scope.clone(),
+            v5::MeetingIntelligenceRequest {
+                query: query.clone(),
+                meeting_id: text("historical"),
+                include_transcript_channels: opt_in,
+            },
+        )
+        .await;
+        assert_eq!(history.segments.len(), 2);
+        let legacy = &history.segments[0];
+        assert_eq!(units(&legacy.text), "Edited");
+        assert!(legacy.original_text.is_none() && legacy.translated_text.is_none());
+        assert!(legacy.provider.is_none() && legacy.target_language.is_none());
+        let opted = opt_in == Some(true);
+        assert_eq!(legacy.model, opted.then(|| text("gemini-4-live-translate")));
+        let paired = &history.segments[1];
+        assert_eq!(units(&paired.id), "paired");
+        assert_eq!(units(&paired.text), "Corrected");
+        assert_eq!((paired.start_ms, paired.end_ms), (Some(50), Some(80)));
+        assert_eq!(paired.original_text, opted.then(|| text("สวัสดี")));
+        assert_eq!(paired.translated_text, opted.then(|| text("Hello")));
+        assert_eq!(paired.target_language, opted.then(|| text("en")));
+        assert_eq!(paired.provider, opted.then(|| text("google")));
+        assert_eq!(paired.model, opted.then(|| text("gemini-4-live-translate")));
+    }
     let ready: v5::MeetingSnapshot = invoke(
         &env,
         "meeting.start",
@@ -580,6 +629,7 @@ async fn flow(host: &production_owner::Host) {
             v5::MeetingSnapshotRequest {
                 query: query.clone(),
                 meeting_id: Some(meeting.clone()),
+                include_transcript_channels: Some(true),
             },
         )
         .await;
@@ -781,9 +831,11 @@ async fn lazy_flow(host: &production_owner::Host) {
         scope.clone(),
         v5::MeetingCapabilitiesRequest {
             query: query.clone(),
+            include_voice_routes: None,
         },
     )
     .await;
+    assert!(caps.voice_routes.is_none());
     assert!(
         !caps.enabled && !caps.configured,
         "Meeting is off until meeting.enable is set"
@@ -824,6 +876,7 @@ async fn lazy_flow(host: &production_owner::Host) {
         v5::MeetingSnapshotRequest {
             query: query.clone(),
             meeting_id: None,
+            include_transcript_channels: None,
         },
     )
     .await;
@@ -882,6 +935,7 @@ async fn lazy_flow(host: &production_owner::Host) {
         scope.clone(),
         v5::MeetingCapabilitiesRequest {
             query: query.clone(),
+            include_voice_routes: None,
         },
     )
     .await;
@@ -900,6 +954,7 @@ async fn lazy_flow(host: &production_owner::Host) {
         scope.clone(),
         v5::MeetingCapabilitiesRequest {
             query: query.clone(),
+            include_voice_routes: None,
         },
     )
     .await;
@@ -1028,6 +1083,7 @@ async fn lazy_flow(host: &production_owner::Host) {
             v5::MeetingSnapshotRequest {
                 query: query.clone(),
                 meeting_id: Some(meeting_id.clone()),
+                include_transcript_channels: None,
             },
         )
         .await;

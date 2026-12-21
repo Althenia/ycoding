@@ -1,17 +1,388 @@
 import { expect, test } from "bun:test"
+import { QueryObserver } from "@tanstack/solid-query"
 import {
   MOQ_PUBLISH_DONE_INTERNAL_ERROR,
   MOQ_PUBLISH_DONE_TOO_FAR_BEHIND,
 } from "../../../shared/src/protocol/v5/moq"
-import { Connector_ErrorSchema, create, encodeStrict, ResultSchema, Settlement, TypedPayloadSchema, type Decision } from "@ycoding-ai/remote"
+import { Connector_ErrorSchema, create, encodeStrict, ResultSchema, Settlement, TypedPayloadSchema, WireLimit, type Decision } from "@ycoding-ai/remote"
 import { writeWireMessage } from "./wire"
-import { fixtureSnapshot, fixtureSourceEpoch, type BinarySocket } from "../../test/wire-peer"
+import { fixtureSession, fixtureSnapshot, fixtureSourceEpoch, type BinarySocket } from "../../test/wire-peer"
 import { storeTracksFixture } from "../../test/tracks-store"
 import { evidencePrompt } from "@ycoding-ai/remote/atelier"
 import { promptReceipt } from "./view-model"
+import { createRemoteQueries } from "./queries"
 
 type Held = { readonly dispatch: Extract<Decision, { type: "dispatch" }>; readonly peer: BinarySocket }
 const permission = (id: string) => ({ data: [{ id, sessionID: "ses_a", action: "bash", resources: [`echo ${id}`] }] })
+
+const workspace = { id: "wsp_work", projectID: "prj_fixture", directory: "/work", name: "Work" }
+const sessionPage = (...ids: string[]) => ({ data: { data: ids.map(fixtureSession), cursor: {} } })
+
+function activeInventory() {
+  const data = { title: "Before", job: "sh_before" }
+  const held: Held[] = []
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation === "session.get" && request.sessionID?.startsWith("ses_busy_")) {
+      held.push({ dispatch, peer })
+      return true
+    }
+    if (request.operation === "coordination.list") {
+      peer.result(dispatch, { data: [] })
+      return true
+    }
+    if (request.operation === "coordination.settings") {
+      peer.result(dispatch, { data: { enabled: false, categories: [], actions: [], resources: [] } })
+      return true
+    }
+    if (request.operation === "usage.dashboard" && request.input?.refresh === false) {
+      peer.result(dispatch, { data: { status: "preparing" } })
+      return true
+    }
+    if (request.operation === "workspace.list" && request.input?.sessionsOnly === true) {
+      peer.result(dispatch, { data: [workspace] })
+      return true
+    }
+    if (request.operation === "session.list" && request.input?.workspace === workspace.id) {
+      peer.result(dispatch, { data: { data: [{ ...fixtureSession("ses_a"), title: data.title }], cursor: {} } })
+      return true
+    }
+    if (request.sessionID !== "ses_a") return false
+    if (request.operation === "session.subagent.list") {
+      peer.result(dispatch, { data: { data: [], cursor: {}, summary: { total: 0, active: 0, running: 0, waiting: 0 } } })
+      return true
+    }
+    if (request.operation !== "session.team.shell.list") return false
+    peer.result(dispatch, { data: [{ id: data.job, ownerID: "ses_a", command: "check", status: "running", startedAt: 1 }], truncated: false })
+    return true
+  } })
+  const scope = { deviceID: f.store.state().activeDeviceID!, generation: f.store.state().generation }
+  const queries = createRemoteQueries(f.store.link, f.store.queryClient)
+  const projects = new QueryObserver(f.store.queryClient, queries.coordination(scope, true))
+  const close = projects.subscribe(() => {})
+  return { ...f, data, scope, held, queries, projects, cleanup() { close(); f.cleanup() } }
+}
+
+test("sustained inventory notices update Sessions but coalesce Projects, Team, review, log and dashboard invalidation through the final change", async () => {
+  const f = activeInventory()
+  try {
+    expect((await f.projects.refetch()).isSuccess).toBe(true)
+    await f.advance(0)
+    f.store.watchTeam(true)
+    await f.store.selectSession("ses_a")
+    await f.advance(0)
+    expect(f.store.state().team?.shells.map(row => row.id)).toEqual([f.data.job])
+    const socket = f.sockets[0]!
+    const start = socket.dispatches.length
+    const revision = f.store.state().inventoryRevision ?? 0
+    const reads = (operation: string) => socket.requests().slice(start).filter(row => row.operation === operation).length
+    for (let window = 1; window <= 10; window++) {
+      f.data.title = `Revision ${window}`
+      f.data.job = `sh_${window}`
+      for (let n = 0; n < 8; n++) socket.control({ case: "inventoryInvalidated", value: {} })
+      await f.advance(750)
+      expect(f.store.state().sessions[0]?.title).toBe(f.data.title)
+      if (window === 8) expect(f.store.state().team?.shells.map(row => row.id)).toEqual([f.data.job])
+    }
+    await f.advance(750)
+    expect(f.store.state().team?.shells.map(row => row.id)).toEqual(["sh_10"])
+    for (const operation of ["coordination.list", "coordination.settings", "session.team.shell.list", "session.review.list", "session.log.read"]) {
+      expect(reads(operation)).toBeGreaterThan(1)
+      expect(reads(operation)).toBeLessThanOrEqual(4)
+    }
+    expect((f.store.state().inventoryRevision ?? 0) - revision).toBeLessThanOrEqual(4)
+    const settled = reads("session.team.shell.list")
+    await f.advance(10_000)
+    expect(reads("session.team.shell.list")).toBe(settled)
+    expect(socket.failures).toEqual([])
+  } finally { f.cleanup() }
+})
+
+test("a saturated Session inventory waits for returned RPC credit without reporting a relay limit or delaying interrupt", async () => {
+  const f = activeInventory()
+  try {
+    expect((await f.projects.refetch()).isSuccess).toBe(true)
+    await f.advance(0)
+    f.store.watchTeam(true)
+    await f.store.selectSession("ses_a")
+    await f.advance(5_000)
+    const capacity = WireLimit.PENDING_REQUESTS - 2 * Math.floor(WireLimit.PENDING_REQUESTS / 8)
+    const busy = Array.from({ length: capacity }, (_, index) => f.store.link.request(f.scope, "session.get", { sessionID: `ses_busy_${index}` }))
+    expect(f.held).toHaveLength(capacity)
+    const socket = f.sockets[0]!
+    const start = socket.dispatches.length
+    const refused: string[] = []
+    const unsubscribe = f.store.subscribe(() => {
+      const state = f.store.state()
+      for (const message of [state.sessionListNotice, state.notice]) if (message?.includes("request limit")) refused.push(message)
+    })
+    socket.control({ case: "inventoryInvalidated", value: {} })
+    const dashboard = f.queries.loadUsageDashboard(f.scope, {}, "publication")
+    await f.advance(0)
+    expect((await f.store.link.request(f.scope, "session.interrupt", { sessionID: "ses_a" })).status).toBe("ok")
+    expect(socket.requests().slice(start).map(row => row.operation)).toEqual(["session.interrupt"])
+    for (const [index, read] of f.held.entries()) read.peer.result(read.dispatch, { data: fixtureSession(`ses_busy_${index}`) })
+    await Promise.all(busy)
+    await dashboard
+    await f.advance(0)
+    unsubscribe()
+    expect(refused).toEqual([])
+    expect(socket.requests().slice(start).filter(row => row.operation === "session.list").map(row => row.input?.status)).toEqual([undefined, "running", "idle"])
+    expect(f.store.state().carouselStatus).toBe("ready")
+    expect(f.store.state().team?.shellStatus).toBe("ready")
+    expect(f.store.state().view?.review?.status).toBe("ready")
+    expect(f.projects.getCurrentResult().isSuccess).toBe(true)
+    expect(socket.requests().slice(start).filter(row => row.operation === "coordination.list")).toHaveLength(1)
+    expect(socket.requests().slice(start).filter(row => row.operation === "usage.dashboard")).toHaveLength(1)
+    expect(f.store.queryClient.getQueryData(f.queries.usageStage(f.scope).queryKey)).toMatchObject({ overview: { phase: "preparing" } })
+    for (const operation of ["session.team.shell.list", "session.log.read", "session.review.list"]) {
+      expect(socket.requests().slice(start).filter(row => row.operation === operation && row.sessionID === "ses_a")).toHaveLength(1)
+    }
+    expect(socket.failures).toEqual([])
+  } finally { f.cleanup() }
+})
+
+test.each(["no new notice", "new permission error"])("a recovered running list clears only its own refusal: %s", async scenario => {
+  let refuse = true
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation === "workspace.list" && request.input?.sessionsOnly === true) {
+      peer.result(dispatch, { data: [workspace] })
+      return true
+    }
+    if (request.operation === "session.permission.list" && request.sessionID === "ses_a") {
+      peer.error(dispatch, "ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: "unavailable", message: "Permissions busy" })
+      return true
+    }
+    if (!refuse || request.operation !== "session.list" || request.input?.status !== "running") return false
+    peer.error(dispatch, "ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: "unavailable", message: "Inventory busy" })
+    return true
+  } })
+  try {
+    await f.advance(0)
+    await f.advance(0)
+    expect(f.store.state().notice).toContain("Inventory busy")
+    expect(f.store.state().carouselStatus).toBe("error")
+    refuse = false
+    if (scenario === "new permission error") await f.store.selectSession("ses_a")
+    f.store.refreshSessions()
+    await f.advance(5_000)
+    expect(f.store.state().carouselStatus).toBe("ready")
+    expect(f.store.state().notice).toBe(scenario === "new permission error" ? "Session state: Permissions busy" : undefined)
+  } finally { f.cleanup() }
+})
+
+function heldInventory() {
+  const groups: Held[] = []
+  const pages: (Held & { workspace: string; search: unknown })[] = []
+  const reviews: string[] = []
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation === "session.review.list" && request.sessionID === "ses_a") reviews.push(dispatch.requestID)
+    if (request.operation === "workspace.list" && request.input?.sessionsOnly === true) {
+      groups.push({ dispatch, peer })
+      return true
+    }
+    if (request.operation !== "session.list") return false
+    if (typeof request.input?.workspace !== "string") {
+      peer.result(dispatch, sessionPage())
+      return true
+    }
+    pages.push({ dispatch, peer, workspace: request.input.workspace, search: request.input.search })
+    return true
+  } })
+  const discover = async (...items: (typeof workspace)[]) => {
+    const read = groups.shift()!
+    read.peer.result(read.dispatch, { data: items })
+    await f.advance(0)
+  }
+  const list = async (group: typeof workspace, ...ids: string[]) => {
+    const page = pages.shift()!
+    expect(page.workspace).toBe(group.id)
+    page.peer.result(page.dispatch, sessionPage(...ids))
+    await f.advance(0)
+  }
+  return { ...f, pages, groups, reviews, discover, list }
+}
+
+test("continuous inventory notices supersede the old page once and publish the replacement before the next refresh", async () => {
+  const f = heldInventory()
+  const invalidate = async () => {
+    for (let n = 0; n < 8; n++) f.sockets[0]!.control({ case: "inventoryInvalidated", value: {} })
+    await f.advance(750)
+  }
+  try {
+    await f.advance(0)
+    await f.discover(workspace)
+    const old = f.pages.shift()!
+    await invalidate()
+    expect(old.peer.cancelled.has(old.dispatch.requestID)).toBe(true)
+    await f.discover(workspace)
+    await invalidate()
+    expect(f.pages).toHaveLength(1)
+    expect(f.groups).toHaveLength(0)
+    await f.list(workspace, "ses_current")
+    expect(f.store.state().advertised).toEqual(["ses_current"])
+    expect(f.store.state().sessionListStatus).toBe("ready")
+    expect(f.groups).toHaveLength(1)
+    await f.discover(workspace)
+    await f.list(workspace, "ses_latest")
+    await f.advance(6_000)
+    expect(f.store.state().sessions.map(row => row.id)).toEqual(["ses_latest"])
+    expect(f.groups).toHaveLength(0)
+    expect(f.pages).toHaveLength(0)
+  } finally { f.cleanup() }
+})
+
+test("a reopening Session coalesces inventory bursts while its first workspace read is stalled", async () => {
+  const f = heldInventory()
+  try {
+    await f.store.selectSession("ses_a")
+    await f.advance(0)
+    const before = f.reviews.length
+    for (let index = 0; index < 6; index++) {
+      f.sockets[0]!.control({ case: "inventoryInvalidated", value: {} })
+      await f.advance(100)
+    }
+    expect(f.reviews.length - before).toBe(1)
+    await f.advance(150)
+    expect(f.reviews.length - before).toBe(2)
+    expect(f.groups).toHaveLength(1)
+    await f.discover(workspace)
+    await f.list(workspace, "ses_a")
+    expect(f.store.state().sessionListStatus).toBe("ready")
+    expect(f.groups).toHaveLength(1)
+    await f.discover(workspace)
+    await f.list(workspace, "ses_a")
+    await f.advance(2_000)
+    expect(f.groups).toHaveLength(0)
+    expect(f.reviews.length - before).toBe(2)
+  } finally { f.cleanup() }
+})
+
+test.each([100, 300])("search before the initial workspace reply at %ims reads the current query once and leaves loading", async delay => {
+  const f = heldInventory()
+  try {
+    await f.advance(0)
+    f.store.searchSessions("match")
+    await f.advance(delay)
+    expect(f.groups).toHaveLength(1)
+    await f.discover(workspace)
+    expect(f.pages.map(page => page.search)).toEqual(["match"])
+    await f.list(workspace, "ses_match")
+    await f.advance(500)
+    expect(f.pages).toHaveLength(0)
+    expect(f.store.state()).toMatchObject({ sessionListStatus: "ready", advertised: ["ses_match"] })
+  } finally { f.cleanup() }
+})
+
+test("a reopened Session resolved before workspace discovery selects its own group instead of the first group", async () => {
+  const other = { id: "wsp_other", projectID: "prj_other", directory: "/other", name: "Other" }
+  const f = heldInventory()
+  try {
+    await f.store.selectSession("ses_a")
+    expect(f.store.state().selectedSessionInfo?.directory).toBe(workspace.directory)
+    await f.discover(other, workspace)
+    expect(f.store.state().selectedWorkspaceID).toBe(workspace.id)
+    await f.list(workspace, "ses_a", "ses_b")
+    expect(f.store.state().advertised).toEqual(["ses_a", "ses_b"])
+    f.store.selectWorkspace(other.id)
+    await f.advance(0)
+    await f.list(other)
+    f.store.refreshSessions()
+    await f.advance(0)
+    await f.discover(other, workspace)
+    await f.list(other)
+    expect(f.store.state().selectedWorkspaceID).toBe(other.id)
+    expect(f.store.state().sessions).toEqual([])
+  } finally { f.cleanup() }
+})
+
+test("a status change during reconnect shares workspace reconciliation instead of racing a second list", async () => {
+  const f = heldInventory()
+  try {
+    await f.advance(0)
+    await f.discover(workspace)
+    await f.list(workspace, "ses_a")
+    f.sockets[0]!.drop()
+    await f.advance(50)
+    f.sockets[1]!.open()
+    await f.advance(0)
+    f.sockets[1]!.control({ case: "status", value: { running: ["ses_b"], attention: [] } })
+    await f.advance(0)
+    expect(f.store.state().sessionStatus?.running.has("ses_b")).toBe(true)
+    expect(f.store.state().advertised).toEqual(["ses_a"])
+    await f.discover(workspace)
+    expect(f.pages).toHaveLength(1)
+    await f.list(workspace, "ses_b")
+    await f.advance(6_000)
+    expect(f.store.state().sessions).toMatchObject([{ id: "ses_b", running: true }])
+    expect(f.pages).toHaveLength(0)
+  } finally { f.cleanup() }
+})
+
+test("a refused workspace refresh releases the superseded page and keeps confirmed rows available", async () => {
+  const f = heldInventory()
+  try {
+    await f.advance(0)
+    await f.discover(workspace)
+    await f.list(workspace, "ses_a")
+    f.sockets[0]!.control({ case: "status", value: { running: ["ses_a"], attention: [] } })
+    await f.advance(0)
+    expect(f.store.state().sessionPageLoading).toBe(true)
+    f.store.refreshSessions()
+    await f.advance(0)
+    const read = f.groups.shift()!
+    read.peer.error(read.dispatch, Connector_ErrorSchema.typeName, { code: "invalid_message", message: "Inventory unavailable" })
+    await f.advance(0)
+    expect(f.store.state().sessionListNotice).toContain("Inventory unavailable")
+    expect(f.store.state().sessionPageLoading).toBe(false)
+    expect(f.store.state().advertised).toEqual(["ses_a"])
+  } finally { f.cleanup() }
+})
+
+test("opening Team reserves the verified family reads before scenarios and shows shells while the task list is pending", async () => {
+  const reads: string[] = []
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.sessionID !== "ses_b") return false
+    reads.push(request.operation)
+    if (request.operation === "session.subagent.list") return true
+    if (request.operation !== "session.team.shell.list") return false
+    peer.result(dispatch, { data: [{ id: "sh_active", ownerID: "ses_b", command: "bun test", status: "running", startedAt: 1 }], truncated: false })
+    return true
+  } })
+  try {
+    f.store.watchTeam(true)
+    await f.store.selectSession("ses_b")
+    await f.advance(0)
+    expect(f.store.state().team?.shells.map(row => row.id)).toEqual(["sh_active"])
+    expect(f.store.state().team?.status).toBe("loading")
+    expect(reads.filter(op => ["session.scenario.list", "session.subagent.list", "session.team.shell.list"].includes(op))).toEqual([
+      "session.subagent.list", "session.team.shell.list", "session.scenario.list",
+    ])
+  } finally { f.cleanup() }
+})
+
+test("a confirmed archive survives status publication and an open-root refresh until explicit restore", async () => {
+  const f = heldInventory()
+  try {
+    await f.advance(0)
+    await f.discover(workspace)
+    await f.list(workspace, "ses_b")
+    await f.store.selectSession("ses_b")
+    expect((await f.store.archiveSession("ses_b", true)).status).toBe("ok")
+    const visible = () => f.store.state().sessions.filter(row => !row.archived).map(row => row.id)
+    expect(visible()).toEqual([])
+    f.sockets[0]!.control({ case: "status", value: { running: [], attention: [] } })
+    await f.advance(0)
+    expect(visible()).toEqual([])
+    await f.discover(workspace)
+    await f.list(workspace)
+    expect(visible()).toEqual([])
+    expect((await f.store.restoreSession("ses_b")).status).toBe("ok")
+    await f.advance(0)
+    await f.discover(workspace)
+    await f.list(workspace, "ses_b")
+    expect(visible()).toEqual(["ses_b"])
+  } finally { f.cleanup() }
+})
 
 test("reviewed evidence holds an uncertain admission across recovery and refuses stale manual retry", async () => {
   const ref = { sessionID: "ses_a", messageID: "msg_test", eventID: "tool:check", label: "Tests", excerpt: "exit 1", source: "failed" }

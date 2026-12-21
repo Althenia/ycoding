@@ -296,6 +296,65 @@ async fn disconnected_workspace_does_not_send() {
 }
 
 #[compio::test]
+async fn pending_edit_checks_the_open_revision_without_withdrawing_or_resending() {
+    use ycoding_desktop::ui::PendingInputAction;
+    let client = Script::new(|request| {
+        Box::pin(async move {
+            let result = match operation(&request).diagnostic_name.as_str() {
+                "session.pending.list" => json!({"data":[
+                    {"id":"msg_a","sessionID":"ses_fixture","admittedSeq":1,"timeCreated":1,"editRevision":0,"type":"user","delivery":"queue","data":{"text":"first"}},
+                    {"id":"msg_b","sessionID":"ses_fixture","admittedSeq":2,"timeCreated":2,"type":"user","delivery":"queue","data":{"text":"second"}}
+                ]}),
+                "session.pending.edit" => {
+                    workspace_support::assert_request_data(
+                        &request,
+                        json!({"params":{"sessionID":"ses_fixture","messageID":"msg_a"},"payload":{"expectedRevision":0,"text":"New\n  text "}}),
+                    );
+                    json!({"data":{"editRevision":1}})
+                }
+                other => panic!("unexpected {other}"),
+            };
+            Ok(success(request, result))
+        })
+    });
+    let workspace = Workspace::default();
+    workspace.connect(1, client.clone()).unwrap();
+    let rows = workspace
+        .pending_inputs("ses_fixture")
+        .await
+        .unwrap()
+        .value
+        .data;
+    assert_eq!(rows[0].edit_revision, Some(0));
+    assert_eq!(rows[1].edit_revision, None);
+    let change = |expected_revision| PendingInputAction::Edit {
+        expected_revision,
+        text: "New\n  text ".into(),
+        token: 1,
+    };
+    for (id, revision) in [("msg_a", 1), ("msg_b", 0), ("msg_missing", 0)] {
+        assert!(matches!(
+            workspace
+                .change_pending_input(1, "ses_fixture", id, change(revision))
+                .await,
+            Err(WorkspaceError::NotSent(_))
+        ));
+    }
+    workspace
+        .change_pending_input(1, "ses_fixture", "msg_a", change(0))
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .calls()
+            .iter()
+            .filter(|r| operation(r).diagnostic_name == "session.pending.edit")
+            .count(),
+        1
+    );
+}
+
+#[compio::test]
 async fn pending_messages_keep_user_order_and_actions_recheck_the_live_revision() {
     use ycoding_desktop::ui::{PendingDelivery, PendingInputAction};
     const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";

@@ -198,6 +198,12 @@
   color: var(--yc-danger-ink);
 }
 
+.focus-context__usage-alert {
+  margin-block: var(--yc-space-1);
+  font-size: var(--yc-size-2xs);
+  line-height: 1.35;
+}
+
 .focus-context [data-state="waiting"] {
   color: var(--yc-warning-ink);
 }
@@ -237,7 +243,7 @@
   outline-offset: 2px;
 }
 
-.focus-context__turn-back {
+.focus-context .focus-context__turn-back {
   flex: none;
   min-block-size: var(--yc-space-7);
   padding-inline: var(--yc-space-2);
@@ -279,7 +285,7 @@
 @keyframes focus-ring-enter {
   from {
     opacity: 0.25;
-    transform: scale(0.94);
+    transform: rotate(-90deg) scale(0.94);
   }
 }
 
@@ -295,6 +301,20 @@
   transform: rotate(-90deg);
   animation: focus-ring-enter 320ms var(--yc-ease-out, ease-out) both;
   filter: drop-shadow(0 0 9px color-mix(in srgb, var(--yc-accent-graphic) 14%, transparent));
+}
+
+.focus-context .focus-context__ring-svg--empty {
+  display: block;
+  inline-size: 112px;
+  block-size: 112px;
+  min-inline-size: 112px;
+  min-block-size: 112px;
+  aspect-ratio: 1;
+  margin: 0;
+  border-radius: 50%;
+  transform: rotate(-90deg);
+  animation: focus-ring-enter 320ms var(--yc-ease-out, ease-out) both;
+  filter: none;
 }
 
 .focus-context .focus-context__ring-svg.focus-ring::after {
@@ -369,7 +389,6 @@
 
 .focus-context__plot-block {
   padding-block: 12px;
-  border-block: var(--yc-border-width) solid var(--yc-line-divider);
 }
 
 .focus-context__plot-head {
@@ -560,7 +579,7 @@
   outline-offset: 2px;
 }
 
-.focus-context__breakdown-row {
+.focus-context .focus-context__breakdown-row {
   display: grid;
   grid-template-columns: 8px 98px minmax(0, 1fr) 42px 14px;
   align-items: center;
@@ -626,13 +645,18 @@
 }
 
 .focus-context__breakdown-part {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: baseline;
-  justify-content: space-between;
-  gap: var(--yc-space-2);
+  gap: 2px var(--yc-space-2);
+}
+
+.focus-context__breakdown-part .focus-context__gap-note {
+  grid-column: 1 / -1;
 }
 
 .focus-context__breakdown-part code {
+  color: var(--yc-ink);
   font-family: var(--yc-font-mono);
   font-size: var(--yc-size-2xs);
   font-variant-numeric: tabular-nums;
@@ -675,7 +699,7 @@
   white-space: nowrap;
 }
 
-.focus-context__compare {
+.focus-context .focus-context__compare {
   display: flex;
   align-items: center;
   gap: var(--yc-space-2);
@@ -711,6 +735,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .focus-context .focus-context__ring-svg.focus-ring,
+  .focus-context .focus-context__ring-svg--empty,
   .focus-context__plot-area,
   .focus-context__plot-line,
   .focus-context__breakdown-fill {

@@ -1366,6 +1366,17 @@ impl Desktop {
                 .flex_wrap()
                 .gap_3()
                 .when(has_extra_actions, |row| row.child(extra_actions));
+            if decisions
+                .iter()
+                .any(|(label, _)| decision_key(label).is_some())
+            {
+                return panel.child(actions.child(decision_action_buttons(
+                    &key,
+                    decisions,
+                    palette,
+                    self.sender.clone(),
+                )));
+            }
             for (label, decision) in decisions {
                 actions = actions.child(
                     self.text_action(label, label, Action::Answer(key.clone(), decision), palette)
@@ -1373,7 +1384,7 @@ impl Desktop {
                         .px_0(),
                 );
             }
-            return panel.child(actions);
+            return panel.child(actions.capture_key_down(block_held_activation));
         }
         let decisions = decision_action_buttons(&key, decisions, palette, self.sender.clone())
             .when(
@@ -1389,7 +1400,13 @@ impl Desktop {
                 .items_center()
                 .gap_4()
                 .pt_1()
-                .when(has_extra_actions, |row| row.child(extra_actions.gap_4()))
+                .when(has_extra_actions, |row| {
+                    row.child(
+                        extra_actions
+                            .gap_4()
+                            .capture_key_down(block_held_activation),
+                    )
+                })
                 .child(decisions),
         )
     }
@@ -1453,6 +1470,7 @@ fn choice_row(
         Some(pressed),
         activate,
     )
+    .capture_key_down(block_held_activation)
     .w_full()
     .min_h(px(44.))
     .flex()
@@ -1609,6 +1627,12 @@ fn decision_fact_rows(item: &ui::PendingRequest, secondary: u32, compact: bool) 
     Some(facts)
 }
 
+fn block_held_activation(event: &gpui::KeyDownEvent, _: &mut Window, cx: &mut App) {
+    if event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+        cx.stop_propagation();
+    }
+}
+
 fn decision_action_buttons(
     key: &RequestKey,
     decisions: Vec<(&'static str, Decision)>,
@@ -1633,9 +1657,10 @@ fn decision_action_buttons(
         .pt_2()
         .border_t_1()
         .border_color(rgb(palette.divider))
+        .capture_key_down(block_held_activation)
         .on_key_down(move |event, _, cx| {
             let stroke = &event.keystroke;
-            if stroke.modifiers != Default::default() {
+            if event.is_held || stroke.modifiers != Default::default() {
                 return;
             }
             if let Some((_, action)) = shortcuts.iter().find(|(hint, _)| *hint == stroke.key) {
@@ -1798,6 +1823,7 @@ mod tests {
             origin: None,
             activity: 0,
             archived: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known: true,
@@ -1878,6 +1904,22 @@ mod tests {
             panic!("expected y to answer Allow once");
         };
         assert_eq!(answered, key);
+        for key in ["y", "enter", "space"] {
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                        keystroke: gpui::Keystroke::parse(key).unwrap(),
+                        is_held: true,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+            });
+            assert!(
+                receiver.try_recv().is_err(),
+                "held {key} repeated a decision"
+            );
+        }
         cx.simulate_keystrokes("n");
         assert!(matches!(
             receiver.try_recv(),
@@ -1971,6 +2013,7 @@ mod tests {
             origin: None,
             activity: 0,
             archived: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known: true,

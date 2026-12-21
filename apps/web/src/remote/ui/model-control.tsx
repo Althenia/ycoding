@@ -19,7 +19,7 @@ const speedDescription = { standard: "Regular request routing", fast: "Faster re
 export function ModelControl(props: { readonly models: readonly ModelOption[]; readonly selected?: ModelRefView; readonly selectionKey?: string; readonly recent?: readonly ModelRefView[]; readonly disabled?: boolean; readonly pending?: boolean; readonly rememberedVariant?: (model: ModelOption, profile?: string) => string | undefined; readonly onChange: (model: ModelRefView) => void }) {
   const [view, setView] = createSignal<"models" | "settings" | "settings-models" | "profile" | "speed">()
   const [query, setQuery] = createSignal("")
-  const [active, setActive] = createSignal(0)
+  const [active, setActive] = createSignal<string>()
   const [compact, setCompact] = createSignal(false)
   const [position, setPosition] = createSignal({ left: 8, top: 8, width: 380 })
   const [drag, setDrag] = createSignal<number>()
@@ -50,9 +50,14 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
   const modelProfile = (item: ModelOption & { readonly recentSelection?: ModelRefView }) => item.recentSelection === undefined ? profileForModel(props.models, selected(), item) : item.recentSelection.profile
   const models = createMemo(() => {
     const term = query().trim().toLowerCase()
-    return term ? orderedModels().filter((item) => [item.name, item.id, item.providerName ?? item.providerID, item.providerID, modelProfile(item)].join(" ").toLowerCase().includes(term)) : orderedModels()
+    return term ? orderedModels().filter((item) => [item.name, item.id, item.providerName ?? item.providerID, item.providerID, modelProfile(item), ...(item.profiles?.map(profile => profile.name) ?? [])].join(" ").toLowerCase().includes(term)) : orderedModels()
   })
-  const activeIndex = () => Math.min(active(), Math.max(0, models().length - 1))
+  const rowKey = (item: ModelOption & { readonly recentSelection?: ModelRefView }) => JSON.stringify([item.providerID, item.id, modelProfile(item), item.recentSelection?.id, item.recentSelection?.variant])
+  const activeIndex = createMemo(() => models().findIndex(item => rowKey(item) === active()))
+  const highlight = (index: number) => {
+    const item = models()[index]
+    setActive(item && rowKey(item))
+  }
   const isRecent = (item: ModelOption & { readonly recentSelection?: ModelRefView }) => item.recentSelection !== undefined
   const recentCount = createMemo(() => models().filter(isRecent).length)
   let trigger: HTMLButtonElement | undefined
@@ -75,7 +80,7 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
   }
   let previousSelectionKey = props.selectionKey
   createEffect(() => {
-    if (props.selectionKey === previousSelectionKey) return
+    if (props.selectionKey === previousSelectionKey && !props.disabled) return
     previousSelectionKey = props.selectionKey
     close()
   })
@@ -97,7 +102,7 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
   }
   const openModels = (invoker?: HTMLButtonElement) => {
     settingsInvoker = invoker
-    setActive(0)
+    highlight(0)
     setView(invoker ? "settings-models" : "models")
   }
   const chooseSpeed = (speed: ModelSpeed) => {
@@ -157,6 +162,7 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
     const screen = (event: Event) => {
       if (!(event instanceof CustomEvent) || !trigger?.closest(".composer__actions") || trigger.closest("[inert]") || !trigger.getClientRects().length) return
       if (event.detail === 35 && !props.disabled) openModels()
+      else if (event.detail === 77 && !props.disabled) returnToSettings()
       else if (open()) close()
     }
     window.addEventListener("ycoding-screen", screen)
@@ -235,18 +241,19 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
             <div class="model-control__labels" style={{ "grid-template-columns": `repeat(${stops().length}, minmax(0, 1fr))` }}><For each={stops()}>{(variant) => <span data-active={selected()?.variant === variant ? "" : undefined}>{effortLabel(variant)}</span>}</For></div>
           </div></Show>
         </Show>
-        <Show when={listing()}><input ref={search} class="mini-picker__search" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={`${id}-list`} aria-activedescendant={models().length ? `${id}-${activeIndex()}` : undefined} aria-label="Search models" placeholder="Search models…" value={query()} onInput={(event) => { setQuery(event.currentTarget.value); setActive(0) }} onKeyDown={(event) => {
+        <Show when={listing()}><input ref={search} class="mini-picker__search" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={`${id}-list`} aria-activedescendant={activeIndex() >= 0 ? `${id}-${activeIndex()}` : undefined} aria-label="Search models" placeholder="Search models…" value={query()} onInput={(event) => { setQuery(event.currentTarget.value); highlight(0) }} onKeyDown={(event) => {
           if (event.isComposing || !models().length) return
           if (event.key === "ArrowDown" || event.key === "ArrowUp") {
             event.preventDefault()
-            setActive((activeIndex() + (event.key === "ArrowDown" ? 1 : -1) + models().length) % models().length)
+            const current = activeIndex() < 0 && event.key === "ArrowUp" ? 0 : activeIndex()
+            highlight((current + (event.key === "ArrowDown" ? 1 : -1) + models().length) % models().length)
             document.getElementById(`${id}-${activeIndex()}`)?.scrollIntoView({ block: "nearest" })
           }
-          if (event.key === "Enter") { event.preventDefault(); chooseModel(models()[activeIndex()]!) }
+          if (event.key === "Enter") { event.preventDefault(); const item = models()[activeIndex()]; if (item) chooseModel(item) }
         }} /><div id={`${id}-list`} class="mini-picker__list" role="listbox" aria-label="Models"><For each={models()}>{(item, index) => {
           const profile = () => modelProfile(item)
           const isSelected = () => displayOption()?.providerID === item.providerID && displayOption()?.id === item.id && selected()?.profile === profile()
-          return <><Show when={index() === 0 || index() === recentCount() || !isRecent(item) && !isRecent(models()[index() - 1]!) && models()[index() - 1]?.providerID !== item.providerID}><div class="mini-picker__group model-control__provider" role="presentation">{isRecent(item) ? "Recent" : item.providerName ?? item.providerID}</div></Show><button id={`${id}-${index()}`} type="button" role="option" aria-label={`${item.name} · ${item.providerName ?? item.providerID} · ${item.speed?.base ?? item.id}${profile() ? ` · profile ${profile()}` : ""}`} aria-description={item.providerName && item.providerName !== item.providerID ? `Provider ID: ${item.providerID}.` : undefined} aria-selected={isSelected()} class="mini-picker__option model-control__model" classList={{ "mini-picker__option--active": activeIndex() === index() }} onPointerEnter={() => setActive(index())} onClick={() => chooseModel(item)}>{item.name}<small>{isRecent(item) ? `${item.providerName ?? item.providerID} · ` : ""}{profile() ? `Profile ${profile()} · ` : ""}{item.speed?.base ?? item.id}</small></button></>
+          return <><Show when={index() === 0 || index() === recentCount() || !isRecent(item) && !isRecent(models()[index() - 1]!) && models()[index() - 1]?.providerID !== item.providerID}><div class="mini-picker__group model-control__provider" role="presentation">{isRecent(item) ? "Recent" : item.providerName ?? item.providerID}</div></Show><button id={`${id}-${index()}`} type="button" role="option" aria-label={`${item.name} · ${item.providerName ?? item.providerID} · ${item.speed?.base ?? item.id}${profile() ? ` · profile ${profile()}` : ""}`} aria-description={item.providerName && item.providerName !== item.providerID ? `Provider ID: ${item.providerID}.` : undefined} aria-selected={isSelected()} class="mini-picker__option model-control__model" classList={{ "mini-picker__option--active": activeIndex() === index() }} onPointerMove={() => highlight(index())} onClick={() => chooseModel(item)}>{item.name}<small>{isRecent(item) ? `${item.providerName ?? item.providerID} · ` : ""}{profile() ? `Profile ${profile()} · ` : ""}{item.speed?.base ?? item.id}</small></button></>
         }}</For><Show when={!models().length}><p class="mini-picker__empty">Nothing matches that.</p></Show></div></Show>
       </div>
       return compact() ? <Modal class="overlay--sheet overlay--composer-picker overlay--model-control" label={panelLabel()} header={<><Show when={nested()}><button type="button" class="button button--ghost button--icon" aria-label="Back to model settings" onClick={returnToSettings}><Icon name="arrow-left" /></button></Show><strong>{panelLabel()}</strong><Show when={view() === "models"}>{settingsAction()}</Show></>} returnFocus={trigger!} requestClose={(close) => { dismissSheet = close }} onClose={() => { dismissSheet = undefined; close() }}>{content}</Modal> : content

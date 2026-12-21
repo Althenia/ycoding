@@ -210,3 +210,22 @@ describe("office adapter", () => {
     ])
   })
 })
+
+test("switching roots ignores the previous team, selection and activity until the new family arrives", () => {
+  const state = remoteState({
+    activeSessionID: "ses_b",
+    selectedSessionInfo: session("ses_a", { parentID: "ses_old" }),
+    familyActivity: { rootID: "ses_old", status: "ready", members: [{ sessionID: "ses_old", executing: true }] },
+    team: {
+      rootID: "ses_old", status: "ready", pageLoading: false,
+      tasks: [{ sessionID: "ses_a", parentID: "ses_old", description: "Previous task", state: "running", revision: 1, updatedAt: 1 }],
+      shells: [], shellStatus: "ready", sideChats: [], sideChatStatus: "ready", sideChatLoading: false,
+    },
+  })
+  const snapshot = projectOffice(officeInputFromRemote(state), defaultOfficePreferences)
+  expect(snapshot.actors.map(actor => actor.sessionID)).toEqual(["ses_b"])
+  expect(snapshot.team.status).toBe("loading")
+  expect(snapshot.activityStatus).toBe("loading")
+  const child = projectOffice(officeInputFromRemote({ ...state, activeSessionID: "ses_a" }), defaultOfficePreferences)
+  expect(child.actors.find(actor => actor.selected)?.title).toBe("Previous task")
+})

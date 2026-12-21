@@ -5004,6 +5004,7 @@ fn startup_preserves_project_member_whose_location_is_missing() {
                 name: "Retained work".into(),
                 master_session_id: session::Id::new("ses_one").unwrap(),
                 member_session_ids: vec![member.clone()],
+                outcome: None,
             }),
         )
         .unwrap();

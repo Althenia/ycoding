@@ -232,3 +232,37 @@ test("an idle Timeline runs no loops", async () => {
     expect(await page.evaluate(`document.querySelector('.timeline-view').hasAttribute('data-live') || document.getAnimations().some((animation) => animation.effect?.getComputedTiming().iterations === Infinity && animation.effect?.target?.closest?.('.timeline-view'))`)).toBe(false)
   } finally { await page.close() }
 }, 60_000)
+
+test("empty selected Session keeps real work in Board and Timeline beside the draft without inventing events", async () => {
+  const page = await open("view=chat&team=two&sessionView=focus&theme=dark")
+  try {
+    await page.setReducedMotion(true)
+    await page.evaluate(`responseSnapshot([], [], false)`)
+    await until(page, `!!document.querySelector('.session-overview .focus-scenery')`, "empty Session summary")
+    await until(page, `!!document.querySelector('.session-overview .landing-task-hit')`, "active owner")
+    const owner = await page.evaluate(`document.querySelector('.session-overview .landing-task-hit strong').textContent`, decodeString)
+    const composer = `document.querySelector('.composer-resident:not([inert]) .composer__input')`
+    await page.evaluate(`(() => { const input = ${composer}; input.focus(); input.value = 'Keep the empty Session draft'; input.setSelectionRange(5, 8); input.dispatchEvent(new InputEvent('input', { bubbles: true })) })()`)
+    for (const [number, tab] of [[1, "board"], [3, "timeline"], [2, "focus"]] as const) {
+      await page.pressKey(String(number), `Digit${number}`, 48 + number, "", ALT)
+      await until(page, `${view} === '${tab}'`, tab)
+      expect(await page.evaluate(`document.activeElement === ${composer} && ${composer}.value`)).toBe("Keep the empty Session draft")
+      expect(await page.evaluate(`[${composer}.selectionStart, ${composer}.selectionEnd]`)).toEqual([5, 8])
+      expect(await page.evaluate(`document.querySelector('.session-overview .landing-task-hit strong')?.textContent`)).toBe(owner)
+      expect(await page.evaluate(`document.querySelectorAll('.session-overview .focus-scenery').length`)).toBe(1)
+      if (tab === "board") {
+        expect(await page.evaluate(`[...document.querySelectorAll('.landing-view-empty__lanes > li > h4')].map(item => item.textContent)`)).toEqual(["Conversation", "Working result", "Saved"])
+        expect(await page.evaluate(`document.querySelector('.landing-view-empty__lanes > li:nth-child(2) .focus-scenery') !== null`)).toBe(true)
+      }
+      if (tab === "timeline") {
+        expect(await page.evaluate(`document.querySelector('.landing-view-empty__head').textContent`)).toContain("Your first message will start this timeline.")
+        expect(await page.evaluate(`document.querySelectorAll('.swimlanes__card').length`)).toBe(0)
+        expect(await page.evaluate(`document.querySelectorAll('.timeline-view .canvas__newest, .timeline-view__head button, .timeline-history button').length`)).toBe(0)
+      }
+      expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
+    }
+    await page.evaluate(`document.querySelector('.session-overview .landing-task-hit').click()`)
+    await until(page, `new URLSearchParams(location.search).get('session_id') === 'ses_child'`, "open active Session")
+    expect(await page.evaluate(`window.requestLog.filter(row => row.operation === 'session.prompt').length`)).toBe(0)
+  } finally { await page.close() }
+}, 45_000)

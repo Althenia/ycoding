@@ -299,6 +299,7 @@ async fn fork_copies_before_boundary_resets_state_and_preserves_location_selecti
         parent.cost = 12.0;
         parent.tokens_input = 200;
         parent.time_archived = Some(5);
+        parent.time_removed = Some(6);
         parent.time_pinned = Some(5);
         SessionTable::put(tx, &parent)
     }).unwrap().await.unwrap();
@@ -333,7 +334,9 @@ async fn fork_copies_before_boundary_resets_state_and_preserves_location_selecti
         fork.tokens.encode(),
         parse_json(r#"{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}"#).unwrap()
     );
-    assert!(fork.time.archived.is_none() && fork.time.pinned.is_none());
+    assert!(
+        fork.time.archived.is_none() && fork.time.removed.is_none() && fork.time.pinned.is_none()
+    );
     assert_eq!(fork.agent.as_ref().unwrap().as_str(), Some("build"));
     assert!(fork.daybreak.is_none());
     assert_eq!(
@@ -351,6 +354,8 @@ async fn fork_copies_before_boundary_resets_state_and_preserves_location_selecti
         .unwrap()
         .unwrap();
     assert_eq!(row.profile_binding, Some(saved));
+    assert!(row.time_archived.is_none());
+    assert!(row.time_removed.is_none());
     assert_eq!(
         row.model,
         store

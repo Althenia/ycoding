@@ -245,6 +245,7 @@ export class Connection {
   private notifications: Decision[] = []
   private tracksEnabled: boolean
   private transferAbortNegotiated = false
+  private matchingContract = false
   private ledgers: Map<LedgerClass, Ledger>
   private trackLedgers = new Map<string, TrackState>()
   private dynamicSendBytes = 0
@@ -348,6 +349,11 @@ export class Connection {
   /** True once this relay-to-browser leg negotiated early terminal settlement of a started transfer. */
   get transferAbort() {
     return this.transferAbortNegotiated
+  }
+
+  /** True once the peer handshake reported the same contract digest. */
+  get hasMatchingContract() {
+    return this.matchingContract
   }
 
   /** The bytes already queued for an open outgoing transfer, or undefined when none is open. */
@@ -1016,6 +1022,7 @@ export class Connection {
       })
       this.phase = "confirm"
       this.deadline = now + this.budgets.handshakeTimeoutMs
+      this.matchingContract = hex(body.contractDigest) === CONTRACT_DIGEST
       logDigestMismatch(body.contractDigest)
       return []
     }
@@ -1034,6 +1041,7 @@ export class Connection {
     this.sourceEpoch = frame.body.value.sourceEpoch
     this.phase = "established"
     this.deadline = Infinity
+    this.matchingContract = hex(body.contractDigest) === CONTRACT_DIGEST
     logDigestMismatch(body.contractDigest)
     const generated = this.ping(now)
     return [...generated, { type: "ready", epoch: this.epoch, sourceEpoch: this.sourceEpoch }]

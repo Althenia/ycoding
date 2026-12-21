@@ -9,6 +9,8 @@ import { answerOwner, type Values } from "./block-state"
 export type AnswerChip = {
   readonly key: string
   readonly kind: "part" | "scenario"
+  readonly accountID?: string
+  readonly sourceEpoch?: string
   readonly deviceID?: string
   readonly sessionID?: string
   readonly messageID: string
@@ -36,7 +38,7 @@ export function partChip(origin: Origin, part: string): AnswerChip | undefined {
   if (!label) return undefined
   const owner = answerOwner()
   const about = (origin.spec.scene?.parts ?? []).filter(entry => entry.id === part || entry.group === part).flatMap(entry => entry.text ? [entry.text] : []).join(" ")
-  return { key: `${origin.messageID}/${origin.ordinal}/${origin.blockID}/part`, kind: "part", deviceID: origin.deviceID ?? owner?.deviceID, sessionID: origin.sessionID ?? owner?.sessionID, messageID: origin.messageID, ordinal: origin.ordinal, blockID: origin.blockID, revision: origin.revision, part,
+  return { key: `${origin.messageID}/${origin.ordinal}/${origin.blockID}/part`, kind: "part", accountID: owner?.accountID, sourceEpoch: owner?.sourceEpoch, deviceID: origin.deviceID ?? owner?.deviceID, sessionID: origin.sessionID ?? owner?.sessionID, messageID: origin.messageID, ordinal: origin.ordinal, blockID: origin.blockID, revision: origin.revision, part,
     label: `Part · ${label}`, text: `${provenance(origin.spec, origin)}\n- Selected part: ${label}${about ? ` — ${about}` : ""}` }
 }
 
@@ -53,27 +55,40 @@ export function scenarioChip(origin: Origin, values: Values, snapshot?: Snapshot
     return `${input.label} ${option ?? (typeof value === "boolean" ? (value ? "on" : "off") : `${value}${unit}`)}`
   })
   const result = reading(origin.spec, values)
-  return { key: `${origin.messageID}/${origin.ordinal}/${origin.blockID}/scenario`, kind: "scenario", deviceID: origin.deviceID ?? owner?.deviceID, sessionID: origin.sessionID ?? owner?.sessionID, messageID: origin.messageID, ordinal: origin.ordinal, blockID: origin.blockID, revision: origin.revision, values: { ...values },
+  return { key: `${origin.messageID}/${origin.ordinal}/${origin.blockID}/scenario`, kind: "scenario", accountID: owner?.accountID, sourceEpoch: owner?.sourceEpoch, deviceID: origin.deviceID ?? owner?.deviceID, sessionID: origin.sessionID ?? owner?.sessionID, messageID: origin.messageID, ordinal: origin.ordinal, blockID: origin.blockID, revision: origin.revision, values: { ...values },
     label: `Scenario · ${result ? `${result.label} ${result.value}` : origin.spec.title}`,
     text: `${provenance(origin.spec, origin)}${snapshot ? `\n- Referenced snapshot: ${snapshot.label} (${snapshot.id}, saved at revision ${snapshot.revision}${snapshot.revision === origin.revision ? "" : `; the answer is now revision ${origin.revision}`})` : ""}\n- Scenario: ${inputs.join(", ")}${result ? ` → ${result.label} ${result.value}` : ""}` }
 }
 
+const sameTarget = (a: AnswerChip, b: AnswerChip) => a.key === b.key && a.sessionID === b.sessionID && a.deviceID === b.deviceID && a.accountID === b.accountID
+
 export function attachChip(chip: AnswerChip | undefined) {
-  if (chip) setChips(current => [...current.filter(entry => entry.key !== chip.key), chip])
+  if (chip) setChips(current => [...current.filter(entry => !sameTarget(entry, chip)), chip])
 }
 
-const inView = (view: SessionView | undefined) => chips().filter(chip => view !== undefined && (chip.sessionID === undefined
-  ? view.messages.some(message => message.id === chip.messageID)
-  : chip.sessionID === view.id))
+function belongsTo(view: SessionView | undefined, chip: AnswerChip): boolean {
+  const owner = answerOwner()
+  return view !== undefined && chip.accountID === owner?.accountID && chip.deviceID === owner?.deviceID &&
+    (chip.sessionID === undefined ? view.messages.some(message => message.id === chip.messageID) : chip.sessionID === view.id)
+}
+
+const inView = (view: SessionView | undefined) => chips().filter(chip => belongsTo(view, chip))
 
 function current(view: SessionView | undefined, chip: AnswerChip): boolean {
+  if (chip.sourceEpoch !== undefined && chip.sourceEpoch !== view?.sourceEpoch) return false
   const text = answerText(view, chip.messageID, chip.ordinal)
   const block = text === undefined ? undefined : answerBlocks(chip.messageID, chip.ordinal, text).find(entry => entry.id === chip.blockID)
   return !!block && block.revision === chip.revision && (chip.part === undefined || partLabel(block.spec, chip.part) !== undefined)
 }
 
+export function answerTargetsCurrent(view: SessionView | undefined, targets: readonly AnswerChip[]): boolean {
+  const owner = answerOwner()
+  if (targets.length && owner && owner.sessionID !== view?.id) return false
+  return targets.every(chip => belongsTo(view, chip) && current(view, chip))
+}
+
 export const answerChips = (view: SessionView | undefined) => inView(view)
-export const answerContextBlocked = (view: SessionView | undefined) => inView(view).some(chip => !current(view, chip))
+export const answerContextBlocked = (view: SessionView | undefined) => !answerTargetsCurrent(view, inView(view))
 export const answerContextText = (view: SessionView | undefined) => inView(view).map(chip => chip.text).join("\n")
 
 export function answerPrompt(view: SessionView | undefined, draft: string): string {
@@ -82,7 +97,7 @@ export function answerPrompt(view: SessionView | undefined, draft: string): stri
 }
 
 export function clearAnswerChips(sent: readonly AnswerChip[]) {
-  setChips(current => current.filter(chip => !sent.some(entry => entry.key === chip.key && entry.text === chip.text)))
+  setChips(current => current.filter(chip => !sent.includes(chip)))
 }
 
 export function AnswerContextTray(props: { readonly view: SessionView | undefined }) {
@@ -92,7 +107,7 @@ export function AnswerContextTray(props: { readonly view: SessionView | undefine
       return <div class="composer__attachment answer-chip" data-answer-chip={chip.kind} data-stale={stale() || undefined}>
         <Icon name="target" size={16} /><span>{chip.label}</span>
         <Show when={stale()}><span role="status">{chip.label} is no longer in the answer · remove or reselect</span></Show>
-        <button type="button" data-action="remove" aria-label={`Remove ${chip.label}`} onClick={() => setChips(list => list.filter(entry => entry.key !== chip.key))}><Icon name="close" size={16} /></button>
+        <button type="button" data-action="remove" aria-label={`Remove ${chip.label}`} onClick={() => setChips(list => list.filter(entry => entry !== chip))}><Icon name="close" size={16} /></button>
       </div>
     }}</For>
     <details class="answer-context__preview">

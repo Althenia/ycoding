@@ -53,8 +53,8 @@ impl Default for MacSetupFeatures {
     fn default() -> Self {
         Self {
             mac_control: true,
-            voice: true,
-            chrome: true,
+            voice: false,
+            chrome: false,
         }
     }
 }
@@ -70,7 +70,7 @@ pub(super) enum PillVisual {
 }
 
 pub(super) fn pill_visual_state(view: &View) -> PillVisual {
-    if matches!(view.status, Read::Failed(_)) {
+    if matches!(view.status, Read::Failed(_)) || missing_capability_notice(view).is_some() {
         return PillVisual::Blocked;
     }
     match &view.status {
@@ -81,21 +81,37 @@ pub(super) fn pill_visual_state(view: &View) -> PillVisual {
         }) => PillVisual::Takeover,
         Read::Ready(Status::Paused { .. }) => PillVisual::Paused,
         Read::Ready(Status::Stopped {
-            reason: StopReason::Permission | StopReason::Uncertain,
+            reason: StopReason::Stopped,
+            cleanup: Cleanup::Complete,
             ..
-        }) => PillVisual::Blocked,
-        Read::Ready(Status::Stopped {
-            cleanup: Cleanup::Failed,
-            ..
-        }) => PillVisual::Blocked,
-        Read::Ready(Status::Stopped { .. }) => PillVisual::Done,
-        _ if missing_capability_notice(view).is_some() => PillVisual::Blocked,
+        }) => PillVisual::Done,
+        Read::Ready(Status::Stopped { .. }) => PillVisual::Blocked,
         _ => PillVisual::Idle,
     }
 }
 
 pub(super) fn pill_has_draft(text: &str) -> bool {
     !text.trim().is_empty()
+}
+
+pub(super) fn task_detail(view: &View) -> Option<String> {
+    view.live
+        .as_ref()
+        .and_then(|live| live.task.as_ref())
+        .map(|task| {
+            let mut parts = Vec::new();
+            if let Some(step) = &task.step {
+                parts.push(step.clone());
+            }
+            if let Some(phase) = task.outcome {
+                parts.push(phase.label().to_owned());
+            }
+            if let Some(summary) = &task.summary {
+                parts.push(summary.clone());
+            }
+            parts.join(" · ")
+        })
+        .filter(|text| !text.is_empty())
 }
 
 pub(super) fn pill_status_copy(view: &View) -> String {
@@ -113,25 +129,6 @@ pub(super) fn pill_status_copy(view: &View) -> String {
     if let Some((notice, _)) = missing_capability_notice(view) {
         return notice;
     }
-    let task_detail = |view: &View| {
-        view.live
-            .as_ref()
-            .and_then(|live| live.task.as_ref())
-            .map(|task| {
-                let mut parts = Vec::new();
-                if let Some(step) = &task.step {
-                    parts.push(step.clone());
-                }
-                if let Some(phase) = task.outcome {
-                    parts.push(phase.label().to_owned());
-                }
-                if let Some(summary) = &task.summary {
-                    parts.push(summary.clone());
-                }
-                parts.join(" · ")
-            })
-            .filter(|text| !text.is_empty())
-    };
     match &view.status {
         Read::Loading => "Checking Live Control status…".into(),
         Read::Failed(_) => "Live Control status could not be read.".into(),
@@ -161,26 +158,11 @@ pub(super) fn pill_status_copy(view: &View) -> String {
         }
         Read::Ready(Status::Paused {
             reason: PauseReason::UserTakeover,
-            label,
             ..
-        }) => {
-            let step = view
-                .live
-                .as_ref()
-                .and_then(|live| live.task.as_ref())
-                .and_then(|task| task.step.as_deref())
-                .map(str::to_owned)
-                .or_else(|| {
-                    let text = view::safe_text(&String::from_utf16_lossy(
-                        &label.code_units().collect::<Vec<_>>(),
-                    ));
-                    (!text.is_empty()).then_some(text)
-                });
-            match step {
-                Some(step) => format!("You have control · Last step · {step}"),
-                None => "You have control".into(),
-            }
-        }
+        }) => match task_detail(view) {
+            Some(step) => format!("You have control · Last step · {step}"),
+            None => "You have control".into(),
+        },
         Read::Ready(Status::Paused { reason, .. }) => match reason {
             PauseReason::ForegroundRequired => "Paused · Waiting for window focus".into(),
             PauseReason::FileChooser => "Paused · File picker needs you".into(),
@@ -252,6 +234,7 @@ pub(super) enum Voice {
 }
 
 struct Active {
+    route: Option<crate::voice_audio::VoiceRoute>,
     owner: Owner,
     listening: Box<dyn Listening>,
     narrator: crate::live_control::Narrator,
@@ -363,8 +346,7 @@ fn entry_tooltip(view: &View, voice_ready: bool, voice_issue: &str) -> String {
 }
 
 pub(super) fn missing_capability_notice(view: &View) -> Option<(String, Option<&'static str>)> {
-    let report = view.report.as_ref()?;
-    let missing = report.missing_capabilities();
+    let missing = view.missing_control_access();
     if missing.is_empty() {
         return None;
     }
@@ -586,7 +568,7 @@ impl Desktop {
                 self.live.draw_mode = false;
             }
             ScreenTarget::DrawingTools => {
-                self.live.expanded = true;
+                self.live.expanded = false;
                 self.live.draw_mode = true;
             }
             ScreenTarget::MacAccessOff | ScreenTarget::MacSetup | ScreenTarget::ManualTakeover => {
@@ -604,10 +586,16 @@ impl Desktop {
     }
 
     pub(super) fn on_window_focus_recheck(&mut self) {
-        if matches!(
-            self.live.open_surface,
-            Some(ScreenTarget::MacAccessOff | ScreenTarget::MacSetup)
-        ) && let Some(view) = self.live_view().cloned()
+        if let Some(view) = self.live_view().cloned()
+            && (matches!(
+                self.live.open_surface,
+                Some(
+                    ScreenTarget::MacAccessOff
+                        | ScreenTarget::MacSetup
+                        | ScreenTarget::ManualTakeover
+                )
+            ) || view.engaged().is_some()
+                || !view.missing_control_access().is_empty())
         {
             self.dispatch(Intent::Interaction(view.owner, Command::Refresh));
         }
@@ -630,10 +618,10 @@ impl Desktop {
         let became_missing = current_missing && !self.live.last_missing_caps;
 
         if owner_changed || grant_changed || became_paused || became_missing {
-            if self.live.last_grant.is_some() || owner_changed || became_missing {
+            if self.live.last_grant.is_some() || owner_changed || became_paused || became_missing {
                 self.live.clear_annotations();
             }
-            if became_missing && self.live.active.is_some() {
+            if (became_missing || became_paused) && self.live.active.is_some() {
                 self.live.end_voice();
             }
         }
@@ -642,12 +630,14 @@ impl Desktop {
         self.live.last_paused = current_paused;
         self.live.last_missing_caps = current_missing;
 
-        if self
-            .live
-            .active
-            .as_ref()
-            .is_some_and(|active| view.as_ref().map(|view| &view.owner) != Some(&active.owner))
-        {
+        if self.live.active.as_ref().is_some_and(|active| {
+            view.as_ref().map(|view| &view.owner) != Some(&active.owner)
+                || active.route.as_ref().is_some_and(|route| {
+                    !self
+                        .voice_capabilities()
+                        .is_some_and(|caps| route.available(caps))
+                })
+        }) {
             self.live.end_voice();
         }
         let Some(view) = view else {
@@ -854,8 +844,16 @@ impl Desktop {
                     cx.notify();
                     return;
                 }
+                if trimmed.chars().count() > crate::live_control::MAX_INSTRUCTION {
+                    self.notice =
+                        Some("Instruction is too long. Give a shorter instruction instead.".into());
+                    cx.notify();
+                    return;
+                }
                 if let Some(view) = view {
-                    if let Some(generation) = view.controlled().cloned() {
+                    if let Some((message, _)) = missing_capability_notice(&view) {
+                        self.notice = Some(message);
+                    } else if let Some(generation) = view.controlled().cloned() {
                         self.dispatch(Intent::Interaction(
                             view.owner,
                             Command::Steer {
@@ -897,7 +895,7 @@ impl Desktop {
             }
             Action::ReturnToTarget => {
                 self.live.clear_annotations();
-                self.live.open_surface = None;
+                self.live.open_surface = Some(ScreenTarget::Pill);
                 cx.notify();
             }
             Action::DismissDone => {
@@ -1041,7 +1039,25 @@ impl Desktop {
                 return;
             }
         }
-        let listening = match self.application.start_live_voice(&scope, &self.voice.prefs) {
+        let mut prefs = self.voice.prefs.clone();
+        let active_route = if prefs.live_cloud {
+            let Some(route) = self.voice_route() else {
+                self.live.voice =
+                    Voice::Failed("Choose an available account in Voice & audio.".into());
+                return;
+            };
+            if route.token != prefs.route_token || prefs.source.cloud() != Some(route.cloud) {
+                self.live.voice = Voice::Failed(
+                    "Confirm the current account for Live Control in Voice & audio.".into(),
+                );
+                return;
+            }
+            prefs.bind_route(&route);
+            Some(route)
+        } else {
+            None
+        };
+        let listening = match self.application.start_live_voice(&scope, &prefs) {
             Ok(listening) => listening,
             Err(error) => {
                 self.live.voice = Voice::Failed(view::safe_text(&error));
@@ -1095,6 +1111,7 @@ impl Desktop {
             })
             .unwrap_or_default();
         self.live.active = Some(Active {
+            route: active_route,
             narrator,
             grant,
             paused: false,
@@ -1251,11 +1268,7 @@ impl Desktop {
             || visual != PillVisual::Idle
             || matches!(
                 target,
-                Some(
-                    ScreenTarget::ActivePill
-                        | ScreenTarget::DrawOnScreen
-                        | ScreenTarget::DrawingTools
-                )
+                Some(ScreenTarget::ActivePill | ScreenTarget::DrawOnScreen)
             );
         let has_draft = pill_has_draft(&self.field_text(PILL_INPUT_FIELD));
         self.live.pill_draft_nonempty = has_draft;
@@ -1549,6 +1562,7 @@ impl Desktop {
                 }
                 if let Read::Ready(Status::Paused { generation, .. }) = &current_view.status
                     && current_view.busy.is_none()
+                    && current_view.missing_control_access().is_empty()
                 {
                     let tx_res = sender.clone();
                     let owner = current_view.owner.clone();
@@ -1637,6 +1651,8 @@ impl Desktop {
             } else {
                 super::shell::brand_mark(22., palette).into_any_element()
             };
+            let tx_status_reset = sender.clone();
+            let status_display = display_key.clone();
             div()
                 .id("live-pill-status")
                 .debug_selector(|| "live-pill-status".into())
@@ -1650,6 +1666,35 @@ impl Desktop {
                 .gap(px(9.))
                 .border_b_1()
                 .border_color(super::shell::alpha(0xFFFFFF, 0.11))
+                .cursor(if is_dragging {
+                    gpui::CursorStyle::ClosedHand
+                } else {
+                    gpui::CursorStyle::OpenHand
+                })
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
+                        let Some(desktop) = &mut root.0 else {
+                            return;
+                        };
+                        if event.click_count >= 2 {
+                            let _ =
+                                tx_status_reset.try_send(HostAction::Live(Action::ResetPillAnchor));
+                            cx.stop_propagation();
+                            return;
+                        }
+                        let pos = (f32::from(event.position.x), f32::from(event.position.y));
+                        desktop.live.drag = Some(DragState {
+                            start: pos,
+                            offset: (pos.0 - center_x, pos.1 - top_y),
+                            moved: false,
+                            display_key: status_display.clone(),
+                            viewport,
+                        });
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
                 .child(lead)
                 .child(
                     div()
@@ -1828,6 +1873,7 @@ impl Desktop {
             .size_full()
         };
 
+        let has_strokes = !strokes.is_empty();
         let ink_layer = if draw_mode {
             Some(
                 div()
@@ -1855,10 +1901,11 @@ impl Desktop {
                     .child(paint_strokes(strokes))
                     .into_any_element(),
             )
-        } else if !strokes.is_empty() && target == Some(ScreenTarget::DrawOnScreen) {
+        } else if has_strokes {
             Some(
                 div()
                     .id("live-ink-readonly")
+                    .debug_selector(|| "live-ink-readonly".into())
                     .absolute()
                     .inset_0()
                     .child(paint_strokes(strokes))
@@ -1879,7 +1926,7 @@ impl Desktop {
                 .aria_label("Drawing tools")
                 .absolute()
                 .bottom(px(PillPaletteV3::DRAW_BAR_BOTTOM))
-                .left(px(((viewport.0 - 180.0) / 2.0).max(12.0)))
+                .left(px(((viewport.0 - 166.0) / 2.0).max(12.0)))
                 .flex()
                 .items_center()
                 .gap(px(5.))
@@ -1903,14 +1950,17 @@ impl Desktop {
                         "Undo stroke".into(),
                         None,
                         Rc::new(move || {
-                            let _ = tx_undo.try_send(HostAction::Live(Action::UndoDraw));
+                            if has_strokes {
+                                let _ = tx_undo.try_send(HostAction::Live(Action::UndoDraw));
+                            }
                         }),
                     )
-                    .size(px(30.))
+                    .size(px(36.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(15.)),
+                    .rounded(px(18.))
+                    .when(!has_strokes, |btn| btn.opacity(0.45)),
                 )
                 .child(
                     gpui_view::action_button_with_body(
@@ -1919,14 +1969,17 @@ impl Desktop {
                         "Clear annotations".into(),
                         None,
                         Rc::new(move || {
-                            let _ = tx_clear.try_send(HostAction::Live(Action::ClearDraw));
+                            if has_strokes {
+                                let _ = tx_clear.try_send(HostAction::Live(Action::ClearDraw));
+                            }
                         }),
                     )
-                    .size(px(30.))
+                    .size(px(36.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(15.)),
+                    .rounded(px(18.))
+                    .when(!has_strokes, |btn| btn.opacity(0.45)),
                 )
                 .child(
                     gpui_view::action_button_with_body(
@@ -1942,11 +1995,11 @@ impl Desktop {
                             let _ = tx_done.try_send(HostAction::Live(Action::ToggleDraw));
                         }),
                     )
-                    .px(px(10.))
-                    .h(px(30.))
+                    .px(px(14.))
+                    .h(px(40.))
                     .flex()
                     .items_center()
-                    .rounded(px(15.)),
+                    .rounded(px(20.)),
                 )
         });
 
@@ -2253,24 +2306,9 @@ impl Desktop {
         let takeover = view.and_then(|v| match &v.status {
             Read::Ready(Status::Paused {
                 generation,
-                label,
                 reason: PauseReason::UserTakeover,
                 ..
-            }) => {
-                let step = v
-                    .live
-                    .as_ref()
-                    .and_then(|live| live.task.as_ref())
-                    .and_then(|task| task.step.as_deref())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        let text = view::safe_text(&String::from_utf16_lossy(
-                            &label.code_units().collect::<Vec<_>>(),
-                        ));
-                        (!text.is_empty()).then_some(text)
-                    });
-                Some((v.owner.clone(), generation.clone(), step))
-            }
+            }) => Some((v.owner.clone(), generation.clone(), task_detail(v))),
             _ => None,
         });
         let mut body = super::shell::overlay(column(), palette)
@@ -2285,7 +2323,11 @@ impl Desktop {
             .p_6()
             .gap_4()
             .child(super::panels::page_head(
-                "Live Control · Paused",
+                if takeover.is_some() {
+                    "Live Control · Paused"
+                } else {
+                    "Live Control"
+                },
                 if takeover.is_some() {
                     "You have control"
                 } else {
@@ -2295,6 +2337,14 @@ impl Desktop {
             ));
         let mut actions = div().flex().gap_2().flex_wrap().justify_end();
         if let Some((owner, generation, step)) = takeover {
+            if let Some(Read::Ready(Status::Paused { label, .. })) = view.map(|v| &v.status) {
+                let target = view::safe_text(&String::from_utf16_lossy(
+                    &label.code_units().collect::<Vec<_>>(),
+                ));
+                if !target.is_empty() {
+                    body = body.child(div().text_color(rgb(palette.secondary_ink)).child(target));
+                }
+            }
             if let Some(step) = step {
                 body = body.child(
                     div()
@@ -2302,24 +2352,68 @@ impl Desktop {
                         .child(format!("Last step · {step}")),
                 );
             }
+            let missing_notice = view.and_then(missing_capability_notice);
+            let can_resume = view.is_some_and(|v| v.busy.is_none()) && missing_notice.is_none();
+            let can_stop = view.is_some_and(|v| v.busy != Some(Mutation::Stop));
+            if let Some((notice, url)) = missing_notice {
+                body = body.child(div().text_color(rgb(palette.warning_ink)).child(notice));
+                let tx = sender.clone();
+                actions = actions.child(super::shell::text_action(
+                    gpui_view::action_button(
+                        "takeover-recheck".into(),
+                        "Recheck access".into(),
+                        "Recheck access".into(),
+                        None,
+                        Rc::new(move || {
+                            let _ = tx.try_send(HostAction::Live(Action::RecheckAccess));
+                        }),
+                    ),
+                    palette,
+                ));
+                if let Some(url) = url
+                    && view.is_some_and(|v| super::interaction::allowed_settings_url(v, url))
+                {
+                    let tx_settings = sender.clone();
+                    actions = actions.child(super::shell::text_action(
+                        gpui_view::action_button(
+                            "takeover-open-settings".into(),
+                            "Open Settings".into(),
+                            "Open Settings".into(),
+                            None,
+                            Rc::new(move || {
+                                let _ = tx_settings
+                                    .try_send(HostAction::Live(Action::OpenSettings(url)));
+                            }),
+                        ),
+                        palette,
+                    ));
+                }
+            }
             let tx_res = sender.clone();
             let o1 = owner.clone();
             let g1 = generation.clone();
             let tx_stop = sender.clone();
             actions = actions
-                .child(super::shell::text_action(
-                    gpui_view::action_button(
-                        "takeover-resume".into(),
-                        "Resume".into(),
-                        "Resume".into(),
-                        None,
-                        Rc::new(move || {
-                            let _ = tx_res
-                                .try_send(HostAction::Live(Action::Resume(o1.clone(), g1.clone())));
-                        }),
-                    ),
-                    palette,
-                ))
+                .child(
+                    super::shell::text_action(
+                        gpui_view::action_button(
+                            "takeover-resume".into(),
+                            "Resume".into(),
+                            "Resume".into(),
+                            None,
+                            Rc::new(move || {
+                                if can_resume {
+                                    let _ = tx_res.try_send(HostAction::Live(Action::Resume(
+                                        o1.clone(),
+                                        g1.clone(),
+                                    )));
+                                }
+                            }),
+                        ),
+                        palette,
+                    )
+                    .when(!can_resume, |btn| btn.opacity(0.55)),
+                )
                 .child(
                     super::shell::text_action(
                         gpui_view::action_button(
@@ -2328,15 +2422,18 @@ impl Desktop {
                             "Stop".into(),
                             None,
                             Rc::new(move || {
-                                let _ = tx_stop.try_send(HostAction::Live(Action::Stop(
-                                    owner.clone(),
-                                    generation.clone(),
-                                )));
+                                if can_stop {
+                                    let _ = tx_stop.try_send(HostAction::Live(Action::Stop(
+                                        owner.clone(),
+                                        generation.clone(),
+                                    )));
+                                }
                             }),
                         ),
                         palette,
                     )
-                    .text_color(rgb(palette.danger_ink)),
+                    .text_color(rgb(palette.danger_ink))
+                    .when(!can_stop, |btn| btn.opacity(0.55)),
                 );
         } else {
             let status = view
@@ -2354,8 +2451,8 @@ impl Desktop {
             .child(super::shell::text_action(
                 gpui_view::action_button(
                     "takeover-return".into(),
-                    "Return to target".into(),
-                    "Return to target".into(),
+                    "Return to Live Control".into(),
+                    "Return to Live Control".into(),
                     None,
                     Rc::new(move || {
                         let _ = tx_return.try_send(HostAction::Live(Action::ReturnToTarget));

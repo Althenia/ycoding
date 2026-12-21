@@ -220,12 +220,27 @@ fn refuse_while_busy_clears_pending_disclosure_and_reports_busy_error() {
     };
     let mut disclosure = Some(PendingDisclosure {
         revision: 1,
-        cloud: Cloud::GeminiLive,
-        profile: Some("work".into()),
+        route: model::VoiceRoute {
+            cloud: Cloud::GeminiLive,
+            label: Some("work".into()),
+            token: None,
+        },
         audition,
     });
     refuse_while_busy(&mut lab, &mut disclosure, generation);
     assert!(disclosure.is_none());
     assert_eq!(lab.error_kind, Some(model::ErrorKind::Busy));
     assert_eq!(lab.playback, Playback::Idle);
+}
+
+#[test]
+fn opening_a_voice_screen_fences_old_audio_without_changing_the_voice() {
+    let mut lab = Lab::new(Prefs::default());
+    let Effect::Play { generation, .. } = lab.preview_voice("Puck") else {
+        panic!("expected preview")
+    };
+    VoiceScreen::VoiceConversation.apply_to_lab(&mut lab);
+    assert!(!lab.started(generation, vec![0.4; model::BARS], 2.));
+    assert!(lab.playing().is_none());
+    assert_eq!(lab.draft, lab.saved);
 }

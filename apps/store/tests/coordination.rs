@@ -19,6 +19,7 @@ fn group(id: &str, master: &str) -> Group {
         delegated_decisions: None,
         time_created: 1,
         time_updated: 1,
+        outcome: None,
     }
 }
 fn member(group: &str, id: &str, owner: Option<&str>) -> Member {
@@ -58,6 +59,7 @@ fn row(id: &str) -> session::Session {
         time_created: 1,
         time_updated: 1,
         time_archived: None,
+        time_removed: None,
         time_active: None,
         time_pinned: None,
         time_suspended: None,
@@ -121,14 +123,37 @@ fn scalar_codec_one_preserves_nullable_fields_odd_strings_and_strict_policy() {
         .unwrap(),
     );
     let bytes = GroupTable::encode(&row).unwrap();
-    assert_eq!(bytes[0] & !0x80, 1);
+    assert_eq!(bytes[0] & !0x80, 2);
     assert_eq!(GroupTable::decode(&bytes).unwrap(), row);
-    for invalid in [&bytes[..bytes.len() - 1], &[2][..]] {
+    for invalid in [&bytes[..bytes.len() - 1], &[3][..]] {
         assert!(GroupTable::decode(invalid).is_err());
     }
     let mut trailing = bytes;
     trailing.push(0);
     assert!(GroupTable::decode(&trailing).is_err());
+    let plain = group("cgrp_v1", "ses_master");
+    let v2_plain = GroupTable::encode(&plain).unwrap();
+    assert_eq!(v2_plain[0], 2);
+    assert_eq!(v2_plain.last(), Some(&0));
+    let mut legacy_v1 = v2_plain[..v2_plain.len() - 1].to_vec();
+    legacy_v1[0] = 1;
+    assert_eq!(GroupTable::decode(&legacy_v1).unwrap(), plain);
+    let mut with_outcome = row.clone();
+    with_outcome.outcome = Some("😀".repeat(1000).into());
+    let encoded_outcome = GroupTable::encode(&with_outcome).unwrap();
+    assert_eq!(encoded_outcome[0] & !0x80, 2);
+    assert_eq!(GroupTable::decode(&encoded_outcome).unwrap(), with_outcome);
+    for bad_outcome in [
+        "".to_owned(),
+        " \t\r\n".to_owned(),
+        "\u{00a0}\u{3000}\u{feff}".to_owned(),
+        "x".repeat(2001),
+        format!("{}x", "😀".repeat(1000)),
+    ] {
+        let mut invalid_outcome = row.clone();
+        invalid_outcome.outcome = Some(bad_outcome.into());
+        assert!(GroupTable::encode(&invalid_outcome).is_err());
+    }
     let member = member("cgrp_codec", "ses_member", Some("ses_owner"));
     assert_eq!(
         MemberTable::decode(&MemberTable::encode(&member).unwrap()).unwrap(),
@@ -457,4 +482,80 @@ fn cleanup_and_mutations_roll_back_as_one_writer_transaction() {
         coordination::members(&snapshot, &"cgrp_atomic".into()).unwrap(),
         vec![member("cgrp_atomic", "ses_member", Some("ses_owner"))]
     );
+}
+
+#[test]
+fn group_outcome_persists_across_store_reopen_without_affecting_unset_rows() {
+    let dir = std::env::temp_dir().join(format!(
+        "ycoding-coord-outcome-reopen-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("core.redb");
+    let expected = format!("Ship #82 {}", "😀".repeat(995));
+    let mut with_outcome = group("cgrp_reopen_set", "ses_master");
+    with_outcome.outcome = Some(expected.clone().into());
+    let unset = group("cgrp_reopen_unset", "ses_other");
+
+    {
+        let store = Store::initialize(
+            &db,
+            Options::core(),
+            native::catalog(DatabaseKind::Core),
+            Metadata::new([21; 16], 1),
+        )
+        .unwrap();
+        let with_outcome = with_outcome.clone();
+        let unset = unset.clone();
+        store
+            .submit(move |tx| {
+                project::ProjectTable::insert(
+                    tx,
+                    &project::Project {
+                        id: "prj_coord".into(),
+                        worktree: "/synthetic".into(),
+                        vcs: None,
+                        name: None,
+                        icon_url: None,
+                        icon_url_override: None,
+                        icon_color: None,
+                        time_created: 1,
+                        time_updated: 1,
+                        time_initialized: None,
+                        sandboxes: vec![],
+                        commands: None,
+                    },
+                )?;
+                for id in ["ses_master", "ses_other"] {
+                    session::SessionTable::insert(tx, &row(id))?;
+                }
+                GroupTable::insert(tx, &with_outcome)?;
+                GroupTable::insert(tx, &unset)?;
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        store.shutdown().unwrap();
+    }
+
+    let reopened = Store::open(&db, Options::core(), native::catalog(DatabaseKind::Core)).unwrap();
+    let snapshot = reopened.snapshot().unwrap();
+    assert_eq!(
+        snapshot.get::<GroupTable>(&key("cgrp_reopen_set")).unwrap(),
+        Some(with_outcome)
+    );
+    assert_eq!(
+        snapshot
+            .get::<GroupTable>(&key("cgrp_reopen_unset"))
+            .unwrap(),
+        Some(unset)
+    );
+    drop(snapshot);
+    reopened.shutdown().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

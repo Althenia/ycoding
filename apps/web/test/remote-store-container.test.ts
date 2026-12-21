@@ -28,6 +28,7 @@ function connectedStore(
         close: () => {},
         setPriority: () => {},
         status: () => ({ kind: "open" }),
+        hasMatchingContract: () => true,
         request: async (operation, request) => {
           requests.push(operation)
           if (operation === "workspace.list" && request?.input?.sessionsOnly && inventory)

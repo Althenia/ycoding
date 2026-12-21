@@ -45,9 +45,11 @@ const GROUPS: [(&str, &str); 11] = [
     ("prompt", "Prompts"),
     ("task", "Tasks (inclusive)"),
 ];
-const RANGES: [&str; 4] = [
+const RANGES: [&str; 6] = [
     "All retained history",
+    "Today",
     "Last 7 days",
+    "Last 4 weeks",
     "Last 30 days",
     "Custom UTC range",
 ];
@@ -395,28 +397,42 @@ impl Range {
     fn index(&self) -> usize {
         match self {
             Self::All => 0,
-            Self::Last(7) => 1,
-            Self::Last(_) => 2,
-            Self::Custom { .. } => 3,
+            Self::Last(1) => 1,
+            Self::Last(7) => 2,
+            Self::Last(28) => 3,
+            Self::Last(_) => 4,
+            Self::Custom { .. } => 5,
         }
     }
 
     fn label(&self) -> String {
         match self {
             Self::All => RANGES[0].into(),
+            Self::Last(1) => RANGES[1].into(),
+            Self::Last(28) => RANGES[3].into(),
             Self::Last(days) => format!("Last {days} days"),
             Self::Custom { label, .. } => label.clone(),
         }
     }
 
     fn bounds(&self, now: f64) -> Option<(f64, f64)> {
+        self.bounds_shifted(now, 0)
+    }
+
+    fn bounds_shifted(&self, now: f64, period_offset: usize) -> Option<(f64, f64)> {
+        let shift = period_offset as f64;
         match self {
             Self::All => None,
             Self::Last(days) => {
+                let span = *days as f64 * DAY;
                 let tomorrow = (now / DAY).floor() * DAY + DAY;
-                Some((tomorrow - *days as f64 * DAY, tomorrow))
+                let to = tomorrow - shift * span;
+                Some((to - span, to))
             }
-            Self::Custom { from, to, .. } => Some((*from, *to)),
+            Self::Custom { from, to, .. } => {
+                let span = (to - from).max(DAY);
+                Some((from - shift * span, to - shift * span))
+            }
         }
     }
 
@@ -495,6 +511,7 @@ pub(crate) struct Usage {
     grouping: Option<(usize, &'static str)>,
     filters: [Option<String>; 4],
     range: Range,
+    period_offset: usize,
     range_error: Option<String>,
     dialog: Option<Dialog>,
     dialog_leader: Option<Instant>,
@@ -566,6 +583,7 @@ impl Usage {
             grouping: None,
             filters: Default::default(),
             range: Range::All,
+            period_offset: 0,
             range_error: None,
             dialog: None,
             dialog_leader: None,
@@ -673,7 +691,7 @@ impl Usage {
             let (from, today) = stats_start(self.now());
             Some((from, today + DAY))
         } else {
-            self.range.bounds(self.now())
+            self.range.bounds_shifted(self.now(), self.period_offset)
         };
         if let Some((from, to)) = bounds {
             query["from"] = json!(from as i64);
@@ -1156,6 +1174,7 @@ impl Usage {
             self.grouping = None;
             self.filters = Default::default();
             self.range = Range::All;
+            self.period_offset = 0;
             self.range_error = None;
             self.selected = None;
             self.report = Report::default();
@@ -1240,6 +1259,16 @@ impl Usage {
             Key::Char('f') => {
                 self.dialog = Some(Dialog::Range(self.range.index()));
                 None
+            }
+            Key::Char('<') if !matches!(self.range, Range::All) => {
+                self.period_offset = self.period_offset.saturating_add(1);
+                self.page = Some((view, 0));
+                self.load_report()
+            }
+            Key::Char('>') if self.period_offset > 0 => {
+                self.period_offset -= 1;
+                self.page = Some((view, 0));
+                self.load_report()
             }
             Key::Char(key) if FILTERS.iter().any(|(_, bind, _)| *bind == key) => {
                 let field = FILTERS.iter().position(|(_, bind, _)| *bind == key)?;
@@ -1361,11 +1390,17 @@ impl Usage {
             self.dialog = Some(Dialog::Custom(Editor::default()));
             return Vec::new();
         }
-        [Range::All, Range::Last(7), Range::Last(30)]
-            .into_iter()
-            .nth(selected)
-            .map(|range| self.change_range(range))
-            .unwrap_or_default()
+        [
+            Range::All,
+            Range::Last(1),
+            Range::Last(7),
+            Range::Last(28),
+            Range::Last(30),
+        ]
+        .into_iter()
+        .nth(selected)
+        .map(|range| self.change_range(range))
+        .unwrap_or_default()
     }
 
     fn change_range(&mut self, range: Range) -> Vec<Request> {
@@ -1379,6 +1414,7 @@ impl Usage {
             return Vec::new();
         };
         self.range = range;
+        self.period_offset = 0;
         self.range_error = None;
         self.page = Some((view, 0));
         self.load_report().into_iter().collect()
@@ -1921,10 +1957,18 @@ impl Usage {
                     .map(|state| state.range.label())
                     .unwrap_or_default(),
             ),
-            _ => (
-                "RETAINED ANALYTICS · NOT A BILL",
-                format!("All sessions · {}", self.range.label()),
-            ),
+            _ => {
+                let mut label = format!("All sessions · {}", self.range.label());
+                if self.period_offset > 0 && !matches!(self.range, Range::All) {
+                    let noun = if self.period_offset == 1 {
+                        "period"
+                    } else {
+                        "periods"
+                    };
+                    label.push_str(&format!(" · −{} {noun}", self.period_offset));
+                }
+                ("RETAINED ANALYTICS · NOT A BILL", label)
+            }
         }
     }
 
@@ -6635,5 +6679,64 @@ mod tests {
         assert_eq!(format_fraction(42.25, 1), "42.3");
         assert_eq!(money(1234.5), "$1,234.50");
         assert_eq!(iso(1_790_000_000_000.0), "2026-09-21T14:13:20.000Z");
+    }
+
+    #[test]
+    fn usage_supports_today_and_four_week_presets_with_period_stepping() {
+        let now = 1_790_000_000_000.0;
+        let (mut usage, _) = Usage::open();
+        usage.now.set(now);
+        usage.view = 2;
+
+        let seven = usage.select_range(2);
+        assert_eq!(usage.range.label(), "Last 7 days");
+        let Some(Request::Report { query: q0, .. }) = seven.first() else {
+            panic!("expected report request for Last 7 days");
+        };
+        let from0 = q0["from"].as_i64().unwrap();
+        let to0 = q0["to"].as_i64().unwrap();
+        assert_eq!(to0 - from0, (7.0 * DAY) as i64);
+
+        let Some(Request::Report { query: q1, .. }) = usage.report_key(Key::Char('<')) else {
+            panic!("expected report request when stepping backward");
+        };
+        assert_eq!(usage.period_offset, 1);
+        assert_eq!(q1["from"].as_i64().unwrap(), from0 - (7.0 * DAY) as i64);
+        assert_eq!(q1["to"].as_i64().unwrap(), to0 - (7.0 * DAY) as i64);
+        assert!(usage.kicker().1.contains("−1 period"));
+
+        let Some(Request::Report { query: q_back, .. }) = usage.report_key(Key::Char('>')) else {
+            panic!("expected report request when stepping forward");
+        };
+        assert_eq!(usage.period_offset, 0);
+        assert_eq!(q_back["from"].as_i64().unwrap(), from0);
+        assert!(usage.report_key(Key::Char('>')).is_none());
+
+        let today = usage.select_range(1);
+        assert_eq!(usage.range.label(), "Today");
+        let Some(Request::Report { query: q_day, .. }) = today.first() else {
+            panic!("expected report request for Today");
+        };
+        assert_eq!(
+            q_day["to"].as_i64().unwrap() - q_day["from"].as_i64().unwrap(),
+            DAY as i64
+        );
+
+        let four_weeks = usage.select_range(3);
+        assert_eq!(usage.range.label(), "Last 4 weeks");
+        let Some(Request::Report { query: q_4w, .. }) = four_weeks.first() else {
+            panic!("expected report request for Last 4 weeks");
+        };
+        assert_eq!(
+            q_4w["to"].as_i64().unwrap() - q_4w["from"].as_i64().unwrap(),
+            (28.0 * DAY) as i64
+        );
+
+        let _ = usage.report_key(Key::Char('<'));
+        assert_eq!(usage.period_offset, 1);
+        let _ = usage.select_range(0);
+        assert_eq!(usage.range.label(), "All retained history");
+        assert_eq!(usage.period_offset, 0);
+        assert!(usage.report_key(Key::Char('<')).is_none());
     }
 }

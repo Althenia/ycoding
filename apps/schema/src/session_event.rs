@@ -177,6 +177,7 @@ pub fn durable_definitions() -> Vec<crate::event::Definition> {
         durable("session.provider.request.recorded", 2),
         durable("session.harness.before", 1),
         durable("session.harness.after", 1),
+        durable("session.input.edited", 1),
         durable("session.question.settled", 1),
         durable("session.profile.bound", 1),
         durable("session.guardrail.approved", 1),
@@ -198,6 +199,7 @@ pub fn all_event_types() -> Vec<LosslessString> {
             "session.provider.request.recorded",
             "session.harness.before",
             "session.harness.after",
+            "session.input.edited",
             "session.question.settled",
             "session.profile.bound",
             "session.guardrail.approved",
@@ -333,6 +335,7 @@ fn all_definitions() -> Vec<crate::event::Definition> {
         durable("session.provider.request.recorded", 2),
         durable("session.harness.before", 1),
         durable("session.harness.after", 1),
+        durable("session.input.edited", 1),
         durable("session.question.settled", 1),
         durable("session.profile.bound", 1),
         durable("session.guardrail.approved", 1),
@@ -748,8 +751,10 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
             ("text", false),
         ],
         "session.diagnostics.updated" => &[("sessionID", false), ("diagnostics", false)],
-        "session.deleted" | "session.archived" | "session.unarchived" | "session.pinned"
-        | "session.unpinned" => &[("sessionID", false)],
+        "session.deleted" | "session.unarchived" | "session.pinned" | "session.unpinned" => {
+            &[("sessionID", false)]
+        }
+        "session.archived" => &[("sessionID", false), ("removed", true)],
         "session.execution.started" | "session.execution.succeeded" => {
             &[("sessionID", false), ("appServerTurnID", true)]
         }
@@ -765,6 +770,12 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
             ("inputID", false),
             ("input", false),
             ("causedBy", true),
+        ],
+        "session.input.edited" => &[
+            ("sessionID", false),
+            ("inputID", false),
+            ("text", false),
+            ("editRevision", false),
         ],
         "session.input.consumed" => &[("sessionID", false), ("inputIDs", false)],
         "session.input.withdrawn" | "session.input.steered" | "session.input.deleted" => {
@@ -1340,7 +1351,8 @@ fn validate_event_field(
         ("session.dots.access.changed" | "session.autonomy.updated", "revision") => {
             validate_as::<crate::schema::NonNegativeInt>(value, path)
         }
-        ("session.dots.device-delegation.revoked", "revision") => {
+        ("session.input.edited", "editRevision")
+        | ("session.dots.device-delegation.revoked", "revision") => {
             validate_as::<crate::schema::PositiveInt>(value, path)
         }
         (
@@ -1399,6 +1411,7 @@ fn validate_event_field(
         ("session.provider.request.recorded", "time") => {
             validate_as::<crate::schema::DateTimeUtcFromMillis>(value, path)
         }
+        ("session.archived", "removed") => validate_as::<bool>(value, path),
         ("session.provider.request.recorded", "cacheReadReported") => {
             validate_as::<bool>(value, path)
         }

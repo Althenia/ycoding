@@ -130,6 +130,7 @@ async fn wire_synthetic_retry_fork_daybreak_and_file_changes_use_durable_core_st
                 "session.pending.list",
                 session_scope("ses_ops_flow"),
                 v5::SessionPendingListRequest {
+                    include_edit_revision: None,
                     params: v5::SessionPendingListRequestParams {
                         session_id: text("ses_ops_flow"),
                     },

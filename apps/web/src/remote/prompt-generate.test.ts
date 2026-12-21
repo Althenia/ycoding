@@ -213,6 +213,7 @@ function promptStore(
       close: () => {},
       setPriority: () => {},
       status: () => ({ kind: "open" as const }),
+      hasMatchingContract: () => true,
       request: async (operation, request) => {
         requests.push({ operation, sessionID: request?.sessionID, ...(request?.workspaceID === undefined ? {} : { workspaceID: request.workspaceID }), input: request?.input })
         if (operation === "session.prompt") onPrompt?.()

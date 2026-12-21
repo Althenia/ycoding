@@ -125,11 +125,11 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const)
   }, 30_000)
 }
 
-for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const) {
+for (const width of [375, 390, 1440]) for (const theme of ["light", "dark"] as const) {
   test(`invite shows real origin metadata, supports decline without redemption, and handles expired 410 at ${width}px in ${theme}`, async () => {
     const page = await browser.openPage()
     try {
-      await page.setViewport(width, width === 390 ? 844 : 900)
+      await page.setViewport(width, width < 768 ? 844 : 900)
       await page.setColorScheme(theme)
       await page.injectOnNewDocument(`(() => {
         localStorage.setItem('ycoding.theme', '${theme}');
@@ -137,20 +137,31 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const)
         const send = window.fetch.bind(window);
         window.fetch = (input, init) => {
           if (input === '/api/me?relay=5') return Promise.resolve(Response.json({ error: { code: 'unauthorized' } }, { status: 401 }));
-          if (input === '/api/auth/invite') {
-            window.__inviteCalls.push({ url: input, body: JSON.parse(init.body) });
-            return Promise.resolve(Response.json({ error: { code: 'expired' } }, { status: 410 }));
+          if (input === '/api/auth/invite' && (init?.method ?? 'GET').toUpperCase() === 'POST') {
+            window.__inviteCalls.push({ method: (init?.method ?? 'GET').toUpperCase(), url: input, body: JSON.parse(init.body) });
+            return Promise.resolve(Response.json({ error: { code: 'not_found', message: 'Invite has expired' } }, { status: 410 }));
           }
           return send(input, init);
         };
       })()`)
       await page.navigate(`${origin}/remote/invite#${"C".repeat(43)}`)
       const ready = await page.evaluate(`(() => {
+        const stage = document.querySelector('[data-invite-stage]');
+        const card = document.querySelector('[data-invite-card].sign-in__panel');
         const details = [...document.querySelectorAll('.invite__detail')].map(row => [row.querySelector('dt')?.textContent?.trim() ?? '', row.querySelector('dd')?.textContent?.trim() ?? '']);
         const accept = [...document.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Accept invite');
         const decline = [...document.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Decline');
+        const token = '${"C".repeat(43)}';
         return {
           hash: location.hash,
+          stage: Boolean(stage),
+          card: Boolean(card),
+          cardWidth: card?.getBoundingClientRect().width ?? 0,
+          kicker: document.querySelector('[data-invite-card] .sign-in__kicker')?.textContent?.trim() ?? '',
+          trail: document.querySelector('.sign-in__bar .sign-in__trail')?.textContent?.trim() ?? '',
+          brandNoReferrer: document.querySelector('.sign-in__bar a.brand')?.getAttribute('referrerpolicy') === 'no-referrer',
+          tokenLeaked: document.body.innerText.includes(token) || document.documentElement.innerHTML.includes(token),
+          accessKeyHidden: !document.querySelector('#new-access-key'),
           details,
           text: document.body.innerText,
           overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
@@ -162,6 +173,14 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const)
         const record = decodeRecord(value)
         return {
           hash: decodeString(record["hash"]),
+          stage: decodeBoolean(record["stage"]),
+          card: decodeBoolean(record["card"]),
+          cardWidth: Number(record["cardWidth"]),
+          kicker: decodeString(record["kicker"]),
+          trail: decodeString(record["trail"]),
+          brandNoReferrer: decodeBoolean(record["brandNoReferrer"]),
+          tokenLeaked: decodeBoolean(record["tokenLeaked"]),
+          accessKeyHidden: decodeBoolean(record["accessKeyHidden"]),
           details: decodeArray((row: unknown) => decodeArray(decodeString)(row))(record["details"]),
           text: decodeString(record["text"]),
           overflow: decodeBoolean(record["overflow"]),
@@ -171,6 +190,15 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const)
         }
       })
       expect(ready.hash).toBe("")
+      expect(ready.stage).toBe(true)
+      expect(ready.card).toBe(true)
+      expect(ready.cardWidth).toBeGreaterThan(0)
+      expect(ready.cardWidth).toBeLessThanOrEqual(Math.min(width, 475))
+      expect(ready.kicker).toBe("Workspace invitation")
+      expect(ready.trail).toBe("Access & navigation")
+      expect(ready.brandNoReferrer).toBe(true)
+      expect(ready.tokenLeaked).toBe(false)
+      expect(ready.accessKeyHidden).toBe(true)
       expect(ready.calls).toBe(0)
       expect(ready.overflow).toBe(false)
       expect(ready.acceptH).toBeGreaterThanOrEqual(44)
@@ -214,7 +242,7 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const)
         for (let i = 0; i < 50 && !document.querySelector('[role="alert"]'); i++) await new Promise(resolve => setTimeout(resolve, 50));
         return {
           alert: document.querySelector('[role="alert"]')?.textContent ?? '',
-          calls: window.__inviteCalls.length,
+          calls: window.__inviteCalls,
           signIn: Boolean(document.querySelector('a[href="/remote"]')),
           hasAccept: [...document.querySelectorAll('button')].some(button => button.textContent?.trim() === 'Accept invite'),
           overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
@@ -223,7 +251,15 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const)
         const record = decodeRecord(value)
         return {
           alert: decodeString(record["alert"]),
-          calls: Number(record["calls"]),
+          calls: decodeArray((item: unknown) => {
+            const entry = decodeRecord(item)
+            const body = decodeRecord(entry["body"])
+            return {
+              method: decodeString(entry["method"]),
+              url: decodeString(entry["url"]),
+              body: { token: decodeString(body["token"]) },
+            }
+          })(record["calls"]),
           signIn: decodeBoolean(record["signIn"]),
           hasAccept: decodeBoolean(record["hasAccept"]),
           overflow: decodeBoolean(record["overflow"]),
@@ -231,7 +267,7 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const)
       })
       expect(expired).toEqual({
         alert: "This invite link has expired. Ask for a new invitation.",
-        calls: 1,
+        calls: [{ method: "POST", url: "/api/auth/invite", body: { token: "D".repeat(43) } }],
         signIn: true,
         hasAccept: false,
         overflow: false,
@@ -239,3 +275,37 @@ for (const width of [390, 1440]) for (const theme of ["light", "dark"] as const)
     } finally { await page.close() }
   }, 30_000)
 }
+
+test("replacing an invite during redemption ignores the old response and keeps the replacement hidden", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.injectOnNewDocument(`(() => {
+      const send = window.fetch.bind(window)
+      window.redeemed = []
+      window.fetch = (input, init) => {
+        if (input !== '/api/auth/invite') return send(input, init)
+        if (init.method !== 'POST' || init.credentials !== 'same-origin' || init.headers['content-type'] !== 'application/json') throw new Error('Invalid invitation request')
+        const token = JSON.parse(init.body).token
+        window.redeemed.push(token)
+        if (token === 'A'.repeat(43)) return new Promise(resolve => { window.finishFirst = () => resolve(Response.json({accessKey:'OLD-KEY'}, {status:201})) })
+        if (token === 'B'.repeat(43)) return Promise.resolve(Response.json({ error: { code: 'not_found', message: 'Invite has expired' } }, { status: 410 }))
+        throw new Error('Unexpected invitation')
+      }
+    })()`)
+    await page.navigate(`${origin}/remote/invite#${"A".repeat(43)}`)
+    const state = await page.evaluate(`(async () => {
+      const accept = () => document.querySelector('.invite__actions .sign-in__provider')
+      accept().click()
+      const changed = new Promise(r => window.addEventListener('hashchange', r, { once:true }))
+      location.hash = 'B'.repeat(43)
+      await changed
+      window.finishFirst()
+      await new Promise(r => requestAnimationFrame(r))
+      const stale = !!document.querySelector('#new-access-key')
+      accept()?.click()
+      await new Promise(r => requestAnimationFrame(r))
+      return {stale, hash: location.hash, replacements:window.redeemed.length, expired:document.querySelector('[role=alert]')?.textContent.includes('expired')}
+    })()`)
+    expect(state).toEqual({ stale: false, hash: "", replacements: 2, expired: true })
+  } finally { await page.close() }
+}, 30_000)

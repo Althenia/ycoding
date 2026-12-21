@@ -10,6 +10,8 @@ pub(crate) enum Icon {
     Moon,
     Sun,
     Chat,
+    MessagesSquare,
+    MessageSquare,
     Lines,
     Sessions,
     Changes,
@@ -121,6 +123,39 @@ pub(crate) fn icon(icon: Icon, dimension: f32, color: u32) -> impl IntoElement {
                     path.line_to(p(4., 11.));
                     path.line_to(p(2., 11.));
                     path.close();
+                }
+                Icon::MessagesSquare | Icon::MessageSquare => {
+                    let stacked = icon == Icon::MessagesSquare;
+                    let (right, top, bottom) = if stacked {
+                        (16., 2., 12.)
+                    } else {
+                        (22., 3., 19.)
+                    };
+                    let at = |x: f32, y: f32| p(x * 2. / 3., y * 2. / 3.);
+                    let arc = radii(4. / 3.);
+                    path = gpui::PathBuilder::stroke(px(1.85 * dimension / 24.));
+                    path.move_to(at(right, bottom - 2.));
+                    path.arc_to(arc, px(0.), false, true, at(right - 2., bottom));
+                    path.line_to(at(6.83, bottom));
+                    path.arc_to(arc, px(0.), false, false, at(5.41, bottom + 0.59));
+                    path.line_to(at(3.21, bottom + 2.79));
+                    path.arc_to(radii(0.473), px(0.), false, true, at(2., bottom + 2.29));
+                    path.line_to(at(2., top + 2.));
+                    path.arc_to(arc, px(0.), false, true, at(4., top));
+                    path.line_to(at(right - 2., top));
+                    path.arc_to(arc, px(0.), false, true, at(right, top + 2.));
+                    path.close();
+                    if stacked {
+                        path.move_to(at(20., 9.));
+                        path.arc_to(arc, px(0.), false, true, at(22., 11.));
+                        path.line_to(at(22., 21.29));
+                        path.arc_to(radii(0.473), px(0.), false, true, at(20.79, 21.79));
+                        path.line_to(at(18.59, 19.59));
+                        path.arc_to(arc, px(0.), false, false, at(17.17, 19.));
+                        path.line_to(at(10., 19.));
+                        path.arc_to(arc, px(0.), false, true, at(8., 17.));
+                        path.line_to(at(8., 16.));
+                    }
                 }
                 Icon::Lines => {
                     for y in [4., 8., 12.] {

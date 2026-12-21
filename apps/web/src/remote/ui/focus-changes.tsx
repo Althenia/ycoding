@@ -1,25 +1,75 @@
 import type { RemoteCapturedChangesPage } from "@ycoding-ai/remote"
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
 import { CustomSelect } from "../../ui/custom-select"
 import { Modal } from "../../ui/modal"
 import { useRemote } from "../context"
 import { describeOutcome } from "../outcome"
+import { readFsBrowse } from "../queries"
+import type { FileFindResult } from "../catalog"
+import { ArtifactPreview, type PreviewTarget } from "./artifact-preview"
+import { resolveFileReference } from "./transcript-links"
 import { readCapturedChangesPage } from "../projection"
 import { summarizeFileChanges } from "../file-change-diff"
+import { ChangesRestore, type RestoreBoundary } from "./changes-restore"
+import { DiffCompare } from "./diff-compare"
 import { FileChangeRow } from "./file-change-card"
 import { onScreenEvent } from "./intelligent/screen-events"
 import { promptUnits } from "./prompt-units"
 import type { ReadingRoom } from "./reading-room"
-import { WorkspaceFiles } from "./workspace-files"
+import { ReviewChangesPanel, type FileReviewMark, type ReviewableChangeFile } from "./review-changes-panel"
+import { WorkspaceFiles, isSafeWorkspacePath } from "./workspace-files"
+import "./focus-changes.css"
 
 type Files = RemoteCapturedChangesPage["data"]
-const views = ["Automatic", "Split", "Unified"].map(label => ({ label, value: label }))
+type ChangesSection = "changes" | "compare" | "review" | "restore"
+const viewModes = ["Automatic", "Split", "Unified"] as const
+const views = viewModes.map(label => ({ label, value: label }))
+const sections: readonly { readonly id: ChangesSection; readonly label: string }[] = [
+  { id: "changes", label: "Changes" },
+  { id: "compare", label: "Compare" },
+  { id: "review", label: "Review files" },
+  { id: "restore", label: "Restore" },
+]
 const key = (file: Files[number]) => JSON.stringify([file.placementMessageID, file.path])
+
+export function scopedChangesView<T extends { readonly id: string }>(
+  activeSessionID: string | undefined,
+  view: T | undefined,
+): T | undefined {
+  if (!activeSessionID || view?.id !== activeSessionID) return undefined
+  return view
+}
+
+export function collectCopyableDiffText(
+  files: readonly { readonly path: string; readonly files: readonly { readonly diff: string; readonly unavailable?: boolean }[] }[],
+): string {
+  return files
+    .flatMap(file => file.files.flatMap(patch => !patch.unavailable && patch.diff ? [`--- ${file.path}\n${patch.diff}`] : []))
+    .join("\n\n")
+}
+
+export function computePatchHash(file: Files[number]): string {
+  const payload = JSON.stringify([
+    file.placementMessageID,
+    file.path,
+    file.additions,
+    file.deletions,
+    file.status,
+    file.files.map(patch => [patch.path, patch.status, patch.additions, patch.deletions, patch.unavailable === true, patch.diff]),
+  ])
+  let hash = 0x811c9dc5
+  for (let index = 0; index < payload.length; index += 1) {
+    hash ^= payload.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0")
+}
 
 export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element {
   const remote = useRemote()
   const state = remote.state
-  const view = () => state().view
+  const scopedView = createMemo(() => scopedChangesView(state().activeSessionID, state().view))
+  const [section, setSection] = createSignal<ChangesSection>("changes")
   const [scope, setScope] = createSignal("")
   const [mode, setMode] = createSignal("Automatic")
   const [selected, select] = createSignal<string>()
@@ -31,9 +81,31 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
   const [loading, setLoading] = createSignal(false)
   const [refreshed, setRefreshed] = createSignal<Files>()
   const [copyStatus, setCopyStatus] = createSignal<string>()
+  const [preview, setPreview] = createSignal<PreviewTarget>()
   const [filesOpen, setFilesOpen] = createSignal(false)
-  const resident = remote.select(state => state.view?.capturedChanges)
-  const revision = createMemo(() => JSON.stringify([state().generation, state().activeDeviceID, state().activeSessionID, view()?.sourceEpoch]))
+  const [inspectPath, setInspectPath] = createSignal<string>()
+  const [reviewMarks, setReviewMarks] = createSignal<ReadonlyMap<string, FileReviewMark>>(new Map())
+  const navRefs = new Map<string, HTMLButtonElement>()
+  const sectionRefs = new Map<ChangesSection, HTMLButtonElement>()
+  const resident = createMemo(() => scopedView()?.capturedChanges)
+  const scopeIdentity = createMemo(() => JSON.stringify([state().generation, state().activeDeviceID, state().activeSessionID]))
+  const revision = createMemo(() => JSON.stringify([scopeIdentity(), scopedView()?.sourceEpoch]))
+  let lastIdentity = scopeIdentity()
+  createEffect(() => {
+    const next = scopeIdentity()
+    if (next === lastIdentity) return
+    lastIdentity = next
+    setSection("changes")
+    setScope("")
+    select(undefined)
+    setCopyStatus(undefined)
+    setFilesOpen(false)
+    setInspectPath(undefined)
+    setFull(undefined)
+    setReviewMarks(new Map())
+    setPreview(undefined)
+    navRefs.clear()
+  })
   const controller = createMemo(() => {
     revision()
     resident()
@@ -46,11 +118,16 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
     setRefreshed(undefined)
     setLoading(false)
     setFailure(undefined)
+    setCopyStatus(undefined)
+  })
+  onCleanup(() => {
+    navRefs.clear()
+    sectionRefs.clear()
   })
   const refresh = async () => {
     const sessionID = state().activeSessionID
     const current = remote.scope()
-    if (!sessionID || !current || loading() || sessionID !== view()?.id) return
+    if (!sessionID || !current || loading() || state().connection.kind !== "connected" || sessionID !== scopedView()?.id) return
     const fence = remote.store.selectionFence()
     const signal = controller().signal
     const seen = new Set<string>()
@@ -75,11 +152,15 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
       cursor = page.cursor?.next
       if (cursor) seen.add(cursor)
     } while (cursor)
+    if (signal.aborted || fence !== remote.store.selectionFence()) {
+      setLoading(false)
+      return
+    }
     setRefreshed(files)
     setLoading(false)
   }
   const changes = createMemo(() => refreshed() ?? resident())
-  const units = createMemo(() => promptUnits(view()?.messages ?? [], view()?.status))
+  const units = createMemo(() => promptUnits(scopedView()?.messages ?? [], scopedView()?.status))
   const options = createMemo(() => {
     const files = changes() ?? []
     const subjects = new Map(files.map(file => [file.placementMessageID, file.path]))
@@ -90,36 +171,127 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
     return [{ value: "", label: "Entire Session" }, ...turns.reverse()]
   })
   const turn = createMemo(() => scope() ? units().find(unit => unit.id === scope()) : undefined)
+  const scopeLabel = createMemo(() => {
+    const currentTurn = turn()
+    if (!currentTurn) return "Entire Session"
+    const match = options().find(option => option.value === currentTurn.id)
+    return match?.label ?? "Selected turn"
+  })
   const files = createMemo(() => (changes() ?? []).filter(file => !turn() || turn()!.messageIDs.includes(file.placementMessageID)))
+  const reviewableFiles = createMemo((): readonly ReviewableChangeFile[] =>
+    files().map(file => ({
+      path: file.path,
+      placementMessageID: file.placementMessageID,
+      additions: file.additions,
+      deletions: file.deletions,
+      patchHash: computePatchHash(file),
+    })),
+  )
+  const restoreBoundary = createMemo((): RestoreBoundary | undefined => {
+    const sessionID = state().activeSessionID
+    const list = files()
+    if (!sessionID || list.length === 0) return undefined
+    const boundaryMessageID = turn()?.messageIDs[0] ?? list[0]!.placementMessageID
+    return {
+      sessionID,
+      messageID: boundaryMessageID,
+      revisionEpoch: scopedView()?.sourceEpoch,
+      label: scopeLabel(),
+      files: list,
+    }
+  })
   const totals = createMemo(() => summarizeFileChanges(files()))
   const current = createMemo(() => files().find(file => key(file) === selected()) ?? (selected() === "" ? undefined : files()[0]))
+  const currentKey = createMemo(() => {
+    const active = current()
+    return active ? key(active) : undefined
+  })
   const checks = () => props.room.events().filter(node => node.check && (!turn() || node.unitID === turn()?.id))
   const fileTarget = createMemo(() => {
     const deviceID = state().activeDeviceID
     const sessionID = state().activeSessionID
     return deviceID && sessionID ? { deviceID, sessionID } : undefined
   })
+  const sessionDirectory = createMemo(() => {
+    const current = state()
+    if (!current.activeSessionID) return undefined
+    const selected = current.selectedSessionInfo
+    if (selected?.id === current.activeSessionID && selected.directory) return selected.directory
+    return current.sessions?.find(session => session.id === current.activeSessionID)?.directory
+  })
+  const listDirectory = async (folder: string, signal: AbortSignal): Promise<FileFindResult & { readonly truncated?: boolean }> => {
+    const current = remote.scope()
+    const root = sessionDirectory()?.replaceAll("\\", "/").replace(/\/+$/, "")
+    if (!current || !root || (folder && !isSafeWorkspacePath(folder))) return { status: "failed", message: "Session folder unavailable." }
+    const directory = folder ? `${root}/${folder}` : root
+    const fence = remote.store.selectionFence()
+    const outcome = await remote.store.link.request(current, "fs.browse", { input: { directory, includeFiles: true, showHidden: false }, signal, timeoutMs: 10_000 })
+    if (signal.aborted || remote.store.selectionFence() !== fence) return { status: "failed", message: "Session changed while reading the folder." }
+    if (outcome.status !== "ok") return { status: "failed", message: describeOutcome(outcome, "Folder browser") }
+    const listing = readFsBrowse(outcome.value)
+    if (!listing || listing.directory.replaceAll("\\", "/") !== directory) return { status: "failed", message: "The machine returned a different folder. Refresh to retry." }
+    return {
+      status: "ok",
+      files: listing.entries.flatMap(entry => {
+        if (!isSafeWorkspacePath(entry.name) || /[\\/]/.test(entry.name) || entry.path.replaceAll("\\", "/") !== `${directory}/${entry.name}`) return []
+        return [{ path: folder ? `${folder}/${entry.name}` : entry.name, kind: entry.type, uri: entry.path }]
+      }),
+      truncated: listing.truncated,
+    }
+  }
   onCleanup(onScreenEvent(screen => {
     if (screen === 96) {
+      setFull(undefined)
+      setInspectPath(undefined)
+      setSection("changes")
       setFilesOpen(true)
       return
     }
-    if (screen !== 21 && screen !== 97) return
-    setFilesOpen(false)
-    const first = files()[0]
-    if (first) select(key(first))
+    if (screen === 22) {
+      setFilesOpen(false)
+      setFull(undefined)
+      setSection("review")
+      return
+    }
+    if (screen === 97) {
+      setFilesOpen(false)
+      setFull(undefined)
+      setSection("compare")
+      const first = files()[0]
+      if (first) select(key(first))
+      return
+    }
+    if (screen === 98) {
+      setFilesOpen(false)
+      setFull(undefined)
+      setSection("restore")
+      return
+    }
+    if (screen === 21) {
+      setFull(undefined)
+      setFilesOpen(false)
+      setSection("changes")
+      const first = files()[0]
+      if (first) select(key(first))
+    }
   }))
   const copyDiff = async () => {
-    const text = files()
-      .flatMap(file => file.files.flatMap(patch => patch.diff ? [`--- ${file.path}\n${patch.diff}`] : []))
-      .join("\n\n")
+    const text = collectCopyableDiffText(files())
     if (!text) {
       setCopyStatus("No diff available to copy.")
       return
     }
+    const fence = remote.store.selectionFence()
+    const signal = controller().signal
     await navigator.clipboard.writeText(text).then(
-      () => setCopyStatus("Copied diff."),
-      () => setCopyStatus("Could not copy diff."),
+      () => {
+        if (signal.aborted || fence !== remote.store.selectionFence()) return
+        setCopyStatus("Copied diff.")
+      },
+      () => {
+        if (signal.aborted || fence !== remote.store.selectionFence()) return
+        setCopyStatus("Could not copy diff.")
+      },
     )
   }
   const openConversation = () => {
@@ -130,7 +302,48 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
   }
   const openReview = () => {
     setFull(undefined)
-    window.dispatchEvent(new CustomEvent("ycoding:open-companion", { detail: "review" }))
+    setSection("review")
+  }
+  const inspectFileByPath = (path: string) => {
+    setFull(undefined)
+    const root = sessionDirectory()?.replaceAll("\\", "/").replace(/\/+$/, "")
+    const target = path.replaceAll("\\", "/")
+    setInspectPath(root && target.startsWith(`${root}/`) ? target.slice(root.length + 1) : target)
+    setSection("changes")
+    setFilesOpen(true)
+  }
+  const inspectSelectedFile = () => {
+    const active = current()
+    if (!active) return
+    inspectFileByPath(active.path)
+  }
+  const handleSectionKeyDown = (event: KeyboardEvent, index: number) => {
+    const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0
+    let targetIndex = -1
+    if (event.key === "Home") targetIndex = 0
+    if (event.key === "End") targetIndex = sections.length - 1
+    if (step !== 0) targetIndex = (index + step + sections.length) % sections.length
+    if (targetIndex < 0) return
+    event.preventDefault()
+    const next = sections[targetIndex]
+    if (!next) return
+    setSection(next.id)
+    sectionRefs.get(next.id)?.focus()
+  }
+  const handleNavKeyDown = (event: KeyboardEvent, index: number) => {
+    const list = files()
+    if (list.length === 0) return
+    let nextIndex = -1
+    if (event.key === "ArrowDown") nextIndex = Math.min(index + 1, list.length - 1)
+    if (event.key === "ArrowUp") nextIndex = Math.max(index - 1, 0)
+    if (event.key === "Home") nextIndex = 0
+    if (event.key === "End") nextIndex = list.length - 1
+    if (nextIndex < 0) return
+    event.preventDefault()
+    const nextFile = list[nextIndex]
+    if (!nextFile) return
+    const nextKey = key(nextFile)
+    navRefs.get(nextKey)?.focus({ preventScroll: false })
   }
   const list = (expanded: boolean) => {
     const rows = createMemo(() => expanded && only() && current() ? [current()!] : files())
@@ -138,65 +351,173 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
       <ul class="file-change-card__files"><For each={rows().map(key)}>{id => {
         const file = () => rows().find(file => key(file) === id)!
         return <FileChangeRow file={file} selection={{
-          get open() { return current() !== undefined && key(current()!) === id },
-          toggle: () => select(current() && key(current()!) === id ? "" : id),
+          get open() { return currentKey() === id },
+          toggle: () => select(currentKey() === id ? "" : id),
         }} />
       }}</For></ul>
     </section>
   }
-  return <div class="focus-changes">
+  return <div class="focus-changes" data-active-section={section()}>
     <div class="focus-heading"><h3>Captured changes</h3>
       <button type="button" disabled={loading() || state().connection.kind !== "connected"} onClick={() => void refresh()}>Refresh</button>
       <button type="button" disabled={!files().length} onClick={event => setFull(event.currentTarget)}>Open full changes page</button>
     </div>
-    <Show when={files().length > 0}>
-      <div class="focus-changes__summary">
-        <span class="file-change-card__totals" aria-label={`${totals().files} ${totals().files === 1 ? "file" : "files"} changed, ${totals().additions} additions, ${totals().deletions} deletions`}>
-          <strong>{totals().files} {totals().files === 1 ? "file" : "files"} changed</strong>
-          <span> · </span>
-          <span class="file-change-card__added">+{totals().additions}</span>{" "}
-          <span class="file-change-card__removed">−{totals().deletions}</span>
-        </span>
-        <div class="focus-changes__actions">
-          <button type="button" data-action="copy-diff" onClick={() => void copyDiff()}>Copy diff</button>
-          <button type="button" data-action="open-conversation" onClick={openConversation}>Open conversation</button>
-          <button type="button" data-action="open-review" onClick={openReview}>Open review</button>
-        </div>
-      </div>
-      <p class="focus-meta">Captured revision</p>
-      <Show when={copyStatus()}><p role="status" class="focus-meta">{copyStatus()}</p></Show>
+    <div class="focus-changes__sections" role="group" aria-label="Changes view">
+      <For each={sections}>{(item, index) => (
+        <button
+          ref={el => { sectionRefs.set(item.id, el) }}
+          type="button"
+          data-changes-section={item.id}
+          aria-pressed={section() === item.id}
+          onKeyDown={event => handleSectionKeyDown(event, index())}
+          onClick={() => setSection(item.id)}
+        >
+          {item.label}
+        </button>
+      )}</For>
+    </div>
+    <Show when={section() !== "changes"}>
+      <Show when={loading()}><p role="status">Reading captured changes…</p></Show>
+      <Show when={failure()}><p role="alert">{failure()}{changes() ? " Showing last confirmed changes." : ""}</p></Show>
     </Show>
-    <CustomSelect label="Scope" value={turn()?.id ?? ""} placeholder="Entire Session" options={options()} surfaceClass="focus-options" onChange={value => { setScope(value); select(undefined) }} />
-    <CustomSelect label="View" value={mode()} placeholder="Automatic" options={views} surfaceClass="focus-options" onChange={setMode} />
-    <Show when={scope() && !turn()}><p role="status">Turn unavailable · Entire Session</p></Show>
-    <Show when={loading()}><p role="status">Reading captured changes…</p></Show>
-    <Show when={failure()}><p role="alert">{failure()}{changes() ? " Showing last confirmed changes." : ""}</p></Show>
-    <h3 class="focus-files-title">Changed files</h3>
-    <Show when={files().length} fallback={<Show when={!loading() && !failure()}><p>{changes() === undefined ? state().live?.status === "loading" ? "Reading captured changes…" : "Captured changes unavailable." : turn() ? "No captured changes for this turn." : "No captured changes reported for this Session."}</p></Show>}>
-      {list(false)}
-    </Show>
-    <Show when={checks().length}><h3 class="focus-files-title">Checks</h3><For each={checks()}>{node => <div class="focus-row">{node.label} · {node.state}<Show when={node.summary}><p>{node.summary}</p></Show></div>}</For></Show>
-    <details class="focus-workspace-files" open={filesOpen()} onToggle={event => setFilesOpen(event.currentTarget.open)}>
-      <summary>Workspace files</summary>
-      <Show when={filesOpen() && fileTarget()}>{target => (
-        <WorkspaceFiles
-          deviceID={target().deviceID}
-          sessionID={target().sessionID}
-          connected={state().connection.kind === "connected"}
-          search={(query) => remote.store.findFiles({ sessionID: target().sessionID }, query, 50)}
-          readFile={(path, signal) => remote.store.loadSessionFile({ deviceID: target().deviceID, sessionID: target().sessionID, path }, signal)}
-          openFile={(path) => remote.store.openSessionHtml({ deviceID: target().deviceID, sessionID: target().sessionID, path })}
+    <Switch>
+      <Match when={section() === "compare"}>
+        <DiffCompare
+          deviceID={state().activeDeviceID}
+          sessionID={state().activeSessionID}
+          revisionEpoch={scopedView()?.sourceEpoch}
+          turnScope={scopeLabel()}
+          captured={files()}
+          capturedStatus={changes() !== undefined ? "ready" : loading() || state().live?.status === "loading" ? "loading" : "unavailable"}
+          defaultLayout={mode() === "Unified" ? "Unified" : "Split"}
+          onOpenFile={inspectFileByPath}
+          onOpenReview={openReview}
+          onOpenRestore={() => setSection("restore")}
         />
-      )}</Show>
-    </details>
-    <Show when={full()}>{trigger => <Modal class="overlay--dialog focus-full" label="Captured changes" returnFocus={trigger()} onClose={() => setFull(undefined)}>
+      </Match>
+      <Match when={section() === "review"}>
+        <ReviewChangesPanel
+          sessionID={state().activeSessionID ?? ""}
+          revisionEpoch={scopedView()?.sourceEpoch ?? ""}
+          files={reviewableFiles()}
+          persistence="session-local"
+          marks={reviewMarks()}
+          onMarksChange={setReviewMarks}
+          onOpenDiff={(path, placementMessageID) => {
+            select(JSON.stringify([placementMessageID, path]))
+            setSection("changes")
+          }}
+          onOpenTeamReview={() => window.dispatchEvent(new CustomEvent("ycoding:open-companion", { detail: "review" }))}
+        />
+      </Match>
+      <Match when={section() === "restore"}>
+        <ChangesRestore
+          boundary={restoreBoundary()}
+          availability="unavailable"
+          onBack={() => setSection("changes")}
+        />
+      </Match>
+      <Match when={section() === "changes"}>
+        <Show when={files().length > 0}>
+          <div class="focus-changes__summary">
+            <span class="file-change-card__totals" aria-label={`${totals().files} ${totals().files === 1 ? "file" : "files"} changed, ${totals().additions} additions, ${totals().deletions} deletions`}>
+              <strong>{totals().files} {totals().files === 1 ? "file" : "files"} changed</strong>
+              <span> · </span>
+              <span class="file-change-card__added">+{totals().additions}</span>{" "}
+              <span class="file-change-card__removed">−{totals().deletions}</span>
+            </span>
+            <div class="focus-changes__actions">
+              <button type="button" data-action="copy-diff" onClick={() => void copyDiff()}>Copy diff</button>
+              <Show when={current() && fileTarget()}>
+                <button type="button" data-action="inspect-file" onClick={inspectSelectedFile}>Open file</button>
+              </Show>
+              <button type="button" data-action="open-conversation" onClick={openConversation}>Open conversation</button>
+              <button type="button" data-action="open-review" onClick={openReview}>Open review</button>
+            </div>
+          </div>
+          <p class="focus-changes__boundary">Captured revision · {scopeLabel()}</p>
+          <Show when={copyStatus()}><p role="status" class="focus-meta">{copyStatus()}</p></Show>
+        </Show>
+        <CustomSelect label="Scope" value={turn()?.id ?? ""} placeholder="Entire Session" options={options()} surfaceClass="focus-options" onChange={value => { setScope(value); select(undefined) }} />
+        <CustomSelect label="View" value={mode()} placeholder="Automatic" options={views} surfaceClass="focus-options" onChange={setMode} />
+        <Show when={scope() && !turn()}><p role="status">Turn unavailable · Entire Session</p></Show>
+        <Show when={loading()}><p role="status">Reading captured changes…</p></Show>
+        <Show when={failure()}><p role="alert">{failure()}{changes() ? " Showing last confirmed changes." : ""}</p></Show>
+        <h3 class="focus-files-title">Changed files</h3>
+        <Show when={files().length} fallback={<Show when={!loading() && !failure()}><p>{changes() === undefined ? state().live?.status === "loading" ? "Reading captured changes…" : "Captured changes unavailable." : turn() ? "No captured changes for this turn." : "No captured changes reported for this Session."}</p></Show>}>
+          {list(false)}
+        </Show>
+        <Show when={checks().length}><h3 class="focus-files-title">Checks</h3><For each={checks()}>{node => <div class="focus-row">{node.label} · {node.state}<Show when={node.summary}><p>{node.summary}</p></Show></div>}</For></Show>
+        <details class="focus-workspace-files" open={filesOpen()} onToggle={event => setFilesOpen(event.currentTarget.open)}>
+          <summary>Workspace files</summary>
+          <Show when={filesOpen() && fileTarget()}>{target => (
+            <WorkspaceFiles
+              deviceID={target().deviceID}
+              sessionID={target().sessionID}
+              connected={state().connection.kind === "connected"}
+              focusPath={inspectPath()}
+              sessionDirectory={sessionDirectory()}
+              listDirectory={sessionDirectory() ? listDirectory : undefined}
+              onViewChanges={() => setSection("compare")}
+              onOpenArtifact={(path, opener) => setPreview({
+                reference: resolveFileReference({ raw: path, path }, sessionDirectory()),
+                deviceID: target().deviceID,
+                sessionID: target().sessionID,
+                generation: state().generation,
+                opener,
+                changed: files().some(file => file.path === path),
+              })}
+              search={(query) => remote.store.findFiles({ sessionID: target().sessionID }, query, 50)}
+              readFile={(path, signal) => remote.store.loadSessionFile({ deviceID: target().deviceID, sessionID: target().sessionID, path }, signal)}
+              openFile={(path) => remote.store.openSessionHtml({ deviceID: target().deviceID, sessionID: target().sessionID, path })}
+            />
+          )}</Show>
+        </details>
+      </Match>
+    </Switch>
+    <Show when={preview()} keyed>{target => <ArtifactPreview target={target} close={() => setPreview(undefined)} />}</Show>
+    <Show when={full()}>{trigger => <Modal class="overlay--dialog focus-full" label="Captured changes" returnFocus={trigger()} onClose={() => { navRefs.clear(); setFull(undefined) }}>
       <div class="focus-full__controls">
+        <div class="focus-changes__modes" role="radiogroup" aria-label="Diff layout">
+          <For each={viewModes}>{(option, index) => (
+            <button
+              type="button"
+              role="radio"
+              data-mode-option={option}
+              aria-checked={mode() === option}
+              tabindex={mode() === option ? 0 : -1}
+              onKeyDown={event => {
+                const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0
+                if (!step) return
+                event.preventDefault()
+                const next = viewModes[(index() + step + viewModes.length) % viewModes.length]!
+                setMode(next)
+                event.currentTarget.parentElement?.querySelector<HTMLButtonElement>(`[data-mode-option="${next}"]`)?.focus()
+              }}
+              onClick={() => setMode(option)}
+            >{option}</button>
+          )}</For>
+        </div>
         <button type="button" aria-pressed={wrap()} onClick={() => setWrap(!wrap())}>Wrap diff lines</button>
         <button type="button" aria-pressed={tree()} onClick={() => setTree(!tree())}>Show file tree</button>
         <button type="button" aria-pressed={only()} onClick={() => setOnly(!only())}>Show selected file only</button>
+        <button type="button" data-action="copy-diff" onClick={() => void copyDiff()}>Copy diff</button>
+        <Show when={current() && fileTarget()}>
+          <button type="button" data-action="inspect-file" onClick={inspectSelectedFile}>Open file</button>
+        </Show>
+        <button type="button" data-action="open-review" onClick={openReview}>Open review</button>
       </div>
       <div class="focus-full__content">
-        <Show when={tree()}><nav aria-label="Changed files"><For each={files()}>{file => <button type="button" aria-pressed={current() === file} onClick={() => select(key(file))}>{file.path}</button>}</For></nav></Show>
+        <Show when={tree()}><nav aria-label="Changed files"><For each={files()}>{(file, index) => {
+          const id = key(file)
+          return <button
+            ref={el => { navRefs.set(id, el) }}
+            type="button"
+            aria-pressed={currentKey() === id}
+            onKeyDown={event => handleNavKeyDown(event, index())}
+            onClick={() => select(id)}
+          >{file.path}</button>
+        }}</For></nav></Show>
         {list(true)}
       </div>
     </Modal>}</Show>

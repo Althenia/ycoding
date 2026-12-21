@@ -959,9 +959,18 @@ impl Drain for RuntimeDrain {
                                 Terminal::Failed(error) => Some(error.clone()),
                                 _ => latest_assistant_error(&store, &id)?,
                             };
+                            let autonomy = autonomy::Service::new(store.client.clone());
                             if let Some(error) = error {
+                                if terminal == Terminal::Succeeded
+                                    && error.r#type.as_str() == Some("provider.invalid-output")
+                                    && let Some((revision, wait)) =
+                                        recovery_wait(&store, &jobs, &id).await?
+                                {
+                                    autonomy.record_wait(&id, revision, wait).await?;
+                                    return Ok(None);
+                                }
                                 autonomy::prepare_failure(
-                                    &autonomy::Service::new(store.client.clone()),
+                                    &autonomy,
                                     &store,
                                     steer.as_ref(),
                                     &id,
@@ -981,7 +990,7 @@ impl Drain for RuntimeDrain {
                                         .await
                                         .unwrap_or(false);
                                 autonomy::prepare_continuation(
-                                    &autonomy::Service::new(store.client.clone()),
+                                    &autonomy,
                                     &store,
                                     steer.as_ref(),
                                     &id,
@@ -1145,6 +1154,66 @@ impl orchestration::Execution for ProcessExecution {
                 .await
         })
     }
+}
+
+async fn recovery_wait(
+    store: &Service,
+    jobs: &job::Jobs,
+    id: &session::Id,
+) -> Result<Option<(i64, autonomy::GoalWait)>, autonomy::Error> {
+    let client = store.client.clone();
+    let jobs = jobs.clone();
+    let id = id.clone();
+    crate::exec::spawn_read_blocking(move || {
+        let current = autonomy::Service::new(client.clone()).snapshot(&id)?;
+        if !current
+            .state
+            .goal
+            .as_ref()
+            .is_some_and(autonomy::Goal::is_active)
+        {
+            return Ok(None);
+        }
+        let snapshot = client.snapshot()?;
+        let wait = match review_fold::goal_wait(&snapshot, &id)? {
+            Some(autonomy::GoalWait::Child) => autonomy::GoalWait::Child,
+            _ if super::completion::waiting_on_shells(&snapshot, &jobs, &id)? => {
+                autonomy::GoalWait::Shell
+            }
+            _ => return Ok(None),
+        };
+        let latest = |kind: &str| {
+            let prefix = ycoding_store::tuple_key(&[
+                ycoding_store::KeyPart::String(id.as_lossless()),
+                ycoding_store::KeyPart::String(&kind.into()),
+            ]);
+            snapshot
+                .index_range::<ycoding_store::session::EventTable>(
+                    "event_aggregate_type_seq_idx",
+                    IndexQuery {
+                        lower: Bound::Unbounded,
+                        upper: Bound::Unbounded,
+                        prefix: Some(&prefix),
+                        order: IndexOrder::Descending,
+                        after: None,
+                        limit: 1,
+                    },
+                )
+                .map(|mut events| events.pop().map(|entry| entry.record))
+        };
+        let Some(decision) = latest("session.lifecycle.recorded.1")? else {
+            return Ok(None);
+        };
+        if autonomy::verification::field(&decision.data, "recovery")
+            != Some(&ycoding_schema::JsonValue::Bool(true))
+            || latest("session.execution.started.1")?.is_none_or(|start| start.seq >= decision.seq)
+        {
+            return Ok(None);
+        }
+        Ok(Some((current.sequence, wait)))
+    })
+    .await
+    .map_err(|_| ycoding_store::Error::Closed)?
 }
 
 fn latest_assistant_error(

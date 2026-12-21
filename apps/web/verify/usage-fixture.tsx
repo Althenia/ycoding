@@ -220,7 +220,7 @@ const forecastSnapshot = () => {
   return { asOf, localScope: "backend", ...(forecastMode === "rates-absent" ? {} : { localRates: observedQuota ? [observedRate, ...localRates] : states ? localRates : [] }), ...(forecastMode === "quotas-absent" ? {} : { quotas }) }
 }
 
-type Plan = { readonly hold?: boolean; readonly quota?: "ready" | "preparing" | "error" | "provider-error" | "empty"; readonly fail?: boolean; readonly unknown?: boolean; readonly backfilling?: boolean; readonly omitMonthly?: boolean; readonly prepareQuota?: boolean; readonly dashboardPreparing?: boolean; readonly label?: string }
+type Plan = { readonly hold?: boolean; readonly quota?: "ready" | "preparing" | "error" | "provider-error" | "empty"; readonly fail?: boolean; readonly unknown?: boolean; readonly backfilling?: boolean; readonly omitMonthly?: boolean; readonly omitBreakdown?: boolean; readonly prepareQuota?: boolean; readonly dashboardPreparing?: boolean; readonly label?: string }
 const plans: Plan[] = params.has("hold-first") ? [{ hold: true }] : []
 const holds = new Map<number, () => void>()
 const log: { n: number; at: number; refresh: boolean; slots: string[]; input: DashboardRequest; settledAt?: number; plan: Plan; deviceID: string }[] = []
@@ -279,7 +279,7 @@ const answer = async (deviceID: string, operation: string, request?: RemoteTrans
       backfilling: plan.backfilling, live: liveSnapshot(), quota: quota === "error" ? { status: "error", message: "Provider quotas are unavailable right now." }
         : quota === "empty" ? { status: "ready", providers: [], forecast: { asOf: Date.now(), localScope: "backend", localRates: [], quotas: [] } }
         : quota === "preparing" ? { status: "preparing" } : { status: "ready", providers: snapshots, forecast: forecastSnapshot() },
-      ...(input?.daily ? { daily: namedReport(input.daily) } : {}), ...(input?.monthly && !plan.omitMonthly ? { monthly: namedReport(input.monthly) } : {}), ...(input?.breakdown ? { breakdown: namedReport(input.breakdown) } : {}),
+      ...(input?.daily ? { daily: namedReport(input.daily) } : {}), ...(input?.monthly && !plan.omitMonthly ? { monthly: namedReport(input.monthly) } : {}), ...(input?.breakdown && !plan.omitBreakdown ? { breakdown: namedReport(input.breakdown) } : {}),
     })
   }
   if (refreshCycle && refresh && requests.length > 0 && !pendingReload) beginReload()
@@ -327,6 +327,7 @@ const store = createRemoteStore({
       close: () => {},
       setPriority: () => {},
       status: () => ({ kind: "open" }),
+      hasMatchingContract: () => true,
       request: (operation, request) => answer(deviceID, operation, request),
     }
   },

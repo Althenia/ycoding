@@ -92,8 +92,8 @@ test("reduced motion keeps every button state distinct without travel or scale",
   } finally { await page.close() }
 }, 30_000)
 
-test("recent Sessions rise in a short stagger when the shelf appears", async () => {
-  const page = await open("scenario=session-list-1440&theme=dark", ".running-sessions__item")
+test("recent Sessions rise in a short stagger when the library appears", async () => {
+  const page = await open("scenario=session-list-1440&theme=dark", ".sessions-table__row")
   try {
     expect(await page.evaluate(`[...document.querySelectorAll('[data-stagger] > *')].slice(0, 4).map(item => getComputedStyle(item).animationDelay)`)).toEqual(["0s", "0.03s", "0.06s", "0.09s"])
   } finally { await page.close() }

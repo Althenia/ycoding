@@ -327,6 +327,7 @@ fn session_deletion_purges_the_ledger_source_but_never_the_fact_source() {
                     time_created: 1,
                     time_updated: 1,
                     time_archived: None,
+                    time_removed: None,
                     time_active: None,
                     time_pinned: None,
                     time_suspended: None,

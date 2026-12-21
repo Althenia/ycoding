@@ -1,4 +1,4 @@
-import { onCleanup, onMount } from "solid-js"
+import { createEffect, onCleanup, onMount } from "solid-js"
 
 const LINE_COUNT = 38
 const STEPS = 240
@@ -12,12 +12,13 @@ export function MeetingRibbon(props: { paused?: boolean; class?: string }) {
     if (!element) return
     const ctx = element.getContext("2d")
     if (!ctx) return
-    const reduced = typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)")
     let frameID = 0
     let last = -FRAME_INTERVAL_MS
     let aim = 0
     let tilt = 0
-    let stopped = false
+    let visible = true
+    const still = () => reduced.matches || props.paused || !!element.closest('[data-animations="off"]')
 
     const styles = getComputedStyle(element)
     const accent = styles.getPropertyValue("--yc-glow-mint").trim() || styles.getPropertyValue("--yc-accent-graphic").trim()
@@ -34,9 +35,9 @@ export function MeetingRibbon(props: { paused?: boolean; class?: string }) {
     element.addEventListener("pointerleave", onLeave)
 
     const draw = (now: number) => {
-      if (stopped || !element.isConnected) return
-      if (!reduced && !props.paused) frameID = window.requestAnimationFrame(draw)
-      if (now - last < FRAME_INTERVAL_MS || (typeof document !== "undefined" && document.hidden)) return
+      if (!visible || document.hidden || !element.isConnected) return
+      if (!still()) frameID = window.requestAnimationFrame(draw)
+      if (now - last < FRAME_INTERVAL_MS) return
       last = now
       const width = element.clientWidth
       const height = element.clientHeight
@@ -50,8 +51,8 @@ export function MeetingRibbon(props: { paused?: boolean; class?: string }) {
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
       ctx.clearRect(0, 0, width, height)
-      tilt += (aim - tilt) * 0.06
-      const phase = reduced || props.paused ? 0 : now * 0.00085
+      tilt = still() ? 0 : tilt + (aim - tilt) * 0.06
+      const phase = still() ? 0 : now * 0.00085
       const pi = Math.PI
       const gradient = ctx.createLinearGradient(0, 0, width, 0)
       gradient.addColorStop(0, accent)
@@ -81,9 +82,29 @@ export function MeetingRibbon(props: { paused?: boolean; class?: string }) {
       ctx.globalAlpha = 1
     }
 
-    draw(0)
+    const restart = () => {
+      window.cancelAnimationFrame(frameID)
+      last = -FRAME_INTERVAL_MS
+      draw(performance.now())
+    }
+    const visibility = new IntersectionObserver(entries => {
+      visible = entries.some(entry => entry.isIntersecting)
+      restart()
+    })
+    const size = new ResizeObserver(restart)
+    const preference = new MutationObserver(restart)
+    preference.observe(document.documentElement, { attributes: true, attributeFilter: ["data-animations"] })
+    visibility.observe(element)
+    size.observe(element)
+    reduced.addEventListener("change", restart)
+    document.addEventListener("visibilitychange", restart)
+    createEffect(restart)
     onCleanup(() => {
-      stopped = true
+      visibility.disconnect()
+      size.disconnect()
+      preference.disconnect()
+      document.removeEventListener("visibilitychange", restart)
+      reduced.removeEventListener("change", restart)
       if (frameID) window.cancelAnimationFrame(frameID)
       element.removeEventListener("pointermove", onMove)
       element.removeEventListener("pointerleave", onLeave)

@@ -208,7 +208,7 @@ function matches(sheet: CanvasSheet, query: string): boolean {
   if (sheet.kind === "gate") return true
   if (has(sheet.kind)) return true
   if (sheet.kind === "prompt") return has(sheet.unit.prompt) || has(sheet.unit.status) || sheet.unit.attachments.some(file => has(file.name))
-  if (sheet.kind === "agent") return has(sheet.unit.agent) || has(sheet.unit.model) || has(sheet.unit.activity) || has(sheet.unit.status) || has(sheet.unit.final?.text) || has(sheet.unit.error) || sheet.unit.recent.some(tool => has(tool.summary))
+  if (sheet.kind === "agent") return has(sheet.unit.agent) || has(sheet.unit.model) || has(sheet.unit.activity) || has(sheet.unit.status) || has(sheet.unit.final?.text) || has(sheet.unit.partial?.text) || has(sheet.unit.error) || sheet.unit.recent.some(tool => has(tool.summary))
   if (sheet.kind === "subagent") return has(sheet.task.agent) || has(sheet.task.modelLabel) || has(sheet.task.state ?? "Status not received") || has(sheet.task.description)
   if (sheet.kind === "diff") return sheet.files.some(file => has(file.path))
   if (sheet.kind === "shell") return has("terminal") || sheet.shells.some(shell => has(shellCommand(shell)) || has(shellOutcome(shell)))

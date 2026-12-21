@@ -117,5 +117,46 @@ test("workspace-files.css uses design tokens, focus-visible, reduced motion, for
   expect(css).toContain("@media (forced-colors: active)")
   expect(css).toContain(".companion .workspace-files")
   expect(css).toContain("overflow-wrap: anywhere")
+  expect(css).toContain("@media (max-width: 767px), (pointer: coarse)")
+  expect(css).toContain("var(--yc-hit-min)")
   expect(css.match(/#[0-9a-fA-F]{3,8}\b/g)).toBeNull()
+})
+
+test("rejects traversal and control-character paths in workspace path safety and tree building", async () => {
+  const mod = await import("./workspace-files")
+  const { isSafeWorkspacePath, buildFileTree } = mod as {
+    isSafeWorkspacePath: (path: string) => boolean
+    buildFileTree: typeof mod.buildFileTree
+  }
+  expect(isSafeWorkspacePath("src/VoicePreview.tsx")).toBe(true)
+  expect(isSafeWorkspacePath("./src/a..b.ts")).toBe(true)
+  expect(isSafeWorkspacePath("../secret.env")).toBe(false)
+  expect(isSafeWorkspacePath("src/../../etc/passwd")).toBe(false)
+  expect(isSafeWorkspacePath("src/bad\0name.ts")).toBe(false)
+  expect(isSafeWorkspacePath("src/bad\nname.ts")).toBe(false)
+
+  const tree = buildFileTree([
+    { path: "../secret.env", uri: "file:///secret.env", kind: "file" },
+    { path: "src/../../etc/passwd", uri: "file:///etc/passwd", kind: "file" },
+    { path: "src/bad\0name.ts", uri: "file:///src/bad", kind: "file" },
+    { path: "src/ok.ts", uri: "file:///repo/src/ok.ts", kind: "file" },
+  ])
+  expect(tree.map((node) => node.path)).toEqual(["src"])
+  expect(tree[0]?.children.map((node) => node.path)).toEqual(["src/ok.ts"])
+})
+
+test("workspace-files.tsx handles search rejections, aborts in-flight requests on clear/disconnect, guards openFile staleness, and accepts focusPath", () => {
+  const source = readFileSync(join(import.meta.dir, "workspace-files.tsx"), "utf8")
+  expect(source).toContain("isSafeWorkspacePath")
+  expect(source).toContain("focusPath")
+  expect(source).not.toContain("const result = await props.search(trimmed)")
+  expect(source).toContain("rowRefs.clear()")
+  expect(source).toContain("if (!props.connected)")
+  expect(source).toContain("const activeScope = scopeKey()")
+})
+
+test("workspace navigation never reinterprets an external absolute path as a relative match", async () => {
+  const { isSafeWorkspacePath } = await import("./workspace-files")
+  for (const path of ["/other/repo/page.html", "C:/other/page.html", "\\\\server\\docs\\x", "~/page.html", "."]) expect(isSafeWorkspacePath(path), path).toBe(false)
+  expect(isSafeWorkspacePath("src/other/page.html")).toBe(true)
 })

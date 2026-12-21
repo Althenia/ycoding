@@ -173,6 +173,78 @@ describe("remote team facts", () => {
     } finally { await h.stop() }
   })
 
+  test("an open Office follows direct child admissions on inventory invalidation without a parent tool event", async () => {
+    const children: ReturnType<typeof task>[] = []
+    const h = await setup((_operation, root, cursor) => {
+      expect(root).toBe("ses_a")
+      expect(cursor).toBeUndefined()
+      return { ok: true, value: { data: children, summary: { total: children.length, active: children.length, running: children.length, waiting: 0 }, cursor: {} } }
+    }, undefined, request => {
+      if (request.operation !== "session.family.activity") return "default"
+      expect(request.sessionID).toBe("ses_a")
+      expect(request.input?.sessionIDs).toEqual(children.map(child => child.sessionID))
+      return { ok: true, value: { data: [{ sessionID: "ses_a", executing: false }, ...children.map(child => ({ sessionID: child.sessionID, executing: true }))] } }
+    })
+    try {
+      h.store.watchTeam(true)
+      h.store.watchFamilyActivity(true)
+      await h.store.selectSession("ses_a")
+      await waitFor(() => h.store.state().familyActivity?.status === "ready" && h.store.state().team?.shellStatus === "ready")
+      const actors = () => projectOffice(officeInputFromRemote(h.store.state()), defaultOfficePreferences).actors.map(actor => actor.sessionID).sort()
+      expect(actors()).toEqual(["ses_a"])
+      const shellReads = () => h.sent.filter(operation => operation === "session.team.shell.list").length
+      const initial = shellReads()
+      children.push(task("ses_first"), task("ses_second"))
+      h.relay.pushSessions([])
+      await waitFor(() => shellReads() > initial && h.store.state().team?.shellStatus === "ready" && h.store.state().familyActivity?.members.length === 3)
+      expect(actors()).toEqual(["ses_a", "ses_first", "ses_second"])
+      expect(h.sent.filter(operation => operation === "session.subagent.list")).toHaveLength(2)
+      expect(shellReads()).toBe(initial + 1)
+      expect(h.store.state().activeSessionID).toBe("ses_a")
+    } finally { await h.stop() }
+  })
+
+  test("Office coalesces inventory storms and ignores delayed roster replies after a root change", async () => {
+    const clock = createRemoteStoreClock()
+    const late = Promise.withResolvers<RelayHandlerOutcome>()
+    const reads: string[] = []
+    const roster = (id: string) => ({ ok: true as const, value: { data: [task(`ses_child_${id}`, id)], summary: { total: 1, active: 1, running: 1, waiting: 0 }, cursor: {} } })
+    const h = await setup((_operation, root, cursor) => {
+      if (!root || cursor !== undefined) throw new Error("Expected the first roster page")
+      reads.push(root)
+      return reads.length === 2 ? late.promise : roster(root)
+    }, undefined, request => {
+      if (request.operation !== "session.family.activity") return "default"
+      const id = request.sessionID
+      expect(request.input?.sessionIDs).toEqual([`ses_child_${id}`])
+      return { ok: true, value: { data: [{ sessionID: id, executing: false }, { sessionID: `ses_child_${id}`, executing: true }] } }
+    }, clock)
+    try {
+      h.store.watchTeam(true)
+      h.store.watchFamilyActivity(true)
+      await h.store.selectSession("ses_a")
+      await waitFor(() => h.store.state().familyActivity?.status === "ready")
+      const initialShells = h.sent.filter(name => name === "session.team.shell.list").length
+      for (let i = 0; i < 24; i++) h.relay.pushSessions([])
+      h.relay.pushStatus(["ses_barrier"], [])
+      await waitFor(() => h.store.state().sessionStatus?.running.has("ses_barrier") === true)
+      await clock.advanceBy(1_500)
+      expect(h.sent.filter(name => name === "session.subagent.list")).toHaveLength(2)
+      await waitFor(() => reads.length === 2)
+      expect(h.sent.filter(name => name === "session.team.shell.list").length).toBeGreaterThan(initialShells)
+      await h.store.selectSession("ses_b")
+      late.resolve(roster("ses_a"))
+      await waitFor(() => h.store.state().familyActivity?.rootID === "ses_b" && h.store.state().familyActivity?.status === "ready")
+      h.store.watchFamilyActivity(false)
+      h.relay.pushSessions([])
+      h.relay.pushStatus(["ses_settled"], [])
+      await waitFor(() => h.store.state().sessionStatus?.running.has("ses_settled") === true)
+      await clock.advanceBy(60_000)
+      expect(reads).toEqual(["ses_a", "ses_a", "ses_b"])
+      expect(h.store.state().team?.tasks.map(item => item.sessionID)).toEqual(["ses_child_ses_b"])
+    } finally { late.resolve("default"); await h.stop() }
+  })
+
   test("an inventory invalidation reconciles family shell deletions without a running-status transition", async () => {
     let live = true
     const h = await setup(() => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }), undefined, (request) => {
@@ -1041,5 +1113,117 @@ describe("remote team facts", () => {
       await Bun.sleep(20)
       expect(test.store.state().teamCues).toEqual([])
     } finally { await test.stop() }
+  })
+
+  test("restartTeamShell confirms the new execution ID, reloads shells, and enforces PID guards on stop and restart", async () => {
+    let restarted = false
+    const test = await setup(
+      () => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }),
+      undefined,
+      (request) => {
+        if (request.operation === "session.team.shell.list") {
+          return {
+            ok: true,
+            value: {
+              data: restarted
+                ? [
+                    { id: "sh_stopped", ownerID: "ses_a", command: "sleep 90", status: "exited", pid: 4100, exit: 0, startedAt: 1, completedAt: 2 },
+                    { id: "sh_restarted", ownerID: "ses_a", command: "sleep 90", status: "running", pid: 4200, startedAt: 3 },
+                  ]
+                : [
+                    { id: "sh_stopped", ownerID: "ses_a", command: "sleep 90", status: "exited", pid: 4100, exit: 0, startedAt: 1, completedAt: 2 },
+                    { id: "sh_live", ownerID: "ses_a", command: "sleep 90", status: "running", pid: 4300, startedAt: 2 },
+                  ],
+            },
+          }
+        }
+        if (request.operation === "session.team.shell.control" && request.input?.action === "restart") {
+          restarted = true
+          return { ok: true, value: { shellID: "sh_restarted" } }
+        }
+        if (request.operation === "session.team.shell.control" && request.input?.action === "stop") {
+          return { ok: true, value: {} }
+        }
+        return "default"
+      },
+    )
+    try {
+      test.store.watchTeam(true)
+      await test.store.selectSession("ses_a")
+      await waitFor(() => test.store.state().team?.shellStatus === "ready")
+
+      const staleStop = await test.store.killTeamShell("sh_live", 9999)
+      expect(staleStop.status).toBe("failed")
+      const staleRestart = await test.store.restartTeamShell("sh_stopped", 9999)
+      expect(staleRestart.status).toBe("failed")
+      expect(test.relay.requests.filter((request) => request.operation === "session.team.shell.control")).toHaveLength(0)
+
+      const okRestart = await test.store.restartTeamShell("sh_stopped", 4100)
+      expect(okRestart).toEqual({ status: "ok", message: "", shellID: "sh_restarted" })
+      expect(test.store.state().team?.shells.some((shell) => shell.id === "sh_restarted" && shell.status === "running")).toBe(true)
+
+      const okStop = await test.store.killTeamShell("sh_restarted", 4200)
+      expect(okStop).toEqual({ status: "ok", message: "" })
+      expect(
+        test.relay.requests
+          .filter((request) => request.operation === "session.team.shell.control")
+          .map((request) => request.input),
+      ).toEqual([
+        { shellID: "sh_stopped", action: "restart" },
+        { shellID: "sh_restarted", action: "stop" },
+      ])
+    } finally {
+      await test.stop()
+    }
+  })
+
+  test("loadTeamControls('shells') refreshes shells only and coalesces overlapping reads without duplicate trailing fetches", async () => {
+    const gate = Promise.withResolvers<RelayHandlerOutcome>()
+    let shellReads = 0
+    const test = await setup(
+      () => ({ ok: true, value: { data: [task("ses_child")], summary: { total: 1, active: 1, running: 1, waiting: 0 }, cursor: {} } }),
+      undefined,
+      (request) => {
+        if (request.operation === "session.team.shell.list") {
+          shellReads += 1
+          if (shellReads === 2) return gate.promise
+          return {
+            ok: true,
+            value: {
+              data: [{ id: "sh_live", ownerID: "ses_a", command: "sleep 90", status: "running", pid: 4400, startedAt: 1 }],
+            },
+          }
+        }
+        return "default"
+      },
+    )
+    try {
+      test.store.watchTeam(true)
+      await test.store.selectSession("ses_a")
+      await waitFor(() => test.store.state().team?.shellStatus === "ready")
+      const economicsBefore = test.relay.requests.filter((request) => request.operation === "session.team.economics").length
+      const sideChatsBefore = test.relay.requests.filter((request) => request.operation === "session.side-chat.list").length
+      expect(shellReads).toBe(1)
+
+      const first = test.store.loadTeamControls("shells")
+      const second = test.store.loadTeamControls("shells")
+      await waitFor(() => shellReads === 2)
+
+      gate.resolve({
+        ok: true,
+        value: {
+          data: [{ id: "sh_live", ownerID: "ses_a", command: "sleep 90", status: "exited", pid: 4400, exit: 0, startedAt: 1, completedAt: 2 }],
+        },
+      })
+      await Promise.all([first, second])
+      await Bun.sleep(20)
+      expect(shellReads).toBe(2)
+      expect(test.store.state().team?.shells[0]?.status).toBe("exited")
+      expect(test.relay.requests.filter((request) => request.operation === "session.team.economics").length).toBe(economicsBefore)
+      expect(test.relay.requests.filter((request) => request.operation === "session.side-chat.list").length).toBe(sideChatsBefore)
+    } finally {
+      gate.resolve("default")
+      await test.stop()
+    }
   })
 })

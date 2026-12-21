@@ -403,9 +403,15 @@ describe("remote Office presentation", () => {
       expect(await until(page, `document.activeElement?.id === 'pending-requests'`)).toBe(true)
 
       const before = await page.evaluate(`remoteOperationReport()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, transports: (decodeNumber)(record["transports"]), operations: (decodeDictionary(decodeNumber))(record["operations"]) } })
-      await page.evaluate(`[...document.querySelectorAll('#pending-requests button')].find((button) => button.textContent.trim() === 'Allow once').click()`)
-      expect(await until(page, `(remoteOperationReport().operations['session.permission.reply'] ?? 0) === ${(before.operations["session.permission.reply"] ?? 0) + 1}`)).toBe(true)
-      expect(await page.evaluate(`document.querySelector('#pending-requests')?.textContent.includes('human decision') ?? false`)).toBe(true)
+      const sending = await page.evaluate(`(() => {
+        const button = [...document.querySelectorAll('#pending-requests button')].find(button => button.textContent.trim() === 'Allow once')
+        const request = button.closest('.request--permission')
+        button.click()
+        return request.textContent.includes('Sending human decision') && button.disabled
+      })()`)
+      expect(sending).toBe(true)
+      expect(await until(page, `!document.querySelector('#pending-requests .request--permission')`)).toBe(true)
+      expect(await page.evaluate(`remoteOperationReport().operations['session.permission.reply']`)).toBe((before.operations["session.permission.reply"] ?? 0) + 1)
     } finally {
       await page.close()
     }
@@ -683,6 +689,7 @@ async function openRemote(query: string, width = 1440, prepare?: (page: Page) =>
   await page.setViewport(width, 900)
   await prepare?.(page)
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${query}`)
+  await page.evaluate(`document.readyState === 'complete' || new Promise(resolve => window.addEventListener('load', () => resolve(true), { once: true }))`)
   for (let attempt = 0; attempt < 50; attempt += 1) {
     if (await page.evaluate(`document.querySelector('.app') !== null`)) return page
     await Bun.sleep(100)
@@ -694,3 +701,144 @@ async function openRemote(query: string, width = 1440, prepare?: (page: Page) =>
 async function ready() {
   return fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((response) => response.ok).catch(() => false)
 }
+
+async function officeJump(page: Page, screen: number) {
+  await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-navigate', { detail: ${screen} }))`)
+}
+
+async function pressOffice(page: Page, selector: string) {
+  const center = await page.evaluate(`(async () => {
+    await document.fonts.ready
+    await Promise.allSettled(document.getAnimations().filter(animation => Number.isFinite(animation.effect.getTiming().iterations)).map(animation => animation.finished))
+    const button = document.querySelector(${JSON.stringify(selector)})
+    button.scrollIntoView({block:'nearest'})
+    const b = button.getBoundingClientRect(), x = b.x + b.width/2, y = b.y + b.height/2
+    return button.contains(document.elementFromPoint(x,y)) ? [x,y] : []
+  })()`, decodeArray(decodeNumber))
+  expect(center.length, selector).toBe(2)
+  await page.mouse("mousePressed", center[0]!, center[1]!)
+  await page.mouse("mouseReleased", center[0]!, center[1]!)
+}
+
+test("Office map reloads keep the exact room roster and return only the current Session actor to the floor", async () => {
+  const query = "view=chat&team=two&childTranscript=ready&presentation=office&device_id=dev_studio&session_id="
+  const page = await browser!.openPage()
+  try {
+    for (const id of ["ses_child", "ses_fixture", "ses_child"]) {
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${query}${id}`)
+      expect(await until(page, `Array.from(document.querySelectorAll('.office-rooms__count')).reduce((total, row) => total + Number(row.innerText), 0) === 3`, 150)).toBe(true)
+      expect(await page.evaluate(`Array.from(document.querySelectorAll('.office-roster__row'), row => row.dataset.sessionId).sort()`)).toEqual(["ses_child", "ses_fixture", "ses_second"])
+      expect(await page.evaluate(`document.querySelector('.office-roster__row[aria-current=true]')?.dataset.sessionId`)).toBe(id)
+      await page.evaluate(`location.hash = '#screen/87'`)
+      expect(await until(page, `document.querySelectorAll('.office-floor__desk').length === 3`)).toBe(true)
+      expect(await page.evaluate(`Array.from(document.querySelectorAll('.office-floor__desk[aria-pressed=true]'), desk => desk.dataset.sessionId)`)).toEqual([id])
+      expect(await page.evaluate(`document.querySelector('.office-floor__task')?.dataset.sessionId`)).toBe(id)
+      expect(await page.evaluate(`remoteMutationReport()`)).toEqual([])
+    }
+  } finally { await page.close() }
+}, 45_000)
+
+test("Office floor selects the exact live task without opening the map or changing the saved view", async () => {
+  const page = await openRemote("view=chat&team=two&childTranscript=ready&presentation=conversation&theme=dark")
+  try {
+    expect(await until(page, `!!document.querySelector('#opsNav')`)).toBe(true)
+    await officeJump(page, 87)
+    expect(await until(page, `document.querySelectorAll('.office-floor__desk').length === 3`)).toBe(true)
+    expect(await page.evaluate(`!!document.querySelector('.office-canvas-host canvas')`)).toBe(false)
+    expect(await page.evaluate(`getComputedStyle(document.querySelector('.office-floor .preferences__inner')).animationDuration`)).toBe("0.26s")
+    await pressOffice(page, '.office-floor__desk[data-session-id="ses_second"]')
+    expect(await until(page, `document.querySelector('.office-floor__task')?.textContent.includes('Inspect source')`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.office-floor__desk[aria-pressed=true]')?.textContent.trim()`)).toBe("researcher")
+    await pressOffice(page, '.office-floor__task')
+    expect(await until(page, `document.querySelector('[data-detail=agent] .team-ops__detail-desc')?.textContent === 'Inspect source'`)).toBe(true)
+    await pressOffice(page, '.op-page__back')
+    expect(await until(page, `!!document.querySelector('.office-floor__desk[data-session-id="ses_second"][aria-pressed=true]')`)).toBe(true)
+    expect(await page.evaluate(`document.activeElement.dataset.sessionId`)).toBe("ses_second")
+    await pressOffice(page, '.office-floor__team')
+    expect(await until(page, `!!document.querySelector('[data-ops-workspace=team] .team-ops__tree')`)).toBe(true)
+    await officeJump(page, 87)
+    await officeJump(page, 1)
+    expect(await until(page, `!!document.querySelector('.conversation-pane') && !document.querySelector('.app--office')`)).toBe(true)
+    expect(await page.evaluate(`remoteOperationReport().operations['session.prompt'] ?? 0`)).toBe(0)
+  } finally { await page.close() }
+}, 45_000)
+
+test("Office floor fits the three reference sizes, routes to settings and follows a room occupant", async () => {
+  const page = await openRemote("view=chat&team=two&childTranscript=ready&presentation=conversation&theme=dark&inspectOffice=1")
+  try {
+    await page.setReducedMotion(true)
+    expect(await until(page, `!!document.querySelector('#opsNav')`)).toBe(true)
+    await page.setViewport(375, 812)
+    await officeJump(page, 87)
+    expect(await until(page, `document.querySelectorAll('.office-floor__desk').length === 3`)).toBe(true)
+    for (const [width, height, span, tall] of [[375, 812, 339, 302], [950, 816, 613, 306], [1363, 936, 924, 306]] as const) {
+      await page.setViewport(width, height)
+      expect(await until(page, `(() => {
+        const room=document.querySelector('.office-floor__desks'), b=room?.getBoundingClientRect()
+        return b && Math.abs(b.width-${span}) < 1 && Math.abs(b.height-${tall}) < 1 && room.scrollWidth<=room.clientWidth && document.documentElement.scrollWidth<=innerWidth
+      })()`), `Office geometry at ${width}`).toBe(true)
+      await Bun.write(join(captures, `desks-${width}.png`), Buffer.from(await page.screenshot(), "base64"))
+    }
+    await page.setViewport(375, 812)
+    expect(await page.evaluate(`getComputedStyle(document.querySelector('.office-floor .preferences__inner')).animationName`)).toBe("none")
+    await pressOffice(page, '.office-floor__desk[data-session-id="ses_second"]')
+    await pressOffice(page, '.office-floor__settings')
+    expect(await until(page, `!!document.querySelector('#office-settings')`)).toBe(true)
+    await pressOffice(page, '.top-bar__settings-close')
+    expect(await until(page, `!!document.querySelector('.office-floor__map')`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.office-floor__task')?.dataset.sessionId`)).toBe("ses_second")
+    await pressOffice(page, '.office-floor__map')
+    expect(await until(page, `!!document.querySelector('.office-workspace canvas') && !!document.querySelector('.office-rooms__chip[data-room=block] .office-rooms__count')?.textContent.match(/[1-9]/)`, 150)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.office-roster__row[aria-current=true]')?.dataset.sessionId`)).toBe("ses_second")
+    expect(await page.evaluate(`document.querySelector('.office-workspace').scrollWidth <= innerWidth`)).toBe(true)
+    await pressOffice(page, '.office-rooms__chip[data-room=block]')
+    expect(await until(page, `!!document.querySelector('.office-room-card [data-session-id="ses_child"]')`, 100)).toBe(true)
+    await pressOffice(page, '.office-room-card [data-session-id="ses_child"]')
+    expect(await until(page, `document.querySelector('.office-floor__task')?.textContent.includes('Fix flaky suite')`)).toBe(true)
+    await pressOffice(page, '.office-floor__task')
+    expect(await until(page, `document.querySelector('[data-detail=agent] .team-ops__detail-desc')?.textContent === 'Fix flaky suite'`)).toBe(true)
+  } finally { await page.close() }
+}, 60_000)
+
+test("Office floor uses a single header and an unclipped close button with the selected page in view", async () => {
+  const page = await openRemote("view=chat&team=two&presentation=conversation&theme=light", 375)
+  try {
+    expect(await until(page, `!!document.querySelector('#opsNav')`)).toBe(true)
+    await officeJump(page, 87)
+    expect(await until(page, `document.querySelectorAll('.office-floor__desk').length === 3`)).toBe(true)
+    for (const width of [375, 950, 1363]) {
+      await page.setViewport(width, 900)
+      expect(await until(page, `(() => {
+        const bar = document.querySelector('.office-bar'), row = document.querySelector('.office-floor .preferences__rail [aria-current=page]')
+        const bounds = row.closest('nav').getBoundingClientRect(), selected = row.getBoundingClientRect()
+        return !document.querySelector('.app__head .top-bar')?.getClientRects().length && bar.lastElementChild.getBoundingClientRect().right <= innerWidth &&
+          (innerWidth <= 760 || (selected.top >= bounds.top && selected.bottom <= bounds.bottom))
+      })()`, 15), `header and selected row at ${width}`).toBe(true)
+    }
+    await page.evaluate(`document.querySelector('.office-floor__desk[data-session-id="ses_second"]').focus()`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    expect(await page.evaluate(`document.querySelector('.office-floor__task')?.dataset.sessionId`)).toBe("ses_second")
+    await page.evaluate(`[...document.querySelectorAll('.fixture__controls button')].find(button => button.textContent.includes('disconnect and reconnect')).click()`)
+    expect(await until(page, `remoteOperationReport().operations['session.subagent.list'] > 1 && document.querySelector('.office-floor__task:not(:disabled)')?.dataset.sessionId === 'ses_second'`)).toBe(true)
+    await page.pressEscape()
+    expect(await until(page, `!!document.querySelector('.conversation-pane') && !document.querySelector('.office-floor')`)).toBe(true)
+    expect(await page.evaluate(`performance.getEntriesByType('resource').some(entry => entry.name.includes('/office/create-game'))`)).toBe(false)
+  } finally { await page.close() }
+}, 35_000)
+
+test("Office floor returns to a preferred detailed map without rewriting the saved presentation", async () => {
+  const page = await openRemote("view=chat&presentation=office&team=two&inspectOffice=1")
+  try {
+    expect(await until(page, `!!document.querySelector('.office-workspace canvas')`, 150)).toBe(true)
+    await pressOffice(page, '.office-rooms__chip:not([data-room])')
+    expect(await until(page, `!!document.querySelector('.office-floor__desk')`)).toBe(true)
+    await pressOffice(page, '.office-bar [aria-label="Close Office floor"]')
+    expect(await until(page, `!!document.querySelector('.office-workspace canvas')`, 100)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.presentation-switch [aria-checked=true]')?.textContent.trim()`)).toBe("Office")
+    await officeJump(page, 87)
+    expect(await until(page, `!!document.querySelector('.office-floor__map')`)).toBe(true)
+    await pressOffice(page, '.office-floor__map')
+    await pressOffice(page, '.presentation-switch [aria-checked=false]')
+    expect(await until(page, `!!document.querySelector('.conversation-pane') && !document.querySelector('.office-workspace')`)).toBe(true)
+  } finally { await page.close() }
+}, 45_000)

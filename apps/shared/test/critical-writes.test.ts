@@ -8,6 +8,7 @@ const intent = [
   ["session.switchAgent", { agent: "reviewer" }],
   ["session.prompt", { text: "hello" }],
   ["session.command", { command: "build", arguments: "" }],
+  ["session.pending.edit", { messageID: "msg_1", expectedRevision: 0, text: "new" }],
   ["session.pending.steer", { messageID: "msg_1" }],
   ["session.pending.remove", { messageID: "msg_1" }],
 ] as const
@@ -295,5 +296,51 @@ test("session.autonomy.set is a top-priority decision and interrupt/remove bypas
       .filter((r) => r.sessionID === sessionID)
       .map((r) => r.operation)
     expect(sent).toEqual(["session.interrupt", "session.remove"])
+  } finally { f.transport.close() }
+})
+
+test("ordinary pending reads opt into revisions and keep old results without an edit affordance", async () => {
+  const f = transportFixture()
+  const socket = f.sockets[0]!
+  try {
+    const read = f.transport.request("session.pending.list", { sessionID })
+    expect(socket.requests().at(-1)).toMatchObject({ operation: "session.pending.list", sessionID, input: { includeEditRevision: true } })
+    const value = { data: [{ id: "msg_1", sessionID, type: "user", admittedSeq: 1, timeCreated: 1, delivery: "queue", data: { text: "before" } }] }
+    socket.result(socket.dispatches.at(-1)!, value)
+    expect(await read).toEqual({ status: "ok", value })
+  } finally { f.transport.close() }
+})
+
+test("a queued edit occupies an intent slot once and a lost acknowledgement never becomes remove and resend", async () => {
+  const f = transportFixture()
+  const socket = f.sockets[0]!
+  try {
+    for (let i = 0; i < 24; i++) void f.transport.request("session.list")
+    const input = { messageID: "msg_edit", expectedRevision: 0, text: "changed" }
+    const edit = f.transport.request("session.pending.edit", { sessionID, input })
+    expect(socket.requests().at(-1)).toMatchObject({ operation: "session.pending.edit", sessionID, input })
+    socket.drop(1012, "restart")
+    expect((await edit).status).toBe("unknown")
+    f.advance(2)
+    f.sockets[1]!.open()
+    expect(f.sockets.flatMap((s) => s.requests().filter((r) => r.operation !== "session.list").map((r) => r.operation)))
+      .toEqual(["session.pending.edit"])
+  } finally { f.transport.close() }
+})
+
+test("workspace capability opt-in preserves route choices with and without a revision", async () => {
+  const f = transportFixture()
+  const socket = f.sockets[0]!
+  const workspaceID = "wsp_meeting"
+  const input = { include_voice_routes: true }
+  const choices = [{ provider: "openai", model: "fixture", label: "Voice", token: "a".repeat(64), selected: true }]
+  try {
+    for (const voice_routes of [{ choices }, { choices, revision: "b".repeat(64) }]) {
+      const read = f.transport.request("meeting.capabilities", { workspaceID, input })
+      expect(socket.requests().at(-1)).toMatchObject({ operation: "meeting.capabilities", workspaceID, input })
+      const value = { enabled: true, configured: true, providers: ["openai"], voice_routes }
+      socket.result(socket.dispatches.at(-1)!, value)
+      expect(await read).toEqual({ status: "ok", value })
+    }
   } finally { f.transport.close() }
 })

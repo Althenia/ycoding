@@ -219,17 +219,21 @@ export function buildUsageDockSeries(
   }
 }
 
+export function dockCost(cost: number, unpriced: number) {
+  return unpriced > 0 ? `${money(cost)} (${unpriced} unpriced)` : money(cost)
+}
+
 export function usageDockProjectRows(
   report: UsageReport | undefined,
   metric: UsageDockMetric,
 ): readonly UsageDockProjectRow[] {
   if (!report) return []
-  return report.rows.map(row => {
+  return report.rows.filter(row => row.key !== "" && row.key !== "global").map(row => {
     const tokens = row.tokens.input + row.tokens.output
     const tokensMeasured = (row.usageReportedRequests ?? row.physical) > 0
     const valueText = metric === "cost"
       ? row.cost !== undefined
-        ? money(row.cost)
+        ? dockCost(row.cost, row.costCoverage?.unpricedRequests ?? 0)
         : "Not priced"
       : tokensMeasured
         ? compactTokens(tokens)

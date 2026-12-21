@@ -60,6 +60,7 @@ pub(super) enum Kind {
 
 enum Rule {
     Text,
+    Channel(usize),
     Id,
     Time,
     Nonnegative,
@@ -121,6 +122,10 @@ pub(super) fn document(kind: Kind, value: &JsonValue) -> Result<JsonValue, Error
             ("state", Rule::Enum(&["temporary", "final"]), false),
             ("model", Rule::Id, false),
             ("createdAt", Rule::Time, false),
+            ("originalText", Rule::Channel(16384), true),
+            ("translatedText", Rule::Channel(16384), true),
+            ("targetLanguage", Rule::Channel(64), true),
+            ("provider", Rule::Channel(32), true),
         ],
         Kind::Finding => &[
             ("id", Rule::Id, false),
@@ -263,6 +268,9 @@ pub(super) fn document(kind: Kind, value: &JsonValue) -> Result<JsonValue, Error
         };
         let valid = match (rule, value) {
             (Rule::Text, JsonValue::String(_)) => true,
+            (Rule::Channel(max), JsonValue::String(value)) => {
+                value.len() <= *max && !value.code_units().all(js_space)
+            }
             (Rule::Id, JsonValue::String(value)) => !value.is_empty(),
             (Rule::Time, JsonValue::String(value)) => value.as_str().is_some_and(timestamp),
             (Rule::Enum(values), JsonValue::String(value)) => {
@@ -321,7 +329,8 @@ pub(super) fn document(kind: Kind, value: &JsonValue) -> Result<JsonValue, Error
     }
     if matches!(kind, Kind::Segment)
         && (number(&output, "endMs")? < number(&output, "startMs")?
-            || text(&output, "rawText")?.code_units().all(js_space))
+            || text(&output, "rawText")?.code_units().all(js_space)
+            || field(&output, "translatedText").is_ok() != field(&output, "targetLanguage").is_ok())
     {
         return Err(invalid());
     }

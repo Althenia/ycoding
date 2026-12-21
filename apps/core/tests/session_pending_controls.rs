@@ -344,3 +344,234 @@ async fn withdrawal_and_promotion_share_one_inbox_lock() {
     }
     assert!(service.pending_list(&one).unwrap().is_empty());
 }
+
+#[compio::test]
+async fn queued_edit_replays_in_place_and_promotes_only_the_latest_text_once() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let one = session::Id::new("ses_one").unwrap();
+    let direct = request(
+        "editable",
+        r#"{"type":"user","data":{"text":"first","metadata":{"inputOrigin":"direct","skills":[{"id":"proof"}],"context":{"part":3}},"agents":[{"name":"reviewer"}],"files":[{"mime":"text/plain","name":"proof.txt","content":{"type":"managed","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","bytes":17,"path":"attachments/sha256/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]},"delivery":"queue"}"#,
+    );
+    let id = &direct.id;
+    service.admit(direct.clone()).await.unwrap();
+    let receipt = service.admission(&one, id, "user").unwrap().unwrap();
+    let next = admit(
+        &service,
+        "next",
+        r#"{"type":"user","data":{"text":"second","metadata":{"inputOrigin":"direct"}},"delivery":"queue"}"#,
+    ).await;
+    let before = service.pending_list(&one).unwrap();
+    let initial = session_pending::UserData::decode(&before[0].data).unwrap();
+    assert_eq!(
+        ycoding_core::session::pending::edit_revision(&before[0]),
+        Some(0)
+    );
+    let log = service.log(&one, None, 20).unwrap();
+    assert_eq!(
+        service
+            .edit_pending(&one, id, 0, " revised 🐚 ".into(), 20)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        service.edit_pending(&one, id, 0, "late".into(), 21).await,
+        Err(Error::Domain {
+            kind: "pending_edit_stale",
+            ..
+        })
+    ));
+    service.admit(direct.clone()).await.unwrap();
+    assert_eq!(service.admission(&one, id, "user").unwrap(), Some(receipt));
+    let after = service.pending_list(&one).unwrap();
+    assert_eq!(&after[1..], &before[1..]);
+    assert_eq!(after[0].id, before[0].id);
+    assert_eq!(after[0].admitted_seq, before[0].admitted_seq);
+    assert_eq!(after[0].time_created, before[0].time_created);
+    assert_eq!(after[0].delivery, before[0].delivery);
+    let expected = session_pending::UserData {
+        text: " revised 🐚 ".into(),
+        ..initial
+    };
+    assert_eq!(
+        session_pending::UserData::decode(&after[0].data).unwrap(),
+        expected
+    );
+    assert_eq!(
+        ycoding_core::session::pending::edit_revision(&after[0]),
+        Some(1)
+    );
+    let edits = service.log(&one, log.watermark, 20).unwrap();
+    assert_eq!(edits.events.len(), 1);
+    assert_eq!(
+        edits.events[0].event.0.event_type.as_str(),
+        Some("session.input.edited")
+    );
+    let mut history = store
+        .snapshot()
+        .unwrap()
+        .scan::<EventTable>(Bound::Unbounded, Bound::Unbounded, 20)
+        .unwrap();
+    history.sort_by_key(|event| event.seq);
+    let rebuilt = support::store();
+    rebuilt
+        .submit(move |tx| {
+            for event in history {
+                projector::fold(tx, &event)?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let replay = Service::new(rebuilt.client());
+    assert_eq!(replay.pending_list(&one).unwrap(), after);
+    assert!(service.promote_next_queued(&one, 22).await.unwrap());
+    let promoted = user(&service, id);
+    assert_eq!(promoted.text, expected.text);
+    assert_eq!(promoted.metadata, expected.metadata);
+    assert_eq!(promoted.agents, expected.agents);
+    assert_eq!(promoted.files, expected.files);
+    assert!(matches!(
+        service
+            .edit_pending(&one, id, 1, "too late".into(), 23)
+            .await,
+        Err(Error::Domain {
+            kind: "pending_input_not_found",
+            ..
+        })
+    ));
+    service.admit(direct).await.unwrap();
+    assert_eq!(service.pending_list(&one).unwrap(), after[1..]);
+    assert!(service.promote_next_queued(&one, 24).await.unwrap());
+    assert_eq!(user(&service, &next).text.as_str(), Some("second"));
+    assert!(!service.promote_next_queued(&one, 25).await.unwrap());
+}
+
+#[compio::test]
+async fn queued_edit_refusals_leave_unowned_structured_and_retired_inputs_unchanged() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let one = session::Id::new("ses_one").unwrap();
+    let two = session::Id::new("ses_two").unwrap();
+    let direct = r#"{"type":"user","data":{"text":"mine","metadata":{"inputOrigin":"direct"}},"delivery":"queue"}"#;
+    let id = admit(&service, "mine", direct).await;
+    for (name, input) in [
+        (
+            "synthetic",
+            r#"{"type":"synthetic","data":{"text":"not mine"},"delivery":"queue"}"#,
+        ),
+        (
+            "plugin",
+            r#"{"type":"user","data":{"text":"plugin","metadata":{"inputOrigin":"plugin"}},"delivery":"queue"}"#,
+        ),
+        (
+            "unattributed",
+            r#"{"type":"user","data":{"text":"unknown"},"delivery":"queue"}"#,
+        ),
+        (
+            "native",
+            r#"{"type":"user","data":{"text":"native","metadata":{"inputOrigin":"direct","nativeSource":"external"}},"delivery":"queue"}"#,
+        ),
+        (
+            "context",
+            r#"{"type":"user","data":{"text":"evidence","metadata":{"inputOrigin":"direct","sharedContext":{}}},"delivery":"queue"}"#,
+        ),
+    ] {
+        let other = admit(&service, name, input).await;
+        let before = service.pending(&other).unwrap().unwrap();
+        assert_eq!(ycoding_core::session::pending::edit_revision(&before), None);
+        assert!(matches!(
+            service
+                .edit_pending(&one, &other, 0, "replace".into(), 20)
+                .await,
+            Err(Error::Domain {
+                kind: "pending_edit_invalid",
+                ..
+            })
+        ));
+        assert_eq!(service.pending(&other).unwrap(), Some(before));
+    }
+    let before = service.log(&one, None, 20).unwrap();
+    assert!(matches!(
+        service
+            .edit_pending(&two, &id, 0, "foreign".into(), 21)
+            .await,
+        Err(Error::Domain {
+            kind: "pending_input_not_found",
+            ..
+        })
+    ));
+    assert!(matches!(
+        service.edit_pending(&one, &id, 0, "  \n".into(), 22).await,
+        Err(Error::Domain {
+            kind: "pending_edit_invalid",
+            ..
+        })
+    ));
+    assert_eq!(service.log(&one, None, 20).unwrap(), before);
+    service
+        .control_pending(&one, &id, Control::Steer, 23)
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .edit_pending(&one, &id, 0, "changed".into(), 24)
+            .await,
+        Err(Error::Domain {
+            kind: "pending_edit_invalid",
+            ..
+        })
+    ));
+    service
+        .control_pending(&one, &id, Control::Remove, 25)
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .edit_pending(&one, &id, 0, "removed".into(), 26)
+            .await,
+        Err(Error::Domain {
+            kind: "pending_input_not_found",
+            ..
+        })
+    ));
+    assert!(service.pending(&id).unwrap().is_none());
+}
+
+#[compio::test]
+async fn concurrent_edits_and_promotion_commit_at_most_one_replacement() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let one = session::Id::new("ses_one").unwrap();
+    let id = admit(
+        &service,
+        "race",
+        r#"{"type":"user","data":{"text":"original","metadata":{"inputOrigin":"direct"}},"delivery":"queue"}"#,
+    ).await;
+    let (first, second, promotion) = futures_util::join!(
+        service.edit_pending(&one, &id, 0, "a".into(), 20),
+        service.edit_pending(&one, &id, 0, "b".into(), 20),
+        service.promote_next_queued(&one, 21)
+    );
+    assert!(promotion.unwrap());
+    let mut text = "original";
+    for (result, replacement) in [(first, "a"), (second, "b")] {
+        match result {
+            Ok(1) => {
+                assert_eq!(text, "original");
+                text = replacement;
+            }
+            Err(Error::Domain {
+                kind: "pending_input_not_found" | "pending_edit_stale",
+                ..
+            }) => {}
+            other => panic!("unexpected edit: {other:?}"),
+        }
+    }
+    assert_eq!(user(&service, &id).text.as_str(), Some(text));
+    assert!(service.pending_list(&one).unwrap().is_empty());
+    assert!(!service.promote_next_queued(&one, 22).await.unwrap());
+}

@@ -1003,6 +1003,7 @@ async fn every_local_operation_answers_with_a_declared_typed_outcome() {
                 "session.messages",
                 "session.move",
                 "session.outstanding",
+                "session.pending.edit",
                 "session.pending.list",
                 "session.pending.remove",
                 "session.pending.steer",
@@ -1020,6 +1021,7 @@ async fn every_local_operation_answers_with_a_declared_typed_outcome() {
                 "session.question.reject",
                 "session.question.reply",
                 "session.regenerate",
+                "session.relocate",
                 "session.remove",
                 "session.rename",
                 "session.resolveSkillConflict",
@@ -1354,6 +1356,7 @@ async fn session_prompt_admits_durably_and_a_same_id_retry_reconciles_after_a_lo
                     "session.pending.list",
                     session_scope("ses_retry"),
                     v5::SessionPendingListRequest {
+                        include_edit_revision: None,
                         params: v5::SessionPendingListRequestParams {
                             session_id: text("ses_retry"),
                         },

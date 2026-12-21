@@ -47,12 +47,45 @@ function withRemote(render: () => JSX.Element, state?: Partial<RemoteStoreState>
   }
 }
 
-const board = (mode: "board" | "timeline") => withRemote(() => {
+const board = (mode: "board" | "timeline", state?: Partial<RemoteStoreState>) => withRemote(() => {
   const atelier = createAtelierView(() => false, null)
   atelier.set(mode)
   const reader = createReadingRoom(atelier, () => true, () => false)
   return <SessionBoard reader={reader} mode={mode} sessionID="ses_a" zoom={1} onZoom={() => {}} scrollTop={() => undefined}
     decisions={[]} renderDecision={() => null} onOpenUnit={() => {}} onOpenSession={() => {}} onOpenTeam={() => {}} onReturned={() => {}} />
+}, state)
+
+test("Board shows the last partial followed by its failure once, without a fabricated reply or prior progress", () => {
+  const view = { ...createSessionView("ses_a"), status: "failed", lastError: { code: "provider", message: "Stream ended early" }, messages: [
+    { kind: "user", id: "u", text: "Find the total", state: "consumed", created: 1 },
+    { kind: "assistant", id: "a1", created: 2, completed: 3, parts: [{ kind: "text", text: "Checking", phase: "commentary", ordinal: 0 }] },
+    { kind: "assistant", id: "a2", created: 4, completed: 5, parts: [{ kind: "text", text: "Subtotal 17", phase: "final_answer", ordinal: 0 }], error: "Stream ended early" },
+  ] } as const
+  const failed = board("board", { view })
+  expect(failed).toMatch(/Working result[\s\S]*Subtotal 17[\s\S]*Stream ended early/)
+  expect(failed.match(/Stream ended early/g)).toHaveLength(1)
+  expect(failed.match(/Subtotal 17/g)).toHaveLength(1)
+  expect(failed).not.toContain("No answer reported")
+  expect(failed).not.toContain("Checking")
+  const onlyFailure = board("board", { view: { ...view, messages: view.messages.slice(0, 2) } })
+  expect(onlyFailure.match(/Stream ended early/g)).toHaveLength(1)
+  expect(onlyFailure).not.toContain("Checking")
+  const interrupted = board("board", { view: { ...view, status: "interrupted", messages: [
+    view.messages[0], { ...view.messages[2], error: "User cancelled" },
+  ] } })
+  expect(interrupted).toMatch(/Working result[\s\S]*Interrupted[\s\S]*Subtotal 17[\s\S]*User cancelled/)
+  expect(interrupted).not.toContain("Stream ended early")
+  const next = board("board", { view: { ...view, status: "running", messages: [...view.messages,
+    { kind: "user", id: "u2", text: "Try again", state: "consumed", created: 6 },
+  ] } })
+  expect(next).toMatch(/data-sheet-id="agent:u"[\s\S]*Subtotal 17[\s\S]*Stream ended early/)
+  expect(next.match(/Stream ended early/g)).toHaveLength(1)
+  const recovered = board("board", { view: { ...view, status: "idle", messages: [...view.messages,
+    { kind: "assistant", id: "a3", created: 6, completed: 7, parts: [{ kind: "text", text: "Total 23", ordinal: 0 }] },
+  ] } })
+  expect(recovered.match(/Total 23/g)).toHaveLength(1)
+  expect(recovered).not.toContain("Stream ended early")
+  expect(recovered).not.toContain("Subtotal 17")
 })
 
 test("a failed check beside a successful retry has its own inspection target on the Board", () => {

@@ -17,6 +17,8 @@ const OPEN: &str = "Open Session";
 #[derive(Default)]
 pub(crate) struct Page {
     selected: Option<String>,
+    office: bool,
+    collapsed_buckets: Vec<&'static str>,
 }
 
 pub(crate) enum Outcome {
@@ -51,10 +53,64 @@ struct Panes {
 
 enum Hit {
     Entry(usize),
+    Bucket(&'static str),
     Open,
 }
 
 impl Page {
+    pub(crate) fn open(office: bool, selected: Option<String>) -> Self {
+        Self {
+            selected,
+            office,
+            collapsed_buckets: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_office(&self) -> bool {
+        self.office
+    }
+
+    pub(crate) fn selected_id(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    pub(crate) fn is_collapsed(&self, bucket: &str) -> bool {
+        self.collapsed_buckets.contains(&bucket)
+    }
+
+    pub(crate) fn toggle_bucket(&mut self, bucket: &'static str) {
+        if let Some(pos) = self.collapsed_buckets.iter().position(|&b| b == bucket) {
+            self.collapsed_buckets.remove(pos);
+        } else {
+            self.collapsed_buckets.push(bucket);
+        }
+    }
+
+    fn visible_indices(&self, nodes: &[Node<'_>]) -> Vec<usize> {
+        if self.office {
+            let rooms = office_rooms(nodes);
+            let visible: Vec<usize> = rooms
+                .iter()
+                .filter(|(bucket, _)| !self.is_collapsed(bucket))
+                .flat_map(|(_, members)| members.iter().copied())
+                .collect();
+            if !visible.is_empty() {
+                return visible;
+            }
+            return rooms.into_iter().flat_map(|(_, members)| members).collect();
+        }
+        let visible: Vec<usize> = nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, node)| (!self.is_collapsed(node.row.bucket)).then_some(i))
+            .collect();
+        if visible.is_empty() {
+            (0..nodes.len()).collect()
+        } else {
+            visible
+        }
+    }
+
     pub(crate) fn key(&mut self, app: &App, key: &Key, size: (usize, usize)) -> Outcome {
         let source = source(app);
         let Source::Chart(nodes) = source else {
@@ -64,26 +120,60 @@ impl Page {
                 _ => Outcome::None,
             };
         };
+        let visible = self.visible_indices(&nodes);
         let selected = self.index(app, &nodes);
+        let pos = visible.iter().position(|&i| i == selected).unwrap_or(0);
         let next = match key {
             Key::Escape => return Outcome::Close,
-            Key::Enter => return open(app, &nodes[selected]),
-            Key::Up | Key::Char('k') | Key::Wheel { up: true, .. } => selected.saturating_sub(1),
-            Key::Down | Key::Char('j') | Key::Wheel { up: false, .. } => {
-                (selected + 1).min(nodes.len() - 1)
+            Key::Enter => return open(app, &nodes[visible[pos]]),
+            Key::Char('o') => {
+                if self.selected.is_none() {
+                    self.selected = Some(nodes[selected].row.id.to_owned());
+                }
+                self.office = !self.office;
+                return Outcome::None;
             }
-            Key::Left => nodes[selected].parent.unwrap_or(selected),
-            Key::Right => nodes[selected]
+            Key::Char(' ') => {
+                let bucket = nodes[visible[pos]].row.bucket;
+                if let Some(&known) = SWARM_BUCKETS.iter().find(|&&b| b == bucket) {
+                    self.toggle_bucket(known);
+                }
+                let updated = self.visible_indices(&nodes);
+                if !updated.contains(&visible[pos])
+                    && let Some(&first) = updated.first()
+                {
+                    self.selected = Some(nodes[first].row.id.to_owned());
+                }
+                return Outcome::None;
+            }
+            Key::Up | Key::Char('k') | Key::Wheel { up: true, .. } => {
+                visible[pos.saturating_sub(1)]
+            }
+            Key::Down | Key::Char('j') | Key::Wheel { up: false, .. } => {
+                visible[(pos + 1).min(visible.len() - 1)]
+            }
+            Key::Left => nodes[visible[pos]].parent.unwrap_or(visible[pos]),
+            Key::Right => nodes[visible[pos]]
                 .children
                 .first()
                 .copied()
-                .unwrap_or(selected),
-            Key::Home => 0,
-            Key::End => nodes.len() - 1,
-            Key::Click { row, col } => match hit(app, &nodes, selected, size, *row, *col) {
+                .unwrap_or(visible[pos]),
+            Key::Home => visible[0],
+            Key::End => visible[visible.len() - 1],
+            Key::Click { row, col } => match hit(app, self, &nodes, selected, size, *row, *col) {
                 Some(Hit::Open) => return open(app, &nodes[selected]),
                 Some(Hit::Entry(hit)) if hit == selected => return open(app, &nodes[selected]),
                 Some(Hit::Entry(hit)) => hit,
+                Some(Hit::Bucket(bucket)) => {
+                    self.toggle_bucket(bucket);
+                    let updated = self.visible_indices(&nodes);
+                    if !updated.contains(&selected)
+                        && let Some(&first) = updated.first()
+                    {
+                        self.selected = Some(nodes[first].row.id.to_owned());
+                    }
+                    return Outcome::None;
+                }
                 None => return Outcome::None,
             },
             _ => return Outcome::None,
@@ -175,43 +265,89 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
         }
         Source::Chart(nodes) => nodes,
     };
-    if panes.top == 4 {
+    let suspended = page.office && app.terminal_hidden();
+    let battery = page.office && app.settings.office_quality() == "battery";
+    if panes.top == 4 && !page.office {
         activity(&mut canvas, &nodes, width);
     } else {
-        let at = canvas.text(3, 0, right, "Team", TEXT, true);
+        let heading = if page.office {
+            if suspended {
+                "Team · Office floor · paused"
+            } else if battery {
+                "Team · Office floor · battery saver"
+            } else {
+                "Team · Office floor"
+            }
+        } else {
+            "Team"
+        };
+        let at = canvas.text(3, 0, right, heading, TEXT, true);
         canvas.text(at, 0, right, &summary(&nodes, right - at), QUIET, false);
     }
     let selected = page.index(app, &nodes);
-    let tick = app.settings.animations().then_some(crate::ink::step(now));
-    list(&mut canvas, app, &nodes, selected, &panes, tick);
-    let node = &nodes[selected];
-    let current = app.id.as_deref() == Some(node.row.id);
-    let alert = alert(&node.row);
-    if let Some(pane) = panes.detail {
-        detail(&mut canvas, app, &nodes, selected, pane, &panes, tick);
-    } else {
-        let title = crate::terminal::safe(node.row.title);
-        let mut meta = format!("{} · {}", node.row.role, node.row.state);
-        if current {
-            meta.push_str(" · current Session");
-        }
-        canvas.text(3, height - 3, right, &format!("▸ {title}"), TEXT, true);
-        let at = canvas.text(3, height - 2, right, &meta, QUIET, false);
-        if let Some(text) = node.row.detail {
+    let tick =
+        (app.settings.animations() && !suspended && !battery).then_some(crate::ink::step(now));
+    if page.office {
+        if suspended {
+            let row = height.saturating_sub(6) / 3;
+            let w = width.saturating_sub(4).min(62);
+            let x = (width - w) / 2;
+            canvas.sheet((x, row.max(2), w, 4), ("", TEXT));
+            for y in row.max(2)..row.max(2) + 4 {
+                canvas.text(x, y, x + w, "▌", INFO, false);
+            }
             canvas.text(
-                at,
-                height - 2,
-                right,
-                &format!(" · {}", crate::terminal::safe(text)),
-                alert,
+                x + 3,
+                row.max(2) + 1,
+                x + w - 1,
+                "Office rendering paused while hidden",
+                INFO,
+                true,
+            );
+            canvas.text(
+                x + 3,
+                row.max(2) + 2,
+                x + w - 1,
+                "Focus the terminal to resume Office updates.",
+                QUIET,
                 false,
+            );
+        } else {
+            office_floor(&mut canvas, app, page, &nodes, selected, size, tick);
+        }
+        selected_footer(
+            &mut canvas,
+            app,
+            &nodes[selected],
+            width,
+            height,
+            right,
+            app.settings.office_labels(),
+        );
+    } else {
+        list(&mut canvas, app, &nodes, selected, &panes, tick);
+        if let Some(pane) = panes.detail {
+            detail(&mut canvas, app, &nodes, selected, pane, &panes, tick);
+        } else {
+            selected_footer(
+                &mut canvas,
+                app,
+                &nodes[selected],
+                width,
+                height,
+                right,
+                true,
             );
         }
     }
+    let node = &nodes[selected];
     let openable = node.row.bucket != "blocked";
+    let mode_hint = if page.office { "o tree" } else { "o office" };
+    let wide_hint = format!("↑↓ move · {mode_hint} · space collapse · enter open · esc back");
+    let mid_hint = format!("↑↓ move · {mode_hint} · enter open · esc back");
     let hint = [
-        "↑↓ move · ← parent · → child · enter open · esc back",
-        "↑↓ move · enter open · esc back",
+        wide_hint.as_str(),
+        mid_hint.as_str(),
         "enter open · esc back",
         "esc back",
     ]
@@ -227,6 +363,409 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
     .unwrap_or_default();
     canvas.text(3, footer, right, &hint, QUIET, false);
     canvas.frame(None)
+}
+
+fn selected_footer(
+    canvas: &mut Canvas,
+    app: &App,
+    node: &Node<'_>,
+    width: usize,
+    height: usize,
+    right: usize,
+    show_labels: bool,
+) {
+    let current = app.id.as_deref() == Some(node.row.id);
+    let alert = alert(&node.row);
+    let title = crate::terminal::safe(node.row.title);
+    let id = crate::terminal::safe(node.row.id);
+    let header = if show_labels {
+        if width >= 36 && !id.is_empty() {
+            format!("▸ {title} · {id}")
+        } else {
+            format!("▸ {title}")
+        }
+    } else if width >= 36 && !id.is_empty() {
+        format!("▸ {} · {id}", node.row.role)
+    } else if !id.is_empty() {
+        format!("▸ {id}")
+    } else {
+        format!("▸ {}", node.row.role)
+    };
+    canvas.text(
+        3,
+        height - 3,
+        right,
+        &truncate(&header, right.saturating_sub(3)),
+        TEXT,
+        true,
+    );
+    let mut meta = format!("{} · {}", node.row.role, node.row.state);
+    if current {
+        meta.push_str(" · current Session");
+    }
+    let at = canvas.text(
+        3,
+        height - 2,
+        right,
+        &truncate(&meta, right.saturating_sub(3)),
+        QUIET,
+        false,
+    );
+    if let Some(text) = node.row.detail {
+        let detail = format!(" · {}", crate::terminal::safe(text));
+        canvas.text(
+            at,
+            height - 2,
+            right,
+            &truncate(&detail, right.saturating_sub(at)),
+            alert,
+            false,
+        );
+    }
+}
+
+fn office_rooms<'a>(nodes: &'a [Node<'a>]) -> Vec<(&'static str, Vec<usize>)> {
+    SWARM_BUCKETS
+        .into_iter()
+        .filter_map(|bucket| {
+            let members: Vec<usize> = nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, node)| (node.row.bucket == bucket).then_some(i))
+                .collect();
+            (!members.is_empty()).then_some((bucket, members))
+        })
+        .collect()
+}
+
+fn office_bottom(height: usize) -> usize {
+    height.saturating_sub(3)
+}
+
+enum OfficeRow {
+    Header {
+        bucket: &'static str,
+        count: usize,
+        collapsed: bool,
+    },
+    Member(usize),
+}
+
+fn office_narrow_rows(
+    page: &Page,
+    rooms: &[(&'static str, Vec<usize>)],
+    selected: usize,
+) -> Vec<OfficeRow> {
+    let mut rows = Vec::new();
+    for (bucket, members) in rooms {
+        let collapsed = page.is_collapsed(bucket);
+        rows.push(OfficeRow::Header {
+            bucket,
+            count: members.len(),
+            collapsed,
+        });
+        if collapsed {
+            if members.contains(&selected) {
+                rows.push(OfficeRow::Member(selected));
+            }
+            continue;
+        }
+        for &node_idx in members {
+            rows.push(OfficeRow::Member(node_idx));
+        }
+    }
+    rows
+}
+
+fn draw_office_row(
+    canvas: &mut Canvas,
+    app: &App,
+    node: &Node<'_>,
+    (x, y, w, left, right): (usize, usize, usize, usize, usize),
+    (active, wide): (bool, bool),
+    tick: Option<usize>,
+) {
+    if active {
+        canvas.band(x, y, w, SELECTED);
+        canvas.text(x, y, right, "▌", INFO, false);
+    }
+    let (symbol, ink) = state_glyph(&node.row, tick);
+    let current = app.id.as_deref() == Some(node.row.id);
+    let show_labels = app.settings.office_labels();
+    let bubble_mode = app.settings.office_bubbles();
+    canvas.text(left, y, right, symbol, ink, false);
+    let text_x = left + 2;
+    let room = right.saturating_sub(text_x);
+    let title = crate::terminal::safe(node.row.title);
+    let id = crate::terminal::safe(node.row.id);
+    let bubble_word = match bubble_mode {
+        "off" => None,
+        "excerpt" => Some(match node.row.detail {
+            Some(detail) => truncate(
+                &format!("\"{}\"", crate::terminal::safe(detail)),
+                (room / 2).max(8),
+            ),
+            None if current && wide => format!("{} · current", node.row.state),
+            None => node.row.state.to_owned(),
+        }),
+        _ => Some(if current && wide {
+            format!("{} · current", node.row.state)
+        } else {
+            node.row.state.to_owned()
+        }),
+    };
+    let keeps_state = bubble_word
+        .as_ref()
+        .is_some_and(|word| room >= word.width() + 1 + 12);
+    let end = match &bubble_word {
+        Some(word) if keeps_state => right.saturating_sub(word.width() + 1),
+        _ => right,
+    };
+    let label = if show_labels {
+        if bubble_mode == "off" {
+            if wide {
+                if current {
+                    format!("{title} · {} · {id} · current", node.row.role)
+                } else {
+                    format!("{title} · {} · {id}", node.row.role)
+                }
+            } else if current {
+                format!("{title} · {id} · current")
+            } else {
+                format!("{title} · {id}")
+            }
+        } else if wide {
+            if keeps_state {
+                format!("{title} · {} · {id}", node.row.role)
+            } else if current {
+                format!("{title} · {} · {id} · current", node.row.state)
+            } else {
+                format!("{title} · {} · {id}", node.row.state)
+            }
+        } else if keeps_state {
+            if current {
+                format!("{title} · {id} · current")
+            } else {
+                format!("{title} · {id}")
+            }
+        } else if current {
+            format!("{title} · {} · {id} · current", node.row.state)
+        } else {
+            format!("{title} · {} · {id}", node.row.state)
+        }
+    } else if bubble_mode == "off" {
+        if wide {
+            if current {
+                format!("{} · {id} · current", node.row.role)
+            } else {
+                format!("{} · {id}", node.row.role)
+            }
+        } else if current {
+            format!("{id} · current")
+        } else {
+            id
+        }
+    } else if wide {
+        if keeps_state {
+            format!("{} · {id}", node.row.role)
+        } else if current {
+            format!("{} · {} · {id} · current", node.row.role, node.row.state)
+        } else {
+            format!("{} · {} · {id}", node.row.role, node.row.state)
+        }
+    } else if keeps_state {
+        if current {
+            format!("{id} · current")
+        } else {
+            id
+        }
+    } else if current {
+        format!("{} · {id} · current", node.row.state)
+    } else {
+        format!("{} · {id}", node.row.state)
+    };
+    canvas.text(
+        text_x,
+        y,
+        end,
+        &truncate(&label, end.saturating_sub(text_x)),
+        TEXT,
+        active || current,
+    );
+    if keeps_state && let Some(word) = bubble_word {
+        canvas.text(
+            right.saturating_sub(word.width()),
+            y,
+            right,
+            &word,
+            ink,
+            false,
+        );
+    }
+}
+
+fn office_floor(
+    canvas: &mut Canvas,
+    app: &App,
+    page: &Page,
+    nodes: &[Node<'_>],
+    selected: usize,
+    (width, height): (usize, usize),
+    tick: Option<usize>,
+) {
+    let rooms = office_rooms(nodes);
+    let top = 2usize;
+    let bottom = office_bottom(height);
+    if bottom <= top || rooms.is_empty() {
+        return;
+    }
+    if width >= SPLIT {
+        let cols = 2usize;
+        let gap = 2usize;
+        let card_w = (width.saturating_sub(4 + gap)) / cols;
+        let rows_needed = rooms.len().div_ceil(cols).max(1);
+        let card_h = ((bottom - top) / rows_needed).max(4);
+        for (idx, (bucket, members)) in rooms.iter().enumerate() {
+            let col = idx % cols;
+            let row = idx / cols;
+            let x = 2 + col * (card_w + gap);
+            let y = top + row * card_h;
+            if y >= bottom {
+                break;
+            }
+            let h = card_h.min(bottom - y).saturating_sub(1).max(2);
+            let collapsed = page.is_collapsed(bucket);
+            let marker = if collapsed { "▸" } else { "▾" };
+            let header = format!("{marker} {} ({})", small_caps(bucket), members.len());
+            canvas.sheet((x, y, card_w, h), ("", TEXT));
+            let left = x + 2;
+            let right = x + card_w.saturating_sub(2);
+            canvas.text(
+                left,
+                y,
+                right,
+                &truncate(&header, right - left),
+                LABEL,
+                true,
+            );
+            if collapsed {
+                if y + 1 < y + h {
+                    if members.contains(&selected) && y + 2 < y + h {
+                        canvas.text(left, y + 1, right, "collapsed", QUIET, false);
+                        draw_office_row(
+                            canvas,
+                            app,
+                            &nodes[selected],
+                            (x, y + 2, card_w, left, right),
+                            (true, true),
+                            tick,
+                        );
+                    } else if members.contains(&selected) {
+                        let node = &nodes[selected];
+                        let note = if app.settings.office_labels() {
+                            format!(
+                                "collapsed · ▸ {} · {} · {}",
+                                crate::terminal::safe(node.row.title),
+                                node.row.state,
+                                crate::terminal::safe(node.row.id)
+                            )
+                        } else {
+                            format!(
+                                "collapsed · ▸ {} · {} · {}",
+                                node.row.role,
+                                node.row.state,
+                                crate::terminal::safe(node.row.id)
+                            )
+                        };
+                        canvas.text(
+                            left,
+                            y + 1,
+                            right,
+                            &truncate(&note, right.saturating_sub(left)),
+                            QUIET,
+                            false,
+                        );
+                    } else {
+                        canvas.text(left, y + 1, right, "collapsed", QUIET, false);
+                    }
+                }
+                continue;
+            }
+            let cap = h.saturating_sub(1);
+            let start = if app.settings.office_follow() {
+                members
+                    .iter()
+                    .position(|&idx| idx == selected)
+                    .map_or(0, |pos| pos.saturating_sub(cap.saturating_sub(1)))
+            } else {
+                0
+            };
+            for (offset, &node_idx) in members.iter().skip(start).take(cap).enumerate() {
+                let ry = y + 1 + offset;
+                if ry >= y + h {
+                    break;
+                }
+                draw_office_row(
+                    canvas,
+                    app,
+                    &nodes[node_idx],
+                    (x, ry, card_w, left, right),
+                    (node_idx == selected, true),
+                    tick,
+                );
+            }
+        }
+    } else {
+        let x = 2;
+        let w = width.saturating_sub(4);
+        let left = x + 2;
+        let right = x + w.saturating_sub(2);
+        canvas.sheet((x, top, w, bottom - top), ("", TEXT));
+        let rows = office_narrow_rows(page, &rooms, selected);
+        let viewport = bottom - top;
+        let selected_row = rows
+            .iter()
+            .position(|entry| matches!(entry, OfficeRow::Member(idx) if *idx == selected))
+            .unwrap_or(0);
+        let scroll = if app.settings.office_follow() {
+            (selected_row + 1)
+                .saturating_sub(viewport)
+                .min(selected_row)
+        } else {
+            0
+        };
+        for (offset, entry) in rows.iter().skip(scroll).take(viewport).enumerate() {
+            let y = top + offset;
+            match entry {
+                OfficeRow::Header {
+                    bucket,
+                    count,
+                    collapsed,
+                } => {
+                    let marker = if *collapsed { "▸" } else { "▾" };
+                    let header = format!("{marker} {} ({count})", small_caps(bucket));
+                    canvas.text(
+                        left,
+                        y,
+                        right,
+                        &truncate(&header, right.saturating_sub(left)),
+                        LABEL,
+                        true,
+                    );
+                }
+                OfficeRow::Member(node_idx) => {
+                    draw_office_row(
+                        canvas,
+                        app,
+                        &nodes[*node_idx],
+                        (x, y, w, left, right),
+                        (*node_idx == selected, false),
+                        tick,
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn panes((width, height): (usize, usize)) -> Panes {
@@ -580,6 +1119,7 @@ fn detail(
 
 fn hit(
     app: &App,
+    page: &Page,
     nodes: &[Node<'_>],
     selected: usize,
     size: (usize, usize),
@@ -588,6 +1128,90 @@ fn hit(
 ) -> Option<Hit> {
     if size.0 < 24 || size.1 < 8 {
         return None;
+    }
+    if page.office {
+        let (width, height) = size;
+        let rooms = office_rooms(nodes);
+        let top = 2usize;
+        let bottom = office_bottom(height);
+        if bottom <= top || rooms.is_empty() {
+            return None;
+        }
+        if width >= SPLIT {
+            let cols = 2usize;
+            let gap = 2usize;
+            let card_w = (width.saturating_sub(4 + gap)) / cols;
+            let rows_needed = rooms.len().div_ceil(cols).max(1);
+            let card_h = ((bottom - top) / rows_needed).max(4);
+            for (idx, (bucket, members)) in rooms.iter().enumerate() {
+                let c = idx % cols;
+                let r = idx / cols;
+                let x = 2 + c * (card_w + gap);
+                let y = top + r * card_h;
+                if y >= bottom {
+                    break;
+                }
+                let h = card_h.min(bottom - y).saturating_sub(1).max(2);
+                if !(x..x + card_w).contains(&col) || !(y..y + h).contains(&row) {
+                    continue;
+                }
+                if row == y {
+                    return Some(Hit::Bucket(bucket));
+                }
+                let collapsed = page.is_collapsed(bucket);
+                if collapsed {
+                    if members.contains(&selected) && row == y + 2 && y + 2 < y + h {
+                        return Some(Hit::Entry(selected));
+                    }
+                    return Some(Hit::Bucket(bucket));
+                }
+                let cap = h.saturating_sub(1);
+                let start = if app.settings.office_follow() {
+                    members
+                        .iter()
+                        .position(|&idx| idx == selected)
+                        .map_or(0, |pos| pos.saturating_sub(cap.saturating_sub(1)))
+                } else {
+                    0
+                };
+                let offset = row.checked_sub(y + 1)?;
+                return members
+                    .iter()
+                    .skip(start)
+                    .take(cap)
+                    .nth(offset)
+                    .copied()
+                    .map(Hit::Entry);
+            }
+            return None;
+        }
+        let x = 2;
+        let w = width.saturating_sub(4);
+        if !(top..bottom).contains(&row) || !(x..x + w).contains(&col) {
+            return None;
+        }
+        let rows = office_narrow_rows(page, &rooms, selected);
+        let viewport = bottom - top;
+        let selected_row = rows
+            .iter()
+            .position(|entry| matches!(entry, OfficeRow::Member(idx) if *idx == selected))
+            .unwrap_or(0);
+        let scroll = if app.settings.office_follow() {
+            (selected_row + 1)
+                .saturating_sub(viewport)
+                .min(selected_row)
+        } else {
+            0
+        };
+        return rows
+            .iter()
+            .skip(scroll)
+            .take(viewport)
+            .nth(row - top)
+            .map(|entry| match entry {
+                OfficeRow::Header { bucket, .. } => Hit::Bucket(bucket),
+                OfficeRow::Member(node_idx) => Hit::Entry(*node_idx),
+            });
     }
     let panes = panes(size);
     if let Some((x, width)) = panes.detail {
@@ -773,5 +1397,458 @@ fn state_glyph(row: &RailRow<'_>, tick: Option<usize>) -> (&'static str, Color) 
         "completed" => ("✓", SUCCESS),
         "failed" | "lost" | "blocked" => (if row.state == "blocked" { "!" } else { "✗" }, ERROR),
         _ => ("○", QUIET),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::RailSwarm;
+    use serde_json::json;
+
+    fn app_with_board() -> App {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/tmp/ycoding/swarm-test".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses-master".into()),
+        );
+        app.online = true;
+        app.id = Some("ses-master".into());
+        let mut swarm = RailSwarm::new("proj-1".into(), "ses-master".into(), "ses-master".into());
+        swarm.settle(Ok(json!({
+            "groupID": "proj-1",
+            "masterSessionID": "ses-master",
+            "nodes": [
+                {
+                    "sessionID": "ses-master",
+                    "title": "Master",
+                    "role": "master",
+                    "state": "running"
+                },
+                {
+                    "sessionID": "ses-worker",
+                    "parentSessionID": "ses-master",
+                    "title": "Builder",
+                    "role": "worker",
+                    "state": "waiting",
+                    "detail": "Approve release"
+                },
+                {
+                    "sessionID": "ses-done",
+                    "parentSessionID": "ses-master",
+                    "title": "Verifier",
+                    "role": "worker",
+                    "state": "completed"
+                }
+            ]
+        })));
+        app.rail_swarm = Some(swarm);
+        app
+    }
+
+    #[test]
+    fn office_floor_renders_spatial_rooms_narrow_list_and_opens_selected_agent() {
+        let app = app_with_board();
+        let mut page = Page::default();
+        assert!(matches!(
+            page.key(&app, &Key::Char('o'), (120, 32)),
+            Outcome::None
+        ));
+        assert!(page.office);
+
+        let wide = render(&app, &page, (120, 32), 0);
+        let wide_text = wide
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(wide_text.contains("Team · Office floor"));
+        assert!(wide_text.contains("Master"));
+        assert!(wide_text.contains("Builder"));
+        assert!(wide_text.contains("Verifier"));
+
+        let narrow = render(&app, &page, (72, 24), 0);
+        let narrow_text = narrow
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(narrow_text.contains("Team · Office floor"));
+        assert!(narrow_text.contains("Builder"));
+
+        let _ = page.key(&app, &Key::Down, (120, 32));
+        assert!(matches!(
+            page.key(&app, &Key::Enter, (120, 32)),
+            Outcome::Open(ref id) if id == "ses-worker"
+        ));
+    }
+
+    #[test]
+    fn swarm_lanes_collapse_and_expand_independently() {
+        let app = app_with_board();
+        let mut page = Page::default();
+        let _ = page.key(&app, &Key::Char('o'), (120, 32));
+        assert!(!page.is_collapsed("running"));
+        let _ = page.key(&app, &Key::Char(' '), (120, 32));
+        assert!(page.is_collapsed("running"));
+        assert!(!page.is_collapsed("waiting"));
+
+        let frame = render(&app, &page, (120, 32), 0);
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("collapsed"));
+        assert!(text.contains("Builder"));
+
+        page.toggle_bucket("running");
+        assert!(!page.is_collapsed("running"));
+    }
+
+    fn app_with_reordered_and_many_nodes(count: usize) -> App {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/tmp/ycoding/swarm-test".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses-master".into()),
+        );
+        app.online = true;
+        app.id = Some("ses-master".into());
+        let mut nodes = vec![
+            json!({
+                "sessionID": "ses-master",
+                "title": "Master",
+                "role": "master",
+                "state": "completed"
+            }),
+            json!({
+                "sessionID": "ses-wait",
+                "parentSessionID": "ses-master",
+                "title": "Gatekeeper",
+                "role": "worker",
+                "state": "waiting",
+                "detail": "Needs approval"
+            }),
+            json!({
+                "sessionID": "ses-run",
+                "parentSessionID": "ses-master",
+                "title": "Runner",
+                "role": "worker",
+                "state": "running"
+            }),
+        ];
+        for i in 0..count {
+            nodes.push(json!({
+                "sessionID": format!("ses-extra-{i}"),
+                "parentSessionID": "ses-master",
+                "title": format!("Extra-{i}"),
+                "role": "worker",
+                "state": "running"
+            }));
+        }
+        let mut swarm = RailSwarm::new("proj-1".into(), "ses-master".into(), "ses-master".into());
+        swarm.settle(Ok(json!({
+            "groupID": "proj-1",
+            "masterSessionID": "ses-master",
+            "nodes": nodes
+        })));
+        app.rail_swarm = Some(swarm);
+        app
+    }
+
+    #[test]
+    fn office_floor_preserves_id_state_current_and_summary_on_wide_and_narrow() {
+        let app = app_with_board();
+        let mut page = Page::default();
+        let _ = page.key(&app, &Key::Char('o'), (120, 32));
+
+        let wide = render(&app, &page, (120, 32), 0)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(wide.contains("ses-master"), "wide missing id:\n{wide}");
+        assert!(wide.contains("ses-worker"), "wide missing id:\n{wide}");
+        assert!(wide.contains("ses-done"), "wide missing id:\n{wide}");
+        assert!(wide.contains("running"), "wide missing state:\n{wide}");
+        assert!(wide.contains("waiting"), "wide missing state:\n{wide}");
+        assert!(wide.contains("completed"), "wide missing state:\n{wide}");
+        assert!(
+            wide.contains("current Session"),
+            "wide missing current Session marker:\n{wide}"
+        );
+        assert!(
+            wide.contains("▸ Master"),
+            "wide missing focus footer:\n{wide}"
+        );
+
+        let narrow = render(&app, &page, (72, 24), 0)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            narrow.contains("ses-master"),
+            "narrow missing id:\n{narrow}"
+        );
+        assert!(
+            narrow.contains("ses-worker"),
+            "narrow missing id:\n{narrow}"
+        );
+        assert!(
+            narrow.contains("running"),
+            "narrow missing state:\n{narrow}"
+        );
+        assert!(
+            narrow.contains("waiting"),
+            "narrow missing state:\n{narrow}"
+        );
+        assert!(
+            narrow.contains("current Session"),
+            "narrow missing current Session marker:\n{narrow}"
+        );
+        assert!(
+            narrow.contains("▸ Master"),
+            "narrow missing selected summary:\n{narrow}"
+        );
+
+        let _ = page.key(&app, &Key::Down, (72, 24));
+        let moved = render(&app, &page, (72, 24), 0)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            moved.contains("Approve release"),
+            "narrow footer missing selected detail:\n{moved}"
+        );
+        assert!(
+            moved.contains("▸ Builder"),
+            "narrow footer missing moved selection:\n{moved}"
+        );
+    }
+
+    #[test]
+    fn office_floor_navigation_and_clicks_follow_room_order_and_collapse() {
+        let app = app_with_reordered_and_many_nodes(0);
+        let mut page = Page::default();
+        let _ = page.key(&app, &Key::Char('o'), (72, 24));
+        // SWARM_BUCKETS order: running (ses-run), waiting (ses-wait), finished (ses-master).
+        // Home selects ses-run (first in Office room order, even though ses-master is root).
+        let _ = page.key(&app, &Key::Home, (72, 24));
+        assert_eq!(page.selected.as_deref(), Some("ses-run"));
+        let _ = page.key(&app, &Key::Down, (72, 24));
+        assert_eq!(page.selected.as_deref(), Some("ses-wait"));
+        let _ = page.key(&app, &Key::Down, (72, 24));
+        assert_eq!(page.selected.as_deref(), Some("ses-master"));
+
+        // Click running room header at row 2 to collapse it.
+        let _ = page.key(&app, &Key::Click { row: 2, col: 6 }, (72, 24));
+        assert!(page.is_collapsed("running"));
+        let _ = page.key(&app, &Key::Click { row: 2, col: 6 }, (72, 24));
+        assert!(!page.is_collapsed("running"));
+
+        // Click ses-run row (row 3) once to select, again to open.
+        assert!(matches!(
+            page.key(&app, &Key::Click { row: 3, col: 6 }, (72, 24)),
+            Outcome::None
+        ));
+        assert_eq!(page.selected.as_deref(), Some("ses-run"));
+        assert!(matches!(
+            page.key(&app, &Key::Click { row: 3, col: 6 }, (72, 24)),
+            Outcome::Open(ref id) if id == "ses-run"
+        ));
+    }
+
+    #[test]
+    fn office_floor_keeps_selected_row_visible_across_collapse_and_overflow() {
+        let app = app_with_reordered_and_many_nodes(10);
+        let mut page = Page::default();
+        let _ = page.key(&app, &Key::Char('o'), (72, 14));
+        page.selected = Some("ses-extra-9".into());
+
+        // Narrow overflow scrolls the selected row into view.
+        let narrow = render(&app, &page, (72, 14), 0)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            narrow.contains("Extra-9"),
+            "overflow hid selected row:\n{narrow}"
+        );
+        assert!(
+            narrow.contains("ses-extra-9"),
+            "overflow hid selected id:\n{narrow}"
+        );
+
+        // Collapsing the selected row's bucket keeps it visible in the frame and footer.
+        page.toggle_bucket("running");
+        let collapsed = render(&app, &page, (120, 24), 0)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(collapsed.contains("collapsed"), "{collapsed}");
+        assert!(
+            collapsed.contains("Extra-9") && collapsed.contains("ses-extra-9"),
+            "collapsed selected row missing:\n{collapsed}"
+        );
+    }
+
+    #[test]
+    fn office_settings_control_labels_follow_bubbles_quality_and_hidden_suspension() {
+        let size = (120, 28);
+        let text = |app: &App, page: &Page, now: u64| {
+            render(app, page, size, now)
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let mut app = app_with_board();
+        let mut page = Page::default();
+        page.key(&app, &Key::Char('o'), size);
+
+        // Character labels off hides character names while keeping role and agent identity.
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "office": { "labels": false }
+        })));
+        let no_labels = text(&app, &page, 0);
+        assert!(
+            !no_labels.contains("Builder"),
+            "labels=false should hide character names:\n{no_labels}"
+        );
+        assert!(
+            no_labels.contains("ses-worker") && no_labels.contains("worker"),
+            "labels=false must preserve agent identity and role:\n{no_labels}"
+        );
+
+        // Speech bubbles: excerpt shows detail quote, off hides status/detail bubbles on rows.
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "office": { "labels": true, "bubbles": "excerpt" }
+        })));
+        let excerpt = text(&app, &page, 0);
+        assert!(
+            excerpt.contains("\"Approve release\""),
+            "bubbles=excerpt should render completed/detail speech bubble:\n{excerpt}"
+        );
+
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "office": { "labels": true, "bubbles": "off" }
+        })));
+        let no_bubbles = text(&app, &page, 0);
+        assert!(
+            !no_bubbles.contains("\"Approve release\""),
+            "bubbles=off should omit speech bubbles:\n{no_bubbles}"
+        );
+        let worker_row = no_bubbles
+            .lines()
+            .find(|line| line.contains("Builder") && line.contains("ses-worker"))
+            .unwrap_or_else(|| panic!("worker row missing:\n{no_bubbles}"));
+        assert!(
+            !worker_row.contains("waiting"),
+            "bubbles=off should omit status bubble on office row: {worker_row}"
+        );
+
+        // Quality battery saver stops spinner animation between ticks.
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "office": { "quality": "standard" }
+        })));
+        let step_ms = crate::ink::STEP_MS;
+        let std_t0 = text(&app, &page, 0);
+        let std_t1 = text(&app, &page, step_ms);
+        assert_ne!(
+            std_t0, std_t1,
+            "standard quality should animate running spinners across steps"
+        );
+
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "office": { "quality": "battery" }
+        })));
+        let bat_t0 = text(&app, &page, 0);
+        let bat_t1 = text(&app, &page, step_ms);
+        assert_eq!(
+            bat_t0, bat_t1,
+            "battery quality should suspend animated spinner ticks"
+        );
+        assert!(bat_t0.contains("battery saver"), "{bat_t0}");
+
+        // Follow mode off keeps overflow floor pinned at top instead of auto-scrolling.
+        let mut overflow = app_with_board();
+        let mut nodes = vec![json!({
+            "sessionID": "ses-master",
+            "title": "Master",
+            "role": "master",
+            "state": "running"
+        })];
+        for i in 0..10 {
+            nodes.push(json!({
+                "sessionID": format!("ses-extra-{i}"),
+                "parentSessionID": "ses-master",
+                "title": format!("Extra-{i}"),
+                "role": "worker",
+                "state": "running"
+            }));
+        }
+        let mut swarm = RailSwarm::new("proj-1".into(), "ses-master".into(), "ses-master".into());
+        swarm.settle(Ok(json!({
+            "groupID": "proj-1",
+            "masterSessionID": "ses-master",
+            "nodes": nodes
+        })));
+        overflow.rail_swarm = Some(swarm);
+        overflow.apply_settings(crate::settings::Settings::with(json!({
+            "office": { "follow": false }
+        })));
+        let mut follow_page = Page::default();
+        follow_page.key(&overflow, &Key::Char('o'), (72, 14));
+        follow_page.key(&overflow, &Key::End, (72, 14));
+        let pinned = render(&overflow, &follow_page, (72, 14), 0)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            pinned.contains("Master") && pinned.contains("ses-extra-9"),
+            "follow=false should keep top of floor pinned while footer keeps selected identity:\n{pinned}"
+        );
+
+        // Hidden terminal suspends Office rendering and resumes on focus.
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "office": { "quality": "standard" }
+        })));
+        app.press(Key::Focus(false), size);
+        let hidden = text(&app, &page, 0);
+        assert!(
+            hidden.contains("Office rendering paused while hidden"),
+            "unfocused terminal should suspend Office rendering:\n{hidden}"
+        );
+        assert_eq!(
+            hidden,
+            text(&app, &page, step_ms),
+            "suspended Office should not animate"
+        );
+        app.press(Key::Focus(true), size);
+        let resumed = text(&app, &page, 0);
+        assert!(
+            resumed.contains("Builder") && !resumed.contains("Office rendering paused"),
+            "focus return should resume Office rendering:\n{resumed}"
+        );
     }
 }

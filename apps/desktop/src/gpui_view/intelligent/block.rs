@@ -19,6 +19,7 @@ use super::{
     controls::{Step, Track, track},
     layout,
     scene::{self, Built},
+    viewer::Viewer,
     viewport::{inspect, viewport},
 };
 use crate::{
@@ -140,17 +141,43 @@ fn ask_chip(store: &Store, ask: Ask, p: ShellPalette, detached: Option<String>) 
 
 pub(super) fn detached_tray(
     store: &Store,
-    asks: Vec<Ask>,
+    asks: Vec<(Ask, crate::view::AnswerTargetState)>,
     p: ShellPalette,
 ) -> Option<Stateful<Div>> {
     if asks.is_empty() {
         return None;
     }
-    let chips = asks.into_iter().map(|ask| {
-        let reason = format!(
-            "{} is no longer in the answer · remove or reselect",
-            ask.label
-        );
+    let has_unavailable = asks
+        .iter()
+        .any(|(_, status)| *status == crate::view::AnswerTargetState::Unavailable);
+    let has_changed = asks
+        .iter()
+        .any(|(_, status)| *status == crate::view::AnswerTargetState::Changed);
+    let (heading_probe, heading) = match (has_unavailable, has_changed) {
+        (true, false) => (
+            "ask-detached-unavailable",
+            "The referenced answer left this conversation · your draft is kept until you remove it",
+        ),
+        (false, true) => (
+            "ask-detached-changed",
+            "The referenced answer changed · your draft is kept until you remove it",
+        ),
+        _ => (
+            "ask-detached-mixed",
+            "Some referenced answers changed or left this conversation · your draft is kept until you remove them",
+        ),
+    };
+    let chips = asks.into_iter().map(|(ask, status)| {
+        let reason = match status {
+            crate::view::AnswerTargetState::Unavailable => format!(
+                "{} is no longer in this conversation · remove or reselect",
+                ask.label
+            ),
+            crate::view::AnswerTargetState::Changed => {
+                format!("{} changed in the answer · remove or reselect", ask.label)
+            }
+            crate::view::AnswerTargetState::Current => unreachable!(),
+        };
         ask_chip(store, ask, p, Some(reason))
     });
     Some(
@@ -160,10 +187,7 @@ pub(super) fn detached_tray(
             .flex()
             .flex_col()
             .gap_1()
-            .child(mono(
-                "The referenced answer left this conversation · your draft is kept until you remove it",
-                p.warning_ink,
-            ))
+            .child(probe(heading_probe.into()).child(mono(heading, p.warning_ink)))
             .child(div().flex().flex_wrap().gap_1().children(chips)),
     )
 }
@@ -303,20 +327,6 @@ fn icon_button(
     })
 }
 
-fn is_assembly_spec(spec: &Spec, has_scene: bool) -> bool {
-    has_scene
-        && spec.inputs.is_empty()
-        && !spec.views.iter().any(|view| {
-            matches!(
-                view.body,
-                ViewBody::Values { .. }
-                    | ViewBody::Chart { .. }
-                    | ViewBody::Text { .. }
-                    | ViewBody::Blur { .. }
-            )
-        })
-}
-
 fn number(value: Option<&Value>) -> Option<f64> {
     match value {
         Some(Value::Number(number)) => Some(*number),
@@ -326,7 +336,12 @@ fn number(value: Option<&Value>) -> Option<f64> {
 
 impl RenderOnce for BlockView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        self.draw(window, cx)
+        if self.block.spec.scene.is_none() {
+            return self.draw(None, window, cx);
+        }
+        let viewer = Viewer::for_answer(&self.key, window, cx);
+        let card = self.draw(Some(&viewer), window, cx);
+        viewer.present(&self, card, window, cx)
     }
 }
 
@@ -376,6 +391,8 @@ impl BlockView {
 
     fn focus_stage_reveal_canvas(&self) -> impl IntoElement {
         let key = self.key.clone();
+        let rollout = self.block.spec.scene.is_none();
+        let preserve = rollout && (self.stale || self.store.0.borrow().streaming);
         canvas(
             |_, _, _| (),
             move |bounds, (), window, cx| {
@@ -396,11 +413,10 @@ impl BlockView {
                 }
                 let settled_key = (window_id, target.session.clone(), key.clone());
                 let scroll = target.scroll.clone();
-                if !target.allow {
-                    state.settled.insert(settled_key);
-                    return;
-                }
-                if !state.settled.insert(settled_key) {
+                let allow = target.allow
+                    && !preserve
+                    && (!rollout || scroll.max_offset().y + scroll.offset().y <= px(24.));
+                if !state.settled.insert(settled_key) || !allow {
                     return;
                 }
                 drop(state);
@@ -448,7 +464,7 @@ impl BlockView {
         input: &Input,
         current: String,
         unit: &str,
-        disabled: bool,
+        inline: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Div {
@@ -474,7 +490,9 @@ impl BlockView {
             .flex()
             .items_center()
             .gap_2()
-            .child(mono("Exact", p.tertiary_ink).flex_none())
+            .when(!inline, |row| {
+                row.child(mono("Exact", p.tertiary_ink).flex_none())
+            })
             .child(
                 div()
                     .id(id.clone())
@@ -493,7 +511,7 @@ impl BlockView {
                         }
                     ))
                     .track_focus(&focus)
-                    .min_w(px(72.))
+                    .min_w(px(if inline { 44. } else { 72. }))
                     .px_2()
                     .py(px(2.))
                     .rounded(px(4.))
@@ -502,15 +520,10 @@ impl BlockView {
                     .focus(move |style| style.border_color(rgb(p.focus)))
                     .bg(rgb(p.recess))
                     .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
-                        if !disabled {
-                            window.focus(&focus_on_click, cx);
-                            cx.stop_propagation();
-                        }
+                        window.focus(&focus_on_click, cx);
+                        cx.stop_propagation();
                     })
                     .on_key_down(move |event, _, cx| {
-                        if disabled {
-                            return;
-                        }
                         let key_name = event.keystroke.key.as_str();
                         match key_name {
                             "enter" => store.commit_entry(&key, &spec, &input_id),
@@ -535,7 +548,10 @@ impl BlockView {
                         cx.stop_propagation();
                         cx.refresh_windows();
                     })
-                    .child(probe(format!("{id}={text}")).child(mono(&text, p.ink))),
+                    .child(
+                        probe(format!("{id}={text}"))
+                            .child(mono(&text, if inline { p.accent_graphic } else { p.ink })),
+                    ),
             )
             .when(!unit.is_empty(), |row| {
                 row.child(
@@ -555,6 +571,7 @@ impl BlockView {
         revision: u32,
         frame: layout::Frame,
         rollout: bool,
+        viewer: Option<&Viewer>,
     ) -> Div {
         let p = self.palette;
         let spec = &self.block.spec;
@@ -611,19 +628,28 @@ impl BlockView {
                 },
             ));
         }
-        let verb = if expanded { "Collapse" } else { "Expand" };
+        let verb = match (expanded, viewer.is_some()) {
+            (true, true) => "Return to answer",
+            (true, false) => "Collapse",
+            (false, _) => "Expand",
+        };
         let (store, key) = (self.store.clone(), self.key.clone());
-        header = header.child(button(
-            self.id("expand"),
-            verb,
-            format!("{verb} {}", safe_text(&spec.title)),
-            Some(expanded),
-            p,
-            move |cx| {
-                store.toggle_expanded(&key);
-                cx.refresh_windows();
-            },
-        ));
+        header = header.child(
+            button(
+                self.id("expand"),
+                verb,
+                format!("{verb} {}", safe_text(&spec.title)),
+                Some(expanded),
+                p,
+                move |cx| {
+                    store.toggle_expanded(&key);
+                    cx.refresh_windows();
+                },
+            )
+            .when_some(viewer, |control, viewer| {
+                control.track_focus(&viewer.opener)
+            }),
+        );
         if let Some(number) = live_view {
             let (store, key) = (self.store.clone(), self.key.clone());
             header = header
@@ -704,7 +730,14 @@ impl BlockView {
         )
     }
 
-    fn scene(&self, built: Rc<Built>, height: f32, window: &mut Window, cx: &mut App) -> Div {
+    fn scene(
+        &self,
+        built: Rc<Built>,
+        height: f32,
+        viewer: &Viewer,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Div {
         let p = self.palette;
         let mut inspection = self.store.inspection(&self.key);
         if !crate::gpui_view::frame_motion()
@@ -972,8 +1005,10 @@ impl BlockView {
                 div()
                     .relative()
                     .w_full()
-                    .child(viewport(self, built.clone(), height, window, cx))
-                    .child(self.focus_stage_reveal_canvas()),
+                    .child(viewport(self, built.clone(), height, viewer.scene.clone()))
+                    .when(!self.store.expanded(&self.key), |stage| {
+                        stage.child(self.focus_stage_reveal_canvas())
+                    }),
             )
             .child(mono(
                 &format!(
@@ -1069,6 +1104,7 @@ impl BlockView {
         width: f32,
         window_height: f32,
         expanded: bool,
+        viewer: &Viewer,
         window: &mut Window,
         cx: &mut App,
     ) -> Stateful<Div> {
@@ -1084,8 +1120,10 @@ impl BlockView {
         let assembly = &built.assembly;
         let selected = inspection.selected.clone();
         let compact = width <= 640.;
-        let stage_height = if expanded {
-            560.
+        let stage_height = if expanded && compact {
+            (window_height * 0.46).max(240.)
+        } else if expanded {
+            295.
         } else if compact || window_height <= layout::COMPACT_WINDOW {
             240.
         } else {
@@ -1159,12 +1197,15 @@ impl BlockView {
                 p,
                 p.secondary_ink,
                 move |cx| {
+                    let now = super::motion::now_ms();
+                    let animate = crate::gpui_view::frame_motion();
+                    store.with(&key, |live, _| {
+                        live.inspecting = None;
+                        live.inspection.restore(now, animate);
+                        live.inspection.select(live.initial.clone());
+                    });
                     inspect(&store, &key, &built_reset, |i, home, _| {
-                        i.reset_view(
-                            home,
-                            super::motion::now_ms(),
-                            crate::gpui_view::frame_motion(),
-                        )
+                        i.reset_view(home, now, animate)
                     });
                     cx.refresh_windows();
                 },
@@ -1177,18 +1218,21 @@ impl BlockView {
             } else {
                 (AssemblyIcon::Expand, "Expand viewer")
             };
-            tools = tools.child(icon_button(
-                self.id("expand"),
-                icon,
-                label.into(),
-                Some(expanded),
-                p,
-                p.secondary_ink,
-                move |cx| {
-                    store.toggle_expanded(&key);
-                    cx.refresh_windows();
-                },
-            ));
+            tools = tools.child(
+                icon_button(
+                    self.id("expand"),
+                    icon,
+                    label.into(),
+                    Some(expanded),
+                    p,
+                    p.secondary_ink,
+                    move |cx| {
+                        store.toggle_expanded(&key);
+                        cx.refresh_windows();
+                    },
+                )
+                .track_focus(&viewer.opener),
+            );
         }
         header = header.child(tools);
 
@@ -1235,8 +1279,15 @@ impl BlockView {
             .min_w_0()
             .min_h(px(stage_height))
             .bg(rgb(p.recess))
-            .child(viewport(self, built.clone(), stage_height, window, cx))
-            .child(self.focus_stage_reveal_canvas())
+            .child(
+                viewport(self, built.clone(), stage_height, viewer.scene.clone())
+                    .when(expanded && !compact, |scene| {
+                        scene.absolute().inset_0().h_full()
+                    }),
+            )
+            .when(!expanded, |stage| {
+                stage.child(self.focus_stage_reveal_canvas())
+            })
             .child(
                 div()
                     .absolute()
@@ -1314,6 +1365,7 @@ impl BlockView {
             window,
             cx,
         );
+        let strip = compact && expanded;
         let part_rows = assembly.parts.iter().map(|part| {
             let chosen = selected.as_deref() == Some(part.id.as_str());
             let hidden = inspection.hidden.contains(&part.id);
@@ -1404,7 +1456,8 @@ impl BlockView {
                 .items_center()
                 .justify_between()
                 .gap_1()
-                .child(select_button)
+                .flex_none()
+                .child(select_button.when(strip, |button| button.flex_none()))
                 .child(eye_button)
         });
         let inspector = probe(format!("assembly-inspector-{}", self.key))
@@ -1419,6 +1472,7 @@ impl BlockView {
                     .border_color(rgb(p.divider))
             })
             .when(compact, |d| d.border_t_1().border_color(rgb(p.divider)))
+            .when(expanded && !compact, |d| d.min_h_0().overflow_y_scroll())
             .child(explode_head)
             .child(explode_slider)
             .child(
@@ -1428,6 +1482,10 @@ impl BlockView {
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .flex_none()
+                    .when(strip, |parts| {
+                        parts.flex_row().gap(px(13.)).min_w_0().overflow_x_scroll()
+                    })
                     .children(part_rows),
             );
         let layout_row = if compact {
@@ -1439,6 +1497,7 @@ impl BlockView {
         } else {
             probe(format!("assembly-layout-{}", self.key))
                 .flex()
+                .when(expanded, |row| row.flex_1().min_h(px(stage_height)))
                 .child(stage.flex_1())
                 .child(inspector)
         };
@@ -1545,6 +1604,9 @@ impl BlockView {
                     p,
                     move |cx| {
                         store_ask.ask_part(&key_ask, &block_ask, &id_ask);
+                        if store_ask.expanded(&key_ask) {
+                            store_ask.toggle_expanded(&key_ask);
+                        }
                         cx.refresh_windows();
                     },
                 ));
@@ -1734,7 +1796,8 @@ impl BlockView {
             .flex_col()
             .w_full()
             .min_w_0()
-            .overflow_hidden()
+            .when(!expanded, |card| card.overflow_hidden())
+            .when(expanded, |card| card.h_full().overflow_y_scroll())
             .text_color(rgb(p.ink))
             .bg(rgb(p.sheet))
             .rounded(px(if compact { 16. } else { 20. }))
@@ -1745,8 +1808,7 @@ impl BlockView {
             } else {
                 p.divider
             }))
-            .child(header)
-            .children(self.interrupted_banner())
+            .child(header.flex_none())
             .when(!model_live, |d| {
                 d.child(
                     div()
@@ -1756,8 +1818,9 @@ impl BlockView {
                         .child(safe_text(&spec.fallback)),
                 )
             })
-            .child(layout_row)
-            .child(part_info)
+            .child(layout_row.when(expanded && compact, |row| row.flex_none()))
+            .children(self.interrupted_banner().map(|banner| banner.flex_none()))
+            .child(part_info.flex_none())
             .children(variants)
             .children(self.asks().map(|asks| asks.px(px(15.)).pb(px(12.))))
     }
@@ -1767,14 +1830,16 @@ impl BlockView {
         input: &Input,
         values: &State,
         evaluation: &Evaluation,
-        viewing: bool,
+        rollout: bool,
         window: &mut Window,
         cx: &mut App,
     ) -> Stateful<Div> {
         let p = self.palette;
         let spec = &self.block.spec;
         let shown = eval::display(spec, values, evaluation, &input.id).unwrap_or_default();
-        let shown = mapped_display(spec, values, evaluation, &input.id).unwrap_or(shown);
+        let mapped = mapped_display(spec, values, evaluation, &input.id);
+        let inline = rollout && mapped.is_none();
+        let shown = mapped.unwrap_or(shown);
         let fault = self
             .store
             .fault(&self.key)
@@ -1785,28 +1850,29 @@ impl BlockView {
             .filter(|check| check.input == input.id && !check.passed)
             .map(|check| check.message)
             .collect();
+        let caption = |value: Div| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(rgb(p.secondary_ink))
+                        .child(safe_text(&input.label)),
+                )
+                .child(probe(format!("value-{}-{}={shown}", self.key, input.id)).child(value))
+        };
         let mut row = probe(format!("input-{}-{}", self.key, input.id))
             .flex()
-            .flex_col()
             .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(rgb(p.secondary_ink))
-                            .child(safe_text(&input.label)),
-                    )
-                    .child(
-                        probe(format!("value-{}-{}={shown}", self.key, input.id))
-                            .child(mono(&shown, p.ink).font_weight(FontWeight::SEMIBOLD)),
-                    ),
-            );
-        let disabled = viewing;
+            .when(!inline, |row| {
+                row.flex_col().child(caption(
+                    mono(&shown, p.ink).font_weight(FontWeight::SEMIBOLD),
+                ))
+            });
         match &input.control {
             Control::Slider {
                 min,
@@ -1842,80 +1908,84 @@ impl BlockView {
                 };
                 let drag = set.clone();
                 let (minus, plus) = (nudge.clone(), nudge.clone());
-                row = row.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(button(
-                            format!("less-{}-{}", self.key, input.id),
-                            "−",
-                            format!("Decrease {}", safe_text(&input.label)),
-                            None,
-                            p,
-                            move |cx| {
-                                if !disabled {
-                                    minus(Step::Down);
-                                    cx.refresh_windows();
-                                }
+                let slider = div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(button(
+                        format!("less-{}-{}", self.key, input.id),
+                        "−",
+                        format!("Decrease {}", safe_text(&input.label)),
+                        None,
+                        p,
+                        move |cx| {
+                            minus(Step::Down);
+                            cx.refresh_windows();
+                        },
+                    ))
+                    .child(div().flex_1().min_w_0().child(track(
+                        Track {
+                            id: format!("slider-{}-{}", self.key, input.id),
+                            label: safe_text(&input.label),
+                            value_text: shown.clone(),
+                            value: current,
+                            range: (min, max, step),
+                            fraction: if max > min {
+                                ((current - min) / (max - min)) as f32
+                            } else {
+                                0.
                             },
-                        ))
-                        .child(div().flex_1().min_w_0().child(track(
-                            Track {
-                                id: format!("slider-{}-{}", self.key, input.id),
-                                label: safe_text(&input.label),
-                                value_text: shown.clone(),
-                                value: current,
-                                range: (min, max, step),
-                                fraction: if max > min {
-                                    ((current - min) / (max - min)) as f32
-                                } else {
-                                    0.
-                                },
-                                stops: vec![],
-                                disabled,
-                                set: Rc::new(move |fraction, _, _| {
-                                    drag(min + (max - min) * f64::from(fraction))
-                                }),
-                                nudge: Rc::new(move |delta, _, _| nudge(delta)),
-                            },
-                            p,
-                            window,
-                            cx,
-                        )))
-                        .child(button(
-                            format!("more-{}-{}", self.key, input.id),
-                            "+",
-                            format!("Increase {}", safe_text(&input.label)),
-                            None,
-                            p,
-                            move |cx| {
-                                if !disabled {
-                                    plus(Step::Up);
-                                    cx.refresh_windows();
-                                }
-                            },
-                        ))
-                        .child(
-                            mono(
-                                &format!(
-                                    "{} – {}",
-                                    eval::format(min, eval::step_decimals(step)),
-                                    eval::format(max, eval::step_decimals(step))
-                                ),
-                                p.tertiary_ink,
-                            )
-                            .flex_none(),
-                        ),
-                );
-                row = row.child(self.entry(
+                            stops: vec![],
+                            disabled: false,
+                            set: Rc::new(move |fraction, _, _| {
+                                drag(min + (max - min) * f64::from(fraction))
+                            }),
+                            nudge: Rc::new(move |delta, _, _| nudge(delta)),
+                        },
+                        p,
+                        window,
+                        cx,
+                    )))
+                    .child(button(
+                        format!("more-{}-{}", self.key, input.id),
+                        "+",
+                        format!("Increase {}", safe_text(&input.label)),
+                        None,
+                        p,
+                        move |cx| {
+                            plus(Step::Up);
+                            cx.refresh_windows();
+                        },
+                    ))
+                    .child(
+                        mono(
+                            &format!(
+                                "{} – {}",
+                                eval::format(min, eval::step_decimals(step)),
+                                eval::format(max, eval::step_decimals(step))
+                            ),
+                            p.tertiary_ink,
+                        )
+                        .flex_none(),
+                    );
+                let entry = self.entry(
                     input,
                     eval::format(current, eval::step_decimals(step)).replace(',', ""),
                     unit.as_deref().unwrap_or_default(),
-                    disabled,
+                    inline,
                     window,
                     cx,
-                ));
+                );
+                row = if inline {
+                    let half = |side: Div| side.flex_1().flex_basis(px(260.)).min_w_0();
+                    row.flex_wrap()
+                        .items_center()
+                        .gap(px(9.))
+                        .child(half(caption(entry)))
+                        .child(half(slider))
+                } else {
+                    row.child(slider).child(entry)
+                };
             }
             Control::Scenario { scenarios, .. } => {
                 let names: Vec<String> = scenarios
@@ -1961,7 +2031,7 @@ impl BlockView {
                             range: (0., last, 0.01),
                             fraction: (current / last) as f32,
                             stops: (0..names.len()).map(|i| i as f32 / last as f32).collect(),
-                            disabled,
+                            disabled: false,
                             set: Rc::new(move |fraction, _, _| drag(f64::from(fraction) * last)),
                             nudge: Rc::new(move |step, _, _| {
                                 set(match step {
@@ -2613,15 +2683,30 @@ impl BlockView {
 
     fn asks(&self) -> Option<Stateful<Div>> {
         let p = self.palette;
+        let bound = self.store.binding(&self.key).is_some();
         let asks: Vec<Ask> = self
             .store
             .asks()
             .into_iter()
-            .filter(|ask| ask.block == self.key)
+            .filter(|ask| {
+                ask.block == self.key
+                    && (!bound
+                        || crate::view::answer_target_matches(
+                            self.block.revision,
+                            &self.block.spec,
+                            ask.revision,
+                            ask.part.as_deref(),
+                        ))
+            })
             .collect();
         if asks.is_empty() {
             return None;
         }
+        let preview = asks
+            .iter()
+            .map(|ask| ask.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         let chips = asks
             .into_iter()
             .map(|ask| ask_chip(&self.store, ask, p, None));
@@ -2642,10 +2727,7 @@ impl BlockView {
                     p.secondary_ink,
                 ))
                 .child(div().flex().flex_wrap().gap_1().children(chips))
-                .child(
-                    probe(format!("ask-text-{}", self.key))
-                        .child(mono(&self.store.answer_context(), p.ink)),
-                )
+                .child(probe(format!("ask-text-{}", self.key)).child(mono(&preview, p.ink)))
                 .child(button(
                     format!("ask-clear-{}", self.key),
                     "Clear context",
@@ -2660,7 +2742,7 @@ impl BlockView {
         )
     }
 
-    fn draw(self, window: &mut Window, cx: &mut App) -> AnyElement {
+    fn draw(&self, viewer: Option<&Viewer>, window: &mut Window, cx: &mut App) -> AnyElement {
         let p = self.palette;
         let spec = &self.block.spec;
         let revision = self.block.revision;
@@ -2697,10 +2779,15 @@ impl BlockView {
         });
         let window_size = window.viewport_size();
         let window_width = f32::from(window_size.width);
-        let width = window_width.min(crate::gpui_view::focus_width(window_width)) - 100.;
         let expanded = self.store.expanded(&self.key);
+        let width = if expanded && viewer.is_some() {
+            f32::from(Viewer::width(window)) - 2.
+        } else {
+            window_width.min(crate::gpui_view::focus_width(window_width)) - 100.
+        };
         let window_height = f32::from(window_size.height);
-        if is_assembly_spec(spec, built.is_some())
+        if super::state::is_assembly_spec(spec)
+            && let Some(viewer) = viewer
             && let Some(built) = built
         {
             return self
@@ -2711,6 +2798,7 @@ impl BlockView {
                     width,
                     window_height,
                     expanded,
+                    viewer,
                     window,
                     cx,
                 )
@@ -2721,22 +2809,24 @@ impl BlockView {
         let wide = frame.split;
         let mut primary = div().flex().flex_col().gap_3().min_w_0();
         let mut secondary = div().flex().flex_col().gap_3().min_w_0();
-        if let Some(built) = built.clone() {
+        if let (Some(built), Some(viewer)) = (built.clone(), viewer) {
             primary = primary.child(self.scene(
                 built,
                 layout::stage_height(window_height, wide, expanded),
+                viewer,
                 window,
                 cx,
             ));
         }
         let rollout = super::rollout::panel_for_spec(&self.key, spec, &values, p, window, cx);
         let is_rollout = rollout.is_some();
+        let rollout_card = is_rollout && spec.scene.is_none() && spec.inputs.len() == 2;
         secondary = secondary.children(rollout);
         if !spec.inputs.is_empty() {
             let inputs = spec
                 .inputs
                 .iter()
-                .map(|input| self.input(input, &values, &evaluation, false, window, cx))
+                .map(|input| self.input(input, &values, &evaluation, rollout_card, window, cx))
                 .collect::<Vec<_>>();
             secondary = secondary.child(
                 probe(format!("controls-{}", self.key))
@@ -2847,6 +2937,12 @@ impl BlockView {
             .min_w_0()
             .text_color(rgb(p.ink))
             .bg(rgb(p.sheet))
+            .when(rollout_card, |card| {
+                card.relative()
+                    .max_w(px(828.))
+                    .mx_auto()
+                    .child(self.focus_stage_reveal_canvas())
+            })
             .rounded(px(if is_rollout { 19. } else { frame.radius }))
             .shadow(shell::paper_shadow(p))
             .border_1()
@@ -2855,7 +2951,7 @@ impl BlockView {
             } else {
                 p.divider
             }))
-            .child(self.header(viewing, revision, frame, is_rollout))
+            .child(self.header(viewing, revision, frame, is_rollout, viewer))
             .children(self.interrupted_banner())
             .when(!model_live, |d| {
                 d.child(
@@ -2868,6 +2964,7 @@ impl BlockView {
             })
             .child(
                 body.px_3()
+                    .when(rollout_card, |body| body.px(px(23.)))
                     .pt(px(if window_height <= layout::COMPACT_WINDOW {
                         6.
                     } else {
@@ -2949,7 +3046,7 @@ impl IntoDiv for Stateful<Div> {
 
 #[cfg(test)]
 mod tests {
-    use ycoding_client::atelier::{Block, BlockState, compile};
+    use ycoding_client::atelier::{Block, compile};
 
     use super::BlockView;
     use crate::gpui_view::intelligent::Store;
@@ -2982,19 +3079,47 @@ mod tests {
     fn interrupted_update_renders_warning_banner_and_retry_without_hiding_assembly(
         cx: &mut gpui::TestAppContext,
     ) {
-        let mut block = compile(BIKE).block("bike").unwrap().clone();
-        block.issue = Some(0);
-        block.state = BlockState::Final;
+        use gpui::{px, size};
+        const KEY: &str = "msg_45-bike";
+        let block = compile(PURE_BIKE).block("bike").unwrap().clone();
         let store = Store::default();
-        let key = "msg_45-bike".to_owned();
-        store.prepare(&key, &block.spec, block.revision);
-
-        let (_, window) = cx.add_window_view(move |_, _| BlockTestView {
-            store: store.clone(),
-            key: key.clone(),
-            block: block.clone(),
+        let observed = store.clone();
+        let (view, window) = cx.add_window_view(move |_, _| BlockTestView {
+            store,
+            key: KEY.into(),
+            block,
         });
+        window.simulate_resize(size(px(1363.), px(1600.)));
         window.run_until_parked();
+        let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let target = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(target, Default::default());
+            cx.run_until_parked();
+        };
+        click(window, "toggle-visibility-msg_45-bike-saddle");
+        click(window, "part-msg_45-bike-frame");
+        click(window, "isolate-msg_45-bike");
+        click(window, "zoom-in-msg_45-bike");
+        click(window, "ask-part-msg_45-bike");
+        let before = observed.inspection(KEY);
+        assert!(before.camera.is_some() && before.isolated && before.hidden.contains("saddle"));
+        let original = observed.asks()[0].text.clone();
+        let replace = |cx: &mut gpui::VisualTestContext, record: &str| {
+            let source = format!("{PURE_BIKE}\n```ycoding-ui\n{record}\n```");
+            let block = compile(&source).block("bike").unwrap().clone();
+            view.update(cx, |view, cx| {
+                view.block = block;
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        replace(
+            window,
+            r#"{"v":2,"op":"patch","id":"bike","base":9,"remove":["frame"]}"#,
+        );
+        assert_eq!(observed.inspection(KEY), before);
+        assert_eq!(observed.asks()[0].text, original);
+        assert!(observed.asks()[0].stale.is_none());
 
         assert!(
             window
@@ -3010,18 +3135,173 @@ mod tests {
             window.debug_bounds("parts-msg_45-bike").is_some(),
             "last valid assembly parts must remain visible"
         );
+        replace(
+            window,
+            r#"{"v":2,"op":"patch","id":"bike","base":1,"remove":["frame","saddle"]}"#,
+        );
+        assert!(
+            window
+                .debug_bounds("interrupted-update-msg_45-bike")
+                .is_none()
+        );
+        assert!(window.debug_bounds("part-msg_45-bike-frame").is_none());
+        let after = observed.inspection(KEY);
+        assert_eq!(after.camera, before.camera);
+        assert_eq!(after.selected, None);
+        assert!(!after.isolated && after.hidden.is_empty());
+        assert_eq!(observed.asks()[0].text, original);
+        assert!(window.debug_bounds("ask-stale-msg_45-bike/part").is_some());
+        click(window, "part-msg_45-bike-fork");
+        click(window, "ask-part-msg_45-bike");
+        assert_eq!(observed.asks().len(), 1);
+        assert_eq!(observed.asks()[0].part.as_deref(), Some("fork"));
+        assert!(observed.asks()[0].stale.is_none());
+    }
+
+    const ROLLOUT: &str = concat!(
+        "```ycoding-ui\n",
+        r#"{"v":2,"op":"create","id":"beta-rollout","kind":"simulator","title":"Beta invitations","fallback":"Invite 7–8 people per day to reach 50 in 7 days.","inputs":[{"id":"people","type":"slider","label":"People","min":10,"max":500,"step":10,"default":50},{"id":"days","type":"slider","label":"Days","min":1,"max":14,"step":1,"default":7}],"nodes":[{"id":"per-day","label":"Per day","round":1,"expr":{"op":"div","args":[{"ref":"people"},{"ref":"days"}]}}],"views":[{"id":"out","type":"values","items":["per-day"]}]}"#,
+        "\n```",
+    );
+
+    const PLAN: &str = "msg_19-plan";
+    struct RolloutFocus(Store, Block, gpui::ScrollHandle);
+    impl gpui::Render for RolloutFocus {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{div, prelude::*, px};
+            BlockView::set_focus_stage_reveal(
+                window,
+                cx,
+                self.2.clone(),
+                "session".into(),
+                PLAN.into(),
+                true,
+            );
+            div()
+                .id("reading")
+                .w(px(850.))
+                .max_w_full()
+                .h(px(630.))
+                .overflow_y_scroll()
+                .track_scroll(&self.2)
+                .child(div().h(px(500.)))
+                .child(BlockView {
+                    store: self.0.clone(),
+                    key: PLAN.into(),
+                    block: self.1.clone(),
+                    palette: crate::presentation::shell_palette("dark", true),
+                    stale: false,
+                })
+                .child(div().h(px(210.)))
+        }
+    }
+
+    #[gpui::test]
+    fn a_saved_rollout_opens_with_reset_and_save_visible_without_overriding_later_scroll(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{ScrollHandle, px, size};
+        let block = compile(ROLLOUT).block("beta-rollout").unwrap().clone();
+        let store = Store::default();
+        store.prepare(PLAN, &block.spec, block.revision);
+        store.save(PLAN);
+        let scroll = ScrollHandle::new();
+        scroll.scroll_to_bottom();
+        let reading = scroll.clone();
+        let observed = store.clone();
+        let (_, window) = cx.add_window_view(move |_, _| RolloutFocus(store, block, reading));
+        window.simulate_resize(size(px(1363.), px(630.)));
+        window.run_until_parked();
+        let reset = window.debug_bounds("reset-msg_19-plan").unwrap();
+        let save = window.debug_bounds("save-msg_19-plan").unwrap();
+        assert!(
+            reset.top() >= px(0.) && save.bottom() <= px(630.),
+            "{reset:?} {save:?}"
+        );
+        let panel = window.debug_bounds("rollout-panel-msg_19-plan").unwrap();
+        assert!((panel.size.width - px(780.)).abs() <= px(1.));
+        let slider = window.debug_bounds("slider-msg_19-plan-days").unwrap();
+        let exact = window.debug_bounds("entry-msg_19-plan-days").unwrap();
+        assert!(
+            exact.right() <= slider.left()
+                && (exact.center().y - slider.center().y).abs() <= px(1.)
+        );
+        let more = window.debug_bounds("more-msg_19-plan-days").unwrap();
+        window.simulate_click(more.center(), Default::default());
+        window.run_until_parked();
+        assert!(window.debug_bounds("rollout-day-msg_19-plan-8").is_some());
+        observed.edit_entry(PLAN, "days", |draft| draft.push_str("99"));
+        window.simulate_click(reset.center(), Default::default());
+        window.run_until_parked();
+        assert!(observed.entry(PLAN, "days").draft.is_none());
+        assert!(window.debug_bounds("rollout-day-msg_19-plan-8").is_none());
+        assert!(window.debug_bounds("rollout-day-msg_19-plan-7").is_some());
+        assert!(window.debug_bounds("view-saved-msg_19-plan-1").is_some());
+        scroll.scroll_to_bottom();
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        window.simulate_resize(size(px(420.), px(630.)));
+        window.run_until_parked();
+        let slider = window.debug_bounds("slider-msg_19-plan-days").unwrap();
+        let exact = window.debug_bounds("entry-msg_19-plan-days").unwrap();
+        assert!(slider.top() >= exact.bottom() && slider.right() <= px(420.));
+    }
+
+    #[gpui::test]
+    fn a_streaming_rollout_keeps_the_reading_position_when_it_settles(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::{
+            gpui_view::{TranscriptUi, intelligent},
+            ui,
+        };
+        let scroll = gpui::ScrollHandle::new();
+        let interaction = TranscriptUi::new(scroll.clone());
+        let block = compile(ROLLOUT).block("beta-rollout").unwrap().clone();
+        let store = intelligent::store(&interaction);
+        let observe = |streaming| {
+            let mut state = ui::State::default();
+            state.chat.selected_session = Some("session".into());
+            state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+                revision: 1,
+                value: vec![ui::Message {
+                    id: "msg_19".into(),
+                    created: 1,
+                    streaming,
+                    author: "Agent".into(),
+                    text: ROLLOUT.into(),
+                    from_user: false,
+                    delivery: ui::DeliveryStatus::Sent,
+                    parts: vec![],
+                    rating: None,
+                }],
+            });
+            intelligent::observe_runtime(&interaction, &state);
+        };
+        observe(true);
+        scroll.scroll_to_bottom();
+        let reading = scroll.clone();
+        let (_, window) = cx.add_window_view(move |_, _| RolloutFocus(store, block, reading));
+        window.simulate_resize(gpui::size(gpui::px(1363.), gpui::px(630.)));
+        window.run_until_parked();
+        assert!(scroll.max_offset().y > gpui::px(0.));
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+        observe(false);
+        window.update(|window, _| window.refresh());
+        window.run_until_parked();
+        assert_eq!(scroll.offset().y, -scroll.max_offset().y);
     }
 
     #[gpui::test]
     fn rollout_block_distributes_remainder_in_full_width_bars_above_sliders(
         cx: &mut gpui::TestAppContext,
     ) {
-        let rollout_md = concat!(
-            "```ycoding-ui\n",
-            r#"{"v":2,"op":"create","id":"beta-rollout","kind":"simulator","title":"Beta invitations","fallback":"Invite 7–8 people per day to reach 50 in 7 days.","inputs":[{"id":"people","type":"slider","label":"People","min":10,"max":500,"step":10,"default":50},{"id":"days","type":"slider","label":"Days","min":1,"max":14,"step":1,"default":7}],"nodes":[{"id":"per-day","label":"Per day","round":1,"expr":{"op":"div","args":[{"ref":"people"},{"ref":"days"}]}}],"views":[{"id":"out","type":"values","items":["per-day"]}]}"#,
-            "\n```",
-        );
-        let block = compile(rollout_md).block("beta-rollout").unwrap().clone();
+        let block = compile(ROLLOUT).block("beta-rollout").unwrap().clone();
         let store = Store::default();
         let key = "msg_19-beta-rollout".to_owned();
         store.prepare(&key, &block.spec, block.revision);
@@ -3157,6 +3437,227 @@ mod tests {
     );
 
     #[gpui::test]
+    fn expanded_assembly_escapes_transcript_clip_and_returns_with_camera_and_selection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{MouseButton, div, point, prelude::*, px, size};
+        const KEY: &str = "msg_18-overlay";
+        struct Answer(Store, Block);
+        impl gpui::Render for Answer {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .pt(px(116.))
+                    .child(
+                        div()
+                            .id("reading")
+                            .w(px(660.))
+                            .max_w_full()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(BlockView {
+                                store: self.0.clone(),
+                                key: KEY.into(),
+                                block: self.1.clone(),
+                                palette: crate::presentation::shell_palette("dark", true),
+                                stale: false,
+                            })
+                            .child(div().debug_selector(|| "after-answer".into()).h(px(18.))),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "composer".into())
+                            .h(px(180.))
+                            .flex_none()
+                            .occlude(),
+                    )
+            }
+        }
+        let block = compile(PURE_BIKE).block("bike").unwrap().clone();
+        let store = Store::default();
+        let observed = store.clone();
+        let (_, window) = cx.add_window_view(move |_, _| Answer(store, block));
+        window.simulate_resize(size(px(950.), px(816.)));
+        window.run_until_parked();
+        let bounds = |cx: &mut gpui::VisualTestContext, name: &'static str| {
+            cx.debug_bounds(name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let click = |cx: &mut gpui::VisualTestContext, name| {
+            let location = bounds(cx, name).center();
+            cx.simulate_click(location, Default::default());
+            cx.run_until_parked();
+        };
+        let inline = bounds(window, "scene-msg_18-overlay");
+        let after = bounds(window, "after-answer");
+        let composer = bounds(window, "composer");
+        click(window, "expand-msg_18-overlay");
+        let card = bounds(window, "intelligent-msg_18-overlay");
+        assert!(
+            (f32::from(card.size.width) - 912.).abs() <= 1.,
+            "expanded card must leave the 660pt reading column: {card:?}"
+        );
+        assert!(card.top() >= px(15.) && card.top() <= px(17.) && card.bottom() <= px(801.));
+        assert_eq!(bounds(window, "after-answer"), after);
+        assert_eq!(bounds(window, "composer"), composer);
+        let scene = bounds(window, "scene-msg_18-overlay");
+        assert!(scene.bottom() > composer.top() && scene.bottom() <= card.bottom());
+        window.simulate_keystrokes("4 right");
+        assert!(
+            window
+                .debug_bounds("part-detail-msg_18-overlay-saddle")
+                .is_some()
+        );
+        let before = observed
+            .inspection(KEY)
+            .camera
+            .expect("arrow orbits immediately with reduced motion");
+        let origin = point(scene.center().x, composer.top() + px(12.));
+        let end = origin + point(px(45.), px(7.));
+        window.simulate_mouse_down(origin, MouseButton::Left, Default::default());
+        window.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        window.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        window.run_until_parked();
+        let dragged = observed.inspection(KEY).camera.unwrap();
+        assert_ne!(dragged.yaw, before.yaw);
+        assert_ne!(dragged.pitch, before.pitch);
+        window.simulate_keystrokes("] f");
+        let fitted = observed.inspection(KEY);
+        assert_eq!(fitted.selected.as_deref(), Some("front-wheel"));
+        assert!(fitted.camera.unwrap().distance < dragged.distance);
+        window.simulate_keystrokes("escape");
+        assert_eq!(inline, bounds(window, "scene-msg_18-overlay"));
+        assert_eq!(observed.inspection(KEY), fitted);
+        window.simulate_keystrokes("enter");
+        assert_eq!(
+            bounds(window, "intelligent-msg_18-overlay").size.width,
+            card.size.width,
+            "Return restores the opener's focus"
+        );
+        click(window, "toggle-visibility-msg_18-overlay-saddle");
+        click(window, "expand-msg_18-overlay");
+        let returned = observed.inspection(KEY);
+        assert!(returned.hidden.contains("saddle"));
+        assert_eq!(returned.camera, fitted.camera);
+        assert_eq!(returned.selected, fitted.selected);
+    }
+
+    #[gpui::test]
+    fn expanded_assembly_tracks_window_and_keeps_inspector_reachable_across_breakpoints(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{px, size};
+        let block = compile(PURE_BIKE).block("bike").unwrap().clone();
+        let (_, window) = cx.add_window_view(move |_, _| BlockTestView {
+            store: Store::default(),
+            key: "msg_18-responsive".into(),
+            block,
+        });
+        window.simulate_resize(size(px(1363.), px(936.)));
+        window.run_until_parked();
+        let open = window.debug_bounds("expand-msg_18-responsive").unwrap();
+        window.simulate_click(open.center(), Default::default());
+        for width in [
+            1363.,
+            811.,
+            810.,
+            809.,
+            46.01 * 16.,
+            46. * 16.,
+            45.99 * 16.,
+            640.,
+            1650.,
+        ] {
+            window.simulate_resize(size(px(width), px(816.)));
+            window.run_until_parked();
+            let card = window
+                .debug_bounds("intelligent-msg_18-responsive")
+                .unwrap();
+            let stage = window.debug_bounds("scene-msg_18-responsive").unwrap();
+            let controls = window
+                .debug_bounds("assembly-inspector-msg_18-responsive")
+                .unwrap();
+            let close = window.debug_bounds("expand-msg_18-responsive").unwrap();
+            assert!(
+                (f32::from(card.size.width) - (width * 0.96).min(1500.)).abs() <= 1.,
+                "{width}: {card:?}"
+            );
+            assert!(
+                card.contains(&close.center())
+                    && card.contains(&stage.center())
+                    && card.contains(&controls.center()),
+                "{width}: {card:?} {controls:?}"
+            );
+            if width <= 640. {
+                assert!(controls.top() >= stage.bottom() - px(1.));
+                let frame = window.debug_bounds("part-msg_18-responsive-frame").unwrap();
+                let fork = window.debug_bounds("part-msg_18-responsive-fork").unwrap();
+                assert!(
+                    fork.left() > frame.right() && fork.top() == frame.top(),
+                    "compact part strip {frame:?} {fork:?}"
+                );
+                assert!((f32::from(stage.size.height) - 375.36).abs() <= 1.);
+            } else {
+                assert_eq!(controls.size.width, px(263.));
+                assert!(controls.left() >= stage.right() - px(1.));
+            }
+        }
+        window.simulate_keystrokes("escape");
+        assert_eq!(
+            window
+                .debug_bounds("assembly-inspector-msg_18-responsive")
+                .unwrap()
+                .size
+                .width,
+            px(213.)
+        );
+    }
+
+    #[gpui::test]
+    fn expanded_assembly_picks_the_fitted_part_at_the_displayed_center_on_a_dense_display(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let block = compile(PURE_BIKE).block("bike").unwrap().clone();
+        let (_, window) = cx.add_window_view(move |_, _| BlockTestView {
+            store: Store::default(),
+            key: "msg_18-dense".into(),
+            block,
+        });
+        window.simulate_resize(gpui::size(gpui::px(1363.), gpui::px(936.)));
+        window.simulate_scale_factor_change(4.);
+        window.run_until_parked();
+        let button = window.debug_bounds("expand-msg_18-dense").unwrap();
+        window.simulate_click(button.center(), Default::default());
+        window.run_until_parked();
+        window.simulate_keystrokes("4 f 1");
+        assert!(
+            window
+                .debug_bounds("part-detail-msg_18-dense-frame")
+                .is_some()
+        );
+        let scene = window.debug_bounds("scene-msg_18-dense").unwrap();
+        window.simulate_click(scene.center(), Default::default());
+        window.run_until_parked();
+        assert!(
+            window
+                .debug_bounds("part-detail-msg_18-dense-saddle")
+                .is_some()
+        );
+        let ask = window.debug_bounds("ask-part-msg_18-dense").unwrap();
+        window.simulate_click(ask.center(), Default::default());
+        window.run_until_parked();
+        assert!(window.debug_bounds("viewer-dialog-msg_18-dense").is_none());
+        assert!(window.debug_bounds("ask-preview-msg_18-dense").is_some());
+    }
+
+    #[gpui::test]
     fn pure_assembly_uses_v3_header_stage_inspector_part_info_and_variants(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -3193,6 +3694,7 @@ mod tests {
         assert!(window.debug_bounds("zoom-in-msg_18-pure-bike").is_some());
         assert!(window.debug_bounds("part-info-msg_18-pure-bike").is_some());
         assert!(window.debug_bounds("save-msg_18-pure-bike").is_some());
+        assert_eq!(check_store.inspection("msg_18-pure-bike").explode, 0.);
         assert!(window.debug_bounds("reset-view-msg_18-pure-bike").is_some());
         assert!(window.debug_bounds("expand-msg_18-pure-bike").is_some());
 
@@ -3252,6 +3754,17 @@ mod tests {
         window.simulate_click(live.center(), Default::default());
         window.run_until_parked();
         assert_eq!(check_store.viewing("msg_18-pure-bike"), None);
+        let reset = window.debug_bounds("reset-view-msg_18-pure-bike").unwrap();
+        window.simulate_click(reset.center(), Default::default());
+        window.run_until_parked();
+        let home = check_store.inspection("msg_18-pure-bike");
+        assert!(home.hidden.is_empty() && home.selected.is_none() && !home.isolated);
+        assert_eq!(home.explode, 0.);
+        assert!(
+            window
+                .debug_bounds("view-saved-msg_18-pure-bike-1")
+                .is_some()
+        );
     }
 
     #[gpui::test]

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, Div, FontWeight, Role, ScrollHandle, Stateful, Window, div, prelude::*, px, rgb,
+    App, Context, Div, FontWeight, ScrollHandle, Stateful, Window, div, prelude::*, px, rgb,
 };
 
 use super::{
@@ -14,7 +14,7 @@ use crate::presentation::{ShellPalette, tokens};
 use crate::ui::{DisplayValue, Intent, Mode, Read};
 
 const MONO: &str = crate::fonts::MONO_FAMILY;
-const RAIL_BREAKPOINT: f32 = 1000.;
+const RAIL_BREAKPOINT: f32 = 760.;
 const ACCOUNT_SEARCH: &str = "management-account-search";
 const MCP_SEARCH: &str = "management-mcp-search";
 const SKILL_SEARCH: &str = "management-skill-search";
@@ -97,22 +97,6 @@ impl Page {
             Self::MachineManager => "Machine manager",
             Self::RuntimeDiagnostics => "Runtime diagnostics",
             Self::Updates => "Updates",
-        }
-    }
-
-    pub(super) fn kicker(self) -> &'static str {
-        match self {
-            Self::Overview => "Management · Overview",
-            Self::ProviderRegistry => "Management · Providers",
-            Self::ProviderAccounts => "Management · Accounts",
-            Self::McpServers => "Management · MCP",
-            Self::Skills => "Management · Skills",
-            Self::Plugins => "Management · Plugins",
-            Self::Dots => "Management · Dots",
-            Self::BrowserTargets => "Management · Browser",
-            Self::MachineManager => "Management · Machine",
-            Self::RuntimeDiagnostics => "Management · Diagnostics",
-            Self::Updates => "Management · Updates",
         }
     }
 
@@ -224,6 +208,7 @@ impl SkillFilter {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Action {
     Open(Page),
+    Back,
     Close,
     Refresh(Page),
     ProviderFilter(ProviderFilter),
@@ -234,12 +219,13 @@ pub(super) enum Action {
     SelectSkill(String),
     SelectPlugin(String),
     OpenSession(String),
-    OpenSettings(usize),
     OpenReleaseNotes,
     OpenLiveControl,
 }
 
+#[derive(Default)]
 pub(super) struct State {
+    origins: Vec<Page>,
     pub(super) open: Option<Page>,
     pub(super) provider_filter: ProviderFilter,
     pub(super) selected_provider: Option<String>,
@@ -248,22 +234,30 @@ pub(super) struct State {
     pub(super) skill_filter: SkillFilter,
     pub(super) selected_skill: Option<String>,
     pub(super) selected_plugin: Option<String>,
-    pub(super) scroll: ScrollHandle,
+    pub(super) rail: ScrollHandle,
+    pub(super) rail_page: Option<usize>,
+    scroll: [ScrollHandle; Page::ALL.len()],
 }
 
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            open: None,
-            provider_filter: ProviderFilter::default(),
-            selected_provider: None,
-            selected_account: None,
-            selected_mcp: None,
-            skill_filter: SkillFilter::default(),
-            selected_skill: None,
-            selected_plugin: None,
-            scroll: ScrollHandle::new(),
+impl State {
+    fn select(&mut self, page: Page) {
+        self.origins.clear();
+        self.open = Some(page);
+    }
+
+    fn drill_into(&mut self, page: Page) {
+        if let Some(previous) = self.open
+            && previous != page
+        {
+            self.origins.push(previous);
         }
+        self.open = Some(page);
+    }
+
+    fn back(&mut self) -> Option<Page> {
+        let previous = self.origins.pop()?;
+        self.open = Some(previous);
+        Some(previous)
     }
 }
 
@@ -324,13 +318,24 @@ struct McpSummary {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+enum SkillActivation {
+    Active { activated_by: Option<String> },
+    Inactive { reason: Option<String> },
+    Available,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct SkillSummary {
     id: String,
     name: String,
-    source: &'static str,
-    state: String,
+    source: Option<String>,
+    scope: Option<String>,
+    slash: Option<bool>,
+    autoinvoke: Option<bool>,
+    activation: SkillActivation,
     conflict: bool,
-    detail: String,
+    conflict_ids: Vec<String>,
+    description: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -514,8 +519,8 @@ fn account_items(system: Option<&ui::SystemView>, query: &str) -> Vec<AccountSum
             let label = management::text(connection, "label")
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or(id);
-            let kind = management::text(connection, "kind").unwrap_or("unreported");
-            let status = management::text(connection, "status").unwrap_or("unreported");
+            let kind = management::text(connection, "kind").unwrap_or("Unknown type");
+            let status = management::text(connection, "status").unwrap_or("No status");
             let default_label = management::CredentialDefault::from_row(connection).label();
             let can_refresh =
                 management::text(connection, "type") == Some("credential") && kind == "oauth";
@@ -550,7 +555,7 @@ fn mcp_items(system: Option<&ui::SystemView>, query: &str) -> Vec<McpSummary> {
         let name = management::text(server, "name").unwrap_or("Unnamed server");
         let state = management::text(server, "status")
             .or_else(|| management::text(server, "state"))
-            .unwrap_or("unreported");
+            .unwrap_or("No status");
         let detail = management::text(server, "url")
             .or_else(|| management::text(server, "command"))
             .or_else(|| management::text(server, "transport"))
@@ -589,6 +594,104 @@ fn mcp_items(system: Option<&ui::SystemView>, query: &str) -> Vec<McpSummary> {
     items
 }
 
+fn skill_source_label(source: Option<&str>) -> &'static str {
+    match source {
+        Some("builtin") => "Built-in",
+        Some("project") => "Project",
+        Some("global") => "Global",
+        Some("directory") => "Directory",
+        Some("url") => "URL",
+        _ => "Not reported",
+    }
+}
+
+fn skill_scope_label(scope: Option<&str>) -> &'static str {
+    match scope {
+        Some("project") => "Project",
+        Some("global") => "Global",
+        _ => "Not reported",
+    }
+}
+
+fn skill_invocation_label(slash: Option<bool>, autoinvoke: Option<bool>) -> &'static str {
+    match (slash, autoinvoke) {
+        (Some(true), Some(true)) => "Slash · Auto-invoke",
+        (Some(true), Some(false)) => "Slash · Manual",
+        (Some(true), None) => "Slash",
+        (Some(false), Some(true)) | (None, Some(true)) => "Auto-invoke",
+        (Some(false), Some(false)) | (None, Some(false)) => "Manual",
+        (Some(false), None) | (None, None) => "Not reported",
+    }
+}
+
+fn skill_activation_badge(item: &SkillSummary) -> (&'static str, Tone) {
+    if item.conflict {
+        return ("Conflict", Tone::Warning);
+    }
+    match item.activation {
+        SkillActivation::Active { .. } => ("Active", Tone::Success),
+        SkillActivation::Inactive { .. } => ("Inactive", Tone::Warning),
+        SkillActivation::Available => ("Available", Tone::Neutral),
+    }
+}
+
+fn skill_activation_detail(activation: &SkillActivation) -> String {
+    match activation {
+        SkillActivation::Active {
+            activated_by: Some(by),
+        } => format!("Active ({})", view::safe_text(by)),
+        SkillActivation::Active { activated_by: None } => "Active".into(),
+        SkillActivation::Inactive {
+            reason: Some(reason),
+        } => format!("Inactive ({})", view::safe_text(reason)),
+        SkillActivation::Inactive { reason: None } => "Inactive".into(),
+        SkillActivation::Available => "Available (not active in this Session)".into(),
+    }
+}
+
+fn plugin_kind_label(kind: Option<&str>) -> &'static str {
+    match kind {
+        Some("builtin") => "Built-in",
+        Some("extension") => "Extension",
+        _ => "Not reported",
+    }
+}
+
+fn filter_plugins<'a>(
+    entries: &'a [management::PluginEntry<'a>],
+    query: &str,
+) -> Vec<&'a management::PluginEntry<'a>> {
+    let term = query.trim().to_lowercase();
+    entries
+        .iter()
+        .filter(|entry| {
+            if term.is_empty() {
+                return true;
+            }
+            if entry.id.to_lowercase().contains(&term) {
+                return true;
+            }
+            if let Some(kind) = entry.kind
+                && (kind.to_lowercase().contains(&term)
+                    || plugin_kind_label(Some(kind)).to_lowercase().contains(&term))
+            {
+                return true;
+            }
+            entry
+                .tools
+                .as_ref()
+                .is_some_and(|tools| tools.iter().any(|tool| tool.to_lowercase().contains(&term)))
+        })
+        .collect()
+}
+
+fn display_flag(row: &DisplayValue, key: &str) -> Option<bool> {
+    match management::property(row, key) {
+        Some(DisplayValue::Flag(flag)) => Some(*flag),
+        _ => None,
+    }
+}
+
 fn skill_items(
     system: Option<&ui::SystemView>,
     query: &str,
@@ -597,54 +700,173 @@ fn skill_items(
     let Some(view) = system else {
         return (Vec::new(), 0);
     };
-    let mut conflicting = BTreeSet::new();
+    let mut active_conflicts = BTreeSet::new();
     for control in management::skill_choices(view, None) {
         if let ui::SystemChange::ResolveSkillConflict { winner, loser } = control.change {
-            conflicting.insert(winner);
-            conflicting.insert(loser);
+            active_conflicts.insert(winner);
+            active_conflicts.insert(loser);
         }
     }
-    let mut items = Vec::new();
-    for (section, source) in [
-        ("Session skills", "Session"),
-        ("Skills", "Catalog"),
-        ("Agents", "Agent"),
-    ] {
-        for row in management::rows(view.sections.get(section)) {
-            let id = management::text(row, "id")
-                .or_else(|| management::text(row, "name"))
-                .unwrap_or("unknown");
-            let name = management::text(row, "name").unwrap_or(id);
-            let state = management::text(row, "state").unwrap_or("listed");
-            let detail = management::text(row, "description")
-                .or_else(|| management::text(row, "content"))
-                .unwrap_or("");
-            let conflict = source == "Session" && conflicting.contains(id);
-            items.push(SkillSummary {
+
+    struct SessionSkillEntry {
+        id: String,
+        name: String,
+        activation: SkillActivation,
+        conflict_ids: Vec<String>,
+    }
+
+    let mut session_order = Vec::new();
+    let mut session_map: BTreeMap<String, SessionSkillEntry> = BTreeMap::new();
+    for row in management::rows(view.sections.get("Session skills")) {
+        let Some(id) = management::text(row, "id").filter(|id| !id.trim().is_empty()) else {
+            continue;
+        };
+        let name = management::text(row, "name")
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(id);
+        let activation = match management::text(row, "state") {
+            Some("active") => SkillActivation::Active {
+                activated_by: management::text(row, "activatedBy")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned),
+            },
+            Some("inactive") => SkillActivation::Inactive {
+                reason: management::text(row, "inactiveReason")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned),
+            },
+            _ => SkillActivation::Available,
+        };
+        let mut conflict_ids = Vec::new();
+        for conflict in management::rows(management::property(row, "conflicts")) {
+            if management::text(conflict, "type") == Some("skill")
+                && let Some(other) =
+                    management::text(conflict, "id").filter(|id| !id.trim().is_empty())
+                && !conflict_ids.iter().any(|existing| existing == other)
+            {
+                conflict_ids.push(other.to_owned());
+            }
+        }
+        if !session_map.contains_key(id) {
+            session_order.push(id.to_owned());
+        }
+        session_map.insert(
+            id.to_owned(),
+            SessionSkillEntry {
                 id: id.to_owned(),
                 name: name.to_owned(),
-                source,
-                state: state.to_owned(),
+                activation,
+                conflict_ids,
+            },
+        );
+    }
+
+    let mut items = Vec::new();
+    let mut seen = BTreeSet::new();
+    for row in management::rows(view.sections.get("Skills")) {
+        let Some(id) = management::text(row, "id").filter(|id| !id.trim().is_empty()) else {
+            continue;
+        };
+        if !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let (session_name, activation, mut conflict_ids) = match session_map.remove(id) {
+            Some(entry) => (Some(entry.name), entry.activation, entry.conflict_ids),
+            None => (None, SkillActivation::Available, Vec::new()),
+        };
+        let name = management::text(row, "name")
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+            .or(session_name)
+            .unwrap_or_else(|| id.to_owned());
+        let description = management::text(row, "description").unwrap_or("");
+        let source = management::text(row, "source")
+            .filter(|s| matches!(*s, "builtin" | "project" | "global" | "directory" | "url"))
+            .map(str::to_owned);
+        let scope = management::text(row, "scope")
+            .filter(|s| matches!(*s, "project" | "global"))
+            .map(str::to_owned);
+        let slash = display_flag(row, "slash");
+        let autoinvoke = display_flag(row, "autoinvoke");
+        if let Some(conflicts) = management::property(row, "conflicts") {
+            let skills_list = management::property(conflicts, "skills");
+            for entry in management::rows(skills_list) {
+                if let DisplayValue::Text(other) = entry
+                    && !other.trim().is_empty()
+                    && !conflict_ids.iter().any(|existing| existing == other)
+                {
+                    conflict_ids.push(other.clone());
+                }
+            }
+        }
+        let conflict = active_conflicts.contains(id) || !conflict_ids.is_empty();
+        items.push(SkillSummary {
+            id: id.to_owned(),
+            name,
+            source,
+            scope,
+            slash,
+            autoinvoke,
+            activation,
+            conflict,
+            conflict_ids,
+            description: description.to_owned(),
+        });
+    }
+
+    for id in session_order {
+        if let Some(entry) = session_map.remove(&id)
+            && seen.insert(entry.id.clone())
+        {
+            let conflict = active_conflicts.contains(&entry.id) || !entry.conflict_ids.is_empty();
+            items.push(SkillSummary {
+                id: entry.id,
+                name: entry.name,
+                source: None,
+                scope: None,
+                slash: None,
+                autoinvoke: None,
+                activation: entry.activation,
                 conflict,
-                detail: detail.to_owned(),
+                conflict_ids: entry.conflict_ids,
+                description: String::new(),
             });
         }
     }
+
     let conflict_count = items.iter().filter(|item| item.conflict).count();
     let term = query.trim().to_lowercase();
     items.retain(|item| {
         let match_filter = match filter {
             SkillFilter::All => true,
-            SkillFilter::Active => item.state == "active",
+            SkillFilter::Active => matches!(item.activation, SkillActivation::Active { .. }),
             SkillFilter::Conflicts => item.conflict,
         };
         if !match_filter {
             return false;
         }
-        term.is_empty()
-            || format!("{} {} {} {}", item.name, item.id, item.source, item.detail)
-                .to_lowercase()
-                .contains(&term)
+        if term.is_empty() {
+            return true;
+        }
+        let (badge, _) = skill_activation_badge(item);
+        let haystack = format!(
+            "{} {} {} {} {} {} {} {} {}",
+            item.name,
+            item.id,
+            item.source.as_deref().unwrap_or(""),
+            skill_source_label(item.source.as_deref()),
+            item.scope.as_deref().unwrap_or(""),
+            skill_scope_label(item.scope.as_deref()),
+            skill_invocation_label(item.slash, item.autoinvoke),
+            badge,
+            item.description,
+        )
+        .to_lowercase();
+        haystack.contains(&term)
+            || item
+                .conflict_ids
+                .iter()
+                .any(|id| id.to_lowercase().contains(&term))
     });
     (items, conflict_count)
 }
@@ -680,9 +902,9 @@ fn browser_rows(
     if let Some(interaction) = interaction {
         let status = match &interaction.status {
             Read::Ready(status) => format!("{status:?}"),
-            Read::Loading => "Loading…".into(),
+            Read::Loading => "Reading live control…".into(),
             Read::Failed(error) => format!("Failed: {}", view::safe_text(error)),
-            Read::Unavailable => "Unavailable".into(),
+            Read::Unavailable => "Not loaded".into(),
         };
         rows.push(("Live Control", status));
         rows.push((
@@ -1001,7 +1223,7 @@ fn body_row_button(
 }
 
 fn format_display_fallback(value: Option<&DisplayValue>) -> String {
-    value.map_or_else(|| "Not reported".into(), view::display)
+    value.map_or_else(|| "No value".into(), view::display)
 }
 
 impl Desktop {
@@ -1014,10 +1236,15 @@ impl Desktop {
         let Some(page) = Page::from_screen(id) else {
             return;
         };
-        self.management_console.open = Some(page);
-        self.management_console
-            .scroll
-            .set_offset(gpui::point(px(0.), px(0.)));
+        if self.management_console.open.is_none() {
+            self.system_opener = window.focused(cx);
+        }
+        self.management_console.select(page);
+        self.show_management_detail(page, window, cx);
+    }
+
+    fn show_management_detail(&mut self, page: Page, window: &mut Window, cx: &mut Context<Root>) {
+        self.settings_list_open = false;
         if let Some(tab) = page.tab() {
             self.open_system(tab);
         } else if self.system.is_some() {
@@ -1032,15 +1259,12 @@ impl Desktop {
                 self.sync_backend_settings(false);
             }
         }
-        if page == Page::ProviderRegistry && self.system == Some(management::Tab::Providers) {
-            self.focus_field("service-provider-search", window, cx);
-        } else {
-            window.focus(&self.system_close_focus, cx);
-        }
+        window.focus(&self.system_close_focus, cx);
     }
 
     pub(super) fn close_management(&mut self, window: &mut Window, cx: &mut App) {
         self.management_console.open = None;
+        self.settings_list_open = false;
         if self.system.is_some() {
             self.system = None;
             self.clear_pairing_disclosure();
@@ -1061,7 +1285,19 @@ impl Desktop {
         cx: &mut Context<Root>,
     ) {
         match action {
-            Action::Open(page) => self.open_management_screen(page.screen_id(), window, cx),
+            Action::Open(page) => {
+                self.management_console.drill_into(page);
+                self.show_management_detail(page, window, cx);
+            }
+            Action::Back => {
+                if let Some(page) = self.management_console.back() {
+                    self.show_management_detail(page, window, cx);
+                }
+            }
+            Action::Close if self.settings_list_open => {
+                self.settings_list_open = false;
+                window.focus(&self.system_close_focus, cx);
+            }
             Action::Close => self.close_management(window, cx),
             Action::Refresh(page) => match page {
                 Page::RuntimeDiagnostics => self.sync_backend_settings(true),
@@ -1108,11 +1344,6 @@ impl Desktop {
                     });
                 }
             }
-            Action::OpenSettings(id) => {
-                self.management_console.open = None;
-                self.system = None;
-                self.open_settings_page(id, window, cx);
-            }
             Action::OpenReleaseNotes => {
                 if let Some(release) = &self.state.desktop_update.latest
                     && !release.release_url.trim().is_empty()
@@ -1134,7 +1365,25 @@ impl Desktop {
         palette: ShellPalette,
     ) -> Stateful<Div> {
         let width = f32::from(window.viewport_size().width);
-        let wide = width >= RAIL_BREAKPOINT;
+        let wide = width > RAIL_BREAKPOINT;
+        let mut shell_el = div()
+            .id("management-console")
+            .scene_probe("management-console")
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0();
+        if wide || self.settings_list_open {
+            shell_el = shell_el.child(self.settings_navigation(window, cx, palette));
+            if !wide {
+                return shell_el;
+            }
+        }
+        let gutter = if wide {
+            (width * 0.051).clamp(22., 100.)
+        } else {
+            18.
+        };
         let state = self.state.clone();
         let revision = state.connection.revision();
         let system = revision.and_then(|rev| {
@@ -1183,12 +1432,32 @@ impl Desktop {
             .id(format!("management-page-{}", page.screen_id()))
             .scene_probe(&format!("management-page-{}", page.screen_id()))
             .w_full()
-            .max_w(px(960.))
+            .max_w(px(945. + 2. * gutter))
             .mx_auto()
-            .px(px(if wide { 28. } else { 16. }))
-            .pt(px(24.))
-            .pb(px(48.))
-            .gap(px(16.))
+            .px(px(gutter))
+            .pt(px(if wide {
+                (width * 0.04).clamp(26., 55.)
+            } else {
+                24.
+            }))
+            .pb(px(if wide { 72. } else { 50. }))
+            .gap(px(if wide { 25. } else { 14. }))
+            .when(!wide, |body| {
+                body.child(div().flex().child(self.button(
+                    "management-back",
+                    "All pages",
+                    None,
+                    HostAction::SettingsPage(0),
+                )))
+            })
+            .when_some(self.management_console.origins.last(), |body, origin| {
+                body.child(div().flex().child(self.button(
+                    "management-origin",
+                    format!("Back to {}", origin.label()),
+                    None,
+                    HostAction::Management(Action::Back),
+                )))
+            })
             .child(
                 div()
                     .flex()
@@ -1196,13 +1465,9 @@ impl Desktop {
                     .items_end()
                     .justify_between()
                     .gap_3()
-                    .child(panels::page_head(page.kicker(), page.label(), palette))
+                    .child(panels::page_head("Management", page.label(), palette))
                     .child(header_actions),
             );
-
-        if !wide {
-            body = body.child(self.management_strip(page, palette));
-        }
 
         if let Some(tab) = page.tab()
             && tab.service().is_some()
@@ -1247,16 +1512,6 @@ impl Desktop {
             body = body.child(missing);
         }
 
-        let mut shell_el = div()
-            .id("management-console")
-            .scene_probe("management-console")
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .min_w_0();
-        if wide {
-            shell_el = shell_el.child(self.management_rail(page, palette));
-        }
         shell_el.child(
             div()
                 .id("management-scroll")
@@ -1264,113 +1519,9 @@ impl Desktop {
                 .min_h_0()
                 .min_w_0()
                 .overflow_y_scroll()
-                .track_scroll(&self.management_console.scroll)
+                .track_scroll(&self.management_console.scroll[page.screen_id() - 101])
                 .child(body),
         )
-    }
-
-    fn management_rail(&self, active: Page, palette: ShellPalette) -> Stateful<Div> {
-        let mut rail = column()
-            .id("management-rail")
-            .scene_probe("management-rail")
-            .aria_label("Management navigation")
-            .role(Role::Group)
-            .flex_none()
-            .w(px(236.))
-            .min_h_0()
-            .overflow_y_scroll()
-            .gap(px(2.))
-            .p(px(12.))
-            .bg(rgb(palette.chrome))
-            .border_r_1()
-            .border_color(rgb(palette.divider))
-            .child(panels::caps("Management", palette).px_2().py_2());
-        for page in Page::ALL {
-            let selected = page == active;
-            let tx = self.sender.clone();
-            let row = gpui_view::action_button_with_body(
-                format!("management-nav-{}", page.screen_id()),
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(icons::icon(
-                        page.icon(),
-                        15.,
-                        if selected {
-                            palette.accent_graphic
-                        } else {
-                            palette.secondary_ink
-                        },
-                    ))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.))
-                            .font_weight(if selected {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(rgb(if selected {
-                                palette.current_ink
-                            } else {
-                                palette.secondary_ink
-                            }))
-                            .child(page.label()),
-                    ),
-                page.label().into(),
-                Some(selected),
-                Rc::new(move || {
-                    let _ = tx.try_send(HostAction::Management(Action::Open(page)));
-                }),
-            )
-            .w_full()
-            .justify_start()
-            .h(px(34.))
-            .px_2()
-            .rounded(px(tokens::RADIUS_CONTROL))
-            .when(selected, |row| {
-                row.bg(rgb(palette.selected))
-                    .border_l_2()
-                    .border_color(rgb(palette.accent_graphic))
-            })
-            .hover(move |style| style.bg(rgb(palette.hover)));
-            rail = rail.child(row);
-        }
-        rail
-    }
-
-    fn management_strip(&self, active: Page, palette: ShellPalette) -> Stateful<Div> {
-        let mut strip = div()
-            .id("management-strip")
-            .scene_probe("management-strip")
-            .role(Role::Group)
-            .aria_label("Management navigation")
-            .flex()
-            .flex_wrap()
-            .gap(px(4.))
-            .p(px(4.))
-            .rounded(px(tokens::RADIUS_CONTROL))
-            .border_1()
-            .border_color(rgb(palette.divider))
-            .bg(rgb(palette.chrome));
-        for page in Page::ALL {
-            let selected = page == active;
-            strip = strip.child(panels::choice(
-                self.button(
-                    format!("management-tab-{}", page.screen_id()),
-                    page.label(),
-                    Some(selected),
-                    HostAction::Management(Action::Open(page)),
-                ),
-                selected,
-                palette,
-            ));
-        }
-        strip
     }
 
     fn render_overview(&self, state: &ui::State, palette: ShellPalette) -> Div {
@@ -1428,7 +1579,7 @@ impl Desktop {
                 "Models",
                 summary
                     .models_total
-                    .map_or_else(|| "Unreported".into(), |count| count.to_string()),
+                    .map_or_else(|| "Not loaded".into(), |count| count.to_string()),
                 palette,
             ));
 
@@ -1960,14 +2111,7 @@ impl Desktop {
         palette: ShellPalette,
     ) -> Div {
         let search = panels::field_frame(
-            self.field(
-                SKILL_SEARCH,
-                "Search skills and agents",
-                "",
-                None,
-                window,
-                cx,
-            ),
+            self.field(SKILL_SEARCH, "Search skills", "", None, window, cx),
             palette,
         );
         let query = self.field_text(SKILL_SEARCH);
@@ -2060,7 +2204,7 @@ impl Desktop {
                 if system.is_none() {
                     view::unavailable(&state.system, "Skills")
                 } else {
-                    "No skills or agents match the current filter.".into()
+                    "No skills match the current filter.".into()
                 },
                 palette,
             ));
@@ -2070,6 +2214,14 @@ impl Desktop {
                 let active = selected_id.as_deref() == Some(item.id.as_str());
                 let tx = self.sender.clone();
                 let id = item.id.clone();
+                let mut meta = vec![view::safe_text(&item.id)];
+                if item.source.is_some() {
+                    meta.push(skill_source_label(item.source.as_deref()).to_owned());
+                }
+                if item.scope.is_some() {
+                    meta.push(skill_scope_label(item.scope.as_deref()).to_owned());
+                }
+                let (badge_label, badge_tone) = skill_activation_badge(item);
                 list = list.child(body_row_button(
                     format!("management-skill-{}", item.id),
                     active,
@@ -2098,28 +2250,10 @@ impl Desktop {
                                         .font_family(MONO)
                                         .text_size(px(12.))
                                         .text_color(rgb(palette.secondary_ink))
-                                        .child(format!(
-                                            "{} · {}",
-                                            item.source,
-                                            view::safe_text(&item.id)
-                                        )),
+                                        .child(meta.join(" · ")),
                                 ),
                         )
-                        .child(state_mark(
-                            if item.conflict {
-                                "Conflict"
-                            } else {
-                                item.state.as_str()
-                            },
-                            if item.conflict {
-                                Tone::Warning
-                            } else if item.state == "active" {
-                                Tone::Success
-                            } else {
-                                Tone::Neutral
-                            },
-                            palette,
-                        )),
+                        .child(state_mark(badge_label, badge_tone, palette)),
                     move || {
                         let _ =
                             tx.try_send(HostAction::Management(Action::SelectSkill(id.clone())));
@@ -2132,18 +2266,47 @@ impl Desktop {
                 .iter()
                 .find(|item| Some(item.id.as_str()) == selected_id.as_deref())
             {
+                let conflicts_text = if selected.conflict_ids.is_empty() {
+                    "None reported".into()
+                } else {
+                    selected
+                        .conflict_ids
+                        .iter()
+                        .map(|id| view::safe_text(id))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
                 section = section.child(
                     card(palette)
                         .child(panels::caps("Selected skill", palette))
                         .child(fact_row("ID", view::safe_text(&selected.id), palette))
-                        .child(fact_row("Source", selected.source.to_owned(), palette))
-                        .child(fact_row("State", view::safe_text(&selected.state), palette))
                         .child(fact_row(
-                            "Details",
-                            if selected.detail.is_empty() {
+                            "Activation",
+                            skill_activation_detail(&selected.activation),
+                            palette,
+                        ))
+                        .child(fact_row(
+                            "Source",
+                            skill_source_label(selected.source.as_deref()).to_owned(),
+                            palette,
+                        ))
+                        .child(fact_row(
+                            "Scope",
+                            skill_scope_label(selected.scope.as_deref()).to_owned(),
+                            palette,
+                        ))
+                        .child(fact_row(
+                            "Invocation",
+                            skill_invocation_label(selected.slash, selected.autoinvoke).to_owned(),
+                            palette,
+                        ))
+                        .child(fact_row("Conflicts", conflicts_text, palette))
+                        .child(fact_row(
+                            "Description",
+                            if selected.description.is_empty() {
                                 "No description reported.".into()
                             } else {
-                                view::safe_text(&selected.detail)
+                                view::safe_text(&selected.description)
                             },
                             palette,
                         )),
@@ -2165,53 +2328,85 @@ impl Desktop {
             self.field(PLUGIN_SEARCH, "Search plugins", "", None, window, cx),
             palette,
         );
-        let query = self.field_text(PLUGIN_SEARCH).trim().to_lowercase();
+        let query = self.field_text(PLUGIN_SEARCH);
         let inventory = management::PluginInventory::from_view(system);
         let mut section = column()
             .gap(px(14.))
             .child(note_box(management::PLUGINS_NOTE, palette))
             .child(search);
 
-        match inventory {
-            management::PluginInventory::Loaded(ids) => {
-                let filtered: Vec<&str> = ids
-                    .into_iter()
-                    .filter(|id| query.is_empty() || id.to_lowercase().contains(&query))
-                    .collect();
+        match &inventory {
+            management::PluginInventory::Loaded(entries) => {
+                let filtered = filter_plugins(entries, &query);
                 let selected_id = self
                     .management_console
                     .selected_plugin
                     .as_deref()
-                    .filter(|id| filtered.contains(id))
-                    .or_else(|| filtered.first().copied())
+                    .filter(|id| filtered.iter().any(|entry| entry.id == *id))
+                    .or_else(|| filtered.first().map(|entry| entry.id))
                     .map(str::to_owned);
                 if filtered.is_empty() {
                     section =
                         section.child(note_box("No plugins match the current search.", palette));
                 } else {
                     let mut list = card(palette).gap(px(2.));
-                    for id in &filtered {
-                        let active = selected_id.as_deref() == Some(*id);
+                    for entry in &filtered {
+                        let active = selected_id.as_deref() == Some(entry.id);
                         let tx = self.sender.clone();
-                        let owned = (*id).to_owned();
+                        let owned = entry.id.to_owned();
+                        let mut meta = Vec::new();
+                        if entry.kind.is_some() {
+                            meta.push(plugin_kind_label(entry.kind).to_owned());
+                        }
+                        if let Some(tools) = &entry.tools {
+                            meta.push(match tools.len() {
+                                0 => "No supplied tools".into(),
+                                1 => "1 tool".into(),
+                                count => format!("{count} tools"),
+                            });
+                        }
+                        let subtitle = if meta.is_empty() {
+                            "Read-only".into()
+                        } else {
+                            meta.join(" · ")
+                        };
+                        let badge = entry
+                            .kind
+                            .map(|kind| plugin_kind_label(Some(kind)))
+                            .unwrap_or("Read-only");
                         list = list.child(body_row_button(
-                            format!("management-plugin-{id}"),
+                            format!("management-plugin-{}", entry.id),
                             active,
                             palette,
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap_3()
                                 .w_full()
                                 .child(
-                                    div()
-                                        .font_family(MONO)
-                                        .text_size(px(13.))
-                                        .text_color(rgb(palette.ink))
-                                        .child(view::safe_text(id)),
+                                    column()
+                                        .gap(px(2.))
+                                        .flex_1()
+                                        .min_w(px(160.))
+                                        .child(
+                                            div()
+                                                .font_family(MONO)
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(palette.ink))
+                                                .child(view::safe_text(entry.id)),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(MONO)
+                                                .text_size(px(12.))
+                                                .text_color(rgb(palette.secondary_ink))
+                                                .child(subtitle),
+                                        ),
                                 )
-                                .child(state_mark("Read-only", Tone::Neutral, palette)),
+                                .child(state_mark(badge, Tone::Neutral, palette)),
                             move || {
                                 let _ = tx.try_send(HostAction::Management(Action::SelectPlugin(
                                     owned.clone(),
@@ -2220,6 +2415,39 @@ impl Desktop {
                         ));
                     }
                     section = section.child(list);
+
+                    if let Some(selected) = filtered
+                        .iter()
+                        .find(|entry| Some(entry.id) == selected_id.as_deref())
+                    {
+                        let tools_text = match &selected.tools {
+                            Some(tools) if tools.is_empty() => "None reported".into(),
+                            Some(tools) => tools
+                                .iter()
+                                .map(|tool| view::safe_text(tool))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            None => "Not reported".into(),
+                        };
+                        section = section.child(
+                            card(palette)
+                                .scene_probe("management-plugin-detail")
+                                .debug_selector(|| "management-plugin-detail".into())
+                                .child(panels::caps("Selected plugin", palette))
+                                .child(fact_row("ID", view::safe_text(selected.id), palette))
+                                .child(fact_row(
+                                    "Kind",
+                                    plugin_kind_label(selected.kind).to_owned(),
+                                    palette,
+                                ))
+                                .child(fact_row(
+                                    "Mode",
+                                    "Read-only · configured in ycoding.json".into(),
+                                    palette,
+                                ))
+                                .child(fact_row("Supplied tools", tools_text, palette)),
+                        );
+                    }
                 }
             }
             other => {
@@ -2438,7 +2666,7 @@ impl Desktop {
             {
                 let tx = self.sender.clone();
                 move || {
-                    let _ = tx.try_send(HostAction::Management(Action::OpenSettings(58)));
+                    let _ = tx.try_send(HostAction::SettingsPage(58));
                 }
             },
         ));
@@ -2469,9 +2697,9 @@ impl Desktop {
         if let Some(settings) = backend_settings {
             let awake = match &settings.keep_awake {
                 Read::Ready(keep) => keep.message.clone().unwrap_or_else(|| keep.state.clone()),
-                Read::Loading => "Loading…".into(),
+                Read::Loading => "Reading keep-awake status…".into(),
                 Read::Failed(error) => view::safe_text(error),
-                Read::Unavailable => "Unavailable".into(),
+                Read::Unavailable => "Not loaded".into(),
             };
             overview = overview.child(fact_row("Keep awake", awake, palette));
         }
@@ -2622,7 +2850,7 @@ impl Desktop {
             {
                 let tx = self.sender.clone();
                 move || {
-                    let _ = tx.try_send(HostAction::Management(Action::OpenSettings(59)));
+                    let _ = tx.try_send(HostAction::SettingsPage(59));
                 }
             },
         )))
@@ -2656,7 +2884,7 @@ impl Desktop {
                         Read::Ready(items) => Some(items.len().to_string()),
                         _ => None,
                     })
-                    .unwrap_or_else(|| "Unreported".into()),
+                    .unwrap_or_else(|| "Not loaded".into()),
                 palette,
             ))
             .child(stat_card(
@@ -2666,7 +2894,7 @@ impl Desktop {
                         Read::Ready(items) => Some(items.len().to_string()),
                         _ => None,
                     })
-                    .unwrap_or_else(|| "Unreported".into()),
+                    .unwrap_or_else(|| "Not loaded".into()),
                 palette,
             ));
 
@@ -2682,7 +2910,7 @@ impl Desktop {
                     for sample in samples.iter().rev().take(12) {
                         let duration = sample
                             .duration_ms
-                            .map_or_else(|| "Unreported".into(), |ms| format!("{:.0} ms", ms));
+                            .map_or_else(|| "No duration".into(), |ms| format!("{:.0} ms", ms));
                         latency_card = latency_card.child(fact_row(
                             &view::safe_text(&sample.kind),
                             duration,
@@ -2766,7 +2994,7 @@ impl Desktop {
                 summary
                     .latest_version
                     .clone()
-                    .unwrap_or_else(|| "Unreported".into()),
+                    .unwrap_or_else(|| "Not checked".into()),
                 palette,
             ))
             .child(note_box(view::safe_text(&summary.detail), palette));
@@ -2974,6 +3202,33 @@ mod tests {
     }
 
     #[test]
+    fn management_detail_returns_to_its_origin_without_replacing_provider_context() {
+        let mut nav = State::default();
+        nav.select(Page::Overview);
+        nav.drill_into(Page::ProviderRegistry);
+        nav.selected_provider = Some("anthropic".into());
+        nav.scroll[1].set_offset(gpui::point(px(0.), px(-220.)));
+        nav.drill_into(Page::ProviderAccounts);
+        assert_eq!(
+            nav.open.and_then(Page::tab),
+            Some(management::Tab::Providers)
+        );
+        assert_eq!(nav.back(), Some(Page::ProviderRegistry));
+        assert_eq!(
+            nav.open.and_then(Page::tab),
+            Some(management::Tab::Providers)
+        );
+        assert_eq!(nav.selected_provider.as_deref(), Some("anthropic"));
+        assert_eq!(nav.scroll[1].offset().y, px(-220.));
+        assert_eq!(nav.back(), Some(Page::Overview));
+        assert_eq!(nav.back(), None);
+        nav.drill_into(Page::Skills);
+        nav.select(Page::Updates);
+        assert_eq!(nav.back(), None);
+        assert_eq!(nav.open, Some(Page::Updates));
+    }
+
+    #[test]
     fn provider_registry_groups_filters_and_matches_claude_alias() {
         let system = sample_system();
         let catalog = ModelCatalog {
@@ -3040,6 +3295,108 @@ mod tests {
     }
 
     #[test]
+    fn skills_projection_merges_catalog_and_session_activation_without_agents_or_duplicates() {
+        let mut system = sample_system();
+        system.sections.insert(
+            "Agents".to_owned(),
+            DisplayValue::List(vec![fields(vec![
+                ("name", text("build")),
+                ("description", text("Default agent")),
+            ])]),
+        );
+        system.sections.insert(
+            "Skills".to_owned(),
+            DisplayValue::List(vec![
+                fields(vec![
+                    ("id", text("skill-a")),
+                    ("name", text("Skill A")),
+                    ("description", text("Checks build rules")),
+                    ("source", text("project")),
+                    ("scope", text("project")),
+                    ("slash", DisplayValue::Flag(true)),
+                    ("autoinvoke", DisplayValue::Flag(true)),
+                ]),
+                fields(vec![
+                    ("id", text("skill-c")),
+                    ("name", text("Skill C")),
+                    ("description", text("Built-in helper")),
+                    ("source", text("builtin")),
+                    ("scope", text("global")),
+                    ("autoinvoke", DisplayValue::Flag(false)),
+                ]),
+            ]),
+        );
+
+        let (all, conflicts) = skill_items(Some(&system), "", SkillFilter::All);
+        assert_eq!(conflicts, 2);
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().all(|item| item.id != "build"));
+        assert_eq!(all[0].id, "skill-a");
+        assert_eq!(all[0].source.as_deref(), Some("project"));
+        assert_eq!(all[0].scope.as_deref(), Some("project"));
+        assert_eq!(all[0].slash, Some(true));
+        assert_eq!(all[0].autoinvoke, Some(true));
+        assert!(matches!(all[0].activation, SkillActivation::Active { .. }));
+        assert!(all[0].conflict);
+        assert_eq!(all[0].conflict_ids, vec!["skill-b"]);
+
+        assert_eq!(all[1].id, "skill-c");
+        assert_eq!(all[1].source.as_deref(), Some("builtin"));
+        assert_eq!(all[1].scope.as_deref(), Some("global"));
+        assert_eq!(all[1].activation, SkillActivation::Available);
+        assert!(!all[1].conflict);
+
+        let (active_only, _) = skill_items(Some(&system), "", SkillFilter::Active);
+        assert_eq!(active_only.len(), 2);
+        assert!(active_only.iter().all(|item| item.id != "skill-c"));
+
+        let (by_source, _) = skill_items(Some(&system), "built-in", SkillFilter::All);
+        assert_eq!(by_source.len(), 1);
+        assert_eq!(by_source[0].id, "skill-c");
+
+        let (by_project, _) = skill_items(Some(&system), "project", SkillFilter::All);
+        assert_eq!(by_project.len(), 1);
+        assert_eq!(by_project[0].id, "skill-a");
+    }
+
+    #[test]
+    fn plugins_search_matches_id_kind_and_supplied_tools() {
+        let mut system = sample_system();
+        system.sections.insert(
+            "Plugins".to_owned(),
+            DisplayValue::List(vec![
+                fields(vec![
+                    ("id", text("core-shell")),
+                    ("kind", text("builtin")),
+                    (
+                        "tools",
+                        DisplayValue::List(vec![text("shell"), text("read_file")]),
+                    ),
+                ]),
+                fields(vec![
+                    ("id", text("docs-ext")),
+                    ("kind", text("extension")),
+                    ("tools", DisplayValue::List(vec![text("docs.search")])),
+                ]),
+            ]),
+        );
+
+        let management::PluginInventory::Loaded(entries) =
+            management::PluginInventory::from_view(Some(&system))
+        else {
+            panic!("expected loaded plugin inventory");
+        };
+        assert_eq!(filter_plugins(&entries, "").len(), 2);
+        assert_eq!(filter_plugins(&entries, "built-in").len(), 1);
+        assert_eq!(filter_plugins(&entries, "built-in")[0].id, "core-shell");
+        assert_eq!(filter_plugins(&entries, "docs.search").len(), 1);
+        assert_eq!(filter_plugins(&entries, "docs.search")[0].id, "docs-ext");
+        assert_eq!(filter_plugins(&entries, "extension").len(), 1);
+        assert_eq!(filter_plugins(&entries, "extension")[0].id, "docs-ext");
+        assert!(filter_plugins(&entries, "missing-tool").is_empty());
+    }
+
+    #[test]
     fn overview_and_dots_filters_do_not_fabricate_counts() {
         let mut state = ui::State::default();
         let offline = overview_summary(&state);
@@ -3059,6 +3416,7 @@ mod tests {
             origin: origin.map(str::to_owned),
             activity: 0,
             archived: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known: true,

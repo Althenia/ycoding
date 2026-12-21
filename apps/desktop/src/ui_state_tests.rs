@@ -164,6 +164,7 @@ fn submitting_while_running_reconnecting_or_busy_clears_draft_without_locking_or
         origin: None,
         activity: 1,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,
@@ -490,6 +491,7 @@ fn model_switch_keeps_the_exact_listed_profile_and_variant_even_while_running() 
         origin: None,
         activity: 0,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,
@@ -779,6 +781,7 @@ pub(crate) fn open_session(revision: u64, id: &str) -> State {
         origin: None,
         activity: 0,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,
@@ -950,6 +953,99 @@ fn recorded_context_requires_the_same_session_attempt_and_confirmed_source() {
     assert_eq!(context[1]["eventID"], "tool:after");
     assert_ne!(context[0]["revision"], context[1]["revision"]);
     assert!(editor.evidence.is_empty());
+}
+
+pub(crate) fn fork_source() -> State {
+    let mut state = open_session(4, "ses_example");
+    state.chat.selected_session = Some("ses_example".into());
+    let page = crate::workspace::transcript_paging::Page::parse(&serde_json::json!({
+        "sourceEpoch":"epoch", "session":{"id":"ses_example"},
+        "watermark":{"aggregateID":"ses_example","seq":5},
+        "messages":[
+            {"id":"msg_first","type":"user","text":"Same text","time":{"created":1,"consumed":2}},
+            {"id":"msg_reply","type":"assistant","agent":"build","content":[],"time":{"created":3,"completed":4}},
+            {"id":"msg_second","type":"user","text":"Same text","time":{"created":5,"consumed":6}},
+            {"id":"msg_unread","type":"user","text":"Waiting","time":{"created":7}}
+        ]
+    }), "ses_example").unwrap();
+    let transcript = crate::workspace::Workspace::project_transcript(page).unwrap();
+    state.chat.transcript = Read::Ready(AtRevision {
+        revision: 4,
+        value: transcript
+            .messages
+            .into_iter()
+            .map(crate::application::ui_transcript_message)
+            .collect(),
+    });
+    state.chat.transcript_pages = Some(ui::TranscriptPages {
+        revision: 4,
+        generation: state.connection.generation,
+        page: transcript.page,
+        loading: false,
+        error: None,
+        prepend: 0,
+    });
+    state
+}
+
+#[test]
+fn turn_fork_revalidates_the_selected_consumed_prompt_before_confirmation() {
+    let state = fork_source();
+    let change = ui::SessionManage::ForkAt {
+        session_id: "ses_example".into(),
+        message_id: "msg_second".into(),
+        epoch: "epoch".into(),
+        revision: 4,
+        generation: state.connection.generation,
+    };
+    assert_eq!(
+        view::manage_session(&state, change.clone()),
+        Ok(Intent::ManageSession {
+            revision: 4,
+            session_id: "ses_example".into(),
+            change: change.clone(),
+        })
+    );
+    for id in ["msg_missing", "msg_reply", "msg_unread"] {
+        let mut other = change.clone();
+        if let ui::SessionManage::ForkAt { message_id, .. } = &mut other {
+            *message_id = id.into();
+        }
+        assert!(view::manage_session(&state, other).is_err());
+    }
+    let mut stale = state.clone();
+    stale.chat.transcript_pages.as_mut().unwrap().page.epoch = "replacement".into();
+    assert!(view::manage_session(&stale, change.clone()).is_err());
+    let mut removed = state.clone();
+    if let Read::Ready(rows) = &mut removed.chat.transcript {
+        rows.value.retain(|row| row.id != "msg_second");
+    }
+    assert!(view::manage_session(&removed, change.clone()).is_err());
+    assert!(view::manage_session(&removed, ui::SessionManage::Fork).is_ok());
+    let mut switched = state.clone();
+    switched.chat.selected_session = Some("ses_other".into());
+    assert!(view::manage_session(&switched, change.clone()).is_err());
+    let mut missing = state.clone();
+    std::sync::Arc::make_mut(
+        &mut missing
+            .chat
+            .transcript_pages
+            .as_mut()
+            .unwrap()
+            .page
+            .messages,
+    )
+    .retain(|message| message["id"] != "msg_second");
+    assert!(view::manage_session(&missing, change.clone()).is_err());
+    let mut stale = state.clone();
+    stale.chat.transcript_refresh_error = Some("Refresh failed".into());
+    assert!(view::manage_session(&stale, change.clone()).is_err());
+    let mut unavailable = state.clone();
+    unavailable.chat.transcript_pages.as_mut().unwrap().loading = true;
+    assert!(view::manage_session(&unavailable, change.clone()).is_err());
+    let mut stale = state;
+    stale.connection.generation += 1;
+    assert!(view::manage_session(&stale, change).is_err());
 }
 
 #[test]

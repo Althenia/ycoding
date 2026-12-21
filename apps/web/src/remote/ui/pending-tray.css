@@ -17,3 +17,6 @@
 .pending-tray__delete:hover:not(:disabled) { color:var(--yc-danger-ink); }
 @media (pointer: coarse) { .pending-tray__toggle { min-block-size:var(--yc-hit-min); } .pending-tray__action { inline-size:var(--yc-hit-min); block-size:var(--yc-hit-min); } }
 .pending-tray button:focus-visible { outline:2px solid var(--yc-focus); outline-offset:-2px; }
+.pending-tray__edit { display:flex; align-items:center; gap:var(--yc-space-1); min-inline-size:0; }
+.pending-tray__editor { flex:1; min-inline-size:0; max-block-size:12rem; resize:vertical; padding:var(--yc-space-2); border:var(--yc-border-width) solid var(--yc-line-subtle); border-radius:var(--yc-radius-control); background:var(--yc-plane-sheet); color:var(--yc-ink); font:inherit; }
+.pending-tray__editor:focus-visible { outline:2px solid var(--yc-focus); outline-offset:-2px; }

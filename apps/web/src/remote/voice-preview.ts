@@ -3,7 +3,7 @@ import type { PlaybackEvents, SpeechRequest } from "./voice-audition"
 import { voiceErrorMessage, remoteVoiceError } from "./voice-remote"
 import type { VoiceChoice } from "./voice-session"
 
-export type PcmOutputHandlers = { readonly progress: (played: number, queued: number) => void; readonly idle: () => void; readonly levels?: (pcm: Float32Array) => void }
+export type PcmOutputHandlers = { readonly progress: (played: number, queued: number) => void; readonly idle: () => void; readonly blocked?: () => void; readonly levels?: (pcm: Float32Array) => void }
 export type PcmOutput = { readonly play: (pcm: Uint8Array) => void; readonly close: () => void }
 export type PreviewRoute = { readonly sessionID: string; readonly start: (input: VoiceOptions) => Promise<VoiceStream> }
 
@@ -26,6 +26,7 @@ export function cloudPreviewEngine(route: PreviewRoute, openOutput: (handlers: P
       output.close()
     }
     const output = openOutput({
+      blocked: () => fail("Audio output is blocked. Allow audio in this browser, then retry the preview."),
       levels: (pcm) => { if (!finished) events.levels?.(pcm) },
       progress: (played, queued) => { if (!finished && queued > 0) events.position(played / queued, queued) },
       idle: () => { drained = true; if (!finished && streamEnded) { done(); events.ended() } },
@@ -35,7 +36,7 @@ export function cloudPreviewEngine(route: PreviewRoute, openOutput: (handlers: P
     void (async () => {
       stream = await route.start({
         sessionID: route.sessionID, provider: request.route, clientEpoch: epoch(), voice: request.voice, persona: request.persona, locale: request.locale,
-        ...(request.profile ? { profile: request.profile } : {}),
+        ...(request.routeToken ? { routeToken: request.routeToken } : request.profile ? { profile: request.profile } : {}),
         ...(speedRoutes.has(request.route) ? { speedPercent: request.speed } : {}), preview: true, signal: abort.signal,
       })
       if (finished) { stream.stop(); return }
@@ -86,7 +87,7 @@ export function openPcmOutput(handlers: PcmOutputHandlers): PcmOutput {
     }
     if (!closed) frame = requestAnimationFrame(tick)
   }
-  void context.resume()
+  void context.resume().catch(() => { if (!closed) handlers.blocked?.() })
   return {
     play(pcm) {
       const view = new DataView(pcm.buffer, pcm.byteOffset, pcm.byteLength)
@@ -109,7 +110,7 @@ export function openPcmOutput(handlers: PcmOutputHandlers): PcmOutput {
       closed = true
       pending.length = 0
       cancelAnimationFrame(frame)
-      void context.close()
+      void context.close().catch(() => undefined)
     },
   }
 }

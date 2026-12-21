@@ -297,6 +297,16 @@ pub(crate) fn elapsed(unit: &sheet::Unit) -> Option<String> {
     ))
 }
 
+fn elapsed_live(unit: &sheet::Unit, now: u64) -> Option<String> {
+    if unit.outcome == Outcome::Running {
+        return unit
+            .started
+            .filter(|started| now >= *started)
+            .map(|started| crate::message::duration(now - started));
+    }
+    elapsed(unit)
+}
+
 pub(crate) fn plural(count: usize, word: &str) -> String {
     format!("{count} {word}{}", if count == 1 { "" } else { "s" })
 }
@@ -362,6 +372,10 @@ fn body(
         .unit()
         .and_then(|id| board.unit_index(id))
         .map(|index| &board.units[index]);
+    let now = app
+        .transcript
+        .clock
+        .unwrap_or_else(|| app.presentation_time());
     let well = width.saturating_sub(2);
     let plain = |title: String, rows: Vec<Row>, right: Option<(String, Color)>| Body {
         title,
@@ -460,7 +474,7 @@ fn body(
                         plural(unit.tools, "tool")
                     ),
                     SUBDUED,
-                    elapsed(unit).map(|time| (time, SUBDUED)),
+                    elapsed_live(unit, now).map(|time| (time, SUBDUED)),
                 ),
                 ..plain(
                     "PROMPT".into(),
@@ -524,7 +538,7 @@ fn body(
                         unit.activity.as_deref().unwrap_or("Waiting for the model")
                     ),
                     INFO,
-                    None,
+                    elapsed_live(unit, now).map(|time| (time, SUBDUED)),
                 ),
                 Outcome::Waiting => footer("◆ waiting for your decision", ERROR, None),
                 Outcome::Interrupted => footer("◌ interrupted", SUBDUED, None),
@@ -568,7 +582,11 @@ fn body(
             }
             Body {
                 working: child.state == "running",
-                footer: footer(format!("agent {}", child.agent), SUBDUED, None),
+                footer: footer(
+                    format!("agent {} · {}", child.agent, child.session),
+                    SUBDUED,
+                    None,
+                ),
                 ..plain(
                     format!(
                         "{} · subagent",
@@ -716,8 +734,8 @@ fn body(
                                 .find(|child| &child.session == session)
                         })
                         .map_or_else(
-                            || "raised by a subagent".to_owned(),
-                            |child| format!("raised by subagent {}", child.agent),
+                            || format!("raised by subagent {session}"),
+                            |child| format!("raised by subagent {} · {session}", child.agent),
                         ),
                     _ => "raised by the agent".to_owned(),
                 },
@@ -1246,11 +1264,15 @@ impl Stack {
         self.placed.last().map_or(0, |item| item.top + item.height)
     }
 
-    fn bottom_of(&self, key: Option<&Key>) -> Option<usize> {
+    fn placed_of(&self, key: Option<&Key>) -> Option<(usize, usize)> {
         self.placed
             .iter()
             .find(|item| item.key.is_some() && item.key.as_ref() == key)
-            .map(|item| item.top + item.height)
+            .map(|item| (item.top, item.height))
+    }
+
+    fn bottom_of(&self, key: Option<&Key>) -> Option<usize> {
+        self.placed_of(key).map(|(top, height)| top + height)
     }
 
     fn row_of(&self, key: &Key) -> Option<usize> {
@@ -1770,23 +1792,39 @@ pub(crate) fn region(
         && let Some(item) = board.units.get(unit)
     {
         canvas.band(1, 1, width.saturating_sub(2), PANEL);
-        let state = item.outcome.word().to_ascii_uppercase();
+        let child = match focus.as_ref() {
+            Some(Key::Child(_, session)) => {
+                item.children.iter().find(|child| &child.session == session)
+            }
+            _ => None,
+        };
+        let (state, state_color) = match child {
+            Some(child) => (child.state.to_ascii_uppercase(), state_ink(&child.state)),
+            None => (
+                item.outcome.word().to_ascii_uppercase(),
+                outcome_ink(item.outcome),
+            ),
+        };
         let right = width.saturating_sub(state.len() + 3);
         canvas.text(2, 1, width, "▌", chrome::ACTIVE, true);
-        let title = item
+        let base_title = item
             .title
             .as_deref()
             .unwrap_or("Earlier prompt (history not loaded)");
+        let title = match child {
+            Some(child) => format!("← {} · {base_title}", child.agent),
+            None => base_title.to_owned(),
+        };
         canvas.text(
             4,
             1,
             right,
-            &terminal::trim_cells(title, right.saturating_sub(5)),
+            &terminal::trim_cells(&title, right.saturating_sub(5)),
             TEXT,
             true,
         );
         if right > 5 {
-            canvas.text(right, 1, width, &state, outcome_ink(item.outcome), true);
+            canvas.text(right, 1, width, &state, state_color, true);
         }
         spots.push(Hotspot {
             row: 1,
@@ -1825,9 +1863,15 @@ pub(crate) fn region(
             (area.saturating_sub(sheet::GUTTER + 4), photo),
             unit,
         ));
-        let offset = stack
-            .bottom_of(focus.as_ref())
-            .map_or(0, |bottom| bottom.saturating_sub(rows)) as isize;
+        let offset = match stack.placed_of(focus.as_ref()) {
+            Some((item_top, item_height))
+                if item_height > rows && !matches!(focus.as_ref(), Some(Key::Gate(_))) =>
+            {
+                item_top
+            }
+            Some((item_top, item_height)) => (item_top + item_height).saturating_sub(rows),
+            None => 0,
+        } as isize;
         let y = top as isize - offset;
         stack.draw(
             &mut canvas,
@@ -1849,6 +1893,9 @@ pub(crate) fn region(
         .iter()
         .enumerate()
         .map(|(lane, keys)| {
+            if app.sheets.lane_collapsed(lane) {
+                return Stack::new(Vec::new());
+            }
             let mut items = Stack::of(
                 app,
                 &board,
@@ -1888,9 +1935,17 @@ pub(crate) fn region(
     ];
     for (lane, stack) in stacks.iter().enumerate() {
         let x = x0 + lane * (lane_width + sheet::GUTTER);
-        let caption = ["01 PROMPT", "02 AGENTS", artifact_label, "04 GATE"][lane];
+        let collapsed = app.sheets.lane_collapsed(lane);
+        let base_caption = ["01 PROMPT", "02 AGENTS", artifact_label, "04 GATE"][lane];
+        let caption = if collapsed {
+            format!("▸ {base_caption}")
+        } else {
+            base_caption.to_owned()
+        };
         let ink = if lane == 3 && !lanes[lane].is_empty() {
             ERROR
+        } else if collapsed {
+            SUBDUED
         } else if shown.is_some_and(|key| sheet::lane(key) == lane) {
             INFO
         } else {
@@ -1904,7 +1959,7 @@ pub(crate) fn region(
             TEXT,
             false,
         );
-        let end = canvas.text(x, top - 1, x + lane_width, caption, ink, true);
+        let end = canvas.text(x, top - 1, x + lane_width, &caption, ink, true);
         let summary =
             terminal::trim_cells(&summaries[lane], (x + lane_width).saturating_sub(end + 1));
         canvas.text(
@@ -1919,6 +1974,28 @@ pub(crate) fn region(
             },
             false,
         );
+        spots.push(Hotspot {
+            row: top - 1,
+            cols: x..x + lane_width,
+            intent: Intent::Lane(lane),
+        });
+        if collapsed {
+            if rows > 0 {
+                canvas.text(
+                    x,
+                    top,
+                    x + lane_width,
+                    &terminal::trim_cells(&format!("{} hidden", summaries[lane]), lane_width),
+                    if lane == 3 && !lanes[lane].is_empty() {
+                        ERROR
+                    } else {
+                        SUBDUED
+                    },
+                    false,
+                );
+            }
+            continue;
+        }
         stack.draw(
             &mut canvas,
             &mut spots,
@@ -1936,4 +2013,83 @@ pub(crate) fn region(
         (pulse, motion),
     );
     (canvas.frame(None).lines, spots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn narrow_child_focus_preserves_actor_identity_focus_and_return_hotspot() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/sample/atelier".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_root".into()),
+        );
+        app.transcript.messages = vec![
+            json!({
+                "id": "u1",
+                "type": "user",
+                "text": "Fix narrow actor view",
+                "time": { "created": 1_000 },
+            }),
+            json!({
+                "id": "a1",
+                "type": "assistant",
+                "agent": "zeus",
+                "model": { "providerID": "antigravity", "id": "gemini-helium" },
+                "time": { "created": 1_200 },
+                "content": [{
+                    "type": "tool",
+                    "id": "sub1",
+                    "name": "subagent",
+                    "state": {
+                        "status": "running",
+                        "input": { "agent": "builder", "description": "Patch renderer" },
+                        "structured": { "sessionID": "ses_worker_42" },
+                        "time": { "start": 1_500 }
+                    }
+                }]
+            }),
+        ];
+        app.sheets.view = View::Board;
+        app.sheets.focus = Some(Key::Child("u1".into(), "ses_worker_42".into()));
+        app.sheets.pinned = true;
+
+        let (lines, spots) = region(&app, 72, 24, 0);
+        let text = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let banner = &lines[1].text;
+        assert!(
+            banner.contains("← builder"),
+            "banner missing return cue and actor:\n{banner}"
+        );
+        assert!(
+            banner.contains("RUNNING"),
+            "banner missing actor state:\n{banner}"
+        );
+        assert!(
+            spots.iter().any(|spot| spot.row == 1
+                && spot.intent == Intent::Sheet(Key::Prompt("u1".into()))),
+            "banner must keep parent prompt return hotspot"
+        );
+        assert!(
+            text.contains("▸ "),
+            "focused child sheet missing monochrome focus marker:\n{text}"
+        );
+        assert!(
+            text.contains("agent builder"),
+            "child sheet missing actor role:\n{text}"
+        );
+        assert!(
+            text.contains("ses_worker_42"),
+            "child sheet missing unique actor session id:\n{text}"
+        );
+    }
 }

@@ -1,11 +1,28 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+pub use ycoding_client::voice_device::{CUE_RATE, Cue, CueGate, CueKind, cue_samples, wav};
 use ycoding_schema::voice::{
     VoiceChoice, VoiceOptions, VoicePersona, VoiceProvider, preview_sample, route,
 };
 
 pub const BARS: usize = 96;
-pub const CUE_RATE: u32 = 22_050;
+pub fn runtime_path(
+    layout: &Path,
+    mode: crate::ui::Mode,
+    endpoint: Option<&str>,
+) -> std::path::PathBuf {
+    let scope = match mode {
+        crate::ui::Mode::Own => "own",
+        crate::ui::Mode::Shared => endpoint.unwrap_or("managed"),
+    };
+    let key: String = ring::digest::digest(&ring::digest::SHA256, scope.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    layout.with_file_name(format!("voice-{key}.json"))
+}
+
 pub const DEFAULTS_NOTICE: &str =
     "Saved voice settings could not be read. Voice uses the defaults.";
 
@@ -25,13 +42,12 @@ pub enum Source {
 }
 
 impl Source {
+    pub const ALL: [Self; 3] = [Self::GeminiLive, Self::OpenaiRealtime, Self::Device];
+
     pub fn available(configured: Option<Cloud>) -> Vec<Self> {
         let mut sources = vec![Self::Device];
         if let Some(cloud) = configured {
-            sources.push(match cloud {
-                Cloud::GeminiLive => Self::GeminiLive,
-                Cloud::OpenaiRealtime => Self::OpenaiRealtime,
-            });
+            sources.push(Self::for_cloud(cloud));
         }
         sources
     }
@@ -133,53 +149,6 @@ impl Persona {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Cue {
-    Glass,
-    Felt,
-    Off,
-}
-
-impl Cue {
-    pub const ALL: [Self; 3] = [Self::Glass, Self::Felt, Self::Off];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Glass => "Glass",
-            Self::Felt => "Felt",
-            Self::Off => "Off",
-        }
-    }
-
-    pub fn summary(self) -> &'static str {
-        match self {
-            Self::Glass => "Clear, high chimes",
-            Self::Felt => "Soft, low notes",
-            Self::Off => "No interface sounds",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CueKind {
-    Listen,
-    Pause,
-    Done,
-}
-
-impl CueKind {
-    pub const ALL: [Self; 3] = [Self::Listen, Self::Pause, Self::Done];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Listen => "Listen",
-            Self::Pause => "Pause",
-            Self::Done => "Done",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u16", into = "u16")]
 pub struct Speed(u16);
 
@@ -264,6 +233,79 @@ impl Cloud {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RouteToken(String);
+
+impl std::fmt::Debug for RouteToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RouteToken")
+    }
+}
+
+impl RouteToken {
+    fn valid(&self) -> bool {
+        self.0.len() == 64
+            && self
+                .0
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoiceRoute {
+    pub cloud: Cloud,
+    pub label: Option<String>,
+    pub token: Option<RouteToken>,
+}
+
+impl VoiceRoute {
+    pub fn available(&self, caps: &crate::meeting::Capabilities) -> bool {
+        caps.voice_ready()
+            && match &caps.voice_routes {
+                Some(routes) => routes.choices.iter().any(|row| self.matches(row)),
+                None => {
+                    self.token.is_none()
+                        && caps.voice_cloud() == Some(self.cloud)
+                        && caps.voice_profile == self.label
+                }
+            }
+    }
+
+    pub fn matches(&self, choice: &crate::meeting::VoiceRouteChoice) -> bool {
+        self.cloud.integration() == choice.provider
+            && self
+                .token
+                .as_ref()
+                .is_some_and(|token| token.0 == choice.token)
+    }
+}
+
+impl Source {
+    pub fn for_cloud(cloud: Cloud) -> Self {
+        match cloud {
+            Cloud::GeminiLive => Self::GeminiLive,
+            Cloud::OpenaiRealtime => Self::OpenaiRealtime,
+        }
+    }
+
+    pub fn offered(caps: Option<&crate::meeting::Capabilities>) -> Vec<Self> {
+        let Some(routes) = caps.and_then(|c| c.voice_routes.as_ref()) else {
+            return Self::available(caps.and_then(crate::meeting::Capabilities::voice_cloud));
+        };
+        let mut sources = vec![Self::Device];
+        for cloud in [Cloud::GeminiLive, Cloud::OpenaiRealtime] {
+            if routes.choices.iter().any(|row| {
+                row.provider == cloud.integration() && RouteToken(row.token.clone()).valid()
+            }) {
+                sources.push(Self::for_cloud(cloud));
+            }
+        }
+        sources
+    }
+}
+
 const PROFILE_NAME: usize = 256;
 
 fn profile_name(name: &str) -> bool {
@@ -311,6 +353,7 @@ pub struct Destination {
     pub voice: String,
     pub profile: Option<String>,
     pub machine: &'static str,
+    pub route_token: Option<RouteToken>,
 }
 
 impl Destination {
@@ -364,6 +407,8 @@ pub struct Prefs {
     pub gemini_profile: Option<String>,
     #[serde(default)]
     pub openai_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_token: Option<RouteToken>,
 }
 
 impl Default for Prefs {
@@ -382,6 +427,7 @@ impl Default for Prefs {
             live_cloud: false,
             gemini_profile: None,
             openai_profile: None,
+            route_token: None,
         }
     }
 }
@@ -393,6 +439,18 @@ struct Legacy {
 }
 
 impl Prefs {
+    pub fn load_runtime(path: &Path, fallback: &Self) -> Result<Self, &'static str> {
+        if !path.try_exists().map_err(|_| DEFAULTS_NOTICE)? {
+            let mut prefs = fallback.clone();
+            prefs.route_token = None;
+            prefs.live_cloud = false;
+            prefs.gemini_profile = None;
+            prefs.openai_profile = None;
+            return Ok(prefs);
+        }
+        Self::load(path)
+    }
+
     pub fn load(path: &Path) -> Result<Self, &'static str> {
         let Some(bytes) = crate::preferences::read_bounded(path).map_err(|()| DEFAULTS_NOTICE)?
         else {
@@ -410,6 +468,10 @@ impl Prefs {
         }
         let saved: Self = serde_json::from_slice(&bytes).map_err(|_| DEFAULTS_NOTICE)?;
         if saved.version != 2
+            || saved
+                .route_token
+                .as_ref()
+                .is_some_and(|token| !token.valid())
             || !Cloud::GeminiLive.offers(&saved.gemini_voice)
             || !Cloud::OpenaiRealtime.offers(&saved.openai_voice)
             || saved
@@ -440,10 +502,70 @@ impl Prefs {
     pub fn set_source(&mut self, source: Source) {
         if source != self.source {
             self.live_cloud = false;
+            self.route_token = None;
         }
         self.source = source;
         if let Some(cloud) = source.cloud() {
             self.chat = cloud;
+        }
+    }
+
+    pub fn set_route_token(&mut self, token: Option<String>) {
+        let token = token.map(RouteToken);
+        if self.route_token != token {
+            self.live_cloud = false;
+        }
+        self.route_token = token;
+        if self.route_token.is_some() {
+            self.set_profile(None);
+        }
+    }
+
+    pub fn resolve_route(&self, caps: &crate::meeting::Capabilities) -> Option<VoiceRoute> {
+        if !caps.voice_ready() {
+            return None;
+        }
+        let Some(routes) = &caps.voice_routes else {
+            if self.route_token.is_some() {
+                return None;
+            }
+            return Some(VoiceRoute {
+                cloud: caps.voice_cloud()?,
+                label: caps.voice_profile.clone(),
+                token: None,
+            });
+        };
+        let cloud = self.source.cloud()?;
+        let mut choices = routes.choices.iter().filter(|row| {
+            row.provider == cloud.integration()
+                && self
+                    .route_token
+                    .as_ref()
+                    .map_or(row.selected, |token| token.0 == row.token)
+        });
+        let choice = choices.next()?;
+        let token = RouteToken(choice.token.clone());
+        if choices.next().is_some() || !token.valid() {
+            return None;
+        }
+        Some(VoiceRoute {
+            cloud,
+            label: Some(choice.label.clone()),
+            token: Some(token),
+        })
+    }
+
+    pub fn bind_route(&mut self, route: &VoiceRoute) {
+        let same = self.route_token == route.token;
+        self.set_source(Source::for_cloud(route.cloud));
+        self.route_token.clone_from(&route.token);
+        self.set_profile(if route.token.is_none() {
+            route.label.clone()
+        } else {
+            None
+        });
+        if !same {
+            self.live_cloud = false;
         }
     }
 
@@ -616,6 +738,7 @@ impl Prefs {
             voice: self.chat_voice().to_owned(),
             profile: profile.map(str::to_owned),
             machine,
+            route_token: self.route_token.clone(),
         }
     }
 
@@ -645,6 +768,7 @@ impl Prefs {
             locale: self.locale,
             speed: self.speed,
             profile: self.profile_for(self.chat).map(str::to_owned),
+            route_token: self.route_token.clone(),
         }
     }
 }
@@ -657,9 +781,19 @@ pub struct Selection {
     pub locale: Locale,
     pub speed: Speed,
     pub profile: Option<String>,
+    pub route_token: Option<RouteToken>,
 }
 
 impl Selection {
+    pub fn bind(&mut self, route: &VoiceRoute) {
+        self.route_token.clone_from(&route.token);
+        self.profile = if route.token.is_none() {
+            route.label.clone()
+        } else {
+            None
+        };
+    }
+
     pub fn options(&self) -> VoiceOptions {
         VoiceOptions {
             voice: Some(self.voice.clone()),
@@ -669,7 +803,12 @@ impl Selection {
                 .speed
                 .then_some(self.speed.hundredths()),
             preview: false,
-            profile: self.profile.clone(),
+            profile: if self.route_token.is_none() {
+                self.profile.clone()
+            } else {
+                None
+            },
+            route_token: self.route_token.as_ref().map(|token| token.0.clone()),
             live_generation: None,
             live_intent: None,
             check: false,
@@ -741,6 +880,7 @@ impl Audition {
             locale: *locale,
             speed: *speed,
             profile: profile.clone(),
+            route_token: None,
         })
     }
 }
@@ -861,6 +1001,55 @@ impl Lab {
         }
     }
 
+    pub fn playing_voice(&self) -> Option<&str> {
+        match self.playing() {
+            Some(Audition::Voice { voice, .. }) => voice.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn is_playing_voice(&self, voice: &str) -> bool {
+        matches!(
+            self.playing(),
+            Some(Audition::Voice {
+                source,
+                voice: Some(active),
+                ..
+            }) if *source == self.draft.source && active == voice
+        )
+    }
+
+    pub fn is_playing_persona(&self, persona: Persona) -> bool {
+        matches!(
+            self.playing(),
+            Some(Audition::Voice {
+                persona: active,
+                ..
+            }) if *active == persona
+        )
+    }
+
+    pub fn is_playing_cue(&self, cue: Cue) -> bool {
+        matches!(self.playing(), Some(Audition::Cue(active, _)) if *active == cue)
+    }
+
+    pub fn playback_progress(&self) -> (f64, f64, f32) {
+        match &self.playback {
+            Playback::Playing {
+                position, duration, ..
+            } if duration.is_finite() && *duration > 0. => {
+                let elapsed = if position.is_finite() {
+                    position.clamp(0., *duration)
+                } else {
+                    0.
+                };
+                let ratio = (elapsed / *duration).clamp(0., 1.) as f32;
+                (elapsed, *duration, ratio)
+            }
+            _ => (0., 0., 0.),
+        }
+    }
+
     fn voice_audition(&self) -> Audition {
         Audition::Voice {
             source: self.draft.source,
@@ -886,6 +1075,10 @@ impl Lab {
     }
 
     pub fn interrupt(&mut self) -> Effect {
+        self.last_audition = None;
+        self.error = None;
+        self.error_kind = None;
+        self.previewed = None;
         self.stop()
     }
 
@@ -941,7 +1134,7 @@ impl Lab {
     }
 
     pub fn has_retryable_audition(&self) -> bool {
-        self.last_audition.is_some()
+        self.error.is_some() && self.playing().is_none() && self.last_audition.is_some()
     }
 
     pub fn last_audition_is_cloud(&self) -> bool {
@@ -953,7 +1146,10 @@ impl Lab {
     }
 
     pub fn retry(&mut self) -> Effect {
-        let Some(audition) = self.last_audition.clone() else {
+        if !self.has_retryable_audition() {
+            return Effect::None;
+        }
+        let Some(audition) = self.last_audition.take() else {
             return Effect::None;
         };
         self.play(audition)
@@ -967,6 +1163,9 @@ impl Lab {
     }
 
     pub fn toggle_preview(&mut self) -> Effect {
+        if self.playing().is_some() {
+            return self.stop();
+        }
         let current = self.current();
         self.toggle(current)
     }
@@ -980,12 +1179,12 @@ impl Lab {
 
     pub fn choose_source(&mut self, source: Source) -> Effect {
         self.draft.set_source(source);
-        self.stop()
+        self.interrupt()
     }
 
     pub fn choose_locale(&mut self, locale: Locale) -> Effect {
         self.draft.locale = locale;
-        self.stop()
+        self.interrupt()
     }
 
     pub fn choose_voice(&mut self, voice: &str) -> Effect {
@@ -1003,7 +1202,7 @@ impl Lab {
     pub fn choose_cue(&mut self, cue: Cue) -> Effect {
         self.draft.cue = cue;
         if cue == Cue::Off {
-            return self.stop();
+            return self.interrupt();
         }
         self.toggle(Some(Audition::Cue(cue, CueKind::Listen)))
     }
@@ -1017,7 +1216,7 @@ impl Lab {
 
     pub fn choose_profile(&mut self, name: Option<String>) -> Effect {
         self.draft.set_profile(name);
-        self.stop()
+        self.interrupt()
     }
 
     pub fn choose_live_cloud(&mut self, enabled: bool) -> Effect {
@@ -1030,7 +1229,7 @@ impl Lab {
             return Effect::None;
         }
         self.draft.speed = self.draft.speed.step(steps);
-        self.stop()
+        self.interrupt()
     }
 
     pub fn reset(&mut self) -> Effect {
@@ -1203,101 +1402,6 @@ pub fn bars(samples: &[i16]) -> Vec<f32> {
         return vec![0.; BARS];
     }
     peaks.into_iter().map(|peak| peak / loudest).collect()
-}
-
-fn notes(cue: Cue, kind: CueKind) -> &'static [f32] {
-    match (cue, kind) {
-        (Cue::Off, _) => &[],
-        (Cue::Glass, CueKind::Listen) => &[1567.98, 2093.0],
-        (Cue::Glass, CueKind::Pause) => &[1760.0],
-        (Cue::Glass, CueKind::Done) => &[2093.0, 1567.98, 2637.02],
-        (Cue::Felt, CueKind::Listen) => &[392.0, 523.25],
-        (Cue::Felt, CueKind::Pause) => &[440.0],
-        (Cue::Felt, CueKind::Done) => &[523.25, 392.0, 659.26],
-    }
-}
-
-pub fn cue_samples(cue: Cue, kind: CueKind) -> Vec<i16> {
-    let notes = notes(cue, kind);
-    if notes.is_empty() {
-        return Vec::new();
-    }
-    let rate = CUE_RATE as f32;
-    let spacing = (0.11 * rate) as usize;
-    let ring = (match cue {
-        Cue::Glass => 0.42,
-        Cue::Felt | Cue::Off => 0.34,
-    } * rate) as usize;
-    let mut mix = vec![0f32; spacing * (notes.len() - 1) + ring];
-    for (index, frequency) in notes.iter().enumerate() {
-        for step in 0..ring {
-            let time = step as f32 / rate;
-            let (attack, decay, partial, gain) = match cue {
-                Cue::Glass => (
-                    0.003,
-                    9.0,
-                    0.22 * (std::f32::consts::TAU * frequency * 2.76 * time).sin()
-                        * (-24.0 * time).exp(),
-                    0.32,
-                ),
-                Cue::Felt | Cue::Off => (
-                    0.018,
-                    7.0,
-                    0.12 * (std::f32::consts::TAU * frequency * 2.0 * time).sin(),
-                    0.36,
-                ),
-            };
-            let envelope = (time / attack).min(1.) * (-decay * time).exp();
-            let tone = (std::f32::consts::TAU * frequency * time).sin() + partial;
-            mix[index * spacing + step] += tone * envelope * gain;
-        }
-    }
-    mix.into_iter()
-        .map(|value| (value.clamp(-1., 1.) * f32::from(i16::MAX)) as i16)
-        .collect()
-}
-
-pub fn wav(samples: &[i16], rate: u32) -> Vec<u8> {
-    let data = (samples.len() * 2) as u32;
-    let mut bytes = Vec::with_capacity(44 + data as usize);
-    bytes.extend_from_slice(b"RIFF");
-    bytes.extend_from_slice(&(36 + data).to_le_bytes());
-    bytes.extend_from_slice(b"WAVEfmt ");
-    bytes.extend_from_slice(&16u32.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&rate.to_le_bytes());
-    bytes.extend_from_slice(&(rate * 2).to_le_bytes());
-    bytes.extend_from_slice(&2u16.to_le_bytes());
-    bytes.extend_from_slice(&16u16.to_le_bytes());
-    bytes.extend_from_slice(b"data");
-    bytes.extend_from_slice(&data.to_le_bytes());
-    for sample in samples {
-        bytes.extend_from_slice(&sample.to_le_bytes());
-    }
-    bytes
-}
-
-#[derive(Default)]
-pub struct CueGate {
-    last: Option<(CueKind, std::time::Instant)>,
-}
-
-impl CueGate {
-    pub const SPACING: std::time::Duration = std::time::Duration::from_millis(700);
-
-    pub fn admit(&mut self, cue: Cue, kind: CueKind, now: std::time::Instant) -> bool {
-        if cue == Cue::Off {
-            return false;
-        }
-        if self.last.is_some_and(|(previous, at)| {
-            previous == kind || now.saturating_duration_since(at) < Self::SPACING
-        }) {
-            return false;
-        }
-        self.last = Some((kind, now));
-        true
-    }
 }
 
 #[cfg(test)]

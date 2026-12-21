@@ -156,6 +156,10 @@ pub struct AttachmentAsset {
 }
 
 pub trait Client: Send + Sync {
+    fn has_matching_contract(&self) -> bool {
+        false
+    }
+
     fn origin(&self) -> Option<&Url> {
         None
     }
@@ -1251,6 +1255,10 @@ async fn next_session_event(
 }
 
 impl Client for NativeClient {
+    fn has_matching_contract(&self) -> bool {
+        self.client.has_matching_contract()
+    }
+
     fn origin(&self) -> Option<&Url> {
         Some(self.client.origin())
     }
@@ -1261,7 +1269,7 @@ impl Client for NativeClient {
 
     fn snapshot_head_source(&self) -> Option<(&Url, &str)> {
         self.snapshot_source()
-            .filter(|_| self.client.has_matching_contract())
+            .filter(|_| self.has_matching_contract())
     }
 
     fn snapshot_source(&self) -> Option<(&Url, &str)> {

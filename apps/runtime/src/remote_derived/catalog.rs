@@ -92,6 +92,9 @@ pub async fn get(
         .resources;
     let agents = agent_snapshot.list();
     let references = reference_snapshot.list();
+    let raw_plugins = services.plugin_list().await;
+    let plugins = crate::catalog_convert::sanitize_plugins(&raw_plugins)
+        .map_err(|message| target::error(2, message))?;
     if [
         (agents.len(), 100),
         (skills.len(), 200),
@@ -103,6 +106,13 @@ pub async fn get(
     {
         return Err(target::error(2, "Catalog exceeds the bounded list size"));
     }
+    let project = location
+        .info
+        .project
+        .directory
+        .as_lossless()
+        .as_str()
+        .map(std::path::Path::new);
     let core = invocation.core()?;
     let catalog = services.models.catalog();
     let saved = crate::catalog_ops::saved_profiles(&invocation, catalog.clone())
@@ -193,6 +203,19 @@ pub async fn get(
                         name: convert::wire(&skill.name),
                         description: skill.description.as_ref().map(convert::wire),
                         slash: skill.slash.unwrap_or(false),
+                        source: ycoding_core::resources::skill::source(
+                            skill,
+                            project,
+                            &services.roots,
+                        )
+                        .map(crate::catalog_convert::skill_source),
+                        scope: ycoding_core::resources::skill::scope(
+                            skill,
+                            project,
+                            &services.roots,
+                        )
+                        .map(crate::catalog_convert::skill_scope),
+                        autoinvoke: skill.autoinvoke,
                     })
                     .collect(),
             },
@@ -207,6 +230,20 @@ pub async fn get(
                     })
                     .collect(),
             },
+            plugins: Some(v5::ConnectorCatalogPlugins {
+                items: plugins
+                    .into_iter()
+                    .map(|plugin| v5::ConnectorCatalogPluginsItem {
+                        id: convert::text(&plugin.id),
+                        kind: plugin.kind.map(|kind| kind as i32),
+                        tools: plugin
+                            .tools
+                            .map(|tools| v5::ConnectorCatalogPluginsItemTools {
+                                items: tools.iter().map(|tool| convert::text(tool)).collect(),
+                            }),
+                    })
+                    .collect(),
+            }),
         },
     })
 }

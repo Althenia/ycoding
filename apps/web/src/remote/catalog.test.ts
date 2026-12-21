@@ -85,6 +85,59 @@ test("reads the Rust catalog result envelope and preserves selections", () => {
   expect(readCatalog({ data: {} })).toBeUndefined()
 })
 
+test("reads optional skill metadata and real plugin inventory from wire items without inventing fields", () => {
+  const parsed = readCatalog({
+    data: {
+      agents: [],
+      models: [],
+      commands: [{ name: "init", description: "Should not appear as a plugin" }],
+      skills: [
+        { id: "sk_proj", name: "Project Skill", slash: true, source: "project", scope: "project", autoinvoke: true, location: "/secret/path/SKILL.md" },
+        { id: "sk_bad_meta", name: "Fallback Skill", slash: false, source: "unknown", scope: "machine", autoinvoke: "yes" },
+      ],
+      plugins: {
+        items: [
+          { id: "core-tools", kind: "builtin", tools: ["read", "grep"] },
+          { id: "acme-ext", kind: "extension", tools: { items: ["deploy"] }, executable: "/usr/local/bin/secret" },
+          { id: "id-only-plugin" },
+          { id: "explicit-empty-tools", tools: [] },
+          { id: "unknown-kind-kept", kind: "custom", tools: { items: [] } },
+          { id: "/usr/local/bin/secret-plugin", kind: "extension", tools: ["bad"] },
+          { id: "./relative-plugin", kind: "extension" },
+          { id: "C:\\plugins\\win-plugin", kind: "extension" },
+          { id: "https://example.test/plugin.js", kind: "extension" },
+          { id: "file:///tmp/plugin", kind: "extension" },
+        ],
+      },
+      references: [],
+      resources: [],
+    },
+  })
+  expect(parsed).toEqual({
+    status: "ready",
+    agents: [],
+    models: [],
+    commands: [{ name: "init", description: "Should not appear as a plugin" }],
+    skills: [
+      { id: "sk_proj", name: "Project Skill", slash: true, source: "project", scope: "project", autoinvoke: true },
+      { id: "sk_bad_meta", name: "Fallback Skill", slash: false },
+    ],
+    plugins: [
+      { id: "core-tools", kind: "builtin", tools: ["read", "grep"] },
+      { id: "acme-ext", kind: "extension", tools: ["deploy"] },
+      { id: "id-only-plugin" },
+      { id: "explicit-empty-tools", tools: [] },
+      { id: "unknown-kind-kept", tools: [] },
+    ],
+    references: [],
+    resources: [],
+  })
+  const emptyPlugins = readCatalog({
+    agents: [], models: [], commands: [], skills: [], plugins: { items: [] }, references: [], resources: [],
+  })
+  expect(emptyPlugins?.plugins).toEqual([])
+})
+
 test("labels an unavailable profile honestly without exposing profile metadata", () => {
   const route = { providerID: "openai", id: "gpt-6", profile: "deleted" }
   expect(modelDisplayLabel(route, { ...emptyCatalog, models: [

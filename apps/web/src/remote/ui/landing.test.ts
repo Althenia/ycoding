@@ -154,14 +154,16 @@ test("landingActiveRows keeps only factual nonterminal subagents, running shells
 })
 
 test("Focus landing replaces LivingCanvas and centered greeting with pixel scenery, 91% / 850 width and anchored dock", async () => {
-  const [source, css] = await Promise.all([
+  const [source, overview, css] = await Promise.all([
     Bun.file(new URL("new-session.tsx", import.meta.url)).text(),
+    Bun.file(new URL("workspace-overview.tsx", import.meta.url)).text(),
     Bun.file(new URL("landing.css", import.meta.url)).text(),
   ])
   expect(source).not.toContain("LivingCanvas")
-  expect(source).toContain("focus-scenery")
-  expect(source).toContain('viewBox="0 0 300 100"')
-  expect(source).toContain('shape-rendering="crispEdges"')
+  expect(overview).not.toContain("LivingCanvas")
+  expect(overview).toContain("focus-scenery")
+  expect(overview).toContain('viewBox="0 0 300 100"')
+  expect(overview).toContain('shape-rendering="crispEdges"')
   expect(source).toContain("landing__dock")
   expect(source).toContain("landing-workspaces")
   expect(source).toContain("landing-recent")

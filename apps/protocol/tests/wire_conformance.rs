@@ -1179,6 +1179,19 @@ fn voice_start_selection_fields_are_bounded_and_optional() {
         assert!(accepted(&|s| s.speed_percent = Some(speed)), "{speed}");
     }
     assert!(!accepted(&|s| s.persona = Some(9)));
+    let token = "09af".repeat(16);
+    let packet = start(&|s| s.route_token = Some(token.clone()));
+    assert_eq!(
+        decode(&encode(&packet, Direction::In).unwrap(), Direction::In),
+        Some(packet)
+    );
+    assert!(!accepted(&|s| {
+        s.route_token = Some(token.clone());
+        s.profile = Some("legacy".into());
+    }));
+    for invalid in ["X".repeat(64), "a".repeat(63), "a".repeat(65)] {
+        assert!(!accepted(&|s| s.route_token = Some(invalid.clone())));
+    }
     let generation = "10000000-0000-4000-8000-000000000001";
     assert!(accepted(&|s| {
         s.profile = Some("Voice key".into());

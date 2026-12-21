@@ -850,7 +850,12 @@ export function sessionAvailabilityView(
   connection: RemoteConnectionState,
   sessionCount: number,
   listStatus: "idle" | "loading" | "ready" | "error" = "ready",
-  context: { readonly filtered?: boolean; readonly inventoryFailed?: boolean; readonly hasUnlistedSessions?: boolean } = {},
+  context: {
+    readonly filtered?: boolean
+    readonly inventoryFailed?: boolean
+    readonly hasWorkspaceGroups?: boolean
+    readonly hasUnlistedSessions?: boolean
+  } = {},
 ): SessionAvailabilityView | undefined {
   if (sessionCount > 0) return undefined
   const status = context.inventoryFailed ? "error" : listStatus
@@ -868,7 +873,7 @@ export function sessionAvailabilityView(
     retryable: true,
   }
   if (connection.kind === "connected" && status === "ready" && !context.filtered) {
-    if (context.hasUnlistedSessions) {
+    if (context.hasUnlistedSessions && !context.hasWorkspaceGroups) {
       return {
         title: "No workspace folders listed",
         body: "Recent Sessions exist on this machine, though no active workspace group was returned for them.",

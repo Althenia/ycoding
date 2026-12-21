@@ -6,6 +6,7 @@ import {
   parseMeetingSummaryResponse,
   type MeetingRecentItem,
 } from "../meeting"
+import { MeetingScreenHost } from "./meeting-jump"
 import { MeetingSurface } from "./meeting-surfaces"
 import {
   MeetingListSchema,
@@ -49,6 +50,31 @@ const reopenedNotes = writeWireMessage(MeetingIntelligenceSchema, {
 })
 
 describe("meeting recents, reopen and rename (23 / 27)", () => {
+  test("switching workspaces discards late meeting history and a pending recap from the old workspace", async () => {
+    const delayed = Promise.withResolvers<void>()
+    const calls: string[] = []
+    const desk = createMeetingWorkspace({
+      request: async (_, operation, request) => {
+        calls.push(`${operation}:${request?.workspaceID}`)
+        if (request?.workspaceID === workspaceID) await delayed.promise
+        if (operation === "meeting.list") return { status: "ok", value: [recentPayload[request?.workspaceID === workspaceID ? 0 : 1]] }
+        if (operation === "meeting.intelligence" && request?.input?.meeting_id === "meet_alpha") {
+          return { status: "ok", value: { meeting_id: "meet_alpha", segments: [], findings: [], proposals: [] } }
+        }
+        throw new Error(`unexpected ${operation}`)
+      },
+    }, () => scope)
+    const list = desk.listRecent(scope, workspaceID)
+    const recap = desk.openRecent(scope, workspaceID, parseMeetingListResponse(recentPayload)[0]!)
+    await desk.listRecent(scope, "wsp_next")
+    delayed.resolve()
+    await list
+    expect(desk.recent().map(item => item.title)).toEqual(["Design handoff"])
+    expect(await recap).toBe(false)
+    expect(desk.reopened()).toBeUndefined()
+    expect(calls).toEqual(["meeting.list:wsp_browser", "meeting.intelligence:wsp_browser", "meeting.list:wsp_next"])
+  })
+
   test("parses meeting.list and meeting.rename responses strictly without fabricating elapsed time", () => {
     const list = parseMeetingListResponse(readWireMessage(MeetingListSchema, writeWireMessage(MeetingListSchema, recentPayload)))
     expect(list).toHaveLength(2)
@@ -132,6 +158,28 @@ describe("meeting recents, reopen and rename (23 / 27)", () => {
     expect(renamed?.title).toBe("Mac beta launch")
     expect(desk.reopened()?.item.title).toBe("Mac beta launch")
     expect(calls).toEqual(["meeting.list", "meeting.intelligence", "meeting.rename"])
+  })
+
+  test("meeting history and a saved recap are visible only in their original workspace", async () => {
+    const desk = createMeetingWorkspace({
+      request: async (_, operation, request) => {
+        expect(request?.workspaceID).toBe(workspaceID)
+        if (operation === "meeting.list") return { status: "ok", value: recentPayload }
+        if (operation === "meeting.intelligence" && request?.input?.meeting_id === "meet_alpha") {
+          return { status: "ok", value: { meeting_id: "meet_alpha", summary: "Team notes", segments: [], findings: [], proposals: [] } }
+        }
+        throw new Error(`unexpected ${operation}`)
+      },
+    }, () => scope)
+    const items = await desk.listRecent(scope, workspaceID)
+    expect(await desk.openRecent(scope, workspaceID, items[0]!)).toBe(true)
+    const render = (workspace: string, screen: "home" | "recap") => renderToString(() => (
+      <MeetingScreenHost meeting={desk} connected deviceID={scope.deviceID} generation={scope.generation} workspaceID={workspace} initialScreen={screen} />
+    ))
+    for (const screen of ["home", "recap"] as const) {
+      expect(render(workspaceID, screen)).toContain("Release planning")
+      expect(render("wsp_next", screen)).not.toContain("Release planning")
+    }
   })
 
   test("rename failure preserves the previous title and surfaces the real error", async () => {

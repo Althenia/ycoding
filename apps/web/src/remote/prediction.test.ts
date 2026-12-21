@@ -35,7 +35,7 @@ test("session.snapshot hydrates backend prediction and clears it when omitted", 
   const store = createRemoteStore({
     http: createRemoteHttp(), batchMs: 0,
     createTransport: (_deviceID, callbacks) => ({
-      connect: () => callbacks.onStatus?.({ kind: "open" }), close: () => {}, setPriority: () => {}, status: () => ({ kind: "open" }),
+      connect: () => callbacks.onStatus?.({ kind: "open" }), close: () => {}, setPriority: () => {}, status: () => ({ kind: "open" }), hasMatchingContract: () => true,
       request: async (operation) => {
         if (operation === "event.subscribe") return { status: "ok", value: { subscription_id: "sub-snap" } }
         if (operation === "session.snapshot") return {
@@ -75,7 +75,7 @@ test("a replacement connection drops the old prediction and ignores late old-tra
     createTransport: (deviceID, callbacks) => {
       handlers.set(deviceID, callbacks)
       return {
-        connect: () => callbacks.onStatus?.({ kind: "open" }), close: () => {}, setPriority: () => {}, status: () => ({ kind: "open" }),
+        connect: () => callbacks.onStatus?.({ kind: "open" }), close: () => {}, setPriority: () => {}, status: () => ({ kind: "open" }), hasMatchingContract: () => true,
         request: async (operation) => {
           if (operation === "event.subscribe") return { status: "ok", value: { subscription_id: `sub-${deviceID}-${base.id}` } }
           if (operation === "session.snapshot") return { status: "ok", value: { sourceEpoch: "epoch_prediction", session: { id: base.id, title: "Prediction", time: { created: 1, updated: 1 } }, messages: [], watermark: { type: "log.synced", aggregateID: base.id, seq: 0 } } }
@@ -198,6 +198,7 @@ function predictionStore(
       close: () => {},
       setPriority: () => {},
       status: () => ({ kind: "open" as const }),
+      hasMatchingContract: () => true,
       request: async (operation, request) => {
         requests.push({ operation, sessionID: request?.sessionID, input: request?.input })
         const answered = await prediction(operation)

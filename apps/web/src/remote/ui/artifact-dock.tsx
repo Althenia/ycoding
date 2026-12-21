@@ -6,12 +6,14 @@ import { useRemote } from "../context"
 import { ArtifactPreview, hasBinaryNulByte, type PreviewTarget } from "./artifact-preview"
 import {
   LOCAL_TEXT_PREVIEW_LIMIT,
-  classifyDisplayKind,
-  classifyLocalPreview,
   collectSessionArtifacts,
+  createLocalFileItem,
   createLocalUrlRegistry,
   displayKindLabel,
   isolatedLocalHtmlDocument,
+  localFileLifetimeNote,
+  localFileScopeKey,
+  retentionForOwner,
   type ArtifactDisplayKind,
   type DockArtifactEntry,
   type LocalFileItem,
@@ -30,16 +32,24 @@ function iconForKind(kind: ArtifactDisplayKind): IconName {
 
 export function ArtifactDock(): JSX.Element {
   const remote = useRemote()
+  const retention = retentionForOwner(remote.store)
   const [preview, setPreview] = createSignal<PreviewTarget>()
   const [notice, setNotice] = createSignal<string>()
-  const [localFiles, setLocalFiles] = createSignal<readonly LocalFileItem[]>([])
+  const [unscopedFiles, setUnscopedFiles] = createSignal<readonly LocalFileItem[]>([])
+  const [retentionTick, setRetentionTick] = createSignal(0)
   const [activeLocal, setActiveLocal] = createSignal<{ readonly item: LocalFileItem; readonly opener: Element | null }>()
   let fileInput: HTMLInputElement | undefined
-  let nextLocalId = 0
+  let nextUnscopedId = 0
 
   const sessionID = () => remote.state().activeSessionID
   const deviceID = () => remote.state().activeDeviceID
   const generation = () => remote.state().generation
+  const localScope = createMemo(() => localFileScopeKey(deviceID(), sessionID()))
+  const localFiles = createMemo(() => {
+    retentionTick()
+    const key = localScope()
+    return key === undefined ? unscopedFiles() : retention.get(key)
+  })
 
   const sessionDirectory = createMemo(() => {
     const state = remote.state()
@@ -77,12 +87,19 @@ export function ArtifactDock(): JSX.Element {
 
   const scopeKey = () => `${deviceID() ?? ""}:${sessionID() ?? ""}:${generation()}`
   let lastScope = scopeKey()
+  let lastLocalScope = localScope()
   createEffect(() => {
     const current = scopeKey()
-    if (current === lastScope) return
-    lastScope = current
-    setPreview(undefined)
-    setNotice(undefined)
+    const currentLocal = localScope()
+    if (current !== lastScope) {
+      lastScope = current
+      setPreview(undefined)
+      setNotice(undefined)
+    }
+    if (currentLocal !== lastLocalScope) {
+      lastLocalScope = currentLocal
+      setActiveLocal(undefined)
+    }
   })
 
   const openRemoteArtifact = (entry: DockArtifactEntry, opener: Element | null) => {
@@ -114,7 +131,13 @@ export function ArtifactDock(): JSX.Element {
   }
 
   const removeLocalFile = (id: string) => {
-    setLocalFiles((current) => current.filter((item) => item.id !== id))
+    const key = localScope()
+    if (key === undefined) {
+      setUnscopedFiles((current) => current.filter((item) => item.id !== id))
+    } else {
+      retention.remove(key, id)
+      setRetentionTick((value) => value + 1)
+    }
     setActiveLocal((current) => (current?.item.id === id ? undefined : current))
   }
 
@@ -122,18 +145,17 @@ export function ArtifactDock(): JSX.Element {
     const input = event.currentTarget
     if (!(input instanceof HTMLInputElement) || !input.files || input.files.length === 0) return
     const selected = Array.from(input.files)
-    const added: LocalFileItem[] = selected.map((file) => {
-      const classified = classifyLocalPreview(file.name, file.type)
-      return {
-        id: `local-${++nextLocalId}`,
-        file,
-        kind: classified.kind,
-        displayKind: classifyDisplayKind(file.name, classified.effectiveMime),
-        mime: classified.effectiveMime,
-      }
-    })
+    const key = localScope()
+    const added: readonly LocalFileItem[] =
+      key === undefined
+        ? selected.map((file) => createLocalFileItem(file, `panel-${++nextUnscopedId}`))
+        : retention.add(key, selected)
     input.value = ""
-    setLocalFiles((current) => [...current, ...added])
+    if (key === undefined) {
+      setUnscopedFiles((current) => [...current, ...added])
+    } else {
+      setRetentionTick((value) => value + 1)
+    }
     if (added[0]) openLocalFile(added[0], document.activeElement)
   }
 
@@ -249,7 +271,7 @@ export function ArtifactDock(): JSX.Element {
           <Icon name="folder" size={15} />
           <span>Open file</span>
         </button>
-        <p class="artifact-dock__note">Files stay in this tab. Closing or reloading clears them.</p>
+        <p class="artifact-dock__note">{localFileLifetimeNote(localScope() !== undefined)}</p>
       </section>
 
       <Show when={preview()} keyed>{(target) => <ArtifactPreview target={target} close={() => setPreview(undefined)} />}</Show>
@@ -277,6 +299,7 @@ function LocalFilePreview(props: {
   const [text, setText] = createSignal<string>()
   const [truncated, setTruncated] = createSignal(false)
   const [error, setError] = createSignal<string>()
+  const [mediaFailed, setMediaFailed] = createSignal(false)
   let closeButton: HTMLButtonElement | undefined
 
   const canToggleSource = () =>
@@ -292,6 +315,7 @@ function LocalFilePreview(props: {
     setText(undefined)
     setTruncated(false)
     setError(undefined)
+    setMediaFailed(false)
     setSource(false)
     setZoom(false)
 
@@ -313,14 +337,14 @@ function LocalFilePreview(props: {
       const slice = file.slice(0, LOCAL_TEXT_PREVIEW_LIMIT)
       void slice.arrayBuffer().then((buffer) => {
         if (signal.aborted) return
-        if (kind === "text" && hasBinaryNulByte(new Uint8Array(buffer))) {
+        if (hasBinaryNulByte(new Uint8Array(buffer))) {
           setError("Preview unavailable for this binary file. Download the original instead.")
           return
         }
         const content = new TextDecoder().decode(buffer)
         const isTruncated = file.size > LOCAL_TEXT_PREVIEW_LIMIT
         setTruncated(isTruncated)
-        setText(isTruncated ? `${content}\n\nShowing the first 512 KB.` : content)
+        setText(content)
       }, () => {
         if (!signal.aborted) setError("Could not read this file. Download the original instead.")
       })
@@ -403,10 +427,11 @@ function LocalFilePreview(props: {
               )}</Show>
             </div>
           }>
-            <Match when={props.item.kind === "image" && previewUrl() !== undefined}>
+            <Match when={props.item.kind === "image" && previewUrl() !== undefined && !mediaFailed()}>
               <button
                 type="button"
                 class="artifact-dock__viewer-image"
+                data-cursor={zoom() ? "action" : "zoom-in"}
                 aria-label="Zoom image"
                 aria-pressed={zoom()}
                 onClick={() => setZoom(!zoom())}
@@ -414,15 +439,21 @@ function LocalFilePreview(props: {
                 <img
                   src={previewUrl()}
                   alt={props.item.file.name}
-                  onError={() => setError("This format could not be displayed here. The original file is unchanged.")}
+                  onError={() => {
+                    setMediaFailed(true)
+                    setError("This format could not be displayed here. The original file is unchanged.")
+                  }}
                 />
               </button>
             </Match>
-            <Match when={(props.item.kind === "audio" || props.item.kind === "video") && previewUrl() !== undefined}>
+            <Match when={(props.item.kind === "audio" || props.item.kind === "video") && previewUrl() !== undefined && !mediaFailed()}>
               <LocalMediaPlayer
                 src={previewUrl()!}
                 type={props.item.kind === "video" ? "video" : "audio"}
-                onFail={() => setError("This format could not be played here. The original file is unchanged.")}
+                onFail={() => {
+                  setMediaFailed(true)
+                  setError("This format could not be played here. The original file is unchanged.")
+                }}
               />
             </Match>
             <Match when={props.item.kind === "pdf" && previewUrl() !== undefined}>
@@ -454,11 +485,16 @@ function LocalFilePreview(props: {
           </Switch>
         </div>
 
-        <Show when={canToggleSource() && text() !== undefined}>
+        <Show when={(canToggleSource() && text() !== undefined) || truncated()}>
           <div class="artifact-dock__viewer-actions">
-            <button type="button" class="button button--ghost" aria-pressed={source()} onClick={() => setSource(!source())}>
-              {source() ? "Rendered" : "Source"}
-            </button>
+            <Show when={canToggleSource() && text() !== undefined}>
+              <button type="button" class="button button--ghost" aria-pressed={source()} onClick={() => setSource(!source())}>
+                {source() ? "Rendered" : "Source"}
+              </button>
+            </Show>
+            <Show when={truncated()}>
+              <span class="artifact-dock__viewer-note" role="status">Showing the first 512 KiB. Download the original for the full file.</span>
+            </Show>
           </div>
         </Show>
       </section>

@@ -23,10 +23,13 @@ pub(crate) enum Intent {
     Panel(crate::rail::Panel),
     View(View),
     Sheet(sheet::Key),
+    Lane(usize),
     Unit(String),
     Gate(crate::decision::Identity, String),
     Run(Command),
     Keys(Vec<Key>),
+    KeysPane,
+    ToggleGraphics,
     Send,
     Reviews,
     Older,
@@ -409,18 +412,18 @@ pub(crate) fn top_bar(
                 title_room = title_room.saturating_sub(over).max(12);
             }
             3 => show_cost = false,
-            4 if execution != "Full Access" => show_mode_label = false,
-            5 => {
+            4 => {
+                show_word = false;
+                show_place = false;
+            }
+            5 => show_title = false,
+            6 => {
                 let over =
                     (measure(&left) + measure(&tabs) + measure(&right) + 6).saturating_sub(width);
                 status_room = status_room.saturating_sub(over).max(12);
             }
-            6 => show_status_label = false,
-            7 => {
-                show_word = false;
-                show_place = false;
-            }
-            8 => show_title = false,
+            7 => show_status_label = false,
+            8 if execution != "Full Access" => show_mode_label = false,
             _ => {}
         }
         (left, right) = build(
@@ -740,7 +743,7 @@ fn status_keys(app: &App) -> Vec<Vec<Seg>> {
         items.push(vec![seg(
             format!("ctx {prefix}{}%", percent.round()),
             ink(context_ink(percent), false),
-            None,
+            Some(Intent::Run(Command::Context)),
         )]);
     }
     if app.id.is_some()
@@ -748,6 +751,11 @@ fn status_keys(app: &App) -> Vec<Vec<Seg>> {
     {
         items.push(vec![seg(format!("cache {hit}%"), ink(INFO, false), None)]);
     }
+    items.push(vec![seg(
+        format!("gfx:{}", app.settings.graphics_mode()),
+        ink(LABEL, false),
+        Some(Intent::ToggleGraphics),
+    )]);
     let usage = app.keymap.led("⌃x ⇧u");
     if !usage.is_empty() {
         let intent = usage_intent(app);
@@ -763,6 +771,10 @@ fn status_keys(app: &App) -> Vec<Vec<Seg>> {
             seg(" commands", ink(LABEL, false), intent),
         ]);
     }
+    items.push(vec![
+        seg("F1", ink(TEXT, true), Some(Intent::KeysPane)),
+        seg(" keys", ink(LABEL, false), Some(Intent::KeysPane)),
+    ]);
     if let Some(label) = app.updates.label() {
         items.push(vec![seg(
             label,
@@ -804,9 +816,7 @@ pub(crate) fn footer(
             )],
         );
     }
-    if app.id.is_some()
-        && let Some((label, fg)) = app.voice.footer(&app.capabilities)
-    {
+    if let Some((label, fg)) = app.voice.footer(&app.capabilities) {
         left.insert(
             0,
             vec![seg(label, ink(fg), Some(Intent::Run(Command::Voice)))],

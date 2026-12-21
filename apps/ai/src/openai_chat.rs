@@ -490,7 +490,7 @@ pub struct Parser {
     inside: bool,
     buffer: LosslessString,
     settled: bool,
-    refused: bool,
+    refusal: LosslessString,
 }
 impl Parser {
     fn reasoning_metadata(&self, details: bool) -> Option<JsonValue> {
@@ -558,9 +558,9 @@ impl Parser {
             ));
         }
         let delta = choice.and_then(|choice| get(choice, "delta"));
-        self.refused |= delta
-            .and_then(|delta| string(delta, "refusal"))
-            .is_some_and(|refusal| !refusal.is_empty());
+        if let Some(text) = delta.and_then(|delta| string(delta, "refusal")) {
+            json::concat(&mut self.refusal, text);
+        }
         let scalar = delta.and_then(|delta| {
             [
                 "reasoning_content",
@@ -712,23 +712,25 @@ impl Parser {
             let current = self.tools.get(&key);
             let pending = self.pending.remove(&key);
             let function = get(delta, "function");
-            let id = current
-                .map(|tool| tool.id.clone())
-                .or_else(|| pending.as_ref().and_then(|(id, _, _)| id.clone()))
-                .or_else(|| {
-                    string(delta, "id")
-                        .filter(|value| !value.is_empty())
-                        .cloned()
-                });
-            let name = current
-                .map(|tool| tool.name.clone())
-                .or_else(|| pending.as_ref().and_then(|(_, name, _)| name.clone()))
-                .or_else(|| {
-                    function
-                        .and_then(|value| string(value, "name"))
-                        .filter(|value| !value.is_empty())
-                        .cloned()
-                });
+            let reconcile = |prior: Option<&LosslessString>, next: Option<&LosslessString>| {
+                let next = next.filter(|value| !value.is_empty());
+                if prior.zip(next).is_some_and(|(prior, next)| prior != next) {
+                    return Err(Error::output("OpenAI Chat changed a tool call identity"));
+                }
+                Ok(prior.or(next).cloned())
+            };
+            let id = reconcile(
+                current
+                    .map(|tool| &tool.id)
+                    .or_else(|| pending.as_ref()?.0.as_ref()),
+                string(delta, "id"),
+            )?;
+            let name = reconcile(
+                current
+                    .map(|tool| &tool.name)
+                    .or_else(|| pending.as_ref()?.1.as_ref()),
+                function.and_then(|value| string(value, "name")),
+            )?;
             let text = join(
                 [
                     pending
@@ -747,6 +749,9 @@ impl Parser {
                 continue;
             };
             if current.is_none() {
+                if self.tools.0.iter().any(|(_, tool)| tool.id == id) {
+                    return Err(Error::output("OpenAI Chat reused a tool call ID"));
+                }
                 self.lifecycle.start(&mut events);
                 events.push(Event::ToolInputStart(ToolInputEvent {
                     id: id.clone(),
@@ -787,7 +792,7 @@ impl StreamParser for Parser {
         }
         self.settled = true;
         let mut reason = self.reason.ok_or_else(Error::missing_terminal)?;
-        if self.refused {
+        if !self.refusal.is_empty() {
             reason = FinishReason::ContentFilter;
         }
         let calls = if matches!(reason, FinishReason::Stop | FinishReason::ToolCalls) {
@@ -825,6 +830,14 @@ impl StreamParser for Parser {
         if !self.inside && !tail.is_empty() {
             self.lifecycle
                 .text_delta(&mut events, "text-0".into(), tail, None);
+        }
+        if !self.refusal.is_empty() {
+            self.lifecycle.text_delta(
+                &mut events,
+                "text-0".into(),
+                std::mem::take(&mut self.refusal),
+                None,
+            );
         }
         events.extend(calls);
         let mut usage = self.usage.take();

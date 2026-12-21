@@ -407,6 +407,9 @@ fn finish_reasons_usage_absence_zero_and_replacement() {
         ("PROHIBITED_CONTENT", FinishReason::ContentFilter),
         ("SPII", FinishReason::ContentFilter),
         ("MALFORMED_FUNCTION_CALL", FinishReason::Error),
+        ("MALFORMED_RESPONSE", FinishReason::Error),
+        ("UNEXPECTED_TOOL_CALL", FinishReason::Error),
+        ("IMAGE_PROHIBITED_CONTENT", FinishReason::ContentFilter),
         ("OTHER", FinishReason::Unknown),
     ] {
         let frame = format!(r#"{{"candidates":[{{"finishReason":"{reason}"}}]}}"#);
@@ -522,6 +525,72 @@ fn calls_wait_for_successful_finish_and_usage_is_not_a_terminal() {
 }
 
 #[test]
+fn blocked_prompts_finish_as_filtered_without_a_candidate_and_keep_usage() {
+    let result = response(&[
+        r#"{"promptFeedback":{"blockReason":"SAFETY"},"candidates":[]}"#,
+        r#"{"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":0}}"#,
+    ]);
+    assert_eq!(result.finish_reason, FinishReason::ContentFilter);
+    assert!(result.text().is_empty());
+    let usage = result.usage.unwrap();
+    assert_eq!(
+        (usage.input_tokens, usage.output_tokens),
+        (Some(7.0), Some(0.0))
+    );
+    let mut parser = Gemini::parser(&request());
+    parser
+        .push(&value(
+            r#"{"promptFeedback":{"blockReason":"BLOCK_REASON_UNSPECIFIED"}}"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        parser.finish().unwrap_err(),
+        ycoding_ai::Error::missing_terminal()
+    );
+}
+
+#[test]
+fn gemini_rejects_changed_finishes_and_late_calls_but_accepts_usage_trailers() {
+    let call = r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{}}}]}}]}"#;
+    let stop = r#"{"candidates":[{"finishReason":"STOP"}]}"#;
+    for (first, late) in [
+        (r#"{"candidates":[{"finishReason":"SAFETY"}]}"#, stop),
+        (stop, call),
+    ] {
+        let mut parser = Gemini::parser(&request());
+        for frame in [call, first] {
+            assert!(
+                !parser
+                    .push(&value(frame))
+                    .unwrap()
+                    .iter()
+                    .any(|event| matches!(event, Event::ToolCall(_)))
+            );
+        }
+        assert_eq!(
+            parser.push(&value(late)).unwrap_err().reason,
+            Reason::InvalidProviderOutput
+        );
+        assert!(parser.finish().unwrap().is_empty());
+    }
+    let result = response(&[
+        call,
+        stop,
+        stop,
+        r#"{"usageMetadata":{"candidatesTokenCount":2}}"#,
+    ]);
+    assert_eq!(result.usage.unwrap().output_tokens, Some(2.0));
+    assert_eq!(
+        result
+            .events
+            .iter()
+            .filter(|event| matches!(event, Event::ToolCall(_)))
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn stream_validation_missing_terminal_and_extra_fields() {
     for frame in [
         "[]",
@@ -563,9 +632,24 @@ fn stream_validation_missing_terminal_and_extra_fields() {
 }
 
 #[test]
-fn function_call_and_response_require_their_unknown_value_fields() {
+fn argumentless_gemini_calls_are_not_partial_argument_fragments() {
+    let result = response(&[
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"noop"}},{"functionCall":{"name":"lookup","args":{"q":1}}}]},"finishReason":"STOP"}]}"#,
+    ]);
+    assert_eq!(
+        result
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ToolCall(call) => Some(stringify_json(&call.input)),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        ["{}", r#"{"q":1}"#]
+    );
     for frame in [
-        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup"}}]}}]}"#,
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","partialArgs":[{"jsonPath":"$.q","stringValue":"abc"}]}}]}}]}"#,
+        r#"{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{},"willContinue":true}}]}}]}"#,
         r#"{"candidates":[{"content":{"role":"model","parts":[{"functionResponse":{"name":"lookup"}}]}}]}"#,
     ] {
         assert!(Gemini::parser(&request()).push(&value(frame)).is_err());

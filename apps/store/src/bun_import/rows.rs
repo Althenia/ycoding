@@ -15,14 +15,20 @@ pub(super) fn import(
     source_bytes: i64,
 ) -> Result<(), Error> {
     macro_rules! copy {
-        ($module:ident::$table:ident, $record:ident, $order:literal, $($field:ident $(=> $column:literal)?),+ $(,)?) => {{
+        ($module:ident::$table:ident, $record:ident, $order:literal, { $($fixed:ident: $value:expr),* $(,)? }, $($field:ident $(=> $column:literal)?),+ $(,)?) => {{
             let columns = [$(column!($field $(=> $column)?)),+];
             table::<$module::$table>(db, &columns, $order, |row| {
-                let record = $module::$record { $($field: field(row, column!($field $(=> $column)?))?),+ };
+                let record = $module::$record {
+                    $($field: field(row, column!($field $(=> $column)?))?,)+
+                    $($fixed: $value,)*
+                };
                 $module::$table::insert(tx, &record)?;
                 Ok(record)
             })?
         }};
+        ($module:ident::$table:ident, $record:ident, $order:literal, $($field:ident $(=> $column:literal)?),+ $(,)?) => {
+            copy!($module::$table, $record, $order, {}, $($field $(=> $column)?),+)
+        };
     }
     macro_rules! column {
         ($field:ident) => {
@@ -70,6 +76,7 @@ pub(super) fn import(
             session::SessionTable,
             Session,
             "id",
+            { time_removed: None },
             id,
             project_id,
             workspace_id,

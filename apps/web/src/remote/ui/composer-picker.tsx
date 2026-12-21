@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
 import { Portal } from "solid-js/web"
 import { Icon, type IconName } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
@@ -23,10 +23,11 @@ export function ComposerPicker(props: {
   const [open, setOpen] = createSignal(false)
   const [closing, setClosing] = createSignal(false)
   const [query, setQuery] = createSignal("")
-  const [active, setActive] = createSignal(0)
+  const [cursor, setCursor] = createSignal<string>()
   const [compact, setCompact] = createSignal(false)
   const [position, setPosition] = createSignal({ left: 0, top: 0, width: 280 })
-  const filtered = () => props.options.filter((option) => `${option.label} ${option.detail ?? ""} ${option.group ?? ""}`.toLocaleLowerCase().includes(query().toLocaleLowerCase()))
+  const filtered = createMemo(() => props.options.filter((option) => `${option.label} ${option.detail ?? ""} ${option.group ?? ""}`.toLocaleLowerCase().includes(query().toLocaleLowerCase())))
+  const active = createMemo(() => filtered().findIndex(option => option.value === cursor()))
   let trigger: HTMLButtonElement | undefined
   let surface: HTMLDivElement | undefined
   let searchInput: HTMLInputElement | undefined
@@ -52,18 +53,19 @@ export function ComposerPicker(props: {
   }
   const choose = (index: number) => {
     const option = filtered()[index]
-    if (!option) return
+    if (!option || props.disabled || !open()) return
     props.onChange(option.value)
     close(true)
   }
   const showActive = () => queueMicrotask(() => document.getElementById(`${id}-${active()}`)?.scrollIntoView({ block: "nearest" }))
   const move = (delta: number) => {
     if (!filtered().length) return
-    setActive((active() + delta + filtered().length) % filtered().length)
+    const origin = active() < 0 && delta < 0 ? 0 : active()
+    setCursor(filtered()[(origin + delta + filtered().length) % filtered().length]?.value)
     showActive()
   }
   const keys: JSX.EventHandler<HTMLElement, KeyboardEvent> = (event) => {
-    if (closing()) return
+    if (closing() || event.isComposing || props.disabled) return
     if (event.key === "Escape") {
       if (!open()) return
       event.preventDefault()
@@ -73,7 +75,7 @@ export function ComposerPicker(props: {
     }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault()
-      if (!open()) setOpen(true)
+      if (!open()) { setCursor(props.value); setOpen(true) }
       move(event.key === "ArrowDown" ? 1 : -1)
       return
     }
@@ -114,26 +116,29 @@ export function ComposerPicker(props: {
   })
   createEffect(() => {
     if (!open()) return
+    if (props.disabled) return close()
     queueMicrotask(() => {
+      if (!open()) return
       reposition()
       showActive()
       if (searchInput) searchInput.focus({ preventScroll: compact() })
       else if (compact()) list?.focus({ preventScroll: true })
+      else trigger?.focus({ preventScroll: true })
     })
   })
   onCleanup(() => { if (closeTimer !== undefined) clearTimeout(closeTimer) })
   return <div class="mini-picker">
-    <button ref={trigger} type="button" class="mini-picker__trigger" classList={{ "mini-picker__trigger--pending": props.pending }} role="combobox" aria-label={props.label} aria-required={props.required ? "true" : undefined} aria-describedby={props.describedBy} aria-description={props.pending ? "applies with your next send" : undefined} aria-haspopup="listbox" aria-expanded={open()} aria-controls={`${id}-list`} aria-activedescendant={open() && !compact() && !props.searchable && filtered().length ? `${id}-${active()}` : undefined} disabled={props.disabled} aria-disabled={closing()} onKeyDown={keys} onClick={() => { if (closing()) return; setActive(Math.max(0, filtered().findIndex((option) => option.value === props.value))); if (open()) close(); else setOpen(true) }}>
+    <button ref={trigger} type="button" class="mini-picker__trigger" classList={{ "mini-picker__trigger--pending": props.pending }} role="combobox" aria-label={props.label} aria-required={props.required ? "true" : undefined} aria-describedby={props.describedBy} aria-description={props.pending ? "applies with your next send" : undefined} aria-haspopup="listbox" aria-expanded={open()} aria-controls={`${id}-list`} aria-activedescendant={open() && !compact() && !props.searchable && active() >= 0 ? `${id}-${active()}` : undefined} disabled={props.disabled} aria-disabled={closing()} onKeyDown={keys} onClick={() => { if (closing()) return; setCursor(filtered().find(option => option.value === props.value)?.value ?? filtered()[0]?.value); if (open()) close(); else setOpen(true) }}>
       <Show when={props.icon}><Icon name={props.icon!} /></Show><span>{props.options.find((option) => option.value === props.value)?.label ?? props.placeholder}</span><Show when={props.badge}><small class="mini-picker__badge">{props.badge}</small></Show><Icon name="chevron-down" />
     </button>
     <Show when={open() || closing()}><Portal>{(() => {
       const content = <div ref={surface} class={`mini-picker__surface${compact() ? " mini-picker__surface--sheet" : ""}`} classList={{ "mini-picker__surface--closing": closing() }} inert={closing()} aria-hidden={closing() ? "true" : undefined} style={compact() ? undefined : { left: `${position().left}px`, top: `${position().top}px`, width: `${position().width}px` }} onKeyDown={keys}>
         <Show when={!compact()}><div class="mini-picker__heading"><strong>{props.label}</strong><button type="button" aria-label={`Close ${props.label}`} onClick={() => close(true)}><Icon name="close" /></button></div></Show>
-        <Show when={props.searchable}><input ref={searchInput} class="mini-picker__search" type="search" role="combobox" aria-label={`Search ${props.label}`} aria-autocomplete="list" aria-expanded="true" aria-controls={`${id}-list`} aria-activedescendant={filtered().length ? `${id}-${active()}` : undefined} placeholder={`Search ${props.label.toLocaleLowerCase()}…`} value={query()} onInput={(event) => { setQuery(event.currentTarget.value); setActive(0) }} /></Show>
-        <div ref={list} id={`${id}-list`} role="listbox" aria-label={props.label} aria-activedescendant={filtered().length ? `${id}-${active()}` : undefined} tabindex={compact() && !props.searchable ? "-1" : undefined} class="mini-picker__list">
+        <Show when={props.searchable}><input ref={searchInput} class="mini-picker__search" type="search" role="combobox" aria-label={`Search ${props.label}`} aria-autocomplete="list" aria-expanded="true" aria-controls={`${id}-list`} aria-activedescendant={active() >= 0 ? `${id}-${active()}` : undefined} placeholder={`Search ${props.label.toLocaleLowerCase()}…`} value={query()} onInput={(event) => { setQuery(event.currentTarget.value); setCursor(filtered()[0]?.value) }} /></Show>
+        <div ref={list} id={`${id}-list`} role="listbox" aria-label={props.label} aria-activedescendant={active() >= 0 ? `${id}-${active()}` : undefined} tabindex={compact() && !props.searchable ? "-1" : undefined} class="mini-picker__list">
           <For each={filtered()}>{(option, index) => <>
             <Show when={option.group && (index() === 0 || filtered()[index() - 1]?.group !== option.group)}><div class="mini-picker__group" role="presentation">{option.group}</div></Show>
-            <button id={`${id}-${index()}`} class="mini-picker__option" classList={{ "mini-picker__option--active": index() === active() }} type="button" role="option" aria-selected={props.value === option.value} onPointerEnter={() => setActive(index())} onClick={() => choose(index())}>
+            <button id={`${id}-${index()}`} class="mini-picker__option" classList={{ "mini-picker__option--active": index() === active() }} type="button" role="option" aria-selected={props.value === option.value} onPointerMove={() => setCursor(option.value)} onClick={() => choose(index())}>
               <span>{option.label}</span><Show when={option.detail}><small>{option.detail}</small></Show>
             </button>
           </>}</For>

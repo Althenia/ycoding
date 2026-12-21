@@ -6,6 +6,8 @@ const REVISION: u64 = 1;
 struct PluginFixture {
     state: RefCell<Arc<State>>,
     reads: RefCell<Vec<ui::ModelSource>>,
+    resolved_conflicts: RefCell<Vec<(String, String)>>,
+    allow_skill_resolve: std::cell::Cell<bool>,
     rejected: std::cell::Cell<Option<&'static str>>,
 }
 
@@ -19,6 +21,20 @@ impl Application for PluginFixture {
             }
             self.reads.borrow_mut().push(source);
             Arc::make_mut(&mut *self.state.borrow_mut()).system = Read::Loading;
+        } else if let Intent::ManageSystem {
+            revision,
+            source,
+            change: ui::SystemChange::ResolveSkillConflict { winner, loser },
+        } = intent
+        {
+            if !self.allow_skill_resolve.get()
+                || revision != REVISION
+                || source != ui::ModelSource::Session(SESSION_ID.into())
+            {
+                self.rejected.set(Some("unexpected Plugins mutation"));
+                return Err("unexpected Plugins mutation");
+            }
+            self.resolved_conflicts.borrow_mut().push((winner, loser));
         } else if matches!(intent, Intent::ManageSystem { .. }) {
             self.rejected.set(Some("unexpected Plugins mutation"));
             return Err("unexpected Plugins mutation");
@@ -70,6 +86,104 @@ impl PluginFixture {
             },
         });
     }
+    fn report_console_snapshot(&self) {
+        let fields = |pairs: Vec<(&str, ui::DisplayValue)>| {
+            ui::DisplayValue::Fields(pairs.into_iter().map(|(k, v)| (k.into(), v)).collect())
+        };
+        let text = |value: &str| ui::DisplayValue::Text(value.into());
+        let mut sections = BTreeMap::new();
+        sections.insert(
+            "Agents".into(),
+            ui::DisplayValue::List(vec![fields(vec![
+                ("name", text("build-agent")),
+                ("description", text("Default agent")),
+            ])]),
+        );
+        sections.insert(
+            "Skills".into(),
+            ui::DisplayValue::List(vec![
+                fields(vec![
+                    ("id", text("skill-a")),
+                    ("name", text("Skill A")),
+                    ("description", text("Checks build rules")),
+                    ("source", text("project")),
+                    ("scope", text("project")),
+                    ("slash", ui::DisplayValue::Flag(true)),
+                    ("autoinvoke", ui::DisplayValue::Flag(true)),
+                ]),
+                fields(vec![
+                    ("id", text("skill-c")),
+                    ("name", text("Skill C")),
+                    ("description", text("Built-in helper")),
+                    ("source", text("builtin")),
+                    ("scope", text("global")),
+                    ("autoinvoke", ui::DisplayValue::Flag(false)),
+                ]),
+            ]),
+        );
+        sections.insert(
+            "Session skills".into(),
+            ui::DisplayValue::List(vec![
+                fields(vec![
+                    ("id", text("skill-a")),
+                    ("name", text("Skill A")),
+                    ("state", text("active")),
+                    ("activatedBy", text("tool")),
+                    (
+                        "conflicts",
+                        ui::DisplayValue::List(vec![fields(vec![
+                            ("type", text("skill")),
+                            ("id", text("skill-b")),
+                            ("name", text("Skill B")),
+                        ])]),
+                    ),
+                ]),
+                fields(vec![
+                    ("id", text("skill-b")),
+                    ("name", text("Skill B")),
+                    ("state", text("active")),
+                    ("activatedBy", text("reference")),
+                    (
+                        "conflicts",
+                        ui::DisplayValue::List(vec![fields(vec![
+                            ("type", text("skill")),
+                            ("id", text("skill-a")),
+                            ("name", text("Skill A")),
+                        ])]),
+                    ),
+                ]),
+            ]),
+        );
+        sections.insert(
+            "Plugins".into(),
+            ui::DisplayValue::List(vec![
+                fields(vec![
+                    ("id", text("synthetic-z")),
+                    ("kind", text("builtin")),
+                    (
+                        "tools",
+                        ui::DisplayValue::List(vec![text("shell"), text("read_file")]),
+                    ),
+                ]),
+                fields(vec![
+                    ("id", text("synthetic-a")),
+                    ("kind", text("extension")),
+                    ("tools", ui::DisplayValue::List(vec![text("docs.search")])),
+                ]),
+            ]),
+        );
+        Arc::make_mut(&mut *self.state.borrow_mut()).system = Read::Ready(ui::AtRevision {
+            revision: REVISION,
+            value: ui::SystemView {
+                source: ui::ModelSource::Session(SESSION_ID.into()),
+                sections,
+                notices: Vec::new(),
+                pairing: None,
+                dots_attachment: None,
+                dots_consent_binding: None,
+            },
+        });
+    }
 }
 
 fn recorded(id: &str) -> Option<[f32; 4]> {
@@ -112,6 +226,8 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
     let fixture = Rc::new(PluginFixture {
         state: RefCell::new(Arc::new(state)),
         reads: RefCell::new(Vec::new()),
+        resolved_conflicts: RefCell::new(Vec::new()),
+        allow_skill_resolve: std::cell::Cell::new(false),
         rejected: std::cell::Cell::new(None),
     });
     fixture.report(None);
@@ -205,15 +321,81 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
                             click("Dots", window, cx)?;
                         }
                         7 if count == 4 && desktop.system == Some(management::Tab::Dots) => {
-                            return Some(
-                                if recorded("plugin-inventory-row-0").is_none()
-                                    && recorded("plugin-inventory-failed").is_none()
-                                {
-                                    Ok(())
-                                } else {
-                                    Err("Plugins inventory leaked outside its tab".into())
-                                },
-                            );
+                            if recorded("plugin-inventory-row-0").is_some()
+                                || recorded("plugin-inventory-failed").is_some()
+                            {
+                                return Some(Err("Plugins inventory leaked outside its tab".into()));
+                            }
+                            fixture.allow_skill_resolve.set(true);
+                            desktop.open_management_screen(105, window, cx);
+                        }
+                        8 if count == 5 && matches!(desktop.state.system, Read::Loading) => {
+                            fixture.report_console_snapshot();
+                        }
+                        9 if recorded("management-skill-skill-a").is_some()
+                            && recorded("management-skill-skill-b").is_some()
+                            && recorded("management-skill-skill-c").is_some() =>
+                        {
+                            if recorded("management-skill-build-agent").is_some() {
+                                return Some(Err(
+                                    "Agents leaked into #105 Skills management screen".into(),
+                                ));
+                            }
+                            if recorded("management-resolve-Keep skill-a over skill-b").is_none() {
+                                return Some(Err(
+                                    "Skill conflict resolution control missing on #105".into(),
+                                ));
+                            }
+                            click("management-skill-filter-Active", window, cx)?;
+                        }
+                        10 if recorded("management-skill-skill-a").is_some()
+                            && recorded("management-skill-skill-b").is_some()
+                            && recorded("management-skill-skill-c").is_none() =>
+                        {
+                            click("management-resolve-Keep skill-a over skill-b", window, cx)?;
+                        }
+                        11 if !fixture.resolved_conflicts.borrow().is_empty() => {
+                            if fixture.resolved_conflicts.borrow().as_slice()
+                                != &[("skill-a".to_owned(), "skill-b".to_owned())]
+                            {
+                                return Some(Err(
+                                    "Unexpected #105 skill conflict resolution payload".into(),
+                                ));
+                            }
+                            fixture.allow_skill_resolve.set(false);
+                            desktop.open_management_screen(106, window, cx);
+                        }
+                        12 if count == 6 && matches!(desktop.state.system, Read::Loading) => {
+                            fixture.report_console_snapshot();
+                        }
+                        13 if recorded("management-plugin-synthetic-z").is_some()
+                            && recorded("management-plugin-synthetic-a").is_some() =>
+                        {
+                            let [_, first, _, height] = recorded("management-plugin-synthetic-z")?;
+                            let [_, second, _, _] = recorded("management-plugin-synthetic-a")?;
+                            if first + height > second {
+                                return Some(Err(
+                                    "#106 plugin rows are not in distinct ordered bounds".into(),
+                                ));
+                            }
+                            click("management-plugin-synthetic-a", window, cx)?;
+                        }
+                        14 if desktop.management_console.selected_plugin.as_deref()
+                            == Some("synthetic-a") =>
+                        {
+                            let [_, second, _, height] = recorded("management-plugin-synthetic-a")?;
+                            let Some([_, detail_top, _, _]) = recorded("management-plugin-detail")
+                            else {
+                                return Some(Err(
+                                    "#106 selected plugin detail card is missing".into(),
+                                ));
+                            };
+                            if detail_top < second + height {
+                                return Some(Err(
+                                    "#106 selected plugin detail overlaps the plugin list".into(),
+                                ));
+                            }
+                            return Some(Ok(()));
                         }
                         _ => return None,
                     }

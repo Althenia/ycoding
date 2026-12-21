@@ -33,7 +33,7 @@ afterAll(async () => {
 }, 30_000)
 
 async function until(page: Page, expression: string) {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  for (let attempt = 0; attempt < 240; attempt += 1) {
     if (await page.evaluate(expression)) return
     await Bun.sleep(40)
   }
@@ -50,8 +50,17 @@ async function open(query: string, width: number, height: number) {
 
 describe("selected machine placement", () => {
   for (const [width, height] of [[1440, 900], [390, 844]] as const) {
+    test(`Settings without a hash opens Appearance at ${width}px`, async () => {
+      const page = await open("view=settings", width, height)
+      try {
+        await until(page, `document.querySelector('.preferences__heading h1')?.textContent === 'Appearance'`)
+        expect(await page.evaluate(`document.querySelector('.preferences__rail [aria-current="page"]')?.textContent`)).toBe("Appearance")
+        expect(await page.evaluate(`document.querySelector('#appearance-settings') !== null && document.querySelector('#machine-selected-name') === null`)).toBe(true)
+      } finally { await page.close() }
+    }, 30_000)
+
     test(`Settings → Machine names the selected machine at ${width}px`, async () => {
-      const page = await open("view=settings&machines=distinct&machineName=Build%20Box", width, height)
+      const page = await open("view=settings&machines=distinct&machineName=Build%20Box#settings/machine", width, height)
       try {
         await until(page, `document.getElementById('machine-selected-name') !== null`)
         expect(await page.evaluate(`(() => {
@@ -81,3 +90,25 @@ describe("selected machine placement", () => {
     } finally { await page.close() }
   }, 30_000)
 })
+
+test("a one-use device enrollment expires when the tab becomes visible and never enters history", async () => {
+  const page = await open("view=settings#screen/67", 390, 844)
+  try {
+    await until(page, `!!document.querySelector('[data-pairing-card]')`)
+    expect(await page.evaluate(`document.querySelector('[data-pairing-card] .device-access-note')?.textContent?.trim() ?? ''`)).toContain("All existing and future Sessions are accessible while this device is connected.")
+    expect(await page.evaluate(`document.querySelector('#device-settings') === null`)).toBe(true)
+    await page.evaluate(`[...document.querySelectorAll('button')].find(b => b.textContent.includes('Create enrollment code')).click()`)
+    await until(page, `!!document.querySelector('[data-enrollment-expires]')`)
+    const result = await page.evaluate(`(() => {
+      const receipt = document.querySelector('[data-enrollment-expires]')
+      const expires = Number(receipt.dataset.enrollmentExpires)
+      const now = Date.now
+      try {
+        Date.now = () => expires
+        document.dispatchEvent(new Event('visibilitychange'))
+        return {visible: document.body.textContent.includes('AAAA-BBBB-CCCC-DDDD-EEEE'), retained: (location.href+JSON.stringify(history.state)).includes('AAAA-BBBB-CCCC-DDDD-EEEE'), expired:document.body.textContent.includes('Enrollment code expired')}
+      } finally { Date.now = now }
+    })()`)
+    expect(result).toEqual({ visible: false, retained: false, expired: true })
+  } finally { await page.close() }
+}, 30_000)

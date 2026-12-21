@@ -35,6 +35,7 @@ async fn pending_user(client: &mut Client, session: &str, input: &str) -> v5::Se
         "session.pending.list",
         scope(session),
         v5::SessionPendingListRequest {
+            include_edit_revision: Some(true),
             params: v5::SessionPendingListRequestParams {
                 session_id: text(session),
             },
@@ -2250,6 +2251,7 @@ async fn command_attachments_materialize_once_into_managed_files() {
         v5::SessionAdmissionReceiptDelivery::Queue as i32
     );
     let projected = pending_user(&mut client, &id, "msg_command_attachments").await;
+    assert_eq!(projected.edit_revision, None);
     let files = &projected.data.files.as_ref().unwrap().items;
     let store = attachment_store::Store::new(fixture.path.join("data/ycoding")).unwrap();
     let content = |file: &v5::PromptFileAttachment| {

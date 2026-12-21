@@ -447,14 +447,19 @@ async fn test015_goal_continuation_respects_child_and_shell_blockers() {
         let name = format!("ses_w015{blocker}");
         let directory = format!("/world/t015{blocker}");
         let id = world.seed(&name, &directory);
-        admit(
-            &world.sessions,
-            &name,
-            &format!("w015{blocker}"),
-            "Start the work",
-            "steer",
-        )
-        .await;
+        world
+            .execution
+            .prompt(
+                request(
+                    &name,
+                    &format!("msg_w015{blocker}"),
+                    r#"{"type":"user","data":{"text":"Start the work"},"delivery":"steer"}"#,
+                    &format!("evt_w015{blocker}"),
+                ),
+                Some(false),
+            )
+            .await
+            .unwrap();
         autonomy
             .set_goal(&id, Goal::new("Ship the fix", None, None))
             .await
@@ -487,20 +492,30 @@ async fn test015_goal_continuation_respects_child_and_shell_blockers() {
                 })
                 .unwrap();
         }
-        let (endpoint, requests, server) = server(vec![TEXT]).await;
-        world.place(&directory, &endpoint, registry());
+        let (endpoint, requests, server) =
+            server(vec![tool_reply("goal", r#"{"action":"get"}"#), EMPTY, TEXT]).await;
+        world.place(&directory, &endpoint, session_tools_registry(&world.client));
         world.execution.resume(&id).await.unwrap();
         within(world.execution.await_idle(&id)).await;
-        within(requests.recv()).await.unwrap();
+        assert_eq!(requests.len(), 3, "{blocker} needs one recovery reply");
+        let types = event_types(&world.client, &name);
+        assert_eq!(count(&types, "session.tool.success"), 1);
+        assert_eq!(count(&types, "session.work.completed"), 0);
+        let Some(session_message::Info::Assistant(last)) =
+            world.sessions.latest(&id, "assistant").unwrap()
+        else {
+            panic!("missing reply")
+        };
+        assert!(last.error.is_none());
         assert!(
-            requests.try_recv().is_err(),
-            "{blocker} blocker spins no extra drain"
+            matches!(last.content.as_slice(), [session_message::AssistantContent::Text(text)] if text.text.as_str() == Some("Answer"))
         );
         assert!(
             !world.steers.requests.lock().unwrap().contains_key(&id),
             "{blocker}"
         );
         let goal = autonomy.get(&id).unwrap().goal.unwrap();
+        assert_eq!(goal.wait.unwrap().as_str(), blocker);
         assert_eq!(
             (goal.status, goal.iteration, goal.no_progress),
             (GoalStatus::Active, 0, 0)
@@ -510,6 +525,88 @@ async fn test015_goal_continuation_respects_child_and_shell_blockers() {
             within(world.jobs.wait(&job, None)).await;
         }
         server.await.unwrap();
+    }
+}
+
+#[compio::test]
+async fn user_reply_exhaustion_waits_only_for_an_outstanding_goal_dependency() {
+    use ycoding_core::session::autonomy::{Goal, GoalStatus, GoalWait, Service as Autonomy};
+    let world = world();
+    let autonomy = Autonomy::new(world.client.clone());
+    for (case, wait, final_reply) in [
+        ("child_empty", Some(GoalWait::Child), WHITESPACE),
+        ("shell_malformed", Some(GoalWait::Shell), MALFORMED),
+        ("unblocked_empty", None, WHITESPACE),
+    ] {
+        let name = format!("ses_reply_{case}");
+        let directory = format!("/world/{case}");
+        let id = world.seed(&name, &directory);
+        world.execution.prompt(request(&name, &format!("msg_{case}"), r#"{"type":"user","data":{"text":"Report the current state"},"delivery":"steer"}"#, &format!("evt_{case}")), Some(false)).await.unwrap();
+        autonomy
+            .set_goal(&id, Goal::new("Finish the work", None, None))
+            .await
+            .unwrap();
+        let (release, held) = futures_channel::oneshot::channel::<()>();
+        let job = format!("job_{case}");
+        match wait {
+            Some(GoalWait::Child) => {
+                world.running_child(&id, "call_child").await;
+            }
+            Some(GoalWait::Shell) => {
+                world
+                    .jobs
+                    .start(ycoding_core::job::StartInput {
+                        id: Some(job.clone()),
+                        kind: "shell".into(),
+                        title: None,
+                        metadata: Some(serde_json::Map::from_iter([(
+                            "sessionID".into(),
+                            name.clone().into(),
+                        )])),
+                        run: Box::pin(async move {
+                            let _ = held.await;
+                            Ok(String::new())
+                        }),
+                    })
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let (endpoint, requests, _server) = server(vec![EMPTY, final_reply, TEXT]).await;
+        world.place(&directory, &endpoint, registry());
+        within(world.execution.resume(&id)).await.unwrap();
+        within(world.execution.await_idle(&id)).await;
+        let types = event_types(&world.client, &name);
+        let goal = autonomy.get(&id).unwrap().goal.unwrap();
+        assert_eq!(requests.len(), if wait.is_some() { 2 } else { 3 }, "{case}");
+        assert_eq!(count(&types, "session.tool.called"), 0);
+        assert_eq!(count(&types, "session.work.completed"), 0);
+        assert_eq!(
+            (goal.status, goal.iteration, goal.no_progress),
+            (GoalStatus::Active, 0, 0)
+        );
+        assert_eq!(goal.wait, wait, "{case}");
+        assert_eq!(count(&types, "session.step.failed"), 1);
+        if wait.is_some() {
+            assert!(!world.steers.requests.lock().unwrap().contains_key(&id));
+            assert_eq!(count(&types, "session.input.admitted"), 1);
+            assert_eq!(goal.rework, None);
+            let Some(session_message::Info::Assistant(last)) =
+                world.sessions.latest(&id, "assistant").unwrap()
+            else {
+                panic!("missing reply")
+            };
+            let failure = last.error.as_ref().unwrap();
+            assert_eq!(failure.r#type.as_str(), Some("provider.invalid-output"));
+            assert!(!failure.message.is_empty());
+        } else {
+            assert_eq!(count(&types, "session.input.admitted"), 2);
+            assert_eq!(goal.rework, Some(1));
+        }
+        let _ = release.send(());
+        if wait == Some(GoalWait::Shell) {
+            within(world.jobs.wait(&job, None)).await;
+        }
     }
 }
 

@@ -18,6 +18,7 @@ import {
 } from "./binary-core"
 import { createMoqAttachmentWire, moqAttachmentProtocol } from "./moq-attachment-wire"
 
+export const jsonRelaySocketTag = "v4"
 export const binaryRelaySocketTag = "v5"
 export const moqAttachmentSocketTag = "v5-moq-attachment"
 
@@ -48,6 +49,7 @@ export class BinaryRelayAdapter {
   #protocolTimer?: ReturnType<typeof setTimeout>
   #protocolDeadline?: number
   #alarmAt?: number | null
+  #closeEpoch = 0
   #generation = 0
   #resumable?: boolean
 
@@ -61,7 +63,13 @@ export class BinaryRelayAdapter {
     this.ctx.setWebSocketAutoResponse()
     const restored = this.#resume()
     const sockets = new Set(restored.values())
-    for (const socket of this.ctx.getWebSockets())
+    for (const socket of this.#v5Sockets()) {
+      if (sockets.has(socket)) continue
+      const identity = readAttachment(socket)?.identity
+      if (identity && !this.#matchesDevice(identity.ownerID, identity.deviceID)) continue
+      closeSocket(socket, 1012, "EPOCH:relay-restarted")
+    }
+    for (const socket of this.ctx.getWebSockets(moqAttachmentSocketTag))
       if (!sockets.has(socket)) closeSocket(socket, 1012, "EPOCH:relay-restarted")
     for (const [connectionID, socket] of restored)
       if (!this.#carriers.has(connectionID)) this.#failSocket(socket, connectionID, "carrier-restore-failed")
@@ -154,9 +162,9 @@ export class BinaryRelayAdapter {
   }
 
   #resume(): Map<string, WebSocket> {
-    const saved = this.ctx
-      .getWebSockets(binaryRelaySocketTag)
+    const saved = this.#v5Sockets()
       .map((socket) => ({ socket, attachment: readAttachment(socket) }))
+      .filter(({ attachment }) => attachment !== undefined && this.#matchesDevice(attachment.identity.ownerID, attachment.identity.deviceID))
     const latest = saved.reduce<Attachment | undefined>((best, { attachment }) => {
       if (!attachment?.device) return best
       if (!best) return attachment
@@ -199,7 +207,7 @@ export class BinaryRelayAdapter {
       !trusted ||
       request.headers.get("x-ycoding-protocol") !== "5" ||
       pathname !== RemoteWebSocketPath[trusted.role] ||
-      !this.namespace.idFromName(`v5:${trusted.ownerID}:${trusted.deviceID}`).equals(this.ctx.id)
+      !this.#matchesDevice(trusted.ownerID, trusted.deviceID)
     ) return new Response("Invalid relay connection", { status: 400 })
     if (request.headers.get("upgrade")?.toLowerCase() !== "websocket")
       return new Response("WebSocket upgrade required", { status: 426 })
@@ -213,6 +221,7 @@ export class BinaryRelayAdapter {
       maxIncomingFrameBytes: incomingFrameBytes(identity.role),
       mode: "auto",
     })
+    const closeEpoch = this.#closeEpoch
     pair[1].serializeAttachment({ identity, carrier: carrier.snapshot() } satisfies Attachment)
     this.ctx.acceptWebSocket(pair[1], [binaryRelaySocketTag, identity.role, identity.connectionID])
     this.#attached.set(identity.connectionID, identity)
@@ -228,6 +237,13 @@ export class BinaryRelayAdapter {
         }
       }
       await this.#relay.attach(identity)
+      if (this.#closeEpoch !== closeEpoch) {
+        this.#evictSocket(pair[1], identity.connectionID, 4403, "DIRECTION:device-closed")
+        closeSocket(pair[1], 4403, "DIRECTION:device-closed")
+        this.#settle()
+        await this.#armAlarm()
+        return new Response("Device is no longer authorized", { status: 401 })
+      }
       this.#settle()
       await this.#armAlarm()
     } catch (error) {
@@ -240,6 +256,7 @@ export class BinaryRelayAdapter {
   }
 
   async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    if (this.ctx.getWebSockets(jsonRelaySocketTag).includes(socket)) return
     const attachment = this.#attachmentID(socket)
     if (attachment !== undefined) {
       const transfer = this.#attachments.get(attachment)
@@ -306,6 +323,7 @@ export class BinaryRelayAdapter {
   }
 
   async webSocketClose(socket: WebSocket, code = 1005): Promise<void> {
+    if (this.ctx.getWebSockets(jsonRelaySocketTag).includes(socket)) return
     const attachment = this.#attachmentID(socket)
     if (attachment !== undefined) {
       const transfer = this.#attachments.get(attachment)
@@ -361,6 +379,10 @@ export class BinaryRelayAdapter {
         return this.#attachMoq(request)
       case "/_ycoding/v5/stream-message":
       case "/_ycoding/v5/stream-attachment": {
+        const owner = request.headers.get("x-ycoding-owner")
+        const device = request.headers.get("x-ycoding-device")
+        if (!owner || !device || !this.#matchesDevice(owner, device))
+          return new Response("Invalid stream target", { status: 400 })
         const response = await this.#relay.readContent(request, pathname === "/_ycoding/v5/stream-message")
         await this.#armAlarm()
         if (response.status !== 200) return response
@@ -377,11 +399,24 @@ export class BinaryRelayAdapter {
         return new Response(fixed.readable, { status: response.status, headers, encodeBody: "manual" })
       }
       case "/_ycoding/v5/close-device":
+        if (!this.#matchesTargetHeaders(request)) return new Response("Invalid relay target", { status: 400 })
+        this.#closeEpoch += 1
         this.#relay.closeDevice()
+        for (const socket of this.#v5Sockets()) {
+          const identity = readAttachment(socket)?.identity
+          if (!identity || !this.#matchesDevice(identity.ownerID, identity.deviceID)) continue
+          this.#evictSocket(socket, identity.connectionID, 4403, "DIRECTION:device-closed")
+        }
+        for (const [id, transfer] of Array.from(this.#attachments)) {
+          this.#attachments.delete(id)
+          if (!transfer.wire.finished) transfer.abort.abort()
+          transfer.wire.close()
+        }
         this.#settle()
         this.delivery.notices.clear()
         break
       case "/_ycoding/v5/revoke-session": {
+        if (!this.#matchesTargetHeaders(request)) return new Response("Invalid relay target", { status: 400 })
         const sessionID = request.headers.get("x-ycoding-target-session")
         if (sessionID) await this.#relay.revokeSession(sessionID)
         break
@@ -457,8 +492,31 @@ export class BinaryRelayAdapter {
     return connectionID === undefined ? undefined : this.#attached.get(connectionID)
   }
 
+  #matchesDevice(ownerID: string, deviceID: string): boolean {
+    return this.namespace.idFromName(`v5:${ownerID}:${deviceID}`).equals(this.ctx.id)
+  }
+
+  #matchesTargetHeaders(request: Request): boolean {
+    if (this.ctx.id.name !== undefined && !this.ctx.id.name.startsWith("v5:")) return false
+    const owner = request.headers.get("x-ycoding-owner")
+    const device = request.headers.get("x-ycoding-device")
+    if (owner === null && device === null) return true
+    return owner !== null && owner.length > 0 && device !== null && device.length > 0 && this.#matchesDevice(owner, device)
+  }
+
+  #v5Sockets(): WebSocket[] {
+    const excluded = new Set(this.ctx.getWebSockets(jsonRelaySocketTag))
+    return this.ctx.getWebSockets(binaryRelaySocketTag).filter((socket) => !excluded.has(socket))
+  }
+
   #socketFor(connectionID: string): WebSocket | undefined {
-    return this.ctx.getWebSockets(connectionID)[0]
+    const allowed = new Set(this.#v5Sockets())
+    for (const socket of this.ctx.getWebSockets(connectionID)) {
+      if (!allowed.has(socket)) continue
+      const identity = readAttachment(socket)?.identity
+      if (identity?.connectionID === connectionID && this.#matchesDevice(identity.ownerID, identity.deviceID)) return socket
+    }
+    return undefined
   }
 
   /**
@@ -612,12 +670,11 @@ export class BinaryRelayAdapter {
 
   #persist(): void {
     this.#dirty.clear()
-    const sockets = this.ctx
-      .getWebSockets(binaryRelaySocketTag)
+    const sockets = this.#v5Sockets()
       .filter((socket) => socket.readyState === WebSocket.OPEN)
       .flatMap((socket) => {
         const identity = this.#identity(socket)
-        return identity ? [{ socket, identity }] : []
+        return identity && this.#matchesDevice(identity.ownerID, identity.deviceID) ? [{ socket, identity }] : []
       })
     // A carrier with partial input, blocked output or Frames queued before the peer subscribed cannot be
     // restored, so it is in-progress work: the retry timer keeps the object awake until it drains.
@@ -665,7 +722,9 @@ function readAttachment(socket: WebSocket): Attachment | undefined {
   const identity: unknown = value.identity
   if (
     typeof identity !== "object" || identity === null ||
-    !("connectionID" in identity) || typeof identity.connectionID !== "string"
+    !("connectionID" in identity) || typeof identity.connectionID !== "string" ||
+    !("ownerID" in identity) || typeof identity.ownerID !== "string" ||
+    !("deviceID" in identity) || typeof identity.deviceID !== "string"
   ) return undefined
   return value as Attachment
 }

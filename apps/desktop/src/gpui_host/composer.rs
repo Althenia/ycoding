@@ -20,8 +20,8 @@ fn composer_placeholder(stopping: bool) -> &'static str {
 }
 
 fn popup_width(id: usize, viewport_width: f32) -> f32 {
-    let desired: f32 = if id == 36 { 252. } else { 214. };
-    desired.min((viewport_width - 18.).max(160.))
+    let desired: f32 = if id == 36 { 248. } else { 207. };
+    desired.min((viewport_width - 18.).max(0.))
 }
 
 fn composer_menu_note_44(catalog_failed: bool, connected: bool) -> &'static str {
@@ -62,11 +62,12 @@ fn popup_menu_items(id: usize, live: bool) -> Vec<MenuItemSpec> {
                 item(meeting.0, meeting.1, icons::Icon::Microphone)
             },
             MenuItemSpec {
-                screen: 28,
+                screen: 56,
                 label: "Voice & audio",
                 icon: icons::Icon::Lines,
                 divider_before: true,
             },
+            item(112, "Voice conversation", icons::Icon::Microphone),
         ],
         37 => vec![
             item(meeting.0, meeting.1, icons::Icon::Lines),
@@ -646,7 +647,14 @@ impl Desktop {
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(rgb(text_ink))
                     .child(label.clone()),
-            );
+            )
+            .when(active, |row| {
+                row.child(div().ml_auto().flex_none().child(icons::icon(
+                    icons::Icon::Check,
+                    16.,
+                    palette.accent_graphic,
+                )))
+            });
         gpui_view::action_button_with_body(
             id.into(),
             body,
@@ -657,13 +665,13 @@ impl Desktop {
             }),
         )
         .w_full()
-        .min_h(px(40.))
+        .min_h(px(41.))
         .px(px(14.))
         .py(px(9.))
         .flex()
         .items_center()
         .justify_start()
-        .rounded(px(presentation::tokens::RADIUS_CONTROL))
+        .rounded(px(10.))
         .when(!active, |button| {
             button.hover(move |style| style.bg(hover_fill))
         })
@@ -698,7 +706,6 @@ impl Desktop {
             .border_color(rgb(palette.field_edge))
             .rounded(px(15.))
             .p(px(6.))
-            .gap(px(2.))
             .shadow(shell::lifted(palette))
             .text_color(rgb(palette.ink));
         if id == 34 {
@@ -723,12 +730,19 @@ impl Desktop {
         }
         if id == 36 {
             let prefs = &self.voice.prefs;
-            menu = menu.child(popup_note(
+            let label = if prefs.source.cloud().is_none() {
+                "On this Mac".to_owned()
+            } else if let Some(route) = self.voice_route() {
                 format!(
                     "{} · {}",
-                    prefs.voice().unwrap_or("Device voice"),
-                    prefs.persona.label()
-                ),
+                    route.cloud.label(),
+                    prefs.server_prefs(route.cloud).chat_voice()
+                )
+            } else {
+                "Choose a voice account".to_owned()
+            };
+            menu = menu.child(popup_note(
+                format!("{label} · {}", prefs.persona.label()),
                 palette,
             ));
         }
@@ -843,10 +857,10 @@ mod tests {
 
     #[test]
     fn popup_width_clamps_to_narrow_viewports_and_widens_voice_menu() {
-        assert_eq!(popup_width(34, 1363.), 214.);
-        assert_eq!(popup_width(36, 1363.), 252.);
+        assert_eq!(popup_width(34, 1363.), 207.);
+        assert_eq!(popup_width(36, 1363.), 248.);
         assert_eq!(popup_width(36, 240.), 222.);
-        assert_eq!(popup_width(38, 150.), 160.);
+        assert_eq!(popup_width(38, 150.), 132.);
     }
 
     #[test]
@@ -867,6 +881,11 @@ mod tests {
         assert_eq!(voice[2].screen, 26);
         assert!(voice[3].divider_before);
         assert_eq!(voice[3].icon, Icon::Lines);
+        assert!(
+            voice
+                .iter()
+                .any(|item| item.screen == 112 && item.label == "Voice conversation")
+        );
         let more = popup_menu_items(38, false);
         assert_eq!(more.len(), 10);
         assert_eq!(more[0].icon, Icon::Chat);

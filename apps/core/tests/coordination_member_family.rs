@@ -181,6 +181,7 @@ async fn family() -> Family {
             name: "Descendants".into(),
             master_session_id: master.clone(),
             member_session_ids: vec![member.clone()],
+            outcome: None,
         })
         .await
         .unwrap();

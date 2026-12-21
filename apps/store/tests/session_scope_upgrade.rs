@@ -130,6 +130,7 @@ fn session_row(id: &str, origin: Option<&str>, scope: &str) -> session::Session 
         time_created: 1,
         time_updated: 2,
         time_archived: None,
+        time_removed: None,
         time_active: None,
         time_pinned: None,
         time_suspended: None,

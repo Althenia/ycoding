@@ -284,6 +284,12 @@ describe("palette search", () => {
     expect(titles("$tdd")).toEqual(["Activate skill: Test-driven development"])
   })
 
+  test("a bare dollar prefix scopes immediately to Skills", () => {
+    const filtered = filterPaletteActions(paletteActions(base), "$")
+    expect(filtered.length).toBeGreaterThan(0)
+    expect(filtered.every((action) => action.group === "Skills")).toBe(true)
+  })
+
   test("provider, model, profile and connect searches expose supported controls", () => {
     expect(titles("/models")).toContain("Select provider and model…")
     expect(titles("profile")).toContain("Select provider and model…")

@@ -487,6 +487,8 @@ mod tests {
             origin: None,
             activity: 0,
             archived: false,
+            removed: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known,

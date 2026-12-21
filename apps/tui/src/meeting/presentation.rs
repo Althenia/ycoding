@@ -1,4 +1,4 @@
-use super::{Item, MODES, Op, Screen, State, label};
+use super::{Item, MODES, Op, Screen, State, TranscriptView, label};
 use crate::{
     chrome::{ERROR, INFO, SUBDUED, SUCCESS, TEXT, WARNING},
     dialog::{self, CompactOption, CompactPanel, PANEL, Panel, row, style},
@@ -102,6 +102,7 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
         Item::Activity => ("Activity", "Details".into(), INFO, None),
         Item::Transcript => ("Transcript", "Read".into(), INFO, None),
         Item::Notes => ("Summary & actions", "Read".into(), INFO, None),
+        Item::Mute if state.paused() => ("Unmute", "Paused".into(), WARNING, None),
         Item::Mute if room["muted"] == true => ("Unmute", "Muted".into(), WARNING, None),
         Item::Mute => ("Mute", "Unmuted".into(), TEXT, None),
         Item::Interrupt => (
@@ -275,23 +276,111 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
     dialog::compact_panel(&title, &options, selected, "", &footer, size)
 }
 
+fn source_label(source: Option<&str>) -> Option<&'static str> {
+    match source {
+        Some("remote") => Some("Remote / Meet tab"),
+        Some("microphone") => Some("You / microphone"),
+        Some("chat") => Some("Google Meet chat"),
+        Some("system") => Some("System audio"),
+        Some("gap") => Some("Connection"),
+        _ => None,
+    }
+}
+
+fn capture_label(room: &serde_json::Value) -> String {
+    let source = match field(room, "source") {
+        Some("meet-tab") => "Meet tab",
+        Some("system") => "System audio",
+        Some("microphone") => "Microphone",
+        _ => "Source not reported",
+    };
+    let mic = match room["include_mic"].as_bool() {
+        Some(true) => "Mic on",
+        Some(false) => "Mic off",
+        None => "Mic not reported",
+    };
+    format!("{source} · {mic}")
+}
+
+fn segment_channels(
+    segment: &serde_json::Value,
+    live_translate: bool,
+    view: TranscriptView,
+) -> (Option<&str>, Option<&str>) {
+    let speech = matches!(
+        field(segment, "source"),
+        Some("remote" | "microphone" | "system")
+    ) && field(segment, "text").is_some_and(|t| !t.trim().is_empty());
+    if !speech {
+        return (field(segment, "text"), None);
+    }
+    let original = field(segment, "original_text").filter(|t| !t.trim().is_empty());
+    let translated = field(segment, "translated_text").filter(|t| !t.trim().is_empty());
+    let (original, translated) = if original.is_some() || translated.is_some() {
+        (original, translated)
+    } else {
+        let single_stream = match (field(segment, "provider"), field(segment, "model")) {
+            (Some("google"), Some("gemini-4-live-translate")) => true,
+            (None, None) => live_translate,
+            _ => false,
+        };
+        if single_stream {
+            (None, field(segment, "text"))
+        } else {
+            (field(segment, "text"), None)
+        }
+    };
+    match view {
+        TranscriptView::Both => (original, translated),
+        TranscriptView::Original => (original, None),
+        TranscriptView::Translated => (None, translated),
+    }
+}
+
 pub(super) fn segment_meta(segment: &serde_json::Value) -> Option<String> {
     let mut parts = Vec::new();
+    if let Some(source) = source_label(field(segment, "source")) {
+        parts.push(source.to_owned());
+    }
     if let Some(id) = field(segment, "id") {
         parts.push(id.to_owned());
     }
     if let Some(ms) = segment["start_ms"].as_u64() {
         parts.push(format!("{}:{:02}", ms / 60_000, ms / 1_000 % 60));
     }
+    if let Some(lang) = field(segment, "target_language").filter(|l| !l.trim().is_empty()) {
+        parts.push(lang.to_owned());
+    }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
-pub(super) fn segment_lines(segment: &serde_json::Value, width: usize) -> usize {
-    let Some(text) = field(segment, "text") else {
+pub(super) fn segment_lines(
+    segment: &serde_json::Value,
+    width: usize,
+    live_translate: bool,
+    view: TranscriptView,
+) -> usize {
+    let (original, translated) = segment_channels(segment, live_translate, view);
+    if original.is_none() && translated.is_none() {
         return 0;
-    };
+    }
     let meta = segment_meta(segment).map_or(0, |meta| terminal::wrap(&meta, width).len());
-    meta + terminal::wrap(text, width).len()
+    let both = original.is_some() && translated.is_some();
+    let orig_lines = original.map_or(0, |text| {
+        if both {
+            terminal::wrap(&format!("Original · {text}"), width).len()
+        } else {
+            terminal::wrap(text, width).len()
+        }
+    });
+    let trans_lines = translated.map_or(0, |text| {
+        if both {
+            terminal::wrap(&format!("Translated · {text}"), width).len()
+        } else {
+            terminal::wrap(text, width).len()
+        }
+    });
+    meta + orig_lines + trans_lines
 }
 
 fn body(app: &App, width: usize) -> Vec<(String, Color, bool)> {
@@ -361,8 +450,13 @@ fn body(app: &App, width: usize) -> Vec<(String, Color, bool)> {
         if let Some(ms) = room["dropped_audio_ms"].as_u64() {
             add(&format!("Dropped audio · {ms} ms"), TEXT, false);
         }
+        add(&format!("Capture · {}", capture_label(room)), TEXT, false);
         add(
-            if room["muted"] == true {
+            if state.paused() {
+                "Paused"
+            } else if state.is_disconnected() {
+                "Disconnected"
+            } else if room["muted"] == true {
                 "Playback muted"
             } else if room["speaking"] == true {
                 "Speaking"
@@ -372,6 +466,17 @@ fn body(app: &App, width: usize) -> Vec<(String, Color, bool)> {
             TEXT,
             false,
         );
+        if state.phase() == "listening" && !state.paused() && !state.is_disconnected() {
+            add(
+                if state.has_audio() {
+                    "Audio · Speech detected"
+                } else {
+                    "Audio · Waiting for speech"
+                },
+                if state.has_audio() { SUCCESS } else { SUBDUED },
+                false,
+            );
+        }
     } else if state.notes.is_null() {
         add(
             if state.read_error.is_some() {
@@ -383,15 +488,32 @@ fn body(app: &App, width: usize) -> Vec<(String, Color, bool)> {
             false,
         );
     } else if state.screen == Screen::Transcript {
+        let live_translate = state.live_translate_active();
         for segment in state.notes["segments"].as_array().into_iter().flatten() {
-            if let Some(text) = field(segment, "text") {
+            let (original, translated) =
+                segment_channels(segment, live_translate, state.transcript_view);
+            if original.is_some() || translated.is_some() {
                 if let Some(meta) = segment_meta(segment) {
                     add(&meta, SUBDUED, false);
                 }
-                add(text, TEXT, false);
+                let both = original.is_some() && translated.is_some();
+                if let Some(text) = original {
+                    if both {
+                        add(&format!("Original · {text}"), TEXT, false);
+                    } else {
+                        add(text, TEXT, false);
+                    }
+                }
+                if let Some(text) = translated {
+                    if both {
+                        add(&format!("Translated · {text}"), INFO, false);
+                    } else {
+                        add(text, TEXT, false);
+                    }
+                }
             }
         }
-        if let Some(text) = field(&state.room, "partial_transcript") {
+        if let Some(text) = state.live_partial() {
             add("Live", INFO, true);
             add(text, SUBDUED, false);
         }
@@ -450,11 +572,11 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
     let review = state.screen == Screen::Review;
     let page = height.saturating_sub(if review { 6 } else { 4 }).max(1);
     let title = match state.screen {
-        Screen::Activity => "Activity",
-        Screen::Transcript => "Meet transcript",
-        Screen::Notes => "Summary & actions",
-        Screen::Speech => "Public speech · type a draft",
-        _ => "Speak to everyone?",
+        Screen::Activity => "Activity".to_owned(),
+        Screen::Transcript => format!("Meet transcript · {}", state.transcript_view.label()),
+        Screen::Notes => "Summary & actions".to_owned(),
+        Screen::Speech => "Public speech · type a draft".to_owned(),
+        _ => "Speak to everyone?".to_owned(),
     };
     let line = |text: &str, ink, bold| {
         row(
@@ -472,7 +594,7 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
             vec![
                 (
                     3,
-                    trim_cells(title, width.saturating_sub(11)),
+                    trim_cells(&title, width.saturating_sub(11)),
                     style(if review { WARNING } else { INFO }, PANEL, true),
                 ),
                 (
@@ -520,6 +642,15 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
                 "{arrows} choose · {submit} confirm · {}/{} read",
                 hint(app, "dialog.select.page_up"),
                 hint(app, "dialog.select.page_down")
+            )
+        } else if state.screen == Screen::Transcript && max == 0 {
+            "tab/c view · esc back".into()
+        } else if state.screen == Screen::Transcript && width < 54 {
+            format!("c view · {arrows} {}/{}", top + 1, max + 1)
+        } else if state.screen == Screen::Transcript {
+            format!(
+                "tab/c view · {arrows} scroll · {} latest · esc back   {top}/{max}",
+                hint(app, "dialog.select.end")
             )
         } else if max == 0 {
             "esc back".into()

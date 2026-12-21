@@ -21,6 +21,88 @@ const MODES: [(&str, &str); 4] = [
     ("private", "Private"),
 ];
 
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct VoiceRoutes {
+    pub choices: Vec<VoiceRouteChoice>,
+}
+
+impl std::fmt::Debug for VoiceRoutes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceRoutes")
+            .field("choices", &self.choices)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct VoiceRouteChoice {
+    pub id: String,
+    pub provider: String,
+    pub label: String,
+    pub model: String,
+    pub token: String,
+    pub selected: bool,
+}
+
+impl std::fmt::Debug for VoiceRouteChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceRouteChoice")
+            .field("id", &self.id)
+            .field("provider", &self.provider)
+            .field("label", &self.label)
+            .field("model", &self.model)
+            .field("selected", &self.selected)
+            .finish_non_exhaustive()
+    }
+}
+
+fn valid_hex_64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_route_label(value: &str) -> bool {
+    !value.trim().is_empty()
+        && terminal::safe(value) == value
+        && !value
+            .as_bytes()
+            .windows(64)
+            .any(|part| part.iter().all(u8::is_ascii_hexdigit))
+}
+
+fn parse_voice_routes(value: &Value) -> Option<VoiceRoutes> {
+    let raw = value.get("voice_routes").filter(|v| !v.is_null())?;
+    let choices = raw["choices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|choice| {
+            let provider = field(choice, "provider")?;
+            let label = field(choice, "label")?;
+            let model = field(choice, "model")?;
+            let token = field(choice, "token")?;
+            if !matches!(provider, "openai" | "google")
+                || !valid_route_label(label)
+                || !valid_route_label(model)
+                || !valid_hex_64(token)
+            {
+                return None;
+            }
+            Some(VoiceRouteChoice {
+                id: crate::voice::route_identity(provider, label, model, token),
+                provider: provider.to_owned(),
+                label: label.to_owned(),
+                model: model.to_owned(),
+                token: token.to_owned(),
+                selected: choice["selected"] == true,
+            })
+        })
+        .collect();
+    Some(VoiceRoutes { choices })
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Capabilities {
     pub loaded: bool,
@@ -37,10 +119,17 @@ pub(crate) struct Capabilities {
     pub voice_provider: Option<String>,
     pub voice_profile: Option<String>,
     pub voice_setup_issue: Option<String>,
+    pub voice_routes: Option<VoiceRoutes>,
 }
 
 impl Capabilities {
     pub(crate) fn from_value(value: Value) -> Self {
+        let voice_routes = parse_voice_routes(&value);
+        let voice_profile = if voice_routes.is_some() {
+            None
+        } else {
+            field(&value, "voice_profile").map(terminal::safe)
+        };
         Self {
             loaded: true,
             error: None,
@@ -54,8 +143,9 @@ impl Capabilities {
             voice_enabled: value["voice_enabled"] == true,
             voice_configured: value["voice_configured"] == true,
             voice_provider: field(&value, "voice_provider").map(terminal::safe),
-            voice_profile: field(&value, "voice_profile").map(terminal::safe),
+            voice_profile,
             voice_setup_issue: field(&value, "voice_setup_issue").map(terminal::safe),
+            voice_routes,
         }
     }
 
@@ -68,13 +158,46 @@ impl Capabilities {
     }
 
     pub(crate) fn voice_ready(&self) -> bool {
-        self.voice_enabled && self.voice_configured
+        self.voice_enabled
+            && self.voice_configured
+            && self.voice_setup_issue.is_none()
+            && self
+                .voice_routes
+                .as_ref()
+                .is_none_or(|_| self.selected_voice_route().is_some())
+    }
+
+    pub(crate) fn voice_route_choices(&self) -> &[VoiceRouteChoice] {
+        self.voice_routes
+            .as_ref()
+            .map_or(&[], |routes| routes.choices.as_slice())
+    }
+
+    pub(crate) fn selected_voice_route(&self) -> Option<&VoiceRouteChoice> {
+        let routes = self.voice_routes.as_ref()?;
+        routes.choices.iter().find(|choice| choice.selected)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selected_voice_route_by_token(&self, token: &str) -> Option<&VoiceRouteChoice> {
+        let routes = self.voice_routes.as_ref()?;
+        routes.choices.iter().find(|choice| choice.token == token)
+    }
+
+    pub(crate) fn selected_voice_route_by_id(&self, id: &str) -> Option<&VoiceRouteChoice> {
+        let routes = self.voice_routes.as_ref()?;
+        routes.choices.iter().find(|choice| choice.id == id)
     }
 
     pub(crate) fn voice_route_provider(&self) -> Option<Provider> {
-        match self.voice_provider.as_deref() {
-            Some("google" | "gemini_live") => Some(Provider::GeminiLive),
-            Some("openai" | "openai_live" | "openai_realtime") => Some(Provider::OpenAIRealtime),
+        let provider = if self.voice_routes.is_some() {
+            self.selected_voice_route()?.provider.as_str()
+        } else {
+            self.voice_provider.as_deref()?
+        };
+        match provider {
+            "google" | "gemini_live" => Some(Provider::GeminiLive),
+            "openai" | "openai_live" | "openai_realtime" => Some(Provider::OpenAIRealtime),
             _ => None,
         }
     }
@@ -90,6 +213,13 @@ impl Capabilities {
 
     pub(crate) fn voice_short(&self) -> String {
         if self.voice_ready() {
+            if let Some(route) = self.selected_voice_route() {
+                return format!(
+                    "{} · {}",
+                    Self::provider_label(&route.provider),
+                    route.label
+                );
+            }
             return match (
                 self.voice_provider.as_deref(),
                 self.voice_profile.as_deref(),
@@ -242,9 +372,36 @@ fn label(value: &str) -> bool {
             .any(|word| word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic"))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum TranscriptView {
+    #[default]
+    Both,
+    Original,
+    Translated,
+}
+
+impl TranscriptView {
+    pub(super) fn cycle(self) -> Self {
+        match self {
+            Self::Both => Self::Original,
+            Self::Original => Self::Translated,
+            Self::Translated => Self::Both,
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Both => "Both",
+            Self::Original => "Original",
+            Self::Translated => "Translated",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     screen: Screen,
+    transcript_view: TranscriptView,
     selected: usize,
     room: Value,
     notes: Value,
@@ -305,13 +462,81 @@ pub(crate) struct Outcome {
     result: Result<Value, String>,
 }
 
+pub(crate) fn sanitize_request(operation: &str, body: &mut Value, matching_contract: bool) {
+    let Some(map) = body.as_object_mut() else {
+        return;
+    };
+    map.remove("include_voice_routes");
+    map.remove("include_transcript_channels");
+    if !matching_contract {
+        return;
+    }
+    match operation {
+        "meeting.capabilities" => {
+            map.insert("include_voice_routes".into(), json!(true));
+        }
+        "meeting.snapshot" | "meeting.intelligence" => {
+            map.insert("include_transcript_channels".into(), json!(true));
+        }
+        _ => {}
+    }
+}
+
+fn retain_channels(previous: &Value, next: &mut Value) {
+    if previous["meeting_id"].is_null() || previous["meeting_id"] != next["meeting_id"] {
+        return;
+    }
+    let Some(prev_segments) = previous["segments"].as_array() else {
+        return;
+    };
+    let Some(next_segments) = next["segments"].as_array_mut() else {
+        return;
+    };
+    for segment in next_segments {
+        let has_channel = [
+            "original_text",
+            "translated_text",
+            "target_language",
+            "provider",
+            "model",
+        ]
+        .iter()
+        .any(|key| segment.get(*key).is_some_and(|v| !v.is_null()));
+        if has_channel {
+            continue;
+        }
+        let Some(id) = field(segment, "id") else {
+            continue;
+        };
+        let source = field(segment, "source");
+        if let Some(old) = prev_segments
+            .iter()
+            .find(|old| field(old, "id") == Some(id) && field(old, "source") == source)
+            && let Some(map) = segment.as_object_mut()
+        {
+            for key in [
+                "original_text",
+                "translated_text",
+                "target_language",
+                "provider",
+                "model",
+            ] {
+                if let Some(value) = old.get(key).filter(|v| !v.is_null()) {
+                    map.insert(key.into(), value.clone());
+                }
+            }
+        }
+    }
+}
+
 impl Job {
     pub(crate) async fn perform(self, client: &Client) -> Outcome {
         let Call {
             operation,
             scope,
-            request,
+            mut request,
         } = self.call;
+        sanitize_request(operation, &mut request, client.has_matching_contract());
         let result = wire::read(client, operation, scope, request)
             .await
             .map_err(|e| e.to_string());
@@ -334,12 +559,76 @@ impl State {
         )
     }
 
+    pub(crate) fn paused(&self) -> bool {
+        field(&self.room, "reason")
+            .is_some_and(|reason| reason.trim().eq_ignore_ascii_case("paused"))
+    }
+
+    pub(crate) fn is_disconnected(&self) -> bool {
+        if self.phase() == "reconnecting" {
+            return true;
+        }
+        let reason = field(&self.room, "reason")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        reason.contains("disconnect")
+            || reason.contains("interrupted")
+            || reason.contains("track lost")
+    }
+
+    pub(crate) fn live_partial(&self) -> Option<&str> {
+        if let Some(id) = field(&self.room, "partial_segment_id")
+            && self.notes["meeting_id"] == self.room["meeting_id"]
+            && self.notes["segments"]
+                .as_array()
+                .is_some_and(|segments| segments.iter().any(|seg| field(seg, "id") == Some(id)))
+        {
+            return None;
+        }
+        if !self.live() || self.paused() || self.is_disconnected() {
+            return None;
+        }
+        field(&self.room, "partial_transcript").filter(|text| !text.trim().is_empty())
+    }
+
+    pub(crate) fn has_audio(&self) -> bool {
+        if !self.live() || self.paused() || self.is_disconnected() {
+            return false;
+        }
+        if self.live_partial().is_some() {
+            return true;
+        }
+        if self.notes["meeting_id"].is_null() || self.notes["meeting_id"] != self.room["meeting_id"]
+        {
+            return false;
+        }
+        self.notes["segments"].as_array().is_some_and(|segments| {
+            segments
+                .iter()
+                .rev()
+                .take_while(|seg| field(seg, "source") != Some("gap"))
+                .any(|seg| {
+                    matches!(
+                        field(seg, "source"),
+                        Some("remote" | "microphone" | "system")
+                    ) && field(seg, "text").is_some_and(|t| !t.trim().is_empty())
+                })
+        })
+    }
+
+    pub(crate) fn live_translate_active(&self) -> bool {
+        field(&self.room, "live_provider") == Some("google")
+            && field(&self.room, "live_model") == Some("gemini-4-live-translate")
+    }
+
     fn live(&self) -> bool {
         self.phase() == "listening" && self.fresh
     }
 
     fn can_speak(&self) -> bool {
         self.live()
+            && !self.paused()
+            && !self.is_disconnected()
             && self.room["muted"] == false
             && self.room["speaking_enabled"] == true
             && self.room["speaking"] == false
@@ -387,6 +676,7 @@ impl State {
             body["request_id"] = json!(id);
         }
         body["query"] = json!({});
+        sanitize_request(op.name(), &mut body, true);
         self.queue(
             op,
             Call {
@@ -578,6 +868,7 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
         if value["meeting_id"] != state.room["meeting_id"] {
             state.read_error = Some("Evidence belongs to a different meeting".into());
         } else {
+            let live_translate = state.live_translate_active();
             if state.screen == Screen::Transcript
                 && let Some(top) = state.scroll.as_mut()
                 && let Some(first) = field(&value["segments"][0], "id")
@@ -590,13 +881,20 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> Option<String> {
                     if *top == 0 {
                         break;
                     }
-                    let lines = presentation::segment_lines(segment, state.scroll_width);
+                    let lines = presentation::segment_lines(
+                        segment,
+                        state.scroll_width,
+                        live_translate,
+                        state.transcript_view,
+                    );
                     if lines > 0 {
                         *top = top.saturating_sub(lines);
                     }
                 }
             }
-            state.notes = value;
+            let mut next = value;
+            retain_channels(&state.notes, &mut next);
+            state.notes = next;
         }
     } else {
         if op == Op::Current
@@ -826,6 +1124,11 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         return Next::None;
     }
     if state.reading() || matches!(state.screen, Screen::Review | Screen::Activity) {
+        if state.screen == Screen::Transcript && matches!(key, Key::Char('c') | Key::Tab) {
+            state.transcript_view = state.transcript_view.cycle();
+            state.scroll = None;
+            return Next::None;
+        }
         let review = state.screen == Screen::Review;
         if review && state.review_size != size {
             state.review_size = size;

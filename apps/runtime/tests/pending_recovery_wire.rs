@@ -209,6 +209,117 @@ async fn pending_controls_preserve_typed_not_found_and_non_user_errors() {
 }
 
 #[compio::test]
+async fn pending_edit_requires_the_current_revision_and_keeps_unaware_clients_compatible() {
+    let owner = "ses_pending_edit";
+    let message = "msg_pending_edit";
+    insert_session(owner, "/loc/pending-edit", None).await;
+    let session = session::Id::new(owner).unwrap();
+    let sessions = &world().core.sessions;
+    let prompt = Request {
+        id: session_message::Id::new(message).unwrap(),
+        session_id: session.clone(),
+        input: session_pending::Message::decode(
+            &parse_json(r#"{"type":"user","data":{"text":"before","metadata":{"inputOrigin":"plugin","editRevision":71}},"delivery":"queue"}"#).unwrap(),
+        ).unwrap(),
+        event_id: ycoding_core::ycoding_schema::event::Id::new("evt_pending_edit").unwrap(),
+        created: 10,
+    };
+    let admission = world()
+        .core
+        .execution
+        .prompt(prompt.clone(), Some(false))
+        .await
+        .unwrap();
+    let (server, mut client) = open().await;
+    let list = |include_edit_revision| v5::SessionPendingListRequest {
+        params: v5::SessionPendingListRequestParams {
+            session_id: text(owner),
+        },
+        include_edit_revision,
+    };
+    let edit = |expected_revision, replacement: &str| v5::SessionPendingEditRequest {
+        params: v5::SessionPendingEditRequestParams {
+            session_id: text(owner),
+            message_id: text(message),
+        },
+        payload: v5::SessionPendingEditRequestPayload {
+            expected_revision,
+            text: text(replacement),
+        },
+    };
+    let read = |response: v5::SessionPendingListResult| {
+        assert_eq!(response.data.items.len(), 1);
+        let Some(v5::session_pending_info::Kind::Value1(row)) =
+            response.data.items.into_iter().next().unwrap().kind
+        else {
+            panic!("expected pending user")
+        };
+        row
+    };
+    let old = read(
+        ask(
+            &mut client,
+            "session.pending.list",
+            session_scope(owner),
+            list(None),
+        )
+        .await,
+    );
+    assert_eq!(old.edit_revision, None);
+    let current = read(
+        ask(
+            &mut client,
+            "session.pending.list",
+            session_scope(owner),
+            list(Some(true)),
+        )
+        .await,
+    );
+    assert_eq!(current.edit_revision, Some(0));
+    let op = "session.pending.edit";
+    assert_eq!(operation(op).operation_id, 4133);
+    let invalid: v5::InvalidRequestError =
+        refuse(&mut client, op, session_scope(owner), edit(0, "")).await;
+    assert_eq!(
+        units(invalid.kind.as_ref().unwrap()),
+        "pending_edit_invalid"
+    );
+    let result: v5::SessionPendingEditResult =
+        ask(&mut client, op, session_scope(owner), edit(0, "after")).await;
+    assert_eq!(result.data.edit_revision, 1);
+    let stale: v5::InvalidRequestError =
+        refuse(&mut client, op, session_scope(owner), edit(0, "duplicate")).await;
+    assert_eq!(units(stale.kind.as_ref().unwrap()), "pending_edit_stale");
+    let retried = world()
+        .core
+        .execution
+        .prompt(prompt, Some(false))
+        .await
+        .unwrap();
+    assert_eq!(retried, admission);
+    let after = read(
+        ask(
+            &mut client,
+            "session.pending.list",
+            session_scope(owner),
+            list(Some(true)),
+        )
+        .await,
+    );
+    assert_eq!(after.edit_revision, Some(1));
+    assert_eq!(units(&after.data.text), "after");
+    assert_eq!(after.id, current.id);
+    assert_eq!(after.admitted_seq, current.admitted_seq);
+    assert_eq!(after.data.metadata, current.data.metadata);
+    assert!(sessions.promote_next_queued(&session, 30).await.unwrap());
+    let gone: v5::PendingInputNotFoundError =
+        refuse(&mut client, op, session_scope(owner), edit(1, "too late")).await;
+    assert_eq!(units(&gone.message_id), message);
+    drop(client);
+    server.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn sent_message_delete_checks_ownership_and_consumption_and_publishes_removal() {
     let session_id = "ses_delete_wire";
     let foreign_id = "ses_delete_wire_foreign";

@@ -22,6 +22,7 @@ test("a held source binds only to its exact prompt, Session and device and never
   expect(replySource(viewOf("ses_b", "msg_prompt"), "msg_reply", "b")).toBeUndefined()
   expect(replySource(view, "msg_src", "b")).toBeUndefined()
   expect(replySource(view, "msg_reply", "other")).toBeUndefined()
+  expect(replySource({ ...view, sourceEpoch: "replacement" }, "msg_reply", "b")).toBeUndefined()
   setAnswerOwner({ accountID: "acct", deviceID: "dev", sessionID: "ses_b" })
   expect(replySource(view, "msg_reply", "b")).toBeUndefined()
   setAnswerOwner({ accountID: "acct", deviceID: "dev2", sessionID: "ses_a" })

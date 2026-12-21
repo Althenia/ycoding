@@ -16,7 +16,7 @@ import { adoptSnapshot, previewScene } from "./history"
 import { RolloutPanel } from "./rollout-panel"
 import { detectRolloutInputs } from "./rollout-schedule"
 import { RetainedComparison } from "./retained-comparison"
-import { dispatchRetryBlock } from "./screen-nav"
+import { answerText } from "./answer"
 import "./intelligent.css"
 
 const KIND = { assembly: "Assembly", simulator: "Simulation", diagram: "Diagram", comparison: "Comparison", process: "Process", tool: "Tool" } as const
@@ -83,24 +83,52 @@ const SAVE_FAILURE: Readonly<Record<Exclude<SaveOutcome, "saved">, string>> = {
   failed: "the Session refused it.",
 }
 
-export function IntelligentBlock(props: { readonly block: Answer; readonly scope: string; readonly origin?: { readonly messageID: string; readonly ordinal: number }; readonly onRetry?: () => void }) {
+export function UpdateWarning(props: { readonly issue: string; readonly origin?: { readonly messageID: string; readonly ordinal: number } }) {
+  const remote = useRemote()
+  const [retrying, setRetrying] = createSignal(false)
+  const [notice, setNotice] = createSignal("")
+  const retry = async () => {
+    if (retrying()) return
+    const state = remote.state()
+    const origin = props.origin
+    if (!origin || !state.view || state.view.id !== state.activeSessionID || state.transport.kind !== "open" ||
+      answerText(state.view, origin.messageID, origin.ordinal) === undefined) {
+      setNotice("Reconnect to the original Session to retry.")
+      return
+    }
+    setRetrying(true)
+    setNotice("")
+    await remote.store.reloadMessages().then(
+      () => setNotice("The update is still unavailable."),
+      () => setNotice("Could not reload this answer. Try again.")
+    )
+    setRetrying(false)
+  }
+  return <div class="intelligent-block__warning" role="alert" data-interrupted-update="true">
+    <div class="intelligent-block__warning-copy">
+      <strong>Update failed. Your last view is still here.</strong>
+      <span>{props.issue}.</span>
+      <Show when={notice()}>{message => <span role="status">{message()}</span>}</Show>
+    </div>
+    <button type="button" class="button button--secondary button--small" data-action="retry-update" disabled={retrying()} onClick={() => void retry()}>
+      <Icon name="refresh" size={14} />{retrying() ? "Retrying…" : "Retry"}
+    </button>
+  </div>
+}
+
+export function IntelligentBlock(props: { readonly block: Answer; readonly scope: string; readonly origin?: { readonly messageID: string; readonly ordinal: number }; readonly streaming?: boolean }) {
   const spec = () => props.block.spec
   const memory = createMemo(() => memoryFor(spec(), props.scope))
   createEffect(() => {
     const stored = blockState(props.scope)
-    const schema = memory().schema
-    if (schema && (stored.schema ? JSON.stringify(stored.schema) !== JSON.stringify(schema) : Object.keys(stored.values).length > 0)) untrack(() => updateBlock(props.scope, memory(), true))
+    const next = memory()
+    const schemaChanged = stored.schema ? JSON.stringify(stored.schema) !== JSON.stringify(next.schema) : Object.keys(stored.values).length > 0
+    if (schemaChanged || stored.selected !== next.selected || stored.hidden.length !== next.hidden.length || stored.isolated !== next.isolated) {
+      untrack(() => updateBlock(props.scope, next, true))
+    }
   })
   const remote = useRemote()
   const continued = createMemo(() => props.origin ? replySource(remote.state().view, props.origin.messageID, props.block.id) : undefined)
-  createEffect(() => {
-    const source = continued()
-    untrack(() => {
-      if (source) seedFromSource(props.scope, source, spec())
-      const initial = spec().views.flatMap(view => view.body.type === "scene" && view.body.selected ? [view.body.selected] : []).at(0)
-      if (initial) seedSelection(props.scope, initial)
-    })
-  })
   const scenarios = useScenarios(() => props.origin ? { messageID: props.origin.messageID, part: props.origin.ordinal, blockID: props.block.id } : undefined)
   const saved = scenarios.saved
   const viewing = createMemo(() => saved().find(entry => entry.id === memory().viewing))
@@ -110,11 +138,11 @@ export function IntelligentBlock(props: { readonly block: Answer; readonly scope
   const [failure, setFailure] = createSignal("")
   const [comparing, setComparing] = createSignal<string>()
   const [comparisonExpanded, setComparisonExpanded] = createSignal(false)
-  const [retrying, setRetrying] = createSignal(false)
   const [expanded, setExpanded] = createSignal(false)
   let root: HTMLElement | undefined
   let expander: HTMLButtonElement | undefined
   let resetScene: (() => void) | undefined
+  const arriving = () => props.block.state === "open" && Boolean(props.streaming)
   const computed = createMemo<{ readonly spec: Spec; readonly state: State; readonly evaluation: Evaluation }>(previous => {
     const next = state()
     if (!previous || previous.spec !== spec()) return { spec: spec(), state: next, evaluation: AtelierEval.evaluate(spec(), next) }
@@ -152,6 +180,34 @@ export function IntelligentBlock(props: { readonly block: Answer; readonly scope
   const scenePreview = createMemo(() => current(viewing()) && hasScene() ? previewScene(memory(), viewing()!) : undefined)
   const readouts = () => spec().views.filter(view => view.body.type === "values" || view.body.type === "chart" || view.body.type === "text" || view.body.type === "blur")
   const assemblyMode = () => hasScene() && !spec().inputs.length && !readouts().length
+  createEffect(() => {
+    const source = continued()
+    const scope = props.scope
+    const model = spec()
+    untrack(() => {
+      if (source) seedFromSource(scope, source, model)
+      const view = sceneView()
+      if (view) seedSelection(scope, view.selected, assemblyMode())
+    })
+  })
+  const [inlineHeight, setInlineHeight] = createSignal(0)
+  const [returned, setReturned] = createSignal(false)
+  const toggleAssembly = () => {
+    if (root && !expanded()) setInlineHeight(root.getBoundingClientRect().height)
+    setReturned(expanded())
+    setExpanded(!expanded())
+  }
+  createEffect(() => {
+    const card = root
+    if (!card || !expanded() || !assemblyMode()) return
+    card.popover = "manual"
+    card.showPopover()
+    expander?.focus({ preventScroll: true })
+    onCleanup(() => {
+      if (card.matches(":popover-open")) card.hidePopover()
+      card.removeAttribute("popover")
+    })
+  })
   const variantLabel = (entry: Saved) => {
     const part = entry.selected ? scene()?.parts.find(item => item.id === entry.selected)?.label : undefined
     const pct = entry.explode !== undefined ? `${Math.round(entry.explode * 100)}%` : undefined
@@ -194,41 +250,33 @@ export function IntelligentBlock(props: { readonly block: Answer; readonly scope
     const days = state()[keys.daysID]
     return typeof people === "number" && typeof days === "number" ? { people, days } : undefined
   })
-  const retryUpdate = () => {
-    if (props.onRetry) {
-      setStatus("Reloading…")
-      props.onRetry()
-      return
-    }
-    setRetrying(true)
-    setStatus("Reloading…")
-    dispatchRetryBlock({ blockID: props.block.id, scope: props.scope, origin: props.origin }, (ok, message) => {
-      setRetrying(false)
-      setStatus(ok ? message : "")
-      setFailure(ok ? "" : message)
-    })
-  }
   const undo = () => {
     const last = memory().history.at(-1)
     if (last) updateBlock(props.scope, { values: last, history: memory().history.slice(0, -1) }, true)
   }
   const source = () => props.origin ? { ...props.origin, blockID: props.block.id, revision: props.block.revision, spec: spec() } : undefined
+  const recovery = () => <Show when={props.block.issue}>{issue => <UpdateWarning issue={issue()} origin={props.origin} />}</Show>
   const askPart = (part: string) => {
     const origin = source()
+    if (expanded() && assemblyMode()) toggleAssembly()
     if (origin) attachChip(partChip(origin, part))
+    const input = typeof document === "undefined" ? null : (document.querySelector(".composer-resident:not([inert]) .composer__input") ?? document.querySelector(".composer__input"))
+    if (input instanceof HTMLElement) input.focus({ preventScroll: true })
   }
 
-  return <section ref={root} class="intelligent-block" data-block={props.block.id} data-answer-ordinal={props.origin?.ordinal} data-revision={props.block.revision} data-state={props.block.state} data-kind={spec().kind}
-    data-layout={spec().layout ?? "inline"} data-assembly-view={assemblyMode() ? "true" : undefined} data-rollout={rollout() ? "true" : undefined} data-expanded={expanded() || undefined} aria-label={spec().title}
-    onKeyDown={event => { if (event.key === "Escape" && expanded() && !event.defaultPrevented) { event.preventDefault(); setExpanded(false); expander?.focus() } }}>
+  return <>
+    <Show when={expanded() && assemblyMode()}><div aria-hidden="true" style={{ "block-size": `${inlineHeight()}px` }} /></Show>
+    <section ref={root} class="intelligent-block" data-block={props.block.id} data-answer-ordinal={props.origin?.ordinal} data-revision={props.block.revision} data-state={props.block.state} data-arriving={arriving() || undefined} data-kind={spec().kind}
+    data-layout={spec().layout ?? "inline"} data-assembly-view={assemblyMode() ? "true" : undefined} data-rollout={rollout() ? "true" : undefined} data-expanded={expanded() || undefined} data-returned={returned() || undefined} aria-label={spec().title}
+    onKeyDown={event => { if (event.key === "Escape" && expanded() && !event.defaultPrevented) { event.preventDefault(); event.stopPropagation(); toggleAssembly(); expander?.focus({ preventScroll: true }) } }}>
     <Show when={!assemblyMode()} fallback={<header class="intelligent-block__head">
       <h3>{spec().title}</h3>
       <div class="intelligent-block__tools">
-        <Show when={props.block.state === "open"}><span class="intelligent-block__state" role="status">Still arriving</span></Show>
+        <Show when={arriving()}><span class="intelligent-block__state" role="status">Still arriving</span></Show>
         <button type="button" class="button button--ghost button--icon" data-action="save" aria-label="Save this view" title="Save this view" onClick={save}><BookmarkPlusIcon /></button>
         <button type="button" class="button button--ghost button--icon" aria-label="Reset camera" title="Reset view" onClick={() => resetScene?.()}><Icon name="reset" size={16} /></button>
         <button type="button" ref={expander} class="button button--ghost button--icon" data-action="expand" aria-expanded={expanded()} aria-label={expanded() ? "Return to answer" : "Expand viewer"} title={expanded() ? "Return to answer" : "Expand viewer"}
-          onClick={() => setExpanded(!expanded())}>{expanded() ? <MinimizeIcon /> : <Icon name="maximize" size={16} />}</button>
+          onClick={toggleAssembly}>{expanded() ? <MinimizeIcon /> : <Icon name="maximize" size={16} />}</button>
       </div>
     </header>}>
       <header class="intelligent-block__head">
@@ -237,9 +285,9 @@ export function IntelligentBlock(props: { readonly block: Answer; readonly scope
           <h3>{spec().title}</h3>
         </div>
         <div class="intelligent-block__tools">
-          <Show when={props.block.state === "open"}><span class="intelligent-block__state" role="status">Still arriving</span></Show>
+          <Show when={arriving()}><span class="intelligent-block__state" role="status">Still arriving</span></Show>
           <Show when={rollout() && !current(viewing())}>
-            <button type="button" class="button button--ghost button--small" disabled={sameState(working(), AtelierEval.defaults(spec()))} onClick={() => { live.begin(); updateBlock(props.scope, { values: AtelierEval.defaults(spec()) }, true); live.commit() }}>Reset</button>
+            <button type="button" class="button button--ghost button--small" data-action="reset-rollout" disabled={sameState(working(), AtelierEval.defaults(spec()))} onClick={() => { live.begin(); updateBlock(props.scope, { values: AtelierEval.defaults(spec()) }, true); live.commit() }}>Reset</button>
           </Show>
           <button type="button" ref={expander} class="button button--ghost button--small" data-action="expand" aria-expanded={expanded()} aria-label={`${expanded() ? "Collapse" : "Expand"} ${spec().title}`}
             onClick={() => setExpanded(!expanded())}><Icon name="maximize" size={16} />{expanded() ? "Collapse" : "Expand"}</button>
@@ -247,21 +295,13 @@ export function IntelligentBlock(props: { readonly block: Answer; readonly scope
       </header>
     </Show>
     <Show when={continued()}>{source => <p class="scene-view__notice" role="status" data-reply-source={source().messageID}>Continues {source().title}, revision {source().revision}, from the earlier answer. Inputs you changed there carry over; the earlier answer is unchanged.</p>}</Show>
-    <Show when={props.block.issue}>{issue => <div class="intelligent-block__warning" role="alert" data-interrupted-update="true">
-      <div class="intelligent-block__warning-copy">
-        <strong>Update failed. Your last view is still here.</strong>
-        <span>{issue()}.</span>
-      </div>
-      <button type="button" class="button button--secondary button--small" data-action="retry-update" disabled={retrying()} onClick={retryUpdate}>
-        <Icon name="refresh" size={14} />{retrying() ? "Retrying…" : "Retry"}
-      </button>
-    </div>}</Show>
+    <Show when={!assemblyMode()}>{recovery()}</Show>
     <Show when={props.block.state === "invalid"}>
       <p class="scene-view__notice" role="status">This block was withdrawn: {props.block.reason ?? "the answer replaced it"}. The text version stays below.</p>
     </Show>
     <div class="intelligent-block__body">
       <Show when={scene() && sceneView()}>
-        <SceneView scene={scene()!} title={spec().title} scope={props.scope} yaw={sceneView()!.yaw} pitch={sceneView()!.pitch} preview={scenePreview()} compact={assemblyMode()} registerReset={assemblyMode() ? fn => { resetScene = fn } : undefined} ask={props.origin ? askPart : undefined} />
+        <SceneView scene={scene()!} title={spec().title} scope={props.scope} yaw={sceneView()!.yaw} pitch={sceneView()!.pitch} preview={scenePreview()} compact={assemblyMode()} initialPart={sceneView()!.selected} expanded={expanded()} recovery={assemblyMode() ? recovery() : undefined} registerReset={assemblyMode() ? fn => { resetScene = fn } : undefined} ask={props.origin ? askPart : undefined} />
       </Show>
       <Show when={assemblyMode()}>
         <Show when={current(viewing()) || status() || failure() || saved().length}>
@@ -359,5 +399,6 @@ export function IntelligentBlock(props: { readonly block: Answer; readonly scope
       <summary>Generated by the assistant · illustrative, not a measurement · text version</summary>
       <p>{spec().fallback}</p>
     </details>
-  </section>
+    </section>
+  </>
 }

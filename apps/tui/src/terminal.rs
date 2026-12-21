@@ -68,7 +68,6 @@ pub(crate) enum Ink {
     Primary,
     Mint,
     Subdued,
-    ElevatedSubdued,
     Warning,
     Composer,
     Selected,
@@ -241,7 +240,9 @@ impl Line {
                     use crate::graphics::Picture;
                     shared.charge(slice.label.as_bytes())
                         + match &slice.picture {
-                            Picture::Ready(image) => shared.charge(image.bytes()),
+                            Picture::Ready(image) | Picture::Overlay(image) => {
+                                shared.charge(image.bytes())
+                            }
                             Picture::Attachment(id) => id.capacity(),
                             Picture::Missing(label) => shared.charge(label.as_bytes()),
                         }
@@ -294,6 +295,11 @@ impl Line {
         }
         self.text = spans.iter().map(|(_, text)| text.as_str()).collect();
         self.spans = spans;
+        self
+    }
+
+    pub fn with_overlay_images(mut self, images: Vec<crate::graphics::Slice>) -> Self {
+        self.images.extend(images);
         self
     }
 
@@ -751,9 +757,17 @@ pub(crate) enum Key {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Reply {
-    Graphics { id: u32, ok: bool },
+    Graphics {
+        id: u32,
+        ok: bool,
+        feature: Option<u8>,
+        placeholders: bool,
+    },
     DeviceAttributes,
-    CellSize { width: u16, height: u16 },
+    CellSize {
+        width: u16,
+        height: u16,
+    },
 }
 
 impl Key {
@@ -1059,6 +1073,7 @@ enum Scan {
     Wait,
     Drop,
     Read(usize, Option<Key>),
+    ReadMany(usize, Vec<Key>),
 }
 
 fn escape(raw: &[u8], expired: bool, key_events: &mut bool) -> Scan {
@@ -1092,6 +1107,17 @@ fn escape(raw: &[u8], expired: bool, key_events: &mut bool) -> Scan {
                         length + 1,
                         key.and_then(|key| key.stroke())
                             .and_then(|(name, mods)| chord(&name, Mods { alt: true, ..mods })),
+                    ),
+                    Scan::ReadMany(length, batch) => Scan::ReadMany(
+                        length + 1,
+                        batch
+                            .into_iter()
+                            .filter_map(|key| {
+                                key.stroke().and_then(|(name, mods)| {
+                                    chord(&name, Mods { alt: true, ..mods })
+                                })
+                            })
+                            .collect(),
                     ),
                     scan => scan,
                 }
@@ -1154,19 +1180,12 @@ fn string_sequence(raw: &[u8], expired: bool) -> Scan {
 }
 
 fn graphics_reply(body: &[u8]) -> Option<Key> {
-    let body = std::str::from_utf8(body.strip_prefix(b"G")?).ok()?;
-    if body.len() > 512 {
-        return None;
-    }
-    let (control, message) = body.split_once(';')?;
-    let id = control
-        .split(',')
-        .find_map(|field| field.strip_prefix("i="))?
-        .parse::<u32>()
-        .ok()?;
+    let reply = crate::graphics::kitty::parse_reply(body.strip_prefix(b"G")?)?;
     Some(Key::Reply(Reply::Graphics {
-        id,
-        ok: message == "OK",
+        id: reply.id,
+        ok: reply.ok,
+        feature: reply.feature,
+        placeholders: reply.placeholders,
     }))
 }
 
@@ -1239,38 +1258,53 @@ fn sequence(raw: &[u8], expired: bool, key_events: &mut bool) -> Scan {
         Some(Key::ThemeMode(false))
     } else if csi && last == b'n' && &raw[2..end - 1] == b"?997;2" {
         Some(Key::ThemeMode(true))
+    } else if csi {
+        let keys = std::str::from_utf8(&raw[2..end - 1])
+            .ok()
+            .map(|params| control_sequence(params, last, key_events))
+            .unwrap_or_default();
+        return if keys.len() > 1 {
+            Scan::ReadMany(end, keys)
+        } else {
+            Scan::Read(end, keys.into_iter().next())
+        };
     } else {
         std::str::from_utf8(&raw[2..end - 1])
             .ok()
-            .and_then(|params| {
-                if csi {
-                    control_sequence(params, last, key_events)
-                } else {
-                    single_shift(params, last)
-                }
-            })
+            .and_then(|params| single_shift(params, last))
     };
     Scan::Read(end, key)
 }
 
-fn control_sequence(params: &str, last: u8, key_events: &mut bool) -> Option<Key> {
+fn control_sequence(params: &str, last: u8, key_events: &mut bool) -> Vec<Key> {
     let fields = params.split(';').collect::<Vec<_>>();
     let field = fields.get(1).copied().unwrap_or_default();
     let (mask, event) = field
         .split_once(':')
         .map_or((field, None), |(mask, event)| (mask, Some(event)));
-    let key = match last {
+    let keys = match last {
         b'u' => kitty_event(&fields, mask, event, key_events),
-        b'~' => tilde(&fields),
-        b'$' => chord(edit(params)?, Mods::SHIFT),
-        b'^' => chord(edit(params)?, Mods::CTRL),
-        b'a'..=b'e' if params.is_empty() => chord(arrow(last.to_ascii_uppercase())?, Mods::SHIFT),
+        b'~' => tilde(&fields).into_iter().collect(),
+        b'$' => edit(params)
+            .and_then(|name| chord(name, Mods::SHIFT))
+            .into_iter()
+            .collect(),
+        b'^' => edit(params)
+            .and_then(|name| chord(name, Mods::CTRL))
+            .into_iter()
+            .collect(),
+        b'a'..=b'e' if params.is_empty() => arrow(last.to_ascii_uppercase())
+            .and_then(|name| chord(name, Mods::SHIFT))
+            .into_iter()
+            .collect(),
         _ => {
             let field = match fields.as_slice() {
                 ["1", field] | [field] => *field,
-                _ => return None,
+                _ => return Vec::new(),
             };
-            let mods = modifiers(field)?;
+            let Some(mods) = modifiers(field) else {
+                return Vec::new();
+            };
             if last == b'Z' {
                 chord(
                     "tab",
@@ -1280,15 +1314,19 @@ fn control_sequence(params: &str, last: u8, key_events: &mut bool) -> Option<Key
                     },
                 )
             } else {
-                chord(arrow(last)?, mods)
+                arrow(last).and_then(|name| chord(name, mods))
             }
+            .into_iter()
+            .collect()
         }
-    }?;
-    Some(if event == Some("2") {
-        Key::Repeat(Box::new(key))
+    };
+    if event == Some("2") {
+        keys.into_iter()
+            .map(|key| Key::Repeat(Box::new(key)))
+            .collect()
     } else {
-        key
-    })
+        keys
+    }
 }
 
 fn single_shift(params: &str, last: u8) -> Option<Key> {
@@ -1313,29 +1351,44 @@ fn kitty_event(
     mask: &str,
     event: Option<&str>,
     key_events: &mut bool,
-) -> Option<Key> {
-    let key = kitty(fields, modifiers(mask)?)?;
-    if key == Key::Ctrl('c') {
+) -> Vec<Key> {
+    let raw_mask = if mask.is_empty() {
+        1
+    } else {
+        let Ok(parsed) = mask.parse::<u32>() else {
+            return Vec::new();
+        };
+        parsed
+    };
+    let bits = raw_mask.saturating_sub(1);
+    let mods = Mods::bits(bits);
+    let caps_lock = bits & 64 != 0;
+    let keys = kitty(fields, mods, caps_lock);
+    if keys.as_slice() == [Key::Ctrl('c')] {
         match event {
-            Some("1") => return Some(Key::CtrlCPress),
+            Some("1") => return vec![Key::CtrlCPress],
             Some("2" | "3") => {
-                // A reported repeat or release also proves this input reports event types.
                 *key_events = true;
-                return None;
+                return Vec::new();
             }
-            None if *key_events => return Some(Key::CtrlCPress),
+            None if *key_events => return vec![Key::CtrlCPress],
             _ => {}
         }
     }
     match event {
-        None | Some("1" | "2") => Some(key),
-        _ => None,
+        None | Some("1" | "2") => keys,
+        _ => Vec::new(),
     }
 }
 
-fn kitty(fields: &[&str], mods: Mods) -> Option<Key> {
-    let mut codes = fields.first()?.split(':');
-    let code = codes.next()?.parse::<u32>().ok()?;
+fn kitty(fields: &[&str], mods: Mods, caps_lock: bool) -> Vec<Key> {
+    let Some(first) = fields.first() else {
+        return Vec::new();
+    };
+    let mut codes = first.split(':');
+    let Some(code) = codes.next().and_then(|code| code.parse::<u32>().ok()) else {
+        return Vec::new();
+    };
     let mut alternate = || {
         codes
             .next()
@@ -1344,30 +1397,48 @@ fn kitty(fields: &[&str], mods: Mods) -> Option<Key> {
     };
     let shifted = alternate();
     let base = alternate();
-    let text = fields
+    let text: Vec<char> = fields
         .get(2)
-        .and_then(|text| {
+        .map(|text| {
             text.split(':')
                 .filter_map(|code| code.parse::<u32>().ok())
-                .find_map(char::from_u32)
+                .filter_map(char::from_u32)
+                .filter(|letter| {
+                    !letter.is_control() && !crate::terminal_text::BIDI.contains(letter)
+                })
+                .collect()
         })
-        .filter(|letter| !letter.is_control());
+        .unwrap_or_default();
     if let Some(name) = functional(code) {
         return match KEYPAD.iter().find(|(key, _)| *key == name) {
-            Some((_, letter)) if mods.typing() => Some(Key::Char(*letter)),
-            _ => chord(name, mods),
+            Some((_, letter)) if mods.typing() => vec![Key::Char(*letter)],
+            _ => chord(name, mods).into_iter().collect(),
         };
     }
-    let letter = match code {
-        0 => text?,
-        code => char::from_u32(code).filter(|letter| !letter.is_control())?,
+    if mods.typing() && !text.is_empty() {
+        return text.into_iter().map(Key::Char).collect();
+    }
+    let Some(letter) = (match code {
+        0 => text.first().copied(),
+        code => char::from_u32(code).filter(|letter| !letter.is_control()),
+    }) else {
+        return Vec::new();
     };
     if mods.typing() {
-        return Some(Key::Char(text.unwrap_or(match shifted {
-            Some(shifted) if mods.shift => shifted,
-            _ if mods.shift => letter.to_uppercase().next().unwrap_or(letter),
-            _ => letter,
-        })));
+        let ch = if caps_lock && letter.is_ascii_alphabetic() {
+            if !mods.shift {
+                shifted.unwrap_or_else(|| letter.to_ascii_uppercase())
+            } else {
+                letter.to_ascii_lowercase()
+            }
+        } else {
+            match shifted {
+                Some(shifted) if mods.shift => shifted,
+                _ if mods.shift => letter.to_uppercase().next().unwrap_or(letter),
+                _ => letter,
+            }
+        };
+        return vec![Key::Char(ch)];
     }
     character(
         if letter.is_ascii() {
@@ -1377,6 +1448,8 @@ fn kitty(fields: &[&str], mods: Mods) -> Option<Key> {
         },
         mods,
     )
+    .into_iter()
+    .collect()
 }
 
 fn functional(code: u32) -> Option<&'static str> {
@@ -1550,6 +1623,10 @@ impl Decoder {
                         self.raw.drain(..length);
                         keys.extend(key);
                     }
+                    Scan::ReadMany(length, batch) => {
+                        self.raw.drain(..length);
+                        keys.extend(batch);
+                    }
                 }
                 continue;
             }
@@ -1623,7 +1700,6 @@ fn colors(ink: Ink) -> (crate::style::Color, crate::style::Color) {
         Ink::Mint => (chrome::SUCCESS, chrome::BACKGROUND),
         Ink::Primary => (chrome::INFO, chrome::BACKGROUND),
         Ink::Subdued => (chrome::SUBDUED, chrome::BACKGROUND),
-        Ink::ElevatedSubdued => (chrome::SUBDUED, dialog::PANEL),
         Ink::Warning => (chrome::WARNING, chrome::BACKGROUND),
         Ink::Composer => (chrome::TEXT, dialog::PANEL),
         Ink::Selected => (dialog::FOCUSED_TEXT, dialog::FOCUSED),
@@ -2147,5 +2223,67 @@ mod tests {
             press(&mut app, find);
             assert!(crate::find::engaged(&app));
         }
+    }
+
+    #[test]
+    fn kitty_keyboard_multi_codepoint_text_and_lock_modifiers_decode_faithfully() {
+        assert_eq!(
+            decode(b"\x1b[0;;3585:3637:3657u"),
+            [Key::Char('ก'), Key::Char('ี'), Key::Char('้')]
+        );
+        assert_eq!(
+            decode(b"\x1b[101;;101:769u"),
+            [Key::Char('e'), Key::Char('\u{0301}')]
+        );
+        assert_eq!(decode(b"\x1b[97;65u"), [Key::Char('A')]);
+        assert_eq!(decode(b"\x1b[97;66u"), [Key::Char('a')]);
+        assert_eq!(decode(b"\x1b[99;69u"), [Key::Ctrl('c')]);
+        assert_eq!(decode(b"\x1b[99;133u"), [Key::Ctrl('c')]);
+        assert!(decode(b"\x1b[97;:3u").is_empty());
+        assert!(decode(b"\x1b[1;:3A").is_empty());
+    }
+
+    #[test]
+    fn kitty_graphics_feature_replies_preserve_feature_and_placeholder_flags() {
+        assert_eq!(
+            decode(b"\x1b_Gi=16777215,e=T,U=1;OK\x1b\\"),
+            [Key::Reply(Reply::Graphics {
+                id: 16_777_215,
+                ok: true,
+                feature: Some(b'T'),
+                placeholders: true,
+            })]
+        );
+        assert_eq!(
+            decode(b"\x1b_Gi=16777214,e=f;OK\x1b\\"),
+            [Key::Reply(Reply::Graphics {
+                id: 16_777_214,
+                ok: true,
+                feature: Some(b'f'),
+                placeholders: false,
+            })]
+        );
+        assert_eq!(
+            decode(b"\x1b_Gi=16777214,e=f;EINVAL:unsupported\x1b\\"),
+            [Key::Reply(Reply::Graphics {
+                id: 16_777_214,
+                ok: false,
+                feature: Some(b'f'),
+                placeholders: false,
+            })]
+        );
+    }
+
+    #[test]
+    fn bracketed_paste_preserves_thai_combining_marks_cjk_and_emoji_and_widths_stay_bounded() {
+        let payload = "สวัสดี น้ำ กี้ 中文 🚴";
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"\x1b[200~");
+        raw.extend_from_slice(payload.as_bytes());
+        raw.extend_from_slice(b"\x1b[201~");
+        assert_eq!(decode(&raw), [Key::Paste(payload.to_owned())]);
+        assert!(cell_width("กี้") <= 2);
+        assert_eq!(cell_width("中文"), 4);
+        assert!(cell_width(&trim_cells(payload, 8)) <= 8);
     }
 }

@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from "solid-js"
 import type { RemoteWorkspaceInfo } from "@ycoding-ai/remote"
 import { Icon } from "../../ui/icon"
 import { Link } from "../../ui/link"
@@ -27,6 +27,21 @@ export function WorkspacesPage(props: {
   const [pickerTrigger, setPickerTrigger] = createSignal<HTMLElement>()
   const [notice, setNotice] = createSignal<{ readonly tone: "success" | "danger"; readonly text: string }>()
 
+  const machine = () => {
+    const scope = remote.scope()
+    return JSON.stringify([scope?.deviceID, scope?.generation])
+  }
+  let request = 0
+  onCleanup(() => { request++ })
+  createEffect(on(machine, () => {
+    request++
+    setSelectedID(undefined)
+    setMobileSheet(undefined)
+    setPickerOpen(false)
+    setFilter("")
+    setNotice(undefined)
+  }, { defer: true }))
+
   const filtered = createMemo(() => {
     const needle = filter().trim().toLowerCase()
     const list = workspaces()
@@ -51,7 +66,7 @@ export function WorkspacesPage(props: {
 
   const selected = createMemo(() => {
     const id = selectedID()
-    return workspaces().find((ws) => ws.id === id) ?? filtered()[0]
+    return filtered().find((ws) => ws.id === id) ?? filtered()[0]
   })
 
   const sheetWorkspace = createMemo(() => {
@@ -65,6 +80,9 @@ export function WorkspacesPage(props: {
     workspaces().filter((candidate) => candidate.id === workspace.id || candidate.projectID === workspace.projectID)
 
   const handleOpenedSelection = (selection: PathSelection) => {
+    if (!pickerOpen() || !connected()) return
+    request++
+    setFilter("")
     setPickerOpen(false)
     if (selection.workspaceID) {
       setSelectedID(selection.workspaceID)
@@ -77,12 +95,15 @@ export function WorkspacesPage(props: {
 
   const openDirectFolder = async (directory: string) => {
     const scope = remote.scope()
-    if (!scope) return
+    if (!scope || !connected()) return
+    const ticket = ++request
     const result = await remote.queries.openWorkspace(scope, { directory })
+    if (ticket !== request || remote.scope()?.deviceID !== scope.deviceID || remote.scope()?.generation !== scope.generation) return
     if (!result.reached) {
       setNotice({ tone: "danger", text: result.message })
       return
     }
+    setFilter("")
     setSelectedID(result.workspace.id)
     remote.store.selectWorkspace(result.workspace.id)
     setNotice({ tone: "success", text: `Opened ${result.workspace.directory}.` })
@@ -90,6 +111,7 @@ export function WorkspacesPage(props: {
 
   const openPicker = (trigger: HTMLElement) => {
     setNotice(undefined)
+    request++
     setPickerTrigger(trigger)
     setPickerOpen(true)
   }
@@ -178,7 +200,18 @@ export function WorkspacesPage(props: {
                     when={filtered().length > 0}
                     fallback={<p class="path-picker__status" role="status">No workspace matches that filter.</p>}
                   >
-                    <ul class="workspace-nav__list">
+                    <ul class="workspace-nav__list" onKeyDown={event => {
+                      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+                      if (!["Home", "End", "ArrowUp", "ArrowDown"].includes(event.key)) return
+                      const rows = [...event.currentTarget.querySelectorAll<HTMLButtonElement>(".workspace-nav__inspect")]
+                      const index = rows.findIndex(row => row === event.target)
+                      if (index < 0) return
+                      const next = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1 : index + (event.key === "ArrowDown" ? 1 : -1)
+                      event.preventDefault()
+                      event.stopPropagation()
+                      rows[next]?.focus()
+                      if (!props.phoneLayout) rows[next]?.click()
+                    }}>
                       <For each={filtered()}>
                         {(workspace) => {
                           const name = () => labels().get(workspace.id) ?? workspace.name ?? workspace.directory
@@ -191,6 +224,7 @@ export function WorkspacesPage(props: {
                                 aria-label={`View workspace ${name()}`}
                                 aria-current={isSelected() ? "true" : undefined}
                                 onClick={(event) => {
+                                  request++
                                   setSelectedID(workspace.id)
                                   if (props.phoneLayout) setMobileSheet({ id: workspace.id, trigger: event.currentTarget })
                                 }}
@@ -220,7 +254,7 @@ export function WorkspacesPage(props: {
                           <div class="workspaces-detail__identity">
                             <div class="workspaces-detail__title-row">
                               <h2>{name()}</h2>
-                              <span class="workspaces-row__status">● available</span>
+                              <span class="workspaces-row__status">Registered</span>
                             </div>
                             <p class="workspaces-detail__path">{workspace().directory}</p>
                             <p class="workspaces-detail__root">project id {workspace().projectID}</p>
@@ -285,7 +319,7 @@ export function WorkspacesPage(props: {
                                 <li class="workspaces-copies__row">
                                   <span class="workspaces-copies__name">{labels().get(copy.id) ?? copy.name ?? "workspace"}</span>
                                   <span class="workspaces-copies__path">{copy.directory}</span>
-                                  <span class="workspaces-row__status">● available</span>
+                                  <span class="workspaces-row__status">Registered</span>
                                 </li>
                               )}
                             </For>
@@ -325,7 +359,7 @@ export function WorkspacesPage(props: {
                 </div>
                 <div class="defs__row">
                   <dt>Status</dt>
-                  <dd><span class="workspaces-row__status">● available</span></dd>
+                  <dd><span class="workspaces-row__status">Registered</span></dd>
                 </div>
               </dl>
               <div class="workspaces-sheet__actions">
@@ -334,6 +368,7 @@ export function WorkspacesPage(props: {
                     <button
                       type="button"
                       class="button button--primary"
+                      disabled={!connected()}
                       onClick={() => {
                         const id = workspace().id
                         setMobileSheet(undefined)

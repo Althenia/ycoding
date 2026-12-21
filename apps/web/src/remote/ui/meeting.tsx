@@ -1,8 +1,9 @@
+import { transcriptRows } from "./meeting-transcript"
 import { For, Show, batch, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
 import { appUpdate } from "../../pwa/update"
-import { canSpeak, inCall, isDisconnectedSnapshot, isPausedSnapshot, meetingGate, meetingPreferences, meetingReadiness, participation, phaseOf, readMeetingReadiness, readMeetingScreen, readVoiceReadiness, setMeetingReadiness, textOf, validJoin, validLabel, validMeet, type Join, type MeetingControlAction, type MeetingReadiness, type MeetingScreen, type MeetingWorkspace } from "../meeting"
+import { canSpeak, hasMeetingAudio, inCall, isDisconnectedSnapshot, isPausedSnapshot, meetingGate, meetingPreferences, meetingReadiness, participation, phaseOf, readMeetingReadiness, readMeetingScreen, readVoiceReadiness, setMeetingReadiness, textOf, validJoin, validLabel, validMeet, type Join, type MeetingControlAction, type MeetingReadiness, type MeetingScreen, type MeetingWorkspace } from "../meeting"
 import { setVoiceReadiness } from "../voice-preference"
 import type { MeetingIntelligence, MeetingSnapshot } from "../../../../shared/src/protocol/generated/v5/ycoding/v5/meeting_pb"
 import { onScreenEvent } from "./intelligent/screen-events"
@@ -38,7 +39,8 @@ export function MeetingJoinFields(props: { value: Join; change: (value: Join) =>
   </>
 }
 
-export function MeetingNotes(props: { notes?: MeetingIntelligence; partial?: string }) {
+export function MeetingNotes(props: { notes?: MeetingIntelligence; snapshot?: MeetingSnapshot; partial?: string }) {
+  const rows = createMemo(() => transcriptRows(props.notes?.segments ?? [], props.snapshot))
   const segments = createMemo(() => props.notes?.segments.map(segment => textOf(segment.id)!) ?? [])
   const evidence = (ids: MeetingIntelligence["findings"][number]["segmentIds"]) => {
     const labels = ids.map(id => textOf(id)!).map(id => segments().includes(id) ? id : `${id} (unavailable)`)
@@ -47,12 +49,12 @@ export function MeetingNotes(props: { notes?: MeetingIntelligence; partial?: str
   return <div class="meeting-notes">
     <h3>Transcript</h3>
     <div class="meeting-scroll" role="region" aria-label="Meeting transcript" tabindex="0">
-      <For each={segments()} fallback={<p class="field__hint">No recorded segments.</p>}>{(id, index) => {
-        const row = () => props.notes?.segments[index()]
-        const time = () => row()?.startMs !== undefined && row()?.endMs !== undefined ? ` · ${row()?.startMs}–${row()?.endMs} ms` : ""
-        return <p data-segment={id}><span class="meeting-meta">{id}{time()}</span>{textOf(row()?.text)}</p>
+      <For each={[...rows().keys()]} fallback={<p class="field__hint">No recorded segments.</p>}>{id => {
+        const row = () => rows().get(id)
+        const time = () => row()?.startMs !== undefined ? ` · ${row()?.startMs}${row()?.endMs !== undefined ? `–${row()?.endMs}` : ""} ms` : ""
+        return <p data-segment={id}><span class="meeting-meta">{row()?.partial ? "Live" : id}{time()}</span>{row()?.text}</p>
       }}</For>
-      <Show when={props.partial}><p class="field__hint">Live · {props.partial}</p></Show>
+      <Show when={!props.snapshot?.partialSegmentId && (textOf(props.snapshot?.partialTranscript) ?? props.partial)}>{partial => <p class="field__hint">Live · {partial()}</p>}</Show>
     </div>
     <h3>Summary</h3><p>{textOf(props.notes?.summary) ?? "No summary reported."}</p>
     <h3>Decisions & findings</h3>
@@ -162,7 +164,7 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
   const disabled = () => !props.connected || props.meeting.pending() || !props.meeting.verified() || setupIssue() !== undefined
   const paused = createMemo(() => isPausedSnapshot(snapshot()))
   const disconnected = createMemo(() => isDisconnectedSnapshot(snapshot()))
-  const status = () => !props.connected ? "Disconnected" : !props.meeting.verified() ? "Check status" : disconnected() ? "Reconnecting" : paused() ? "Paused" : phase() === "listening" ? snapshot().speaking ? "Speaking" : "Live" : phase()
+  const status = () => !props.connected ? "Disconnected" : !props.meeting.verified() ? "Check status" : disconnected() ? "Reconnecting" : props.meeting.pausing() ? "Pausing…" : paused() ? "Paused" : phase() === "listening" ? snapshot().speaking ? "Speaking" : hasMeetingAudio(snapshot(), room().notes, room().beforeGap) ? "Live" : "Waiting for audio" : phase()
   const control = (action: MeetingControlAction) => !disabled() && void props.meeting.act({ operation: "meeting.control", input: { action } })
   const problem = () => props.meeting.readError() || textOf(snapshot().reason) || props.meeting.error() || setupIssue()
   const mode = () => participation.find(item => item.value === textOf(snapshot().mode))?.label ?? "Unknown mode"
@@ -192,7 +194,7 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
     let cancelled = false
     let timer: ReturnType<typeof setTimeout> | undefined
     const refresh = async () => {
-      await props.meeting.refresh(!!trigger())
+      await props.meeting.refresh(!!trigger() || phase() === "listening")
       if (!cancelled && visible() && (live() || phase() === "leaving") && !props.meeting.readError()) timer = setTimeout(refresh, 2000)
     }
     void refresh()
@@ -218,7 +220,7 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
         }>
           <button type="button" class="button button--secondary button--small" aria-disabled={disabled()} data-tooltip={setupIssue()} onClick={() => control("retry")}>Retry</button>
         </Show>
-        <button type="button" class="button button--secondary button--small" aria-disabled={disabled()} data-tooltip={setupIssue()} onClick={() => control(snapshot().muted ? "unmute" : "mute")}>{snapshot().muted ? "Unmute" : "Mute"}</button>
+        <button type="button" class="button button--secondary button--small" aria-disabled={paused() || disabled()} data-tooltip={setupIssue()} onClick={() => !paused() && control(snapshot().muted ? "unmute" : "mute")}>{snapshot().muted ? "Unmute" : "Mute"}</button>
         <button type="button" class="button button--secondary button--small" aria-disabled={disabled()} data-tooltip={setupIssue()} onClick={() => control("interrupt")}>Interrupt speech</button>
       </Show>
       <Show when={live() || phase() === "ready"}><button type="button" class="button button--secondary button--small" disabled={!props.connected || props.meeting.pending()} onClick={() => void props.meeting.act({ operation: "meeting.leave" })}>Leave</button></Show>
@@ -246,14 +248,14 @@ export function MeetingBar(props: Desk & { connected: boolean; generation: numbe
             control(snapshot().speakingEnabled ? "disable-speaking" : "enable-speaking")
           }} />Enable speech</label>
           <div class="meeting-actions">
-            <button type="button" class="button button--secondary" aria-disabled={disabled()} data-tooltip={setupIssue()} onClick={() => control(snapshot().muted ? "unmute" : "mute")}>{snapshot().muted ? "Unmute" : "Mute"}</button>
+            <button type="button" class="button button--secondary" aria-disabled={paused() || disabled()} data-tooltip={setupIssue()} onClick={() => !paused() && control(snapshot().muted ? "unmute" : "mute")}>{snapshot().muted ? "Unmute" : "Mute"}</button>
             <button type="button" class="button button--secondary" aria-disabled={disabled()} data-tooltip={setupIssue()} onClick={() => control("interrupt")}>Interrupt speech</button>
           </div>
         </Show>
         <Speech drafts={drafts} meeting={props.meeting} snapshot={snapshot()} disabled={disabled()} generation={connection()} />
         <PrivateWork drafts={drafts} meeting={props.meeting} snapshot={snapshot()} activity={props.activity} disabled={disabled()} />
         <Show when={room().notes || snapshot().partialTranscript} fallback={<p role="status">{props.meeting.readError() ? "Notes unavailable" : "Loading meeting notes…"}</p>}>
-          <MeetingNotes notes={room().notes} partial={textOf(snapshot().partialTranscript)} />
+          <MeetingNotes notes={room().notes} snapshot={phase() === "listening" && props.meeting.verified() && !props.meeting.pausing() && !paused() && !disconnected() ? snapshot() : undefined} />
         </Show>
       </div>
       }>{screen => <MeetingSurface meeting={props.meeting} connected={props.connected} generation={props.generation} readiness={currentReadiness()} snapshot={snapshot()} notes={room().notes} initialScreen={screen()} onBack={() => setSurfaceScreen(undefined)} />}</Show>

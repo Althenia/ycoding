@@ -31,6 +31,24 @@ describe("pending tray selection", () => {
 describe("pending input reads and events", () => {
   const row = (id: string, text: string) => ({ id, sessionID: "ses_a", timeCreated: 1, type: "user", delivery: "queue", data: { text } })
 
+  test("an explicit zero enables editing and a refresh can revoke it without removing the row", () => {
+    const item = row("msg_a", "First")
+    const read = (extra: Record<string, unknown>) => readPendingInputs({ data: [{ ...item, ...extra }] }, "ses_a")!
+    const view = reconcilePendingInputs(createSessionView("ses_a"), read({ editRevision: 0 }))
+    expect(view.messages[0]).toMatchObject({ editRevision: 0 })
+    for (const extra of [{}, { editRevision: -1 }, { editRevision: 0.1 }, { editRevision: "0" }]) {
+      expect(reconcilePendingInputs(view, read(extra)).messages[0]).not.toHaveProperty("editRevision")
+    }
+  })
+
+  test("an admitted pending prompt carries its explicit edit revision without guessing from sequence", () => {
+    const admit = (input: object) => applySessionEvent(createSessionView("ses_a"), { type: "session.input.admitted", data: {
+      sessionID: "ses_a", inputID: "msg_a", input: { ...row("msg_a", "First"), admittedSeq: 99, ...input },
+    } }, 5).messages[0]
+    expect(admit({ editRevision: 0 })).toMatchObject({ editRevision: 0 })
+    expect(admit({})).not.toHaveProperty("editRevision")
+  })
+
   test("a pending compaction row does not discard the user rows", () => {
     const read = readPendingInputs({ data: [row("msg_a", "First"), { id: "msg_c", sessionID: "ses_a", timeCreated: 2, type: "compaction", delivery: "queue" }] }, "ses_a")
     expect(read?.map((message) => message.id)).toEqual(["msg_a"])

@@ -100,6 +100,72 @@ async fn registered_auth_must_be_accepted_on_the_native_carrier() {
 }
 
 #[compio::test]
+async fn queued_edits_require_a_matching_native_peer_and_old_reads_remain_usable() {
+    for matching in [false, true] {
+        let mut fixture = Fixture::bind().await;
+        let registration = fixture.registration();
+        timeout(LIMIT, async {
+            let (executor, mut peer) = futures_util::join!(
+                NativeExecutor::connect(&registration),
+                Peer::with_contract(&mut fixture, matching)
+            );
+            let mut executor = executor.unwrap();
+            let fence = executor.fence().unwrap();
+            let edit = Operation::EditPending {
+                session_id: SESSION.into(),
+                input_id: "msg_edit".into(),
+                expected_revision: 0,
+                text: "new".into(),
+            };
+            if matching {
+                let (settled, request) = futures_util::join!(
+                    executor.execute(&fence, edit),
+                    peer.reply("session.pending.edit", json!({"data":{"editRevision":1}}))
+                );
+                let request: v5::SessionPendingEditRequest =
+                    decode_strict(&request.payload).unwrap();
+                assert_eq!(
+                    decode_lossless(&request.params.message_id, 100).unwrap(),
+                    "msg_edit".encode_utf16().collect::<Vec<_>>()
+                );
+                assert_eq!(request.payload.expected_revision, 0);
+                assert_eq!(
+                    decode_lossless(&request.payload.text, 100).unwrap(),
+                    "new".encode_utf16().collect::<Vec<_>>()
+                );
+                let settled = settled.unwrap();
+                assert_eq!(
+                    settled.settlement,
+                    ycoding_client::executor::Settlement::Acknowledged
+                );
+                assert_eq!(settled.data(), &domain(json!({"editRevision":1})));
+            } else {
+                assert!(matches!(
+                    executor.execute(&fence, edit).await,
+                    Err(Error::Unsupported(_))
+                ));
+            }
+            let (rows, request) = futures_util::join!(
+                executor.execute(
+                    &fence,
+                    Operation::ReadSession {
+                        session_id: SESSION.into(),
+                        read: SessionRead::PendingInputs
+                    }
+                ),
+                peer.reply("session.pending.list", json!({"data":[]}))
+            );
+            let request: v5::SessionPendingListRequest = decode_strict(&request.payload).unwrap();
+            assert_eq!(request.include_edit_revision, matching.then_some(true));
+            assert_eq!(rows.unwrap().data(), &domain(json!([])));
+            executor.shutdown().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[compio::test]
 async fn a_sent_prompt_without_a_reply_is_unknown_and_never_replayed() {
     let mut fixture = Fixture::bind().await;
     let registration = fixture.registration();
@@ -300,6 +366,10 @@ struct Peer {
 
 impl Peer {
     async fn connect(fixture: &mut Fixture) -> Self {
+        Self::with_contract(fixture, true).await
+    }
+
+    async fn with_contract(fixture: &mut Fixture, matching: bool) -> Self {
         fixture.health().await;
         let request = fixture.moq.accept().await.unwrap();
         assert_eq!(request.token(), Some(AUTHORIZATION.as_bytes()));
@@ -323,7 +393,7 @@ impl Peer {
         .unwrap();
         let mut peer = Self { carrier, wire };
         assert!(peer.receive().await.is_empty());
-        peer.flush();
+        peer.flush_with_contract(matching);
         peer
     }
 
@@ -388,8 +458,16 @@ impl Peer {
     }
 
     fn flush(&mut self) {
+        self.flush_with_contract(true);
+    }
+
+    fn flush_with_contract(&mut self, matching: bool) {
         while let Some(prepared) = self.wire.prepare_handoff(0) {
-            let bytes = prepared.frame().encode_to_vec();
+            let mut frame = prepared.frame().clone();
+            if !matching && let Some(v5::frame::Body::Ready(ready)) = &mut frame.body {
+                ready.contract_digest[0] ^= 1;
+            }
+            let bytes = frame.encode_to_vec();
             assert!(matches!(
                 self.wire
                     .handoff(prepared, bytes.len() as u64, 0)

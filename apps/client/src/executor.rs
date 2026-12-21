@@ -109,6 +109,12 @@ pub enum Operation {
         text: String,
         delivery: PromptDelivery,
     },
+    EditPending {
+        session_id: String,
+        input_id: String,
+        expected_revision: u64,
+        text: String,
+    },
     SteerPending {
         session_id: String,
         input_id: String,

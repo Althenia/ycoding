@@ -36,7 +36,7 @@ test("New Meeting offers only optional speech and accepts a valid Meet link or c
     expect(validJoin({ ...join, mode, meet: "abc-defg-hij" })).toBe(true)
     expect(canSpeak(writeWireMessage(MeetingSnapshotSchema, { ...live, mode }))).toBe(["when-addressed", "active"].includes(mode))
   }
-  for (const change of [{ muted: true }, { speaking: true }, { speaking_enabled: false }, { phase: "waiting" }]) {
+  for (const change of [{ muted: true }, { speaking: true }, { speaking_enabled: false }, { phase: "waiting" }, { reason: "Paused" }, { reason: "Audio source disconnected" }]) {
     expect(canSpeak(writeWireMessage(MeetingSnapshotSchema, { ...live, ...change }))).toBe(false)
   }
 })
@@ -71,7 +71,10 @@ test("the binary Remote peer receives a workspace-bound meeting and switches the
     }
     expect(request.workspaceID).toBe(workspaceID)
     expect(dispatch.operation.roleScopes.find(rule => rule.role === PeerRole.REMOTE_CLIENT)?.scopes).toEqual([ScopeKind.WORKSPACE])
-    if (op === "meeting.capabilities") return peer.result(dispatch, capabilities)
+    if (op === "meeting.capabilities") {
+      expect(request.input).toEqual({ include_voice_routes: true })
+      return peer.result(dispatch, { ...capabilities, voice_routes: { choices: [] } })
+    }
     if (op === "meeting.snapshot") return peer.result(dispatch, { ...snapshot, meeting_id: undefined, session_id: undefined, phase: "idle" })
     if (op === "meeting.start") {
       expect(request.input).toEqual({ ...setup, request_id: expect.any(String) })
@@ -89,6 +92,7 @@ test("the binary Remote peer receives a workspace-bound meeting and switches the
     const inspection = await desk.inspect(scope, workspaceID)
     expect(inspection.latest?.meetingId).toBeUndefined()
     expect(inspection.capabilities.configured).toBe(true)
+    expect(readVoiceReadiness(inspection.capabilities).voiceRoutes?.choices).toEqual([])
     const opened: string[] = []
     expect(await desk.start(scope, workspaceID, setup, "architect", join, id => opened.push(id))).toBe(true)
     expect(calls).toEqual(["meeting.capabilities", "meeting.snapshot", "meeting.start", "session.switchAgent", "meeting.join"])
@@ -105,6 +109,22 @@ test("the binary Remote peer receives a workspace-bound meeting and switches the
     expect(bar).toContain('aria-disabled="true"')
     expect(bar).toContain("Checking this machine's meeting setup")
   } finally { f.transport.close() }
+})
+
+test("voice discovery distinguishes legacy, empty and current offers without exposing stale profiles", () => {
+  const base = { ...capabilities, voice_enabled: true, voice_configured: true, voice_provider: "google", voice_profile: "legacy" }
+  const choice = { provider: "google", model: "live", label: "Studio", selected: true, token: "a".repeat(64) }
+  const revision = "f".repeat(64)
+  const decode = (choices: readonly typeof choice[]) => readVoiceReadiness(writeWireMessage(MeetingCapabilitiesSchema, {
+    ...base, voice_routes: { choices, revision },
+  }))
+  expect(readVoiceReadiness(writeWireMessage(MeetingCapabilitiesSchema, base)).voiceRoutes).toBeUndefined()
+  expect(decode([])).toMatchObject({ ready: false, voiceRoutes: { choices: [], revision } })
+  const current = decode([choice, { ...choice, provider: "unknown" }, { ...choice, token: "0".repeat(63) + "z" }])
+  expect(current.profile).toBeUndefined()
+  expect(current).toMatchObject({ ready: true, choice: "geminiLive", voiceRoutes: { choices: [choice], revision } })
+  const replaced = decode([{ ...choice, token: "b".repeat(64) }])
+  expect(replaced.voiceRoutes?.choices.map(route => route.token)).toEqual(["b".repeat(64)])
 })
 
 test("readMeetingReadiness and readVoiceReadiness decode server capabilities without fallback", () => {
@@ -196,7 +216,7 @@ test("a reconnect verifies the room without waiting for an obsolete read or adop
     calls.push(`${issued.generation}:${operation}`)
     expect(request?.workspaceID).toBe(workspaceID)
     if (operation === "meeting.start") return { status: "ok", value: live }
-    expect(request?.input).toEqual({ meeting_id: snapshot.meeting_id })
+    expect(request?.input).toEqual({ meeting_id: snapshot.meeting_id, include_transcript_channels: true })
     if (operation === "meeting.intelligence") return { status: "ok", value: notes }
     if (operation === "meeting.snapshot") return issued.generation === scope.generation ? obsolete.promise : current.promise
     throw new Error(`Unexpected operation ${operation}`)

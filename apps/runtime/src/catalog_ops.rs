@@ -498,16 +498,11 @@ async fn plugin_list(
     request: v5::PluginListRequest,
 ) -> Result<v5::PluginListResult, Failure> {
     let (location, services) = services(&invocation, &request.query).await?;
+    let plugins = services.plugin_list().await;
     Ok(v5::PluginListResult {
         location: convert::location_info(&location),
         data: v5::PluginListResultData {
-            items: services
-                .plugins
-                .iter()
-                .map(|plugin| v5::PluginInfo {
-                    id: convert::wire(&plugin.id),
-                })
-                .collect(),
+            items: catalog_convert::plugins_local(&plugins)?,
         },
     })
 }
@@ -567,6 +562,7 @@ async fn skill_list(
                     catalog_convert::skill(
                         skill,
                         ycoding_core::resources::skill::scope(skill, project, &services.roots),
+                        ycoding_core::resources::skill::source(skill, project, &services.roots),
                     )
                 })
                 .collect::<Result<_, _>>()?,
@@ -810,6 +806,7 @@ mod tests {
             roots,
             diagnostics: Vec::new(),
             plugins: Vec::new(),
+            activation: None,
             ready: Arc::new(|| Box::pin(async { Ok(()) })),
             refresh: Arc::new(|| Box::pin(async { Ok(()) })),
             generate: Arc::new(generate::Service {

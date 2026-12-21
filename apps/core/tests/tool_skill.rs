@@ -139,6 +139,7 @@ async fn local_skill_rendering_and_active_resource_reads_are_fenced_to_the_skill
         )
         .unwrap(),
         content: "\nUse <effect>.\n".into(),
+        source: None,
     };
     let output = skill::load_local(&info, &fixture.policy, fixture.context())
         .await
@@ -401,6 +402,7 @@ mod served {
             )
             .unwrap(),
             content: "# Effect\n\nGuidance".into(),
+            source: None,
         }
     }
 
@@ -1017,6 +1019,7 @@ async fn skill_resource_reads_stay_bound_to_the_recorded_activation_directory() 
             )
             .unwrap(),
             content: content.into(),
+            source: None,
         };
         (
             info("home", "Home guidance"),

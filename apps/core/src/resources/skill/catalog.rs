@@ -151,7 +151,11 @@ impl Discovery {
         }
     }
 
-    fn directory(&mut self, directory: &Path) {
+    fn directory(
+        &mut self,
+        directory: &Path,
+        explicit_source: Option<ycoding_schema::skill::SourceKind>,
+    ) {
         #[cfg(test)]
         super::tests::observe(directory, false);
         let files = match scan_observed(directory, Kind::Skill, |path| self.checks.visit(path)) {
@@ -193,7 +197,10 @@ impl Discovery {
                 continue;
             }
             match load(&file, &content) {
-                Ok((skill, metadata)) => self.insert(skill, Some((metadata, hash))),
+                Ok((mut skill, metadata)) => {
+                    skill.source = explicit_source;
+                    self.insert(skill, Some((metadata, hash)));
+                }
                 Err(message) => self.diagnostics.push(Diagnostic {
                     path: file.display().to_string(),
                     reason: "invalid-frontmatter".into(),
@@ -245,9 +252,18 @@ impl Service {
         let cache = self.cache.clone();
         let (discovery, prepared, items) = crate::exec::spawn_blocking(move || {
             for source in sources {
-                let directories = match source {
+                let (directories, explicit_source) = match source {
                     Source::Embedded(source) => {
-                        let skill = source.skill;
+                        let mut skill = source.skill;
+                        if skill.source.is_none()
+                            && skill
+                                .location
+                                .as_lossless()
+                                .as_str()
+                                .is_some_and(|path| path.starts_with("/builtin/"))
+                        {
+                            skill.source = Some(ycoding_schema::skill::SourceKind::Builtin);
+                        }
                         let details = bundled
                             .get(&skill.id)
                             .filter(|_| {
@@ -268,17 +284,23 @@ impl Service {
                         discovery.insert(skill, details);
                         continue;
                     }
-                    Source::Directory(source) => vec![PathBuf::from(
-                        source
-                            .path
-                            .as_lossless()
-                            .as_str()
-                            .ok_or_else(|| Error::InvalidPath(cache.clone()))?,
-                    )],
-                    Source::Url(source) => pulled[&source.url].clone(),
+                    Source::Directory(source) => (
+                        vec![PathBuf::from(
+                            source
+                                .path
+                                .as_lossless()
+                                .as_str()
+                                .ok_or_else(|| Error::InvalidPath(cache.clone()))?,
+                        )],
+                        None,
+                    ),
+                    Source::Url(source) => (
+                        pulled[&source.url].clone(),
+                        Some(ycoding_schema::skill::SourceKind::Url),
+                    ),
                 };
                 for directory in directories {
-                    discovery.directory(&directory);
+                    discovery.directory(&directory, explicit_source);
                 }
             }
             let items = Items::from(std::mem::take(&mut discovery.skills));

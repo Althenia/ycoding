@@ -32,6 +32,325 @@ const KEEP_AWAKE: &str = "Keep machine awake";
 const REMOTE_HINT: &str =
     "Run `ycoding service set hostname 0.0.0.0` to access the service remotely.";
 
+const MONITOR_REFRESH: Duration = Duration::from_secs(5);
+const QUOTA_REFRESH_GET: &str = "providerUsage.refreshInterval.get";
+const QUOTA_REFRESH_SET: &str = "providerUsage.refreshInterval.set";
+const QUOTA_REFRESH_MIN_SECONDS: u32 = 1;
+const QUOTA_REFRESH_MAX_SECONDS: u32 = 86_400;
+const QUOTA_REFRESH_PRESETS: &[u32] = &[60, 300, 600, 1_800];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QuotaRefreshInterval {
+    pub seconds: u32,
+    pub configured: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum QuotaRefreshState {
+    #[default]
+    Unavailable,
+    Loading,
+    Ready(QuotaRefreshInterval),
+    Failed(String),
+}
+
+fn format_quota_refresh_seconds(seconds: u32) -> String {
+    match seconds {
+        1 => "1 sec".into(),
+        60 => "1 min".into(),
+        s if s > 60 && s % 60 == 0 => format!("{} min", s / 60),
+        s => format!("{s} sec"),
+    }
+}
+
+fn next_quota_refresh_seconds(current: u32, direction: i32) -> u32 {
+    if let Some(index) = QUOTA_REFRESH_PRESETS
+        .iter()
+        .position(|&seconds| seconds == current)
+    {
+        let next = (index as i32 + direction).rem_euclid(QUOTA_REFRESH_PRESETS.len() as i32);
+        return QUOTA_REFRESH_PRESETS[next as usize];
+    }
+    if direction >= 0 {
+        QUOTA_REFRESH_PRESETS
+            .iter()
+            .copied()
+            .find(|&seconds| seconds > current)
+            .unwrap_or(QUOTA_REFRESH_PRESETS[0])
+    } else {
+        QUOTA_REFRESH_PRESETS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&seconds| seconds < current)
+            .unwrap_or(*QUOTA_REFRESH_PRESETS.last().unwrap_or(&300))
+    }
+}
+
+fn decode_quota_refresh(value: &Value) -> Result<QuotaRefreshInterval, String> {
+    let seconds = value
+        .get("refresh_interval_seconds")
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|seconds| (QUOTA_REFRESH_MIN_SECONDS..=QUOTA_REFRESH_MAX_SECONDS).contains(seconds))
+        .ok_or_else(|| "Backend returned an invalid quota refresh interval.".to_owned())?;
+    let configured = value
+        .get("configured")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            "Backend returned an invalid quota refresh configuration flag.".to_owned()
+        })?;
+    Ok(QuotaRefreshInterval {
+        seconds,
+        configured,
+    })
+}
+
+fn quota_refresh_footer(state: &State) -> String {
+    if state.quota_refresh_writing.is_some() {
+        return "Saving…".into();
+    }
+    match &state.quota_refresh {
+        QuotaRefreshState::Unavailable => "Not loaded".into(),
+        QuotaRefreshState::Loading => "Loading".into(),
+        QuotaRefreshState::Failed(_) => "Read failed".into(),
+        QuotaRefreshState::Ready(interval) => format_quota_refresh_seconds(interval.seconds),
+    }
+}
+
+fn quota_refresh_description(state: &State) -> String {
+    if let Some(error) = &state.quota_refresh_error {
+        return error.clone();
+    }
+    match &state.quota_refresh {
+        QuotaRefreshState::Unavailable => {
+            "Runtime provider quota refresh interval (not yet reported)".into()
+        }
+        QuotaRefreshState::Loading => "Reading runtime provider quota refresh interval…".into(),
+        QuotaRefreshState::Failed(error) => error.clone(),
+        QuotaRefreshState::Ready(interval) => {
+            if interval.configured {
+                "Configured runtime interval for provider quota refreshes".into()
+            } else {
+                "Default runtime interval for provider quota refreshes".into()
+            }
+        }
+    }
+}
+
+pub(crate) struct MonitorSample {
+    pub round_trip_ms: Option<f64>,
+    pub rss_mb: Option<f64>,
+    pub cpu_pct: Option<f64>,
+}
+
+#[derive(Default)]
+pub(crate) struct Monitor {
+    samples: Vec<MonitorSample>,
+}
+
+impl Monitor {
+    const LIMIT: usize = 24;
+
+    pub(crate) fn clear(&mut self) {
+        self.samples.clear();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    pub(crate) fn record(&mut self, sample: MonitorSample) {
+        self.samples.push(sample);
+        if self.samples.len() > Self::LIMIT {
+            let extra = self.samples.len() - Self::LIMIT;
+            self.samples.drain(0..extra);
+        }
+    }
+
+    pub(crate) fn record_from_monitoring(&mut self, value: &Value, round_trip_ms: Option<f64>) {
+        let live = &value["live"];
+        let latency = round_trip_ms
+            .or_else(|| live["roundTripMs"].as_f64())
+            .or_else(|| {
+                value["historical"]["rows"].as_array().and_then(|rows| {
+                    rows.iter().find_map(|row| {
+                        let unit = row["unit"].as_str()?;
+                        let mean = row["mean"].as_f64()?;
+                        match unit {
+                            "ms" | "milliseconds" => Some(mean),
+                            "us" | "microseconds" => Some(mean / 1000.0),
+                            _ => None,
+                        }
+                    })
+                })
+            });
+        let rss_mb = live["rssMb"].as_f64().or_else(|| {
+            live["rssBytes"]
+                .as_f64()
+                .map(|bytes| bytes / (1024.0 * 1024.0))
+        });
+        let cpu_pct = live["cpuPct"].as_f64();
+        if latency.is_some() || rss_mb.is_some() || cpu_pct.is_some() {
+            self.record(MonitorSample {
+                round_trip_ms: latency,
+                rss_mb,
+                cpu_pct,
+            });
+        }
+    }
+
+    fn series(&self, extract: impl Fn(&MonitorSample) -> Option<f64>) -> Vec<f64> {
+        self.samples.iter().filter_map(extract).collect()
+    }
+
+    pub(crate) fn round_trip_line(&self) -> (String, String) {
+        let values = self.series(|sample| sample.round_trip_ms);
+        match values.last().copied() {
+            Some(ms) => (format!("{ms:.1} ms"), sparkline(&values)),
+            None => ("No sample".into(), "—".into()),
+        }
+    }
+
+    pub(crate) fn rss_line(&self) -> (String, String) {
+        let values = self.series(|sample| sample.rss_mb);
+        match values.last().copied() {
+            Some(mb) => (format!("{mb:.0} MB"), sparkline(&values)),
+            None => ("No sample".into(), "—".into()),
+        }
+    }
+
+    pub(crate) fn cpu_line(&self) -> (String, String) {
+        let values = self.series(|sample| sample.cpu_pct);
+        match values.last().copied() {
+            Some(pct) => (format!("{pct:.1}%"), sparkline(&values)),
+            None => ("No sample".into(), "—".into()),
+        }
+    }
+}
+
+pub(crate) fn sparkline(values: &[f64]) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if values.is_empty() {
+        return "—".into();
+    }
+    let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = max - min;
+    values
+        .iter()
+        .map(|&value| {
+            let level = if span <= f64::EPSILON {
+                3
+            } else {
+                (((value - min) / span) * 7.0).round().clamp(0.0, 7.0) as usize
+            };
+            BARS[level]
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PluginKind {
+    Builtin,
+    Extension,
+    Unknown,
+}
+
+impl PluginKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Builtin => "Built-in",
+            Self::Extension => "Extension",
+            Self::Unknown => "Plugin",
+        }
+    }
+
+    fn category(self) -> &'static str {
+        match self {
+            Self::Builtin => "Built-in",
+            Self::Extension => "Extensions",
+            Self::Unknown => "Plugins",
+        }
+    }
+
+    fn keyword(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::Extension => "extension",
+            Self::Unknown => "plugin",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PluginEntry {
+    pub id: String,
+    pub kind: PluginKind,
+    pub tools: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PluginsState {
+    #[default]
+    Unavailable,
+    Loading,
+    Ready(Vec<PluginEntry>),
+    Failed(String),
+}
+
+#[derive(Default)]
+pub(crate) struct PluginsDialog {
+    pub select: dialog::Select,
+    pub detail: Option<PluginDetail>,
+}
+
+pub(crate) struct PluginDetail {
+    pub plugin: PluginEntry,
+    pub scroll: usize,
+}
+
+pub(crate) fn decode_plugins(value: &Value) -> Result<Vec<PluginEntry>, String> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| "Backend returned an invalid plugin list.".to_owned())?;
+    let mut plugins = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(wire::logical_identifier)
+        else {
+            continue;
+        };
+        let kind = match item.get("kind").and_then(Value::as_str) {
+            Some("builtin") => PluginKind::Builtin,
+            Some("extension") => PluginKind::Extension,
+            _ => PluginKind::Unknown,
+        };
+        let tools = match item.get("tools") {
+            Some(Value::Array(raw_tools)) => {
+                let mut list = Vec::new();
+                for tool in raw_tools {
+                    if let Some(name) = tool.as_str().and_then(wire::logical_identifier)
+                        && !list.contains(&name)
+                    {
+                        list.push(name);
+                    }
+                }
+                Some(list)
+            }
+            _ => None,
+        };
+        plugins.push(PluginEntry { id, kind, tools });
+    }
+    Ok(plugins)
+}
+
 pub(crate) struct State {
     isolated_browser_serial: u64,
     dots_serial: u64,
@@ -41,14 +360,59 @@ pub(crate) struct State {
     pub remote: RemoteState,
     pub telemetry: bool,
     pub diagnostics: Vec<Value>,
+    plugins_serial: u64,
+    pub plugins: PluginsState,
     monitoring: Option<Result<Value, String>>,
     monitoring_serial: u64,
+    pub(crate) monitoring_pending: Option<u64>,
+    pub(crate) monitoring_refresh_at: Option<Instant>,
+    pub monitor: Monitor,
+    quota_refresh_serial: u64,
+    quota_refresh_writing: Option<u64>,
+    pub quota_refresh: QuotaRefreshState,
+    quota_refresh_error: Option<String>,
     pub info: Info,
 }
 
 impl State {
     pub(crate) fn clear_browser_start_cancel(&mut self) {
         self.browser_start_cancel = None;
+    }
+
+    fn next_plugins_request(&mut self) -> Request {
+        self.plugins_serial = self.plugins_serial.wrapping_add(1);
+        if matches!(
+            self.plugins,
+            PluginsState::Unavailable | PluginsState::Failed(_)
+        ) {
+            self.plugins = PluginsState::Loading;
+        }
+        Request::Plugins(self.plugins_serial)
+    }
+
+    fn next_monitoring_request(&mut self) -> Request {
+        self.monitoring_serial = self.monitoring_serial.wrapping_add(1);
+        self.monitoring_pending = Some(self.monitoring_serial);
+        self.monitoring_refresh_at = None;
+        Request::Monitoring(self.monitoring_serial)
+    }
+
+    fn next_quota_refresh_get(&mut self) -> Request {
+        self.quota_refresh_serial = self.quota_refresh_serial.wrapping_add(1);
+        if matches!(
+            self.quota_refresh,
+            QuotaRefreshState::Unavailable | QuotaRefreshState::Failed(_)
+        ) {
+            self.quota_refresh = QuotaRefreshState::Loading;
+        }
+        Request::QuotaRefreshGet(self.quota_refresh_serial)
+    }
+
+    fn next_quota_refresh_set(&mut self, seconds: u32) -> Request {
+        self.quota_refresh_serial = self.quota_refresh_serial.wrapping_add(1);
+        self.quota_refresh_writing = Some(self.quota_refresh_serial);
+        self.quota_refresh_error = None;
+        Request::QuotaRefreshSet(self.quota_refresh_serial, seconds)
     }
 }
 
@@ -63,8 +427,17 @@ impl Default for State {
             remote: RemoteState::default(),
             telemetry: false,
             diagnostics: Vec::new(),
+            plugins_serial: 0,
+            plugins: PluginsState::default(),
             monitoring: None,
             monitoring_serial: 0,
+            monitoring_pending: None,
+            monitoring_refresh_at: None,
+            monitor: Monitor::default(),
+            quota_refresh_serial: 0,
+            quota_refresh_writing: None,
+            quota_refresh: QuotaRefreshState::default(),
+            quota_refresh_error: None,
             info: Info::detect(),
         }
     }
@@ -263,6 +636,7 @@ fn release() -> String {
 
 pub(crate) enum Dialog {
     Status(List),
+    Plugins(PluginsDialog),
     Debug {
         list: List,
         date: String,
@@ -814,6 +1188,37 @@ fn current_dots(modal: &mut Modal) -> Option<&mut Dots> {
     }
 }
 
+fn status_open(modal: &Modal) -> bool {
+    matches!(
+        modal,
+        Modal::Service(dialog) if matches!(dialog.as_ref(), Dialog::Status(_))
+    )
+}
+
+pub(crate) fn monitor_refresh_at(app: &App) -> Option<Instant> {
+    if !app.online || !status_open(&app.modal) || app.services.monitoring_pending.is_some() {
+        return None;
+    }
+    app.services.monitoring_refresh_at
+}
+
+pub(crate) fn monitor_due(app: &mut App) -> Option<Request> {
+    if !app.online || !status_open(&app.modal) || app.services.monitoring_pending.is_some() {
+        return None;
+    }
+    let due = app.services.monitoring_refresh_at?;
+    if Instant::now() < due {
+        return None;
+    }
+    Some(app.services.next_monitoring_request())
+}
+
+pub(crate) fn monitor_disconnected(app: &mut App) {
+    app.services.monitoring_pending = None;
+    app.services.monitoring_refresh_at = None;
+    app.services.quota_refresh_writing = None;
+}
+
 pub(crate) enum Pair {
     Loading,
     Failed(String),
@@ -836,7 +1241,10 @@ pub(crate) enum Request {
     Remote(u64, Option<bool>),
     Telemetry,
     Diagnostics,
+    Plugins(u64),
     Monitoring(u64),
+    QuotaRefreshGet(u64),
+    QuotaRefreshSet(u64, u32),
     Dots(u64, DotsOp),
     Server,
     Connect(crate::connect::Request),
@@ -852,7 +1260,9 @@ pub(crate) enum Response {
     Remote(u64, Option<bool>, Result<Value, String>),
     Telemetry(Result<Value, String>),
     Diagnostics(Result<Value, String>),
-    Monitoring(u64, Result<Value, String>),
+    Plugins(u64, Result<Vec<PluginEntry>, String>),
+    Monitoring(u64, Result<Value, String>, Option<f64>),
+    QuotaRefresh(u64, Option<u32>, Result<QuotaRefreshInterval, String>),
     Dots(u64, Option<Result<Value, String>>, Result<Value, String>),
     Server(Result<Value, String>),
     Connect(crate::connect::Response),
@@ -864,6 +1274,8 @@ pub(crate) enum Next {
     Requests(Vec<Request>),
     Copy(String),
     Mcp,
+    Voice,
+    Office,
 }
 
 pub(crate) fn startup(app: &mut App) -> Vec<Request> {
@@ -901,16 +1313,23 @@ pub(crate) fn open(app: &mut App, command: Command) -> Next {
         }
         Command::Status => {
             app.services.monitoring = None;
-            app.services.monitoring_serial = app.services.monitoring_serial.wrapping_add(1);
-            (
-                Dialog::Status(List::default()),
-                vec![
-                    Request::Telemetry,
-                    Request::Diagnostics,
-                    Request::KeepAwakeGet,
-                    Request::Monitoring(app.services.monitoring_serial),
-                ],
-            )
+            let monitoring = app.services.next_monitoring_request();
+            let plugins = app.services.next_plugins_request();
+            let mut requests = vec![
+                Request::Telemetry,
+                Request::Diagnostics,
+                Request::KeepAwakeGet,
+                monitoring,
+                plugins,
+            ];
+            if app.online && app.services.quota_refresh_writing.is_none() {
+                requests.push(app.services.next_quota_refresh_get());
+            }
+            (Dialog::Status(List::default()), requests)
+        }
+        Command::Plugins => {
+            let plugins = app.services.next_plugins_request();
+            (Dialog::Plugins(PluginsDialog::default()), vec![plugins])
         }
         Command::Debug => (
             Dialog::Debug {
@@ -920,13 +1339,19 @@ pub(crate) fn open(app: &mut App, command: Command) -> Next {
             },
             Vec::new(),
         ),
-        Command::Settings => (
-            Dialog::Settings {
-                list: List::default(),
-                values: saved(),
-            },
-            Vec::new(),
-        ),
+        Command::Settings => {
+            let mut requests = Vec::new();
+            if app.online && app.services.quota_refresh_writing.is_none() {
+                requests.push(app.services.next_quota_refresh_get());
+            }
+            (
+                Dialog::Settings {
+                    list: List::default(),
+                    values: app.settings.snapshot(),
+                },
+                requests,
+            )
+        }
         Command::Dots => {
             let mut dots = Box::<Dots>::default();
             let requests = if app.online && app.services.dots_write.is_none() {
@@ -1446,6 +1871,48 @@ const SETTINGS: &[(&str, &str, &[&str], &str, &str)] = &[
         "Copy a dialog's mouse selection on release",
     ),
     (
+        "Graphics mode",
+        "Terminal",
+        &["terminal", "graphics"],
+        "kitty",
+        "Kitty graphics protocol or text fallback",
+    ),
+    (
+        "Start view",
+        "Office",
+        &["office", "start_view"],
+        "conversation",
+        "Default workspace view on launch (conversation or office)",
+    ),
+    (
+        "Character labels",
+        "Office",
+        &["office", "labels"],
+        "true",
+        "Show agent names beside roles and states in Office",
+    ),
+    (
+        "Follow selected character",
+        "Office",
+        &["office", "follow"],
+        "true",
+        "Keep the Office floor centered on the selected agent",
+    ),
+    (
+        "Speech bubbles",
+        "Office",
+        &["office", "bubbles"],
+        "status",
+        "Show off, status or completed-text speech bubbles in Office",
+    ),
+    (
+        "Rendering quality",
+        "Office",
+        &["office", "quality"],
+        "standard",
+        "Standard animations or battery saver static Office floor",
+    ),
+    (
         "DevTools",
         "Debug",
         &["debug", "devtools"],
@@ -1469,6 +1936,11 @@ const CANONICAL: &[&str] = &[
     "Thinking",
     "Layout",
     "File tree",
+    "Start view",
+    "Character labels",
+    "Follow selected character",
+    "Speech bubbles",
+    "Rendering quality",
 ];
 
 fn choices(title: &str) -> Option<Vec<Value>> {
@@ -1482,6 +1954,10 @@ fn choices(title: &str) -> Option<Vec<Value>> {
         "Layout" => text(&["auto", "split", "unified"]),
         "Wrapping" => text(&["none", "word"]),
         "Large pastes" => text(&["compact", "full"]),
+        "Graphics mode" => text(&["kitty", "text"]),
+        "Start view" => text(&["conversation", "office"]),
+        "Speech bubbles" => text(&["off", "status", "excerpt"]),
+        "Rendering quality" => text(&["standard", "battery"]),
         "Scroll speed" | "Leader timeout" | "Volume" => None,
         _ => Some(vec![json!(false), json!(true)]),
     }
@@ -1509,6 +1985,8 @@ fn display(index: usize, value: &Value) -> String {
         ("Scroll speed", value) => format!("{:.2}", value.as_f64().unwrap_or_default()),
         ("Leader timeout", value) => format!("{value} ms"),
         ("Volume", value) => format!("{}%", (value.as_f64().unwrap_or_default() * 100.0).round()),
+        ("Speech bubbles", Value::String(text)) if text == "excerpt" => "completed text".into(),
+        ("Rendering quality", Value::String(text)) if text == "battery" => "battery saver".into(),
         (_, Value::Bool(true)) => "on".into(),
         (_, Value::Bool(false)) => "off".into(),
         (_, Value::String(text)) => text.clone(),
@@ -1516,30 +1994,104 @@ fn display(index: usize, value: &Value) -> String {
     }
 }
 
-fn saved() -> Value {
-    crate::settings::Settings::path_from(|name| std::env::var_os(name))
-        .and_then(|file| std::fs::read_to_string(file).ok())
-        .and_then(|text| ycoding_jsonc::parse(text.trim_start_matches('\u{feff}')).ok())
-        .and_then(|value| serde_json::from_str(&ycoding_schema::stringify_json(&value)).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingRow {
+    Value(usize),
+    QuotaRefresh,
+    Voice,
+    Office,
+    OfficeReset,
 }
 
-fn settings_items(values: &Value, query: &str) -> (Vec<Item>, Vec<usize>) {
-    SETTINGS
+fn settings_items(app: &App, values: &Value, query: &str) -> (Vec<Item>, Vec<SettingRow>) {
+    let (mut items, mut rows): (Vec<Item>, Vec<SettingRow>) = SETTINGS
         .iter()
         .enumerate()
         .filter(|(_, (title, ..))| !query.is_empty() || CANONICAL.contains(title))
         .map(|(index, (title, category, .., description))| {
+            let keywords = match *title {
+                "Start view" => "office launch view default workspace conversation",
+                "Character labels" => "office character labels names agents",
+                "Follow selected character" => "office follow tracking selected agent camera",
+                "Speech bubbles" => "office speech bubbles status completed text excerpt",
+                "Rendering quality" => {
+                    "office rendering quality performance standard battery saver"
+                }
+                _ => "",
+            };
             (
-                item(*title)
-                    .category(category)
-                    .footer(display(index, &setting_value(values, index)))
-                    .describe(*description),
-                index,
+                Item {
+                    keywords: keywords.into(),
+                    ..item(*title)
+                        .category(category)
+                        .footer(display(index, &setting_value(values, index)))
+                        .describe(*description)
+                },
+                SettingRow::Value(index),
             )
         })
-        .unzip()
+        .unzip();
+    items.push(Item {
+        keywords: "usage quota refresh interval seconds minutes".into(),
+        ..item("Quota refresh")
+            .category("Usage")
+            .footer(quota_refresh_footer(&app.services))
+            .describe(quota_refresh_description(&app.services))
+    });
+    rows.push(SettingRow::QuotaRefresh);
+    let route = app.voice.route_summary(&app.capabilities);
+    let footer = if route.is_empty() {
+        "↵ Open".to_owned()
+    } else {
+        route
+    };
+    items.push(Item {
+        keywords: "voice audio preview realtime live".into(),
+        ..item("Voice & audio")
+            .category("Voice")
+            .footer(footer)
+            .describe("Open Voice & audio route and preview without an open session")
+    });
+    rows.push(SettingRow::Voice);
+    items.push(Item {
+        keywords: "office floor team swarm characters launch open".into(),
+        ..item("Open Office floor")
+            .category("Office")
+            .footer("↵ Open")
+            .describe("Open the Team Office floor with the current agent selection")
+    });
+    rows.push(SettingRow::Office);
+    items.push(Item {
+        keywords: "office reset defaults restore labels follow bubbles quality".into(),
+        ..item("Reset Office defaults")
+            .category("Office")
+            .footer("↵ Reset")
+            .describe("Restore Office view, labels, follow, bubbles and quality defaults")
+    });
+    rows.push(SettingRow::OfficeReset);
+    (items, rows)
+}
+
+fn reset_office_defaults(app: &mut App, values: &mut Value) {
+    let defaults = json!({
+        "start_view": "conversation",
+        "labels": true,
+        "follow": true,
+        "bubbles": "status",
+        "quality": "standard",
+    });
+    if let Err(error) = app.settings.update(&["office"], defaults.clone()) {
+        toast(app, Variant::Error, None, error, 5000);
+        return;
+    }
+    values["office"] = defaults;
+    toast(
+        app,
+        Variant::Info,
+        Some("Office settings"),
+        "Restored Office defaults",
+        3000,
+    );
 }
 
 fn change(app: &mut App, values: &mut Value, index: usize, direction: i32) {
@@ -1591,6 +2143,9 @@ fn status_items(app: &App) -> Vec<Item> {
             .count()
     };
     let attention = count("failed") + count("needs_auth") + count("needs_client_registration");
+    let (rtt_val, rtt_spark) = app.services.monitor.round_trip_line();
+    let (rss_val, rss_spark) = app.services.monitor.rss_line();
+    let (cpu_val, cpu_spark) = app.services.monitor.cpu_line();
     let mut items = vec![
         item("YCoding")
             .describe(info.version.clone())
@@ -1637,6 +2192,44 @@ fn status_items(app: &App) -> Vec<Item> {
             } else {
                 Glyph::Connected
             })),
+        item("Round trip")
+            .describe(rtt_spark)
+            .footer(rtt_val)
+            .category("Runtime monitor"),
+        item("RSS")
+            .describe(rss_spark)
+            .footer(rss_val)
+            .category("Runtime monitor"),
+        item("CPU")
+            .describe(cpu_spark)
+            .footer(cpu_val)
+            .category("Runtime monitor"),
+        item("Sample monitor")
+            .describe("Capture a fresh runtime monitoring sample")
+            .footer(if app.services.monitoring_pending.is_some() {
+                "Sampling…"
+            } else {
+                "↵ Sample"
+            })
+            .category("Runtime monitor"),
+        item("Clear monitor history")
+            .describe("Reset retained round trip, RSS and CPU sparkline history")
+            .footer(if app.services.monitor.is_empty() {
+                "Empty".into()
+            } else {
+                format!("{} samples", app.services.monitor.len())
+            })
+            .category("Runtime monitor"),
+        item("Runtime diagnostics")
+            .describe("Open runtime diagnostics and debug snapshot")
+            .footer("↵ Open")
+            .category("Runtime monitor"),
+        item("Graphics")
+            .footer(app.settings.graphics_mode())
+            .category("Runtime"),
+        item("Quota refresh")
+            .footer(quota_refresh_footer(&app.services))
+            .category("Runtime"),
     ];
     match &app.services.monitoring {
         None => items.push(
@@ -1705,13 +2298,57 @@ fn status_items(app: &App) -> Vec<Item> {
             .category("Configuration")
             .state(Some(Glyph::Error))
     }));
-    items.push(
-        item("Plugins")
-            .describe("0 loaded")
-            .footer("Healthy")
+    let plugins_item = match &app.services.plugins {
+        PluginsState::Unavailable => item("Plugins")
+            .describe("Read-only · configuration only")
+            .footer("Not loaded")
+            .category("Services"),
+        PluginsState::Loading => item("Plugins")
+            .describe("Loading plugin inventory…")
+            .footer("Loading")
             .category("Services")
-            .state(Some(Glyph::Connected)),
-    );
+            .state(Some(Glyph::Connecting)),
+        PluginsState::Failed(error) => item("Plugins")
+            .describe("Could not load plugins")
+            .details(vec![error.clone()])
+            .footer("Failed")
+            .category("Services")
+            .state(Some(Glyph::Error)),
+        PluginsState::Ready(plugins) => {
+            let unreported = plugins.iter().any(|plugin| plugin.tools.is_none());
+            let tool_count: usize = plugins
+                .iter()
+                .filter_map(|plugin| plugin.tools.as_deref())
+                .map(<[String]>::len)
+                .sum();
+            let summary = if plugins.is_empty() {
+                "0 loaded".to_owned()
+            } else if unreported {
+                if tool_count > 0 {
+                    format!(
+                        "{} loaded · {}+ tools (incomplete)",
+                        plugins.len(),
+                        tool_count
+                    )
+                } else {
+                    format!("{} loaded · tools unreported", plugins.len())
+                }
+            } else {
+                format!(
+                    "{} loaded · {} {}",
+                    plugins.len(),
+                    tool_count,
+                    if tool_count == 1 { "tool" } else { "tools" }
+                )
+            };
+            item("Plugins")
+                .describe(summary)
+                .footer("↵ Inspect")
+                .category("Services")
+                .state(Some(Glyph::Connected))
+        }
+    };
+    items.push(plugins_item);
     items.push(
         item("Durable store")
             .footer("Healthy")
@@ -2104,16 +2741,52 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
         Dialog::Status(list) => {
             let items = status_items(app);
             let spec = spec("Status", &items);
-            match list.key(key, &spec, size) {
+            let outcome = list.key(key, &spec, size);
+            match outcome {
                 Outcome::Close => (false, Next::None),
                 Outcome::Submit(index)
                     if items[index].title == "MCP servers" || items[index].keywords == "mcp" =>
                 {
                     (false, Next::Mcp)
                 }
+                Outcome::Submit(index) if items[index].title == "Sample monitor" => {
+                    if !app.online {
+                        toast(
+                            app,
+                            Variant::Error,
+                            Some("Runtime monitor"),
+                            "Connect to sample runtime monitoring",
+                            5000,
+                        );
+                        return (true, Next::None);
+                    }
+                    if app.services.monitoring_pending.is_some() {
+                        return (true, Next::None);
+                    }
+                    let request = app.services.next_monitoring_request();
+                    (true, Next::Requests(vec![request]))
+                }
+                Outcome::Submit(index) if items[index].title == "Clear monitor history" => {
+                    app.services.monitor.clear();
+                    (true, Next::None)
+                }
+                Outcome::Submit(index) if items[index].title == "Runtime diagnostics" => {
+                    *dialog = Dialog::Debug {
+                        list: List::default(),
+                        date: iso(crate::session::epoch_millis()),
+                        copied: false,
+                    };
+                    (true, Next::None)
+                }
+                Outcome::Submit(index) if items[index].title == "Plugins" => {
+                    let request = app.services.next_plugins_request();
+                    *dialog = Dialog::Plugins(PluginsDialog::default());
+                    (true, Next::Requests(vec![request]))
+                }
                 _ => (true, Next::None),
             }
         }
+        Dialog::Plugins(plugins_dialog) => plugins_key(app, plugins_dialog, key, size),
         Dialog::Debug { list, date, copied } => {
             let items = debug_items(app, date, *copied);
             match list.key(key, &spec("Debug", &items), size) {
@@ -2139,28 +2812,70 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
             }
         }
         Dialog::Settings { list, values } => {
-            let (items, indices) = settings_items(values, &list.filter.text());
+            let (items, rows) = settings_items(app, values, &list.filter.text());
             let footer = crate::listing::keyed("←/→", "change");
             let spec = Spec {
                 footer,
                 ..spec("Settings", &items)
             };
-            let focused = list.focused(&spec, size).map(|at| indices[at]);
+            let focused = list.focused(&spec, size).map(|at| rows[at]);
+            let cycle_quota = |app: &mut App, direction: i32| -> Next {
+                if !app.online {
+                    toast(
+                        app,
+                        Variant::Error,
+                        Some("Quota refresh"),
+                        "Connect to change the runtime quota refresh interval",
+                        5000,
+                    );
+                    return Next::None;
+                }
+                if app.services.quota_refresh_writing.is_some() {
+                    return Next::None;
+                }
+                match app.services.quota_refresh {
+                    QuotaRefreshState::Ready(interval) => {
+                        let next = next_quota_refresh_seconds(interval.seconds, direction);
+                        if next == interval.seconds {
+                            return Next::None;
+                        }
+                        Next::Requests(vec![app.services.next_quota_refresh_set(next)])
+                    }
+                    QuotaRefreshState::Unavailable | QuotaRefreshState::Failed(_) => {
+                        Next::Requests(vec![app.services.next_quota_refresh_get()])
+                    }
+                    QuotaRefreshState::Loading => Next::None,
+                }
+            };
             match key {
                 Key::Left | Key::Right => {
-                    if let Some(index) = focused {
-                        change(app, values, index, if key == Key::Left { -1 } else { 1 });
-                    }
-                    return (true, Next::None);
+                    let direction = if key == Key::Left { -1 } else { 1 };
+                    return match focused {
+                        Some(SettingRow::Value(index)) => {
+                            change(app, values, index, direction);
+                            (true, Next::None)
+                        }
+                        Some(SettingRow::QuotaRefresh) => (true, cycle_quota(app, direction)),
+                        _ => (true, Next::None),
+                    };
                 }
                 _ => {}
             }
             match list.key(key, &spec, size) {
                 Outcome::Close => (false, Next::None),
-                Outcome::Submit(at) => {
-                    change(app, values, indices[at], 1);
-                    (true, Next::None)
-                }
+                Outcome::Submit(at) => match rows[at] {
+                    SettingRow::Value(index) => {
+                        change(app, values, index, 1);
+                        (true, Next::None)
+                    }
+                    SettingRow::QuotaRefresh => (true, cycle_quota(app, 1)),
+                    SettingRow::Voice => (false, Next::Voice),
+                    SettingRow::Office => (false, Next::Office),
+                    SettingRow::OfficeReset => {
+                        reset_office_defaults(app, values);
+                        (true, Next::None)
+                    }
+                },
                 Outcome::None => (true, Next::None),
             }
         }
@@ -2179,6 +2894,361 @@ fn spec<'a>(title: &'a str, items: &'a [Item]) -> Spec<'a> {
         footer: Vec::new(),
         page: true,
     }
+}
+
+fn plugin_scroll_height(size: (usize, usize)) -> usize {
+    dialog::page_geometry(size).3.saturating_sub(7).max(3)
+}
+
+fn plugins_ordered(plugins: &[PluginEntry]) -> Vec<PluginEntry> {
+    let mut list = plugins.to_vec();
+    list.sort_by_key(|plugin| match plugin.kind {
+        PluginKind::Builtin => 0,
+        PluginKind::Extension => 1,
+        PluginKind::Unknown => 2,
+    });
+    list
+}
+
+fn plugin_tools_summary(tools: Option<&[String]>) -> String {
+    match tools {
+        None => "tools unreported".into(),
+        Some([]) => "0 tools".into(),
+        Some([_]) => "1 tool".into(),
+        Some(list) => format!("{} tools", list.len()),
+    }
+}
+
+fn plugin_options(plugins: &[PluginEntry]) -> Vec<dialog::SelectOption> {
+    plugins
+        .iter()
+        .map(|plugin| {
+            let tools_keywords = plugin
+                .tools
+                .as_deref()
+                .map(|tools| tools.join(" "))
+                .unwrap_or_default();
+            dialog::SelectOption {
+                title: plugin.id.clone(),
+                description: Some(plugin_tools_summary(plugin.tools.as_deref())),
+                category: plugin.kind.category().into(),
+                keywords: format!("{} {} {}", plugin.id, plugin.kind.keyword(), tools_keywords),
+                footer: plugin.kind.label().into(),
+                current: false,
+            }
+        })
+        .collect()
+}
+
+fn plugins_key(
+    app: &mut App,
+    state: &mut PluginsDialog,
+    key: Key,
+    size: (usize, usize),
+) -> (bool, Next) {
+    if matches!(key, Key::Wheel { .. } | Key::Click { .. }) {
+        return (true, Next::None);
+    }
+    if let Some(detail) = state.detail.as_mut() {
+        let height = plugin_scroll_height(size);
+        match key {
+            Key::Escape => state.detail = None,
+            Key::Up => detail.scroll = detail.scroll.saturating_sub(1),
+            Key::Down => detail.scroll += 1,
+            Key::PageUp => detail.scroll = detail.scroll.saturating_sub(height),
+            Key::PageDown => detail.scroll += height,
+            Key::Home => detail.scroll = 0,
+            Key::End => detail.scroll = usize::MAX,
+            _ => {}
+        }
+        return (true, Next::None);
+    }
+    let PluginsState::Ready(plugins) = &app.services.plugins else {
+        return match key {
+            Key::Escape => (false, Next::None),
+            Key::Char('r')
+                if matches!(
+                    app.services.plugins,
+                    PluginsState::Failed(_) | PluginsState::Unavailable
+                ) =>
+            {
+                (
+                    true,
+                    Next::Requests(vec![app.services.next_plugins_request()]),
+                )
+            }
+            _ => (true, Next::None),
+        };
+    };
+    let ordered = plugins_ordered(plugins);
+    let options = plugin_options(&ordered);
+    let view = dialog::View::new(&options, &state.select.filter.text());
+    let viewport = dialog::viewport(dialog::Layout::Page, size, &view);
+    match state.select.bound_key(key, &app.keymap, &view, viewport) {
+        dialog::Outcome::Close => (false, Next::None),
+        dialog::Outcome::Submit(index) => {
+            state.detail = Some(PluginDetail {
+                plugin: ordered[index].clone(),
+                scroll: 0,
+            });
+            (true, Next::None)
+        }
+        dialog::Outcome::None => (true, Next::None),
+    }
+}
+
+fn plugins_heading(title: &str, width: usize) -> crate::terminal::Line {
+    let content = width.saturating_sub(1);
+    row(
+        width,
+        vec![
+            (3, title.to_owned(), style(TEXT, PANEL, true)),
+            (
+                content.saturating_sub(dialog::INSET_RIGHT + 3),
+                "esc".into(),
+                style(SUBDUED, PANEL, false),
+            ),
+        ],
+    )
+}
+
+fn plugins_locked(title: &str, body: Vec<(String, ContentStyle)>, size: (usize, usize)) -> Panel {
+    let (x, _, width, _) = dialog::page_geometry(size);
+    let blank = || row(width, Vec::new());
+    let mut lines = vec![blank(), blank(), plugins_heading(title, width), blank()];
+    for (text, style) in body {
+        for line in terminal::wrap(&text, width.saturating_sub(8)) {
+            lines.push(row(width, vec![(4, line, style)]));
+        }
+    }
+    lines.extend([blank(), blank()]);
+    lines.truncate(dialog::page_geometry(size).3);
+    Panel {
+        x,
+        y: 0,
+        width,
+        lines,
+        cursor: None,
+    }
+    .paged(size)
+}
+
+fn plugin_detail_rows(plugin: &PluginEntry, room: usize) -> Vec<dialog::PaneRow> {
+    let label = style(crate::chrome::LABEL, PANEL, false);
+    let plain = |text: String| (14, text, style(TEXT, PANEL, false));
+    let mut rows = vec![
+        vec![(0, plugin.id.clone(), style(TEXT, PANEL, true))],
+        Vec::new(),
+        vec![
+            (0, "Kind".into(), label),
+            plain(plugin.kind.label().to_owned()),
+        ],
+        vec![
+            (0, "Mode".into(), label),
+            plain("Read-only · config only".into()),
+        ],
+        vec![
+            (0, "Controls".into(), label),
+            (
+                14,
+                "Managed via plugins config".into(),
+                style(SUBDUED, PANEL, false),
+            ),
+        ],
+        Vec::new(),
+        vec![(
+            0,
+            match &plugin.tools {
+                Some(tools) => format!("Supplied tools ({})", tools.len()),
+                None => "Supplied tools".into(),
+            },
+            label,
+        )],
+    ];
+    match &plugin.tools {
+        None => {
+            rows.push(vec![(0, "Unreported".into(), style(SUBDUED, PANEL, false))]);
+        }
+        Some(tools) if tools.is_empty() => {
+            rows.push(vec![(0, "None".into(), style(SUBDUED, PANEL, false))]);
+        }
+        Some(tools) => {
+            for tool in tools {
+                for wrapped in crate::rail::words(tool, room) {
+                    rows.push(vec![(0, wrapped, style(TEXT, PANEL, false))]);
+                }
+            }
+        }
+    }
+    rows.push(Vec::new());
+    rows.push(vec![
+        (0, "enter".into(), style(TEXT, PANEL, true)),
+        (6, "details".into(), style(SUBDUED, PANEL, false)),
+    ]);
+    rows
+}
+
+fn plugin_detail_panel(detail: &PluginDetail, size: (usize, usize)) -> Panel {
+    let (x, _, width, _) = dialog::page_geometry(size);
+    let inner = width.saturating_sub(8);
+    let subdued = style(SUBDUED, PANEL, false);
+    let plain = style(TEXT, PANEL, false);
+    let plugin = &detail.plugin;
+    let mut body = vec![
+        (format!("Kind: {}", plugin.kind.label()), plain),
+        (
+            "Configuration: Read-only (managed via plugins in config)".to_owned(),
+            subdued,
+        ),
+        (
+            "Controls: Configuration-only · no live mutations".to_owned(),
+            subdued,
+        ),
+        (String::new(), subdued),
+        (
+            match &plugin.tools {
+                Some(tools) => format!("Supplied tools ({})", tools.len()),
+                None => "Supplied tools".to_owned(),
+            },
+            plain,
+        ),
+    ];
+    match &plugin.tools {
+        None => body.push(("  Unreported".to_owned(), subdued)),
+        Some(tools) if tools.is_empty() => body.push(("  None".to_owned(), subdued)),
+        Some(tools) => {
+            body.extend(tools.iter().map(|tool| (format!("  {tool}"), plain)));
+        }
+    }
+    let wrapped = body
+        .into_iter()
+        .flat_map(|(text, style)| {
+            terminal::wrap(&text, inner)
+                .into_iter()
+                .map(move |line| (line, style))
+        })
+        .collect::<Vec<_>>();
+    let height = plugin_scroll_height(size);
+    let start = detail.scroll.min(wrapped.len().saturating_sub(height));
+    let blank = || row(width, Vec::new());
+    let mut lines = vec![
+        blank(),
+        blank(),
+        plugins_heading(&format!("Plugin: {}", plugin.id), width),
+        blank(),
+    ];
+    lines.extend((0..height).map(|at| {
+        wrapped.get(start + at).map_or_else(blank, |(text, style)| {
+            row(width, vec![(4, text.clone(), *style)])
+        })
+    }));
+    lines.push(blank());
+    lines.push(row(
+        width,
+        vec![(
+            4,
+            "read-only · esc back".into(),
+            style(crate::chrome::LABEL, PANEL, false),
+        )],
+    ));
+    lines.truncate(dialog::page_geometry(size).3);
+    Panel {
+        x,
+        y: 0,
+        width,
+        lines,
+        cursor: None,
+    }
+    .paged(size)
+}
+
+fn plugins_panel(app: &App, state: &PluginsDialog, size: (usize, usize)) -> Panel {
+    if let Some(detail) = &state.detail {
+        return plugin_detail_panel(detail, size);
+    }
+    let subdued = style(SUBDUED, PANEL, false);
+    let plugins = match &app.services.plugins {
+        PluginsState::Ready(plugins) => plugins,
+        PluginsState::Failed(error) => {
+            return plugins_locked(
+                "Plugins",
+                vec![
+                    (
+                        "Could not load plugins".to_owned(),
+                        style(ERROR, PANEL, true),
+                    ),
+                    (error.clone(), subdued),
+                    ("Press r to retry.".to_owned(), subdued),
+                ],
+                size,
+            );
+        }
+        PluginsState::Loading | PluginsState::Unavailable => {
+            return plugins_locked(
+                "Plugins",
+                vec![("Loading plugins…".to_owned(), subdued)],
+                size,
+            );
+        }
+    };
+    let ordered = plugins_ordered(plugins);
+    let options = plugin_options(&ordered);
+    let view = dialog::View::new(&options, &state.select.filter.text());
+    let mut panel = dialog::select_panel(
+        "Plugins",
+        &state.select,
+        &options,
+        &view,
+        size,
+        dialog::Layout::Page,
+    );
+    let width = panel.width;
+    let blank = |width| row(width, Vec::new());
+    let hint = row(
+        width,
+        vec![(
+            6,
+            "read-only · configured via plugins · enter details".into(),
+            style(crate::chrome::LABEL, PANEL, false),
+        )],
+    );
+    if view.order.is_empty() {
+        let message = if plugins.is_empty() {
+            "No plugins loaded"
+        } else {
+            "No plugins found"
+        };
+        panel.lines.truncate(dialog::LIST_TOP);
+        panel.lines.extend([
+            blank(width),
+            row(width, vec![(4, message.into(), subdued)]),
+            row(
+                width,
+                vec![(
+                    4,
+                    "Plugins are read-only and managed via configuration.".into(),
+                    subdued,
+                )],
+            ),
+            blank(width),
+            hint,
+            blank(width),
+            blank(width),
+        ]);
+        panel.lines.truncate(dialog::page_geometry(size).3);
+        return panel.paged(size);
+    }
+    panel.lines.push(hint);
+    panel.lines.extend([blank(width), blank(width)]);
+    panel.lines.truncate(dialog::page_geometry(size).3);
+    let mut panel = panel.paged(size);
+    if let (Some(left), Some(&index)) = (dialog::pane(width), view.order.get(state.select.selected))
+    {
+        let room = width.saturating_sub(left + 6 + dialog::INSET_RIGHT).max(1);
+        let rows = plugin_detail_rows(&ordered[index], room);
+        dialog::detail_pane(&mut panel, left, dialog::LIST_TOP, rows);
+    }
+    panel
 }
 
 fn dots_key(
@@ -2240,12 +3310,13 @@ pub(crate) fn panel(app: &App, dialog: &Dialog, size: (usize, usize)) -> Panel {
             let items = status_items(app);
             crate::listing::panel(&spec("Status", &items), list, size)
         }
+        Dialog::Plugins(plugins_dialog) => plugins_panel(app, plugins_dialog, size),
         Dialog::Debug { list, date, copied } => {
             let items = debug_items(app, date, *copied);
             crate::listing::panel(&spec("Debug", &items), list, size)
         }
         Dialog::Settings { list, values } => {
-            let (items, _) = settings_items(values, &list.filter.text());
+            let (items, _) = settings_items(app, values, &list.filter.text());
             let spec = Spec {
                 footer: crate::listing::keyed("←/→", "change"),
                 ..spec("Settings", &items)
@@ -2586,7 +3657,26 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
             Response::Telemetry(machine("telemetry.consent.get", json!({})).await)
         }
         Request::Monitoring(serial) => {
-            Response::Monitoring(serial, data(machine("monitoring.get", json!({})).await))
+            let started = Instant::now();
+            let result = data(machine("monitoring.get", json!({})).await);
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            Response::Monitoring(serial, result, Some(elapsed_ms))
+        }
+        Request::QuotaRefreshGet(serial) => {
+            perform_quota_refresh(serial, None, |operation, scope, input, limit| async move {
+                data(call(client, operation, scope, input, limit).await)
+            })
+            .await
+        }
+        Request::QuotaRefreshSet(serial, seconds) => {
+            perform_quota_refresh(
+                serial,
+                Some(seconds),
+                |operation, scope, input, limit| async move {
+                    data(call(client, operation, scope, input, limit).await)
+                },
+            )
+            .await
         }
         Request::Diagnostics => Response::Diagnostics(data(
             call(
@@ -2598,6 +3688,20 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
             )
             .await,
         )),
+        Request::Plugins(serial) => Response::Plugins(
+            serial,
+            data(
+                call(
+                    client,
+                    "plugin.list",
+                    Scope::Location(location.clone()),
+                    json!({"query":{}}),
+                    DOTS_TIMEOUT,
+                )
+                .await,
+            )
+            .and_then(|value| decode_plugins(&value)),
+        ),
         Request::Dots(serial, op) => {
             perform_dots(serial, op, |operation, scope, input, limit| async move {
                 data(call(client, operation, scope, input, limit).await)
@@ -2648,6 +3752,46 @@ where
     };
     let current = call("dots.get", Scope::Machine, json!({}), DOTS_TIMEOUT).await;
     Response::Dots(serial, changed, current)
+}
+
+async fn perform_quota_refresh<F>(
+    serial: u64,
+    set_seconds: Option<u32>,
+    mut call: impl FnMut(&'static str, Scope, Value, Duration) -> F,
+) -> Response
+where
+    F: std::future::Future<Output = Result<Value, String>>,
+{
+    let result = match set_seconds {
+        None => call(QUOTA_REFRESH_GET, Scope::Machine, json!({}), DOTS_TIMEOUT)
+            .await
+            .and_then(|value| decode_quota_refresh(&value)),
+        Some(seconds) => {
+            if !(QUOTA_REFRESH_MIN_SECONDS..=QUOTA_REFRESH_MAX_SECONDS).contains(&seconds) {
+                Err("Refresh interval must be between 1 and 86400 seconds.".to_owned())
+            } else {
+                call(
+                    QUOTA_REFRESH_SET,
+                    Scope::Machine,
+                    json!({"payload": {"refresh_interval_seconds": seconds}}),
+                    DOTS_WRITE_TIMEOUT,
+                )
+                .await
+                .and_then(|value| decode_quota_refresh(&value))
+                .and_then(|confirmed| {
+                    if confirmed.seconds != seconds {
+                        Err(
+                            "The backend did not confirm the requested quota refresh interval."
+                                .to_owned(),
+                        )
+                    } else {
+                        Ok(confirmed)
+                    }
+                })
+            }
+        }
+    };
+    Response::QuotaRefresh(serial, set_seconds, result)
 }
 
 async fn isolated_browser_status(
@@ -2874,14 +4018,56 @@ pub(crate) fn settle(app: &mut App, response: Response) -> Option<Request> {
                 value["consent"]["enabled"] == true || value["data"]["consent"]["enabled"] == true
             });
         }
-        Response::Monitoring(serial, result) => {
+        Response::Monitoring(serial, result, elapsed_ms) => {
+            if app.services.monitoring_pending == Some(serial) {
+                app.services.monitoring_pending = None;
+            }
             if serial == app.services.monitoring_serial {
+                if let Ok(value) = &result {
+                    app.services
+                        .monitor
+                        .record_from_monitoring(value, elapsed_ms);
+                }
                 app.services.monitoring = Some(result);
+                if app.online && status_open(&app.modal) {
+                    app.services.monitoring_refresh_at = Some(Instant::now() + MONITOR_REFRESH);
+                }
+            }
+        }
+        Response::QuotaRefresh(serial, requested, result) => {
+            if app.services.quota_refresh_writing == Some(serial) {
+                app.services.quota_refresh_writing = None;
+            }
+            if serial != app.services.quota_refresh_serial {
+                return None;
+            }
+            match result {
+                Ok(interval) => {
+                    app.services.quota_refresh = QuotaRefreshState::Ready(interval);
+                    app.services.quota_refresh_error = None;
+                }
+                Err(message) => {
+                    if requested.is_some() {
+                        app.services.quota_refresh_error = Some(message.clone());
+                        toast(app, Variant::Error, Some("Quota refresh"), message, 5000);
+                    } else {
+                        app.services.quota_refresh_error = None;
+                        app.services.quota_refresh = QuotaRefreshState::Failed(message);
+                    }
+                }
             }
         }
         Response::Diagnostics(result) => {
             if let Ok(Value::Array(list)) = result {
                 app.services.diagnostics = list;
+            }
+        }
+        Response::Plugins(serial, result) => {
+            if serial == app.services.plugins_serial {
+                app.services.plugins = match result {
+                    Ok(items) => PluginsState::Ready(items),
+                    Err(error) => PluginsState::Failed(error),
+                };
             }
         }
         Response::Dots(serial, changed, current) => {
@@ -2975,9 +4161,9 @@ pub(crate) fn palette_status(app: &App) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        App, BrowserOrigin, BrowserStatus, Command, Dialog, DotsOp, Info, Key, Location, Modal,
-        Next, Request, Response, Value, decode_isolated_browser_status, dialog, encode_qr, json,
-        key, open, palette_status, panel, settle, wire,
+        App, BrowserOrigin, BrowserStatus, Command, Dialog, DotsOp, Duration, Info, Instant, Key,
+        Location, Modal, Next, Request, Response, Value, decode_isolated_browser_status, dialog,
+        encode_qr, json, key, open, palette_status, panel, settle, wire,
     };
     use crate::{
         launch::Selection,
@@ -4408,9 +5594,10 @@ mod tests {
 
     #[test]
     fn settings_rows_explain_each_setting_in_the_description_column() {
-        let (canonical, _) = super::settings_items(&json!({}), "");
-        let (all, _) = super::settings_items(&json!({}), "x");
-        assert_eq!(all.len(), super::SETTINGS.len());
+        let app = app();
+        let (canonical, _) = super::settings_items(&app, &json!({}), "");
+        let (all, _) = super::settings_items(&app, &json!({}), "x");
+        assert_eq!(all.len(), super::SETTINGS.len() + 4);
         for item in canonical.iter().chain(&all) {
             assert!(
                 item.description
@@ -4462,7 +5649,7 @@ mod tests {
         };
         assert_eq!(values["theme"]["mode"], "dark");
         let mut app = opened(Command::Status, SIZE);
-        keys(&mut app, &vec![Key::Down; 5], SIZE);
+        keys(&mut app, &vec![Key::Down; 7], SIZE);
         app.press(Key::Enter, SIZE);
         assert!(matches!(app.modal, Modal::Mcp(_)));
     }
@@ -5192,6 +6379,752 @@ mod tests {
             &app.modal,
             Modal::Service(dialog) if matches!(dialog.as_ref(), Dialog::Status(_))
         ));
+    }
+
+    #[test]
+    fn runtime_monitor_records_real_samples_and_never_invents_values() {
+        let mut app = app();
+        let initial = super::status_items(&app);
+        for title in ["Round trip", "RSS", "CPU"] {
+            let row = initial.iter().find(|row| row.title == title).unwrap();
+            assert_eq!(row.footer, "No sample");
+            assert_eq!(row.description.as_deref(), Some("—"));
+        }
+
+        app.services.monitor.record_from_monitoring(
+            &json!({
+                "live": {
+                    "observedAtMs": 100,
+                    "roundTripMs": 22.0,
+                    "rssMb": 256.0,
+                    "cpuPct": 4.5
+                }
+            }),
+            None,
+        );
+        app.services.monitor.record_from_monitoring(
+            &json!({
+                "live": {
+                    "observedAtMs": 200,
+                    "roundTripMs": 44.0,
+                    "rssMb": 384.0,
+                    "cpuPct": 6.8
+                }
+            }),
+            None,
+        );
+        let sampled = super::status_items(&app);
+        let rtt = sampled
+            .iter()
+            .find(|row| row.title == "Round trip")
+            .unwrap();
+        assert_eq!(rtt.footer, "44.0 ms");
+        assert_eq!(rtt.description.as_deref(), Some("▁█"));
+        let rss = sampled.iter().find(|row| row.title == "RSS").unwrap();
+        assert_eq!(rss.footer, "384 MB");
+        let cpu = sampled.iter().find(|row| row.title == "CPU").unwrap();
+        assert_eq!(cpu.footer, "6.8%");
+    }
+
+    #[test]
+    fn status_dialog_opens_runtime_diagnostics_from_monitor_action() {
+        let size = (110, 50);
+        let mut app = app();
+        let _ = super::open(&mut app, Command::Status);
+        for ch in "Runtime diagnostics".chars() {
+            app.press(Key::Char(ch), size);
+        }
+        app.press(Key::Enter, size);
+        assert!(matches!(
+            &app.modal,
+            Modal::Service(dialog) if matches!(dialog.as_ref(), Dialog::Debug { .. })
+        ));
+    }
+
+    #[test]
+    fn settings_cycles_graphics_mode_without_local_quota_shadow() {
+        let mut app = app();
+        let mut values = json!({});
+        let (items, rows) = super::settings_items(&app, &values, "Graphics mode");
+        let graphics_pos = items
+            .iter()
+            .position(|item| item.title == "Graphics mode")
+            .expect("Graphics mode row");
+        assert_eq!(items[graphics_pos].footer, "kitty");
+        let super::SettingRow::Value(graphics_index) = rows[graphics_pos] else {
+            panic!("expected value setting row");
+        };
+        super::change(&mut app, &mut values, graphics_index, 1);
+        assert_eq!(values["terminal"]["graphics"], json!("text"));
+
+        let (quota_items, quota_rows) = super::settings_items(&app, &values, "Quota refresh");
+        let quota_pos = quota_items
+            .iter()
+            .position(|item| item.title == "Quota refresh")
+            .expect("Quota refresh row");
+        assert_eq!(quota_rows[quota_pos], super::SettingRow::QuotaRefresh);
+        assert_eq!(quota_items[quota_pos].footer, "Not loaded");
+        assert!(values.get("usage").is_none());
+    }
+
+    #[test]
+    fn office_settings_cycle_reset_and_open_office_floor() {
+        let mut app = app();
+        let mut values = json!({});
+        let (canonical, _) = super::settings_items(&app, &values, "");
+        for title in [
+            "Start view",
+            "Character labels",
+            "Follow selected character",
+            "Speech bubbles",
+            "Rendering quality",
+            "Open Office floor",
+            "Reset Office defaults",
+        ] {
+            assert!(
+                canonical.iter().any(|item| item.title == title),
+                "missing canonical Office setting row: {title}"
+            );
+        }
+
+        let cycle = |app: &mut App, values: &mut Value, title: &str, dir: i32| {
+            let (items, rows) = super::settings_items(app, values, title);
+            let pos = items
+                .iter()
+                .position(|item| item.title == title)
+                .unwrap_or_else(|| panic!("missing setting {title}"));
+            let super::SettingRow::Value(index) = rows[pos] else {
+                panic!("expected value row for {title}");
+            };
+            super::change(app, values, index, dir);
+        };
+
+        cycle(&mut app, &mut values, "Start view", 1);
+        cycle(&mut app, &mut values, "Character labels", -1);
+        cycle(&mut app, &mut values, "Follow selected character", -1);
+        cycle(&mut app, &mut values, "Speech bubbles", 1);
+        cycle(&mut app, &mut values, "Rendering quality", 1);
+
+        assert_eq!(values["office"]["start_view"], json!("office"));
+        assert_eq!(values["office"]["labels"], json!(false));
+        assert_eq!(values["office"]["follow"], json!(false));
+        assert_eq!(values["office"]["bubbles"], json!("excerpt"));
+        assert_eq!(values["office"]["quality"], json!("battery"));
+
+        let (updated, _) = super::settings_items(&app, &values, "office");
+        let footer_of = |title: &str| {
+            updated
+                .iter()
+                .find(|item| item.title == title)
+                .map(|item| item.footer.as_str())
+        };
+        assert_eq!(footer_of("Start view"), Some("office"));
+        assert_eq!(footer_of("Character labels"), Some("off"));
+        assert_eq!(footer_of("Follow selected character"), Some("off"));
+        assert_eq!(footer_of("Speech bubbles"), Some("completed text"));
+        assert_eq!(footer_of("Rendering quality"), Some("battery saver"));
+
+        let mut app = opened(Command::Settings, SIZE);
+        for ch in "Reset Office defaults".chars() {
+            app.press(Key::Char(ch), SIZE);
+        }
+        app.press(Key::Enter, SIZE);
+        let Modal::Service(dialog) = &app.modal else {
+            panic!("settings closed after Office reset");
+        };
+        let Dialog::Settings { values, .. } = dialog.as_ref() else {
+            panic!("settings dialog replaced after Office reset");
+        };
+        assert_eq!(values["office"]["start_view"], json!("conversation"));
+        assert_eq!(values["office"]["labels"], json!(true));
+        assert_eq!(values["office"]["follow"], json!(true));
+        assert_eq!(values["office"]["bubbles"], json!("status"));
+        assert_eq!(values["office"]["quality"], json!("standard"));
+
+        let mut app = opened(Command::Settings, SIZE);
+        for ch in "Open Office floor".chars() {
+            app.press(Key::Char(ch), SIZE);
+        }
+        app.press(Key::Enter, SIZE);
+        assert!(
+            matches!(app.modal, Modal::Swarm(_)),
+            "Open Office floor should transition directly to Team/Office"
+        );
+        let rendered = crate::view::frame(&app, SIZE)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Office"), "{rendered}");
+    }
+
+    #[compio::test]
+    async fn quota_refresh_reads_writes_rejects_unconfirmed_and_handles_denial() {
+        let mut app = app();
+        app.online = true;
+
+        let next = super::open(&mut app, Command::Settings);
+        let Next::Requests(requests) = next else {
+            panic!("opening settings online should fetch runtime quota refresh interval");
+        };
+        let [Request::QuotaRefreshGet(read_serial)] = requests.as_slice() else {
+            panic!("expected Request::QuotaRefreshGet, got {requests:?}");
+        };
+        assert_eq!(
+            super::quota_refresh_footer(&app.services),
+            "Loading",
+            "must never display an invented default before runtime reports"
+        );
+
+        let read_response =
+            super::perform_quota_refresh(*read_serial, None, |name, scope, input, limit| {
+                assert_eq!(name, "providerUsage.refreshInterval.get");
+                assert_eq!(scope, super::Scope::Machine);
+                assert_eq!(input, json!({}));
+                assert_eq!(limit, super::DOTS_TIMEOUT);
+                let descriptor = ycoding_protocol::OPERATIONS
+                    .iter()
+                    .find(|operation| operation.diagnostic_name == name)
+                    .expect("providerUsage.refreshInterval.get descriptor");
+                assert!(
+                    ycoding_protocol::domain_json::encode(
+                        &descriptor.request_type,
+                        &wire::encode(input),
+                        4096
+                    )
+                    .is_ok()
+                );
+                std::future::ready(Ok(json!({
+                    "refresh_interval_seconds": 300,
+                    "configured": false
+                })))
+            })
+            .await;
+        settle(&mut app, read_response);
+        assert_eq!(super::quota_refresh_footer(&app.services), "5 min");
+
+        let status_quota = super::status_items(&app)
+            .into_iter()
+            .find(|row| row.title == "Quota refresh")
+            .expect("Status Quota refresh row");
+        assert_eq!(status_quota.footer, "5 min");
+
+        for ch in "Quota refresh".chars() {
+            let _ = key(&mut app, Key::Char(ch), SIZE);
+        }
+        let next = key(&mut app, Key::Right, SIZE);
+        let Next::Requests(requests) = next else {
+            panic!("cycling Quota refresh should issue providerUsage.refreshInterval.set");
+        };
+        let [Request::QuotaRefreshSet(write_serial, 600)] = requests.as_slice() else {
+            panic!("expected Request::QuotaRefreshSet(_, 600), got {requests:?}");
+        };
+        assert_eq!(super::quota_refresh_footer(&app.services), "Saving…");
+
+        let unconfirmed =
+            super::perform_quota_refresh(*write_serial, Some(600), |name, scope, input, limit| {
+                assert_eq!(name, "providerUsage.refreshInterval.set");
+                assert_eq!(scope, super::Scope::Machine);
+                assert_eq!(input, json!({"payload": {"refresh_interval_seconds": 600}}));
+                assert_eq!(limit, super::DOTS_WRITE_TIMEOUT);
+                let descriptor = ycoding_protocol::OPERATIONS
+                    .iter()
+                    .find(|operation| operation.diagnostic_name == name)
+                    .expect("providerUsage.refreshInterval.set descriptor");
+                assert!(
+                    ycoding_protocol::domain_json::encode(
+                        &descriptor.request_type,
+                        &wire::encode(input),
+                        4096
+                    )
+                    .is_ok()
+                );
+                std::future::ready(Ok(json!({
+                    "refresh_interval_seconds": 300,
+                    "configured": true
+                })))
+            })
+            .await;
+        assert!(matches!(
+            unconfirmed,
+            Response::QuotaRefresh(_, Some(600), Err(_))
+        ));
+        settle(&mut app, unconfirmed);
+        assert_eq!(
+            super::quota_refresh_footer(&app.services),
+            "5 min",
+            "unconfirmed write must preserve last reported runtime value"
+        );
+
+        let next = key(&mut app, Key::Right, SIZE);
+        let Next::Requests(requests) = next else {
+            panic!("retry after unconfirmed write should issue set");
+        };
+        let [Request::QuotaRefreshSet(ok_serial, 600)] = requests.as_slice() else {
+            panic!("expected Request::QuotaRefreshSet(_, 600), got {requests:?}");
+        };
+        let confirmed = super::perform_quota_refresh(*ok_serial, Some(600), |_, _, _, _| {
+            std::future::ready(Ok(json!({
+                "refresh_interval_seconds": 600,
+                "configured": true
+            })))
+        })
+        .await;
+        settle(&mut app, confirmed);
+        assert_eq!(super::quota_refresh_footer(&app.services), "10 min");
+
+        let next = key(&mut app, Key::Right, SIZE);
+        let Next::Requests(requests) = next else {
+            panic!("cycling from 600s should request 1800s");
+        };
+        let [Request::QuotaRefreshSet(denied_serial, 1_800)] = requests.as_slice() else {
+            panic!("expected Request::QuotaRefreshSet(_, 1800), got {requests:?}");
+        };
+        let denied = super::perform_quota_refresh(*denied_serial, Some(1_800), |_, _, _, _| {
+            std::future::ready(Err(
+                "Remote clients cannot change the provider quota refresh interval.".to_owned(),
+            ))
+        })
+        .await;
+        settle(&mut app, denied);
+        assert_eq!(
+            super::quota_refresh_footer(&app.services),
+            "10 min",
+            "denied write must preserve last reported runtime value"
+        );
+        assert!(
+            app.actions.toast.as_ref().is_some_and(|toast| toast
+                .message
+                .contains("Remote clients cannot change the provider quota refresh interval")),
+            "denial must surface a visible toast"
+        );
+
+        let mut called = false;
+        let out_of_range = super::perform_quota_refresh(99, Some(0), |_, _, _, _| {
+            called = true;
+            std::future::ready(Ok(json!({})))
+        })
+        .await;
+        assert!(
+            !called,
+            "out-of-range interval must fail before calling backend"
+        );
+        assert!(matches!(
+            out_of_range,
+            Response::QuotaRefresh(99, Some(0), Err(_))
+        ));
+    }
+
+    #[test]
+    fn runtime_monitor_supports_live_sample_polling_and_clear_path() {
+        let size = (110, 50);
+        let mut app = app();
+        app.online = true;
+
+        let next = super::open(&mut app, Command::Status);
+        let Next::Requests(requests) = next else {
+            panic!("opening status should request monitoring");
+        };
+        let serial = requests
+            .iter()
+            .find_map(|req| match req {
+                Request::Monitoring(serial) => Some(*serial),
+                _ => None,
+            })
+            .expect("initial Request::Monitoring");
+        assert!(super::monitor_refresh_at(&app).is_none());
+
+        settle(
+            &mut app,
+            Response::Monitoring(
+                serial,
+                Ok(json!({
+                    "live": {
+                        "observedAtMs": 100,
+                        "rssMb": 256.0,
+                        "cpuPct": 4.2
+                    }
+                })),
+                Some(18.4),
+            ),
+        );
+        assert_eq!(app.services.monitor.len(), 1);
+        assert!(super::monitor_refresh_at(&app).is_some());
+        let sampled = super::status_items(&app);
+        let rtt = sampled
+            .iter()
+            .find(|row| row.title == "Round trip")
+            .expect("Round trip row");
+        assert_eq!(rtt.footer, "18.4 ms");
+
+        app.services.monitoring_refresh_at =
+            Some(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
+        let due = super::monitor_due(&mut app);
+        let Some(Request::Monitoring(poll_serial)) = due else {
+            panic!("expected due monitoring poll request");
+        };
+        assert_ne!(poll_serial, serial);
+        assert!(super::monitor_due(&mut app).is_none());
+
+        settle(
+            &mut app,
+            Response::Monitoring(
+                poll_serial,
+                Ok(json!({
+                    "live": {
+                        "observedAtMs": 200,
+                        "rssMb": 300.0,
+                        "cpuPct": 5.0
+                    }
+                })),
+                Some(24.0),
+            ),
+        );
+        assert_eq!(app.services.monitor.len(), 2);
+
+        for ch in "Sample monitor".chars() {
+            let _ = key(&mut app, Key::Char(ch), size);
+        }
+        let manual = key(&mut app, Key::Enter, size);
+        let Next::Requests(manual_reqs) = manual else {
+            panic!("Sample monitor action should emit Request::Monitoring");
+        };
+        let [Request::Monitoring(manual_serial)] = manual_reqs.as_slice() else {
+            panic!("expected single Request::Monitoring, got {manual_reqs:?}");
+        };
+        settle(
+            &mut app,
+            Response::Monitoring(
+                *manual_serial,
+                Ok(json!({"live": {"rssMb": 310.0, "cpuPct": 5.5}})),
+                Some(15.2),
+            ),
+        );
+        assert_eq!(app.services.monitor.len(), 3);
+
+        let _ = super::open(&mut app, Command::Status);
+        for ch in "Clear monitor history".chars() {
+            let _ = key(&mut app, Key::Char(ch), size);
+        }
+        let _ = key(&mut app, Key::Enter, size);
+        assert_eq!(app.services.monitor.len(), 0);
+        let cleared = super::status_items(&app);
+        for title in ["Round trip", "RSS", "CPU"] {
+            let row = cleared.iter().find(|row| row.title == title).unwrap();
+            assert_eq!(row.footer, "No sample");
+            assert_eq!(row.description.as_deref(), Some("—"));
+        }
+
+        super::monitor_disconnected(&mut app);
+        assert!(super::monitor_refresh_at(&app).is_none());
+        assert!(super::monitor_due(&mut app).is_none());
+    }
+
+    #[test]
+    fn settings_exposes_voice_and_audio_with_no_session_and_routes_to_voice_modal() {
+        let mut app = App::new(
+            Location {
+                directory: "/tmp/ycoding/settings-no-session".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.online = true;
+        app.capabilities = crate::meeting::Capabilities::from_value(json!({
+            "voice_enabled": true,
+            "voice_configured": true,
+            "voice_provider": "openai",
+            "voice_profile": "work-openai",
+        }));
+        assert!(app.id.is_none());
+
+        let expected_route = app.voice.route_summary(&app.capabilities);
+        let _ = super::open(&mut app, Command::Settings);
+        for ch in "voice".chars() {
+            let next = super::key(&mut app, Key::Char(ch), SIZE);
+            assert!(matches!(next, Next::None));
+        }
+        let rendered = render(&app, SIZE);
+        assert!(rendered.contains("Voice & audio"), "{rendered}");
+        if !expected_route.is_empty() {
+            assert!(rendered.contains(&expected_route), "{rendered}");
+        }
+        assert!(matches!(super::key(&mut app, Key::Left, SIZE), Next::None));
+        assert!(matches!(super::key(&mut app, Key::Right, SIZE), Next::None));
+        assert!(matches!(app.modal, Modal::Service(_)));
+
+        let next = super::key(&mut app, Key::Enter, SIZE);
+        assert!(matches!(next, Next::Voice));
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn status_plugins_row_does_not_fabricate_zero_loaded_and_opens_read_only_inspector() {
+        let mut app = opened(Command::Status, SIZE);
+        let initial = render(&app, SIZE);
+        assert!(initial.contains("Plugins"), "{initial}");
+        assert!(
+            !initial.contains("0 loaded"),
+            "Status must not fabricate 0 loaded before plugin.list settles:\n{initial}"
+        );
+
+        for ch in "Plugins".chars() {
+            let _ = key(&mut app, Key::Char(ch), SIZE);
+        }
+        let next = key(&mut app, Key::Enter, SIZE);
+        assert!(matches!(next, Next::Requests(_)));
+        let plugins_view = render(&app, SIZE);
+        assert!(plugins_view.contains("Plugins"), "{plugins_view}");
+        assert!(!plugins_view.contains("Status"), "{plugins_view}");
+    }
+
+    #[test]
+    fn status_displays_real_plugin_inventory_and_opens_plugins_page() {
+        let mut app = app();
+        let next = super::open(&mut app, Command::Status);
+        let Next::Requests(requests) = next else {
+            panic!("Status should request telemetry, diagnostics, monitoring and plugins");
+        };
+        let plugin_serial = requests
+            .iter()
+            .find_map(|request| match request {
+                Request::Plugins(serial) => Some(*serial),
+                _ => None,
+            })
+            .expect("Status open must request plugin.list");
+
+        let decoded = super::decode_plugins(&json!([
+            {
+                "id": "ycoding.scrap",
+                "kind": "builtin",
+                "tools": ["scrap.open", "scrap.save"]
+            },
+            {
+                "id": "acme.lint",
+                "kind": "extension",
+                "tools": ["lint.check"]
+            }
+        ]))
+        .expect("valid plugin.list payload");
+        settle(&mut app, Response::Plugins(plugin_serial, Ok(decoded)));
+
+        let rendered = render(&app, SIZE);
+        assert!(rendered.contains("Plugins"), "{rendered}");
+        assert!(rendered.contains("2 loaded · 3 tools"), "{rendered}");
+        assert!(!rendered.contains("0 loaded"), "{rendered}");
+
+        for ch in "Plugins".chars() {
+            let _ = key(&mut app, Key::Char(ch), SIZE);
+        }
+        let opened = key(&mut app, Key::Enter, SIZE);
+        assert!(matches!(opened, Next::Requests(_)));
+        assert!(matches!(
+            &app.modal,
+            Modal::Service(dialog) if matches!(dialog.as_ref(), Dialog::Plugins(_))
+        ));
+    }
+
+    #[test]
+    fn plugins_page_searches_renders_details_and_stays_read_only_across_widths() {
+        let mut app = app();
+        let Next::Requests(requests) = super::open(&mut app, Command::Plugins) else {
+            panic!("Command::Plugins should request plugin.list");
+        };
+        let [Request::Plugins(serial)] = requests.as_slice() else {
+            panic!("expected single Request::Plugins, got {requests:?}");
+        };
+        let decoded = super::decode_plugins(&json!([
+            {
+                "id": "ycoding.scrap",
+                "kind": "builtin",
+                "tools": ["scrap.open", "scrap.save"]
+            },
+            {
+                "id": "acme.deploy",
+                "kind": "extension",
+                "tools": ["deploy.preview", "deploy.status"]
+            },
+            {
+                "id": "acme.unreported",
+                "kind": "extension"
+            },
+            {
+                "id": "acme.empty",
+                "kind": "extension",
+                "tools": []
+            }
+        ]))
+        .expect("decoded plugin.list array");
+        settle(&mut app, Response::Plugins(*serial, Ok(decoded)));
+
+        let wide_size = (114, 50);
+        let narrow_size = (110, 50);
+
+        let wide = render(&app, wide_size);
+        assert!(wide.contains("Plugins"), "{wide}");
+        assert!(wide.contains("ycoding.scrap"), "{wide}");
+        assert!(wide.contains("acme.deploy"), "{wide}");
+        assert!(wide.contains("acme.unreported"), "{wide}");
+        assert!(wide.contains("tools unreported"), "{wide}");
+        assert!(wide.contains("acme.empty"), "{wide}");
+        assert!(wide.contains("0 tools"), "{wide}");
+        assert!(wide.contains("Built-in"), "{wide}");
+        assert!(wide.contains("Read-only"), "{wide}");
+        assert!(wide.contains("scrap.open"), "{wide}");
+
+        for ch in "acme.unreported".chars() {
+            assert!(matches!(
+                key(&mut app, Key::Char(ch), wide_size),
+                Next::None
+            ));
+        }
+        let unreported_wide = render(&app, wide_size);
+        assert!(unreported_wide.contains("Unreported"), "{unreported_wide}");
+        assert!(
+            !unreported_wide.contains("Supplied tools (0)"),
+            "{unreported_wide}"
+        );
+
+        let _ = super::open(&mut app, Command::Plugins);
+        for ch in "deploy.preview".chars() {
+            assert!(matches!(
+                key(&mut app, Key::Char(ch), wide_size),
+                Next::None
+            ));
+        }
+        let filtered = render(&app, wide_size);
+        assert!(filtered.contains("acme.deploy"), "{filtered}");
+        assert!(filtered.contains("deploy.preview"), "{filtered}");
+        assert!(filtered.contains("deploy.status"), "{filtered}");
+        assert!(!filtered.contains("ycoding.scrap"), "{filtered}");
+
+        let narrow_list = render(&app, narrow_size);
+        assert!(narrow_list.contains("acme.deploy"), "{narrow_list}");
+        assert!(!narrow_list.contains("Read-only"), "{narrow_list}");
+        assert!(matches!(key(&mut app, Key::Enter, narrow_size), Next::None));
+        let narrow_110_detail = render(&app, narrow_size);
+        assert!(
+            narrow_110_detail.contains("Plugin: acme.deploy"),
+            "{narrow_110_detail}"
+        );
+        assert!(
+            narrow_110_detail.contains("Extension"),
+            "{narrow_110_detail}"
+        );
+        assert!(
+            narrow_110_detail.contains("Read-only"),
+            "{narrow_110_detail}"
+        );
+        assert!(
+            narrow_110_detail.contains("deploy.preview"),
+            "{narrow_110_detail}"
+        );
+        assert!(
+            narrow_110_detail.contains("deploy.status"),
+            "{narrow_110_detail}"
+        );
+        assert!(matches!(
+            key(&mut app, Key::Escape, narrow_size),
+            Next::None
+        ));
+
+        assert!(matches!(key(&mut app, Key::Enter, (80, 24)), Next::None));
+        let narrow_detail = render(&app, (80, 24));
+        assert!(
+            narrow_detail.contains("Plugin: acme.deploy"),
+            "{narrow_detail}"
+        );
+        assert!(narrow_detail.contains("Extension"), "{narrow_detail}");
+        assert!(narrow_detail.contains("Read-only"), "{narrow_detail}");
+        assert!(narrow_detail.contains("deploy.preview"), "{narrow_detail}");
+        assert!(narrow_detail.contains("deploy.status"), "{narrow_detail}");
+        assert!(matches!(
+            key(&mut app, Key::Char(' '), (80, 24)),
+            Next::None
+        ));
+        assert!(matches!(key(&mut app, Key::Escape, (80, 24)), Next::None));
+        assert!(matches!(
+            &app.modal,
+            Modal::Service(dialog) if matches!(dialog.as_ref(), Dialog::Plugins(_))
+        ));
+        assert!(matches!(key(&mut app, Key::Escape, (80, 24)), Next::None));
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn plugins_decode_protects_paths_and_secrets_and_retries_on_error() {
+        let decoded = super::decode_plugins(&json!([
+            {
+                "id": "acme.safe",
+                "kind": "extension",
+                "tools": [
+                    "safe.tool",
+                    "rel/path.tool",
+                    "dir\\tool",
+                    "/Users/alice/private/tool.sh",
+                    "~/secret/bin",
+                    "https://internal.local/token=abc",
+                    "bad\ntool",
+                    "bad\x1btool",
+                    "sk-live-secret-token",
+                    "ghp_secret123456",
+                    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig",
+                    "safe.tool"
+                ],
+                "path": "/Users/alice/.ycoding/plugins/acme",
+                "secret": "sk-live-secret-token"
+            },
+            {
+                "id": "acme.unreported",
+                "kind": "extension"
+            },
+            {
+                "id": "acme.empty",
+                "kind": "extension",
+                "tools": []
+            },
+            {
+                "id": "rel/bad-plugin",
+                "kind": "extension",
+                "tools": ["ignored.tool"]
+            },
+            {
+                "id": "/Users/alice/bad-path-plugin",
+                "kind": "extension",
+                "tools": ["ignored.tool"]
+            }
+        ]))
+        .expect("sanitized plugins");
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded[0].id, "acme.safe");
+        assert_eq!(decoded[0].tools, Some(vec!["safe.tool".to_owned()]));
+        assert_eq!(decoded[1].id, "acme.unreported");
+        assert_eq!(decoded[1].tools, None);
+        assert_eq!(decoded[2].id, "acme.empty");
+        assert_eq!(decoded[2].tools, Some(Vec::new()));
+
+        let mut app = app();
+        let Next::Requests(requests) = super::open(&mut app, Command::Plugins) else {
+            panic!("expected Request::Plugins");
+        };
+        let [Request::Plugins(serial)] = requests.as_slice() else {
+            panic!("expected single Request::Plugins");
+        };
+        settle(
+            &mut app,
+            Response::Plugins(*serial, Err("plugin.list unavailable".into())),
+        );
+        let failed = render(&app, SIZE);
+        assert!(failed.contains("Could not load plugins"), "{failed}");
+        assert!(failed.contains("Press r to retry."), "{failed}");
+        assert!(!failed.contains("/Users/alice"), "{failed}");
+        assert!(!failed.contains("sk-live-secret-token"), "{failed}");
+
+        let retry = key(&mut app, Key::Char('r'), SIZE);
+        assert!(
+            matches!(retry, Next::Requests(reqs) if matches!(reqs.as_slice(), [Request::Plugins(_)]))
+        );
     }
 }
 

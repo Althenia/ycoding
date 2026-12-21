@@ -648,12 +648,12 @@ for (const width of [320, 390, 768, 1200, 1440]) {
   }, 30_000)
 }
 
-for (const route of ["focus", "context", "office", "settings"]) for (const width of [320, 390, 768, 1440]) {
+for (const route of ["focus", "context", "office", "sessions"]) for (const width of [320, 390, 768, 1440]) {
   if (route === "office" && width < 768) continue
   test(`Daedalus footer: Commands and neighbors fit before focus in ${route} at ${width}px`, async () => {
     const page = await browser.openPage()
     const host = route === "focus" || route === "context" ? ".composer-toolbar__items" : ".status-footer--standalone"
-    const view = route === "settings" ? "view=settings" : route === "office" ? "view=chat&presentation=office" : `view=chat&sessionView=focus${route === "context" ? "&footerContext=1" : ""}`
+    const view = route === "sessions" ? "view=sessions" : route === "office" ? "view=chat&presentation=office" : `view=chat&sessionView=focus${route === "context" ? "&footerContext=1" : ""}`
     try {
       await page.setViewport(width, width < 768 ? 844 : 900)
       await page.setCoarsePointer(width <= 820)

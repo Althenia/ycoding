@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct TurnEntry {
     pub index: usize,
     pub message_id: String,
+    pub consumed: bool,
     pub prompt_text: String,
     pub preview: String,
     pub reply_count: usize,
@@ -58,6 +59,7 @@ pub(super) fn collect_turns(messages: &[ui::Message]) -> Vec<TurnEntry> {
             turns.push(TurnEntry {
                 index: turns.len() + 1,
                 message_id: message.id.clone(),
+                consumed: message.delivery == ui::DeliveryStatus::Read,
                 preview: preview_line(&prompt_text),
                 prompt_text,
                 reply_count: 0,
@@ -193,6 +195,7 @@ pub(super) fn render(
             .into_any_element();
     };
 
+    let source = view::fork_source(state);
     let all_turns = collect_turns(messages);
     let turns = filter_turns(&all_turns, query);
 
@@ -294,6 +297,22 @@ pub(super) fn render(
                     !turn.prompt_text.is_empty(),
                     Event::CopyText(turn.prompt_text.clone(), "Prompt copied."),
                 ));
+            if let Some(source) = source.filter(|_| {
+                turn.consumed && crate::workspace::valid_fork_boundary(&turn.message_id)
+            }) {
+                actions = actions.child(buttons.action_id(
+                    format!("prompt-map-fork-turn-{}", turn.message_id),
+                    "Fork before prompt",
+                    can_write,
+                    Event::Manage(ui::SessionManage::ForkAt {
+                        session_id: source.page.session.clone(),
+                        message_id: turn.message_id.clone(),
+                        epoch: source.page.epoch.clone(),
+                        revision: source.revision,
+                        generation: source.generation,
+                    }),
+                ));
+            }
             if turn.tool_count > 0 {
                 actions = actions.child(buttons.action_id(
                     format!("prompt-map-tools-{}", turn.message_id),
@@ -346,7 +365,7 @@ pub(super) fn render(
         div()
             .text_size(px(11.5))
             .text_color(rgb(palette.tertiary_ink))
-            .child("Jumping preserves a return anchor in the workspace header. Fork session forks the current Session (per-turn boundary fork is not exposed by Desktop SessionManage)."),
+            .child("After jumping, return from the workspace header. Fork before prompt copies only earlier messages. Fork session copies the full conversation."),
     )
     .into_any_element()
 }
@@ -407,6 +426,45 @@ mod tests {
         assert!(!turns[0].preview.contains("PRIVATE THOUGHT"));
         assert_eq!(filter_turns(&turns, "fonts").len(), 1);
         assert_eq!(filter_turns(&turns, "turn 2")[0].message_id, "u2");
+    }
+
+    #[gpui::test]
+    fn turn_fork_controls_are_distinct_from_whole_session_and_exclude_unread(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct View(State, Rc<dyn Fn(Event)>);
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                render(
+                    &self.0,
+                    "",
+                    None,
+                    true,
+                    &ToolControls {
+                        palette: presentation::shell_palette("dark", true),
+                        emit: self.1.clone(),
+                    },
+                )
+            }
+        }
+        let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sent = events.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| {
+            View(
+                crate::ui_state_tests::fork_source(),
+                Rc::new(move |event| sent.borrow_mut().push(event)),
+            )
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("prompt-map-fork-session").is_some());
+        assert!(cx.debug_bounds("prompt-map-fork-turn-msg_first").is_some());
+        let selected = cx.debug_bounds("prompt-map-fork-turn-msg_second").unwrap();
+        cx.simulate_click(selected.center(), Default::default());
+        cx.run_until_parked();
+        assert!(
+            matches!(&events.borrow()[..], [Event::Manage(change)] if change.prompt().contains("msg_second"))
+        );
+        assert!(cx.debug_bounds("prompt-map-fork-turn-msg_unread").is_none());
     }
 
     #[gpui::test]

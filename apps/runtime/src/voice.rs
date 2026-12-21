@@ -13,8 +13,14 @@ use std::{
 use ycoding_core::{
     exec,
     platform::interaction::{Value, planner::SpeechOutput},
-    resources::config::{VoiceCloudProvider, VoiceRouteSettings, VoiceSettings},
+    resources::{
+        catalog::Catalog,
+        config::{Configuration, VoiceCloudProvider, VoiceRouteSettings, VoiceSettings},
+        credential::{Info, Service as Credentials},
+        model::account_identity,
+    },
     session::{
+        prompt_cache::{canonical_json, sha256},
         store::Service,
         voice::{Binding, Error, Receipt},
     },
@@ -32,6 +38,7 @@ use ycoding_core::{
         voice::{Playback, preview_sample},
     },
 };
+use ycoding_protocol::v5;
 
 #[cfg(test)]
 mod tests;
@@ -108,6 +115,191 @@ impl Drop for Lease {
     }
 }
 
+fn permitted(catalog: &Catalog, vendor: &str) -> bool {
+    catalog.provider_permitted(&provider::Id(vendor.into())) && !catalog.builtin_disabled(vendor)
+}
+
+fn profile_info(credentials: &Credentials, vendor: &str, label: &str) -> Result<Info, VoiceError> {
+    let mut matching = credentials
+        .list(&vendor.into())
+        .map_err(|_| VoiceError::Unavailable)?
+        .into_iter()
+        .filter(|row| row.label().as_str() == Some(label));
+    match (matching.next(), matching.next()) {
+        (Some(info), None) => Ok(info),
+        _ => Err(VoiceError::ProfileRequired),
+    }
+}
+
+fn voice_key(info: &Info) -> Result<String, VoiceError> {
+    match info
+        .secret()
+        .domain()
+        .map_err(|_| VoiceError::Unavailable)?
+    {
+        credential::Value::Key(value) => value
+            .key
+            .as_str()
+            .filter(|key| !key.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or(VoiceError::ProfileRequired),
+        credential::Value::OAuth(_) => Err(VoiceError::ProfileRequired),
+    }
+}
+
+fn configured_route(settings: &VoiceSettings, provider: VoiceCloudProvider) -> &VoiceRouteSettings {
+    match provider {
+        VoiceCloudProvider::OpenAi => &settings.openai,
+        VoiceCloudProvider::Google => &settings.google,
+    }
+}
+
+fn safe_display(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.len() <= 128
+        && !value.contains("sk-")
+        && !value.contains("AIza")
+        && !value.starts_with("credential_")
+        && !value.starts_with("cred_")
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+}
+
+struct RouteChoice {
+    choice: v5::VoiceRouteChoice,
+    key: Credential,
+}
+
+fn configured_choices(
+    global: &Configuration,
+    location: &Configuration,
+    catalog: &Catalog,
+    credentials: &Credentials,
+    requested: Option<&str>,
+) -> Result<Vec<RouteChoice>, VoiceError> {
+    let current = global.snapshot().map_err(|_| VoiceError::Denied)?;
+    if [&current, location].iter().any(|config| {
+        config.diagnostics.iter().any(|diagnostic| {
+            diagnostic.reason.0.as_str() == Some("invalid-json")
+                || diagnostic
+                    .json_path
+                    .as_ref()
+                    .and_then(|path| path.as_str())
+                    .is_some_and(|path| {
+                        path == "$.voice"
+                            || path.starts_with("$.voice.")
+                            || path.starts_with("$.experimental.policies")
+                    })
+        })
+    }) {
+        return Err(VoiceError::Denied);
+    }
+    if current
+        .live_control_checked()
+        .is_none_or(|settings| settings.local_only)
+    {
+        return Err(VoiceError::Denied);
+    }
+    let settings = current.voice();
+    let local = location.voice();
+    if !settings.enable || !local.enable {
+        return Err(VoiceError::Disabled);
+    }
+    let global_policy =
+        Catalog::from_config(Vec::new(), &current).map_err(|_| VoiceError::Denied)?;
+    let local_policy =
+        Catalog::from_config(Vec::new(), location).map_err(|_| VoiceError::Denied)?;
+    let revision = sha256(&canonical_json(&settings.encode()));
+    let mut choices = Vec::new();
+    for provider in [VoiceCloudProvider::Google, VoiceCloudProvider::OpenAi] {
+        let vendor = provider.as_str();
+        if requested.is_some_and(|requested| requested != vendor) {
+            continue;
+        }
+        let route = configured_route(&settings, provider);
+        let Some(label) = route
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| safe_display(label))
+        else {
+            continue;
+        };
+        let model = match provider {
+            VoiceCloudProvider::Google => {
+                route.model.strip_prefix("models/").unwrap_or(&route.model)
+            }
+            VoiceCloudProvider::OpenAi => &route.model,
+        };
+        if !safe_display(model)
+            || model == "gemini-4-live-translate"
+            || !model.is_ascii()
+            || model.contains(' ')
+            || configured_route(&local, provider) != route
+            || !permitted(&global_policy, vendor)
+            || !permitted(&local_policy, vendor)
+            || !permitted(catalog, vendor)
+        {
+            continue;
+        }
+        let Ok(info) = profile_info(credentials, vendor, label) else {
+            continue;
+        };
+        let Ok(key) = voice_key(&info) else { continue };
+        if key.chars().any(char::is_control)
+            || [label, model].iter().any(|text| {
+                text.contains(key.as_str())
+                    || info.id().as_str().is_some_and(|id| text.contains(id))
+            })
+        {
+            continue;
+        }
+        let account = account_identity(&info);
+        let token = sha256(&format!(
+            "voice/v1:{vendor}:{revision}:{}:{}:{}",
+            account.as_str().ok_or(VoiceError::Unavailable)?,
+            info.generation(),
+            info.account_generation()
+        ));
+        choices.push(RouteChoice {
+            choice: v5::VoiceRouteChoice {
+                provider: vendor.into(),
+                label: label.into(),
+                model: model.into(),
+                token,
+                selected: provider == local.provider,
+            },
+            key: Credential::value(key),
+        });
+    }
+    Ok(choices)
+}
+
+pub(crate) fn routes(
+    core: &crate::Core,
+    location: &Configuration,
+    catalog: &Catalog,
+) -> v5::VoiceRoutes {
+    let Some(global) = core.global_configuration.as_deref() else {
+        return v5::VoiceRoutes::default();
+    };
+    let choices = configured_choices(global, location, catalog, &core.credentials, None)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|route| route.choice)
+        .collect::<Vec<_>>();
+    let tokens = choices
+        .iter()
+        .map(|choice| choice.token.as_str())
+        .collect::<String>();
+    let revision = sha256(&format!("{}:{tokens}", location.voice().provider.as_str()));
+    v5::VoiceRoutes {
+        choices,
+        revision: Some(revision),
+    }
+}
+
 impl Coordinator {
     pub(crate) fn new(env: &BTreeMap<String, String>) -> Self {
         let _ = env;
@@ -148,15 +340,14 @@ impl Coordinator {
         if !settings.enable {
             return Err(VoiceError::Disabled);
         }
-        let matches_provider = matches!(
-            (settings.provider, start.provider),
-            (VoiceCloudProvider::OpenAi, VoiceProvider::OpenAIRealtime)
-                | (VoiceCloudProvider::Google, VoiceProvider::GeminiLive)
-        );
-        if !matches_provider {
+        let requested = match start.provider {
+            VoiceProvider::OpenAIRealtime => VoiceCloudProvider::OpenAi,
+            VoiceProvider::GeminiLive => VoiceCloudProvider::Google,
+        };
+        if settings.provider != requested && start.options.route_token.is_none() {
             return Err(VoiceError::Unsupported);
         }
-        let selected: &VoiceRouteSettings = settings.selected();
+        let selected = configured_route(settings, requested);
         let Some(profile) = selected
             .profile
             .as_deref()
@@ -166,7 +357,7 @@ impl Coordinator {
         else {
             return Err(VoiceError::ProfileRequired);
         };
-        let (provider, endpoint, vendor) = match settings.provider {
+        let (provider, endpoint, vendor) = match requested {
             VoiceCloudProvider::Google => (
                 live::Provider::GeminiLive,
                 live::GEMINI_LIVE_ENDPOINT,
@@ -280,6 +471,9 @@ impl VoiceHandler for Coordinator {
                 .await
                 .ok()
                 .and_then(Result::ok);
+            if options.route_token.is_some() && snapshot.is_none() {
+                return Err(VoiceError::Denied);
+            }
             let active_config = snapshot.as_ref().unwrap_or(&fallback);
             let voice_settings = active_config.voice();
             let coordinator = Coordinator {
@@ -359,35 +553,29 @@ impl VoiceHandler for Coordinator {
                     .map_err(|_| VoiceError::Denied)?,
                 ),
             };
-            if !catalog.provider_permitted(&provider::Id(vendor.into()))
-                || catalog.builtin_disabled(vendor)
-            {
+            if !permitted(&catalog, vendor) {
                 return Err(VoiceError::Denied);
             }
             let credentials = context.core.credentials.clone();
+            let route_token = options.route_token.clone();
+            let global = context.core.global_configuration.clone();
             let key = exec::spawn_blocking(move || {
-                let mut matching = credentials
-                    .list(&vendor.into())
-                    .map_err(|_| VoiceError::Unavailable)?
+                if let Some(token) = route_token {
+                    let global = global.ok_or(VoiceError::Denied)?;
+                    return configured_choices(
+                        &global,
+                        snapshot.as_ref().ok_or(VoiceError::Denied)?,
+                        &catalog,
+                        &credentials,
+                        Some(vendor),
+                    )?
                     .into_iter()
-                    .filter(|row| row.label().as_str() == Some(profile.as_str()));
-                let info = match (matching.next(), matching.next()) {
-                    (Some(info), None) => info,
-                    _ => return Err(VoiceError::ProfileRequired),
-                };
-                match info
-                    .secret()
-                    .domain()
-                    .map_err(|_| VoiceError::Unavailable)?
-                {
-                    credential::Value::Key(value) => value
-                        .key
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(Credential::value)
-                        .ok_or(VoiceError::ProfileRequired),
-                    credential::Value::OAuth(_) => Err(VoiceError::ProfileRequired),
+                    .find(|route| route.choice.token == token)
+                    .map(|route| route.key)
+                    .ok_or(VoiceError::Denied);
                 }
+                let info = profile_info(&credentials, vendor, &profile)?;
+                voice_key(&info).map(Credential::value)
             })
             .await
             .map_err(|_| VoiceError::Unavailable)??;

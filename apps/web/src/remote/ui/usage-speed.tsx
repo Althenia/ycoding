@@ -95,10 +95,10 @@ export function GenerationOverview(props: { readonly live: UsageLive | undefined
   </section>
 }
 
-export function UsageTrends(props: { readonly daily: UsageReport | undefined; readonly now: number; readonly timeZone: string | undefined; readonly zoneLabel: string; readonly scope?: string | undefined }) {
-  const days = createMemo(() => trendDays(props.daily, props.now, props.timeZone))
+export function UsageTrends(props: { readonly periodDays: number; readonly daily: UsageReport | undefined; readonly now: number; readonly timeZone: string | undefined; readonly zoneLabel: string; readonly scope?: string | undefined }) {
+  const days = createMemo(() => trendDays(props.daily, props.now, props.timeZone).slice(-props.periodDays))
   const labels = () => days().map((day) => day.key)
-  const note = () => `${props.zoneLabel} days · last 30${props.scope === undefined ? "" : ` · ${props.scope}`}`
+  const note = () => `${props.zoneLabel} · ${props.periodDays === 1 ? "Today" : `last ${props.periodDays} days`}${props.scope === undefined ? "" : ` · ${props.scope}`}`
   return <section class="usage-trends" aria-label="Performance over time" data-group="trends">
     <SeriesChart id="requests" title="Request volume" icon="sessions" note={note()} labels={labels()} series={[{ id: "requests", label: "Requests", values: days().map((day) => day.requests), color: green }]} mode="stacked" format={(value) => grouped.format(value)} empty="No requests in this period." />
     <SeriesChart id="tokens" title="Token consumption" icon="hash" note={note()} labels={labels()} mode="stacked" format={(value) => compact.format(value)} empty="No tokens recorded in this period."

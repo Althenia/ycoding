@@ -248,7 +248,11 @@ enum Action {
     ToggleSwitcher,
     CloseSwitcher,
     SearchDotThreads,
-    SessionFilter(usize),
+    SessionFilter(panels::LibraryFilter),
+    ManageSessionRow {
+        revision: u64,
+        session_id: String,
+    },
     PinMode,
     Presentation(PresentationChange),
     OpenAppearance,
@@ -305,6 +309,8 @@ const SUGGESTION_HINTS: f32 = 24.;
 struct Desktop {
     _window_services: WindowServices,
     meeting: Option<meeting::Panel>,
+    meeting_window: Option<gpui::WindowHandle<Root>>,
+    main_window: Option<gpui::WindowHandle<Root>>,
     _events: gpui::Task<()>,
     _snapshots: gpui::Task<()>,
     application: Rc<dyn Application>,
@@ -322,6 +328,7 @@ struct Desktop {
     media_player: Option<appkit::media::Player>,
     thumbnails: Vec<atelier_image::Thumbnail>,
     drafts: DraftSlots,
+    queued_answer_drafts: QueuedAnswerDrafts,
     dot_question_choices: HashMap<(String, String), Vec<String>>,
     reset_composer_undo: bool,
     caret: usize,
@@ -335,12 +342,13 @@ struct Desktop {
     requested_editor: Option<crate::editor_context::Owner>,
     requested_models: Option<(u64, ui::ModelSource)>,
     opening_session: Option<(u64, String)>,
+    pending_manage_row: Option<PendingManageRow>,
     chosen_folder: Option<(u64, String)>,
     connection: ConnectionEditor,
     searched: bool,
     pane: Pane,
     rail_filter: RailFilter,
-    session_filter: usize,
+    session_filter: panels::LibraryFilter,
     pin_mode: bool,
     model: Option<ui::ModelIdentity>,
     model_cursor: Option<crate::model_picker::Key>,
@@ -463,13 +471,24 @@ struct DraftSlots {
     parked: HashMap<Option<String>, (DraftEditor, Marks)>,
 }
 
-fn holds_work(draft: &DraftEditor) -> bool {
+fn selected_directory(state: &State) -> Option<&str> {
+    let row = state.chat.session.as_ref()?;
+    if state.chat.selected_session.as_ref() != Some(&row.id) {
+        return None;
+    }
+    row.directory.as_deref()
+}
+
+fn has_draft_content(draft: &DraftEditor) -> bool {
     !draft.text().is_empty()
         || !draft.evidence.is_empty()
         || draft.locked()
-        || draft.directory.is_some()
         || draft.model.is_some()
         || draft.autonomy.is_some()
+}
+
+fn holds_work(draft: &DraftEditor) -> bool {
+    draft.directory.is_some() || has_draft_content(draft)
 }
 
 fn clamp_marks((caret, selection): Marks, text: &str) -> Marks {
@@ -479,6 +498,13 @@ fn clamp_marks((caret, selection): Marks, text: &str) -> Marks {
 }
 
 impl DraftSlots {
+    fn start_in(&mut self, directory: String) {
+        let (next, _) = self.parked.entry(None).or_default();
+        if !has_draft_content(next) {
+            next.directory = Some(directory);
+        }
+    }
+
     fn sync(&mut self, draft: &mut DraftEditor, state: &State, marks: &mut Marks) -> bool {
         draft.sync(state);
         self.parked.retain(|_, (draft, _)| {
@@ -497,6 +523,256 @@ impl DraftSlots {
         }
         self.owner.clone_from(owner);
         true
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PendingManageRow {
+    revision: u64,
+    session_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ManageRowPoll {
+    Wait,
+    Open,
+    Clear,
+}
+
+impl PendingManageRow {
+    fn poll(&self, state: &State, opening_session: Option<&(u64, String)>) -> ManageRowPoll {
+        if state.connection.revision() != Some(self.revision)
+            || !matches!(state.page, Page::Sessions | Page::Chat)
+            || state.dot_thread.is_some()
+        {
+            return ManageRowPoll::Clear;
+        }
+        let opening_matches = opening_session
+            .is_some_and(|(rev, id)| *rev == self.revision && id == &self.session_id);
+        if opening_session.is_some() && !opening_matches {
+            return ManageRowPoll::Clear;
+        }
+        if state.chat.selected_session.as_deref() == Some(self.session_id.as_str())
+            && matches!(state.chat.transcript, Read::Failed(_))
+        {
+            return ManageRowPoll::Clear;
+        }
+        if state.page == Page::Chat
+            && state.chat.selected_session.as_deref() != Some(self.session_id.as_str())
+            && !opening_matches
+        {
+            return ManageRowPoll::Clear;
+        }
+        if state.page == Page::Chat
+            && state.chat.selected_session.as_deref() == Some(self.session_id.as_str())
+            && let Some(row) = state
+                .chat
+                .session
+                .as_ref()
+                .filter(|row| row.id == self.session_id)
+        {
+            if row.parent_id.is_some() {
+                return ManageRowPoll::Clear;
+            }
+            if let Some(tool) = state.chat.tool_session.as_ref() {
+                if tool.id == self.session_id {
+                    return if tool.parent_id.is_none() {
+                        ManageRowPoll::Open
+                    } else {
+                        ManageRowPoll::Clear
+                    };
+                }
+                if !opening_matches {
+                    return ManageRowPoll::Clear;
+                }
+            }
+        }
+        ManageRowPoll::Wait
+    }
+}
+
+#[derive(Clone)]
+struct PendingAnswerDraft {
+    session_id: String,
+    message_id: String,
+    draft: DraftEditor,
+    asks: Vec<gpui_view::intelligent::Ask>,
+    bindings: Vec<(String, crate::scenario_sync::Key)>,
+    targets: Vec<ui::AnswerTarget>,
+}
+
+#[derive(Default)]
+struct StaleRestoreOutcome {
+    restored_active: bool,
+    notice: Option<String>,
+}
+
+#[derive(Default)]
+struct QueuedAnswerDrafts {
+    pending: Vec<PendingAnswerDraft>,
+    handled_stale: std::collections::HashSet<String>,
+    deferred: HashMap<String, std::collections::VecDeque<(PendingAnswerDraft, String)>>,
+    session_notices: HashMap<String, String>,
+}
+
+impl QueuedAnswerDrafts {
+    fn record(&mut self, draft: PendingAnswerDraft) {
+        self.pending
+            .retain(|item| item.message_id != draft.message_id);
+        self.pending.push(draft);
+    }
+
+    #[cfg(test)]
+    fn has_deferred(&self, session_id: &str) -> bool {
+        self.deferred
+            .get(session_id)
+            .is_some_and(|queue| !queue.is_empty())
+    }
+
+    #[cfg(test)]
+    fn deferred_len(&self, session_id: &str) -> usize {
+        self.deferred.get(session_id).map_or(0, |queue| queue.len())
+    }
+
+    #[cfg(test)]
+    fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    #[cfg(test)]
+    fn handled_stale_len(&self) -> usize {
+        self.handled_stale.len()
+    }
+
+    fn take_session_notice(&mut self, session_id: &str) -> Option<String> {
+        self.session_notices.remove(session_id)
+    }
+
+    fn reconcile(
+        &mut self,
+        state: &State,
+        drafts: &mut DraftSlots,
+        active: &mut DraftEditor,
+        marks: &mut Marks,
+        transcript_ui: &gpui_view::TranscriptUi,
+    ) -> StaleRestoreOutcome {
+        let selected = state.chat.selected_session.as_deref();
+        let revision = state.connection.revision();
+        let transcript = view::visible(&state.chat.transcript, revision);
+        let pending_inputs = view::visible(&state.chat.pending_inputs, revision);
+        let current_stale: std::collections::HashSet<&str> = state
+            .stale_sends
+            .iter()
+            .map(|item| item.ids.message_id.as_str())
+            .collect();
+        self.handled_stale
+            .retain(|id| current_stale.contains(id.as_str()));
+        self.pending.retain(|item| {
+            let confirmed = revision.is_some_and(|rev| {
+                state.send.as_ref().is_some_and(|result| {
+                    result.revision == rev
+                        && result.ids.session_id == item.session_id
+                        && result.ids.message_id == item.message_id
+                        && result.outcome == ui::SendOutcome::Confirmed
+                })
+            });
+            if confirmed {
+                return false;
+            }
+            if selected == Some(item.session_id.as_str()) {
+                let in_transcript = transcript
+                    .is_some_and(|messages| messages.iter().any(|msg| msg.id == item.message_id));
+                let in_pending = pending_inputs
+                    .is_some_and(|items| items.iter().any(|p| p.id == item.message_id));
+                if in_transcript || in_pending {
+                    return false;
+                }
+            }
+            true
+        });
+
+        let mut outcome = StaleRestoreOutcome::default();
+        let mut active_stale_notice = None;
+        for stale in &state.stale_sends {
+            if !self.handled_stale.insert(stale.ids.message_id.clone()) {
+                continue;
+            }
+            let Some(position) = self.pending.iter().position(|item| {
+                item.session_id == stale.ids.session_id
+                    && item.message_id == stale.ids.message_id
+                    && (stale.targets.is_empty() || item.targets == stale.targets)
+            }) else {
+                continue;
+            };
+            let saved = self.pending.remove(position);
+            if drafts.owner.as_deref() == Some(saved.session_id.as_str()) {
+                active_stale_notice = Some(stale.reason.clone());
+            }
+            self.deferred
+                .entry(saved.session_id.clone())
+                .or_default()
+                .push_back((saved, stale.reason.clone()));
+        }
+
+        if let Some(active_session) = drafts.owner.clone() {
+            let safe = !has_draft_content(active)
+                && !gpui_view::intelligent::has_asks_for_session(transcript_ui, &active_session);
+            if safe
+                && let Some((saved, reason)) = self
+                    .deferred
+                    .get_mut(&active_session)
+                    .and_then(|queue| queue.pop_front())
+            {
+                *active = saved.draft;
+                *marks = clamp_marks((active.text().encode_utf16().count(), 0), active.text());
+                gpui_view::intelligent::restore_stale_asks(
+                    transcript_ui,
+                    &saved.session_id,
+                    saved.asks,
+                    saved.bindings,
+                );
+                outcome.restored_active = true;
+                outcome.notice = Some(reason);
+            } else if let Some(reason) = active_stale_notice {
+                outcome.notice = Some(reason);
+            }
+        }
+
+        let other_sessions: Vec<String> = self
+            .deferred
+            .keys()
+            .filter(|id| drafts.owner.as_deref() != Some(id.as_str()))
+            .cloned()
+            .collect();
+        for session_id in other_sessions {
+            let key = Some(session_id.clone());
+            let parked_busy = drafts
+                .parked
+                .get(&key)
+                .is_some_and(|(parked, _)| has_draft_content(parked))
+                || gpui_view::intelligent::has_asks_for_session(transcript_ui, &session_id);
+            if !parked_busy
+                && let Some((saved, reason)) = self
+                    .deferred
+                    .get_mut(&session_id)
+                    .and_then(|queue| queue.pop_front())
+            {
+                let end = clamp_marks(
+                    (saved.draft.text().encode_utf16().count(), 0),
+                    saved.draft.text(),
+                );
+                drafts.parked.insert(key, (saved.draft, end));
+                gpui_view::intelligent::restore_stale_asks(
+                    transcript_ui,
+                    &saved.session_id,
+                    saved.asks,
+                    saved.bindings,
+                );
+                self.session_notices.insert(saved.session_id, reason);
+            }
+        }
+        self.deferred.retain(|_, queue| !queue.is_empty());
+        outcome
     }
 }
 
@@ -752,6 +1028,8 @@ impl Desktop {
         let mut root = Self {
             _window_services: window_services,
             meeting,
+            meeting_window: None,
+            main_window: None,
             _events: events,
             _snapshots: snapshots,
             application,
@@ -769,6 +1047,7 @@ impl Desktop {
             media_player: None,
             thumbnails: Vec::new(),
             drafts,
+            queued_answer_drafts: QueuedAnswerDrafts::default(),
             dot_question_choices: HashMap::new(),
             reset_composer_undo: false,
             caret: 0,
@@ -782,12 +1061,13 @@ impl Desktop {
             requested_editor: None,
             requested_models: None,
             opening_session: None,
+            pending_manage_row: None,
             chosen_folder: None,
             connection: Default::default(),
             searched: false,
             pane: Pane::Transcript,
             rail_filter: RailFilter::All,
-            session_filter: 0,
+            session_filter: panels::LibraryFilter::default(),
             pin_mode: false,
             model: None,
             model_cursor: None,
@@ -919,7 +1199,7 @@ impl Desktop {
             if root.state.meeting.room.is_none() {
                 root.focus_field("meeting-url", window, cx);
             }
-            root.write(Intent::MeetingWindow(true));
+            root.application.submit(Intent::MeetingWindow(true))?;
             let application = root.application.clone();
             cx.on_release(move |_, _| {
                 let _ = application.submit(Intent::MeetingWindow(false));
@@ -956,6 +1236,25 @@ impl Desktop {
     }
 
     fn dispatch(&mut self, intent: Intent) {
+        let new_directory = if intent == Intent::NewChat
+            && self.quick_panel == Some(shell::quick_panel::Kind::Sessions)
+        {
+            selected_directory(&self.state).map(str::to_owned)
+        } else {
+            None
+        };
+        if matches!(
+            &intent,
+            Intent::Show(_)
+                | Intent::NewChat
+                | Intent::SelectSession { .. }
+                | Intent::OpenTeamChild { .. }
+                | Intent::OpenProjectConversation(_)
+                | Intent::OpenDotThread(_)
+                | Intent::Disconnect
+        ) {
+            self.pending_manage_row = None;
+        }
         if matches!(
             &intent,
             Intent::Show(_) | Intent::NewChat | Intent::SelectSession { .. }
@@ -966,6 +1265,13 @@ impl Desktop {
             self.quick_panel = None;
             self.office_store.set_visible(false);
             self.screen_index.cancel_workspace();
+            match &intent {
+                Intent::Show(page) => self
+                    .companion
+                    .pending_open
+                    .begin_page_intent(*page, self.state.page),
+                _ => self.companion.pending_open.clear(),
+            }
         }
         if let Intent::OpenProjectConversation(target) = &intent
             && !target.matches(&self.state)
@@ -1042,6 +1348,9 @@ impl Desktop {
         let navigating =
             opening.is_some() || matches!(intent, Intent::NewChat | Intent::OpenDotThread(_));
         if self.write(intent) && navigating {
+            if let Some(directory) = new_directory {
+                self.drafts.start_in(directory);
+            }
             if opening.as_ref().map(|(_, id)| id) != self.state.chat.selected_session.as_ref() {
                 self.voice.close();
             }
@@ -1110,6 +1419,7 @@ impl Desktop {
             self.requested_models = None;
             self.requested_composer = None;
             self.opening_session = None;
+            self.pending_manage_row = None;
             self.chosen_folder = None;
             self.model = None;
             self.model_cursor = None;
@@ -1134,6 +1444,7 @@ impl Desktop {
         let session_changed = session_scope_changed(&self.state, &snapshot);
         if revision_changed || session_changed {
             self.screen_index.cancel_workspace();
+            self.companion.pending_open.clear();
             self.composer_menu = None;
             self.suppressed_pairing = None;
             self.reset_service_form();
@@ -1151,6 +1462,9 @@ impl Desktop {
             self.composer_menu = None;
             if snapshot.page != Page::Team {
                 self.team_ops_route = None;
+            }
+            if snapshot.page != Page::Chat {
+                self.companion.pending_open.clear();
             }
         }
         if revision_changed {
@@ -1303,10 +1617,26 @@ impl Desktop {
         let prior_draft = self.draft.text().to_owned();
         let mut marks = (self.caret, self.selection);
         let changed_owner = self.drafts.sync(&mut self.draft, &self.state, &mut marks);
-        if changed_owner || self.draft.text() != prior_draft {
+        if changed_owner
+            && let Some(session_id) = self.state.chat.selected_session.as_deref()
+            && let Some(notice) = self.queued_answer_drafts.take_session_notice(session_id)
+        {
+            self.notice = Some(notice);
+        }
+        let stale_restore = self.queued_answer_drafts.reconcile(
+            &self.state,
+            &mut self.drafts,
+            &mut self.draft,
+            &mut marks,
+            &self.transcript_ui,
+        );
+        if let Some(notice) = stale_restore.notice {
+            self.notice = Some(notice);
+        }
+        if changed_owner || stale_restore.restored_active || self.draft.text() != prior_draft {
             self.draft_sync = true;
             self.reset_composer_undo |= changed_owner;
-            (self.caret, self.selection) = if changed_owner {
+            (self.caret, self.selection) = if changed_owner || stale_restore.restored_active {
                 clamp_marks(marks, self.draft.text())
             } else {
                 (0, 0)
@@ -1318,6 +1648,18 @@ impl Desktop {
             .is_some_and(|(revision, id)| opening_settled(&self.state, *revision, id))
         {
             self.opening_session = None;
+        }
+        if let Some(pending) = &self.pending_manage_row {
+            match pending.poll(&self.state, self.opening_session.as_ref()) {
+                ManageRowPoll::Wait => {}
+                ManageRowPoll::Open => {
+                    self.pending_manage_row = None;
+                    self.open_session_screen(73, window, cx);
+                }
+                ManageRowPoll::Clear => {
+                    self.pending_manage_row = None;
+                }
+            }
         }
         if let Some((revision, chosen)) = &self.chosen_folder
             && self
@@ -1368,10 +1710,13 @@ impl Desktop {
         self.sync_backend_settings(false);
         self.sync_decision_dock(window, cx);
         self.refresh_tools(window, cx);
-        if self.state.page == Page::Chat
-            && let Some(id) = self.screen_index.take_workspace(&self.state)
-        {
-            self.open_session_screen(id, window, cx);
+        if self.state.page == Page::Chat {
+            if let Some(id) = self.screen_index.take_workspace(&self.state) {
+                self.open_session_screen(id, window, cx);
+            }
+            if let Some(action) = self.companion.pending_open.take_on_chat() {
+                self.apply_companion_open(action, window, cx);
+            }
         }
         if update_installed {
             self.finish_desktop_update(cx);
@@ -1855,6 +2200,24 @@ impl Desktop {
         cx.set_window_appearance(appearance);
     }
 
+    fn apply_presentation(&mut self, change: PresentationChange, cx: &App) {
+        if self
+            .appearance_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.closing)
+        {
+            return;
+        }
+        let (next, notice) = settings::save_presentation(
+            &self.layout_path.with_file_name("settings.json"),
+            self.appearance,
+            change,
+        );
+        self.appearance = next;
+        self.presentation_notice = notice;
+        self.apply_theme(cx);
+    }
+
     fn button(
         &self,
         id: impl Into<String>,
@@ -2151,11 +2514,8 @@ impl Desktop {
             Action::ComposerDestination(id) => self.open_screen_destination(id, window, cx),
             Action::ScreenIndex(action) => self.screen_index_action(action, window, cx),
             Action::Files(action) => self.files_action(action),
-            Action::SettingsPage(id) => {
-                self.management_console.open = None;
-                self.open_settings_page(id, window, cx);
-            }
-            Action::Office(action) => office::apply_action(&mut self.office_store, action),
+            Action::SettingsPage(id) => self.open_settings_page(id, window, cx),
+            Action::Office(action) => self.office_action(action, window, cx),
             Action::OpenOffice => {
                 self.management_console.open = None;
                 self.open_office();
@@ -2791,7 +3151,16 @@ impl Desktop {
             }
             Action::Palette => self.toggle_palette(window, cx),
             Action::PaletteKey(command) => self.palette_key(command, window, cx),
-            Action::PaletteChoose(run) => self.choose_palette(run, window, cx),
+            Action::PaletteChoose(run) => {
+                let actions = self.palette_actions();
+                if let Some(run) = self.palette.click(
+                    &actions,
+                    &run,
+                    self.state.chat.session.as_ref().map(|row| row.id.as_str()),
+                ) {
+                    self.choose_palette(run, window, cx);
+                }
+            }
             Action::Shortcut(key) => {
                 self.shortcuts.capture(&key, true);
                 self.shortcut_notice();
@@ -2829,24 +3198,35 @@ impl Desktop {
                 self.shortcut_notice();
             }
             Action::SessionFilter(filter) => self.session_filter = filter,
-            Action::PinMode => self.pin_mode = !self.pin_mode,
-            Action::Presentation(change) => {
-                if self
-                    .appearance_dialog
-                    .as_ref()
-                    .is_some_and(|dialog| dialog.closing)
-                {
+            Action::ManageSessionRow {
+                revision,
+                session_id,
+            } => {
+                if self.state.connection.revision() != Some(revision) {
+                    self.pending_manage_row = None;
                     return;
                 }
-                let (next, notice) = settings::save_presentation(
-                    &self.layout_path.with_file_name("settings.json"),
-                    self.appearance,
-                    change,
-                );
-                self.appearance = next;
-                self.presentation_notice = notice;
-                self.apply_theme(cx);
+                let pending = PendingManageRow {
+                    revision,
+                    session_id: session_id.clone(),
+                };
+                if pending.poll(&self.state, None) == ManageRowPoll::Open {
+                    self.pending_manage_row = None;
+                    self.open_session_screen(73, window, cx);
+                    return;
+                }
+                self.dispatch(Intent::SelectSession {
+                    revision,
+                    session_id: session_id.clone(),
+                });
+                if self.opening_session.as_ref() == Some(&(revision, session_id)) {
+                    self.pending_manage_row = Some(pending);
+                } else {
+                    self.pending_manage_row = None;
+                }
             }
+            Action::PinMode => self.pin_mode = !self.pin_mode,
+            Action::Presentation(change) => self.apply_presentation(change, cx),
             Action::Attention(settings) => {
                 self.attention_output.settings = settings;
                 if !settings.enabled || !settings.notifications {
@@ -3407,6 +3787,9 @@ impl Desktop {
                 Some("Draft kept. Verify the private Meeting Session before sending.".into());
             return;
         }
+        let original_draft = self.draft.clone();
+        let (saved_asks, saved_bindings) =
+            gpui_view::intelligent::snapshot_asks(&self.transcript_ui);
         let mut next = self.draft.clone();
         let saved = self.evidence.snapshot(self.atelier_return.clone());
         let (intent, had_asks) =
@@ -3429,7 +3812,11 @@ impl Desktop {
             };
             let new_chat = matches!(&intent, Intent::Send(draft) if matches!(draft.target, ui::DraftTarget::New { .. }));
             let sent = match &intent {
-                Intent::Send(draft) => Some(draft.ids.message_id.clone()),
+                Intent::Send(draft) => Some((
+                    draft.ids.session_id.clone(),
+                    draft.ids.message_id.clone(),
+                    draft.answer_targets.clone(),
+                )),
                 _ => None,
             };
             if !self.write(intent) {
@@ -3437,8 +3824,18 @@ impl Desktop {
             }
             if had_asks {
                 match &sent {
-                    Some(message) => {
-                        gpui_view::intelligent::record_submission(&self.transcript_ui, message)
+                    Some((session_id, message_id, targets)) => {
+                        if !targets.is_empty() {
+                            self.queued_answer_drafts.record(PendingAnswerDraft {
+                                session_id: session_id.clone(),
+                                message_id: message_id.clone(),
+                                draft: original_draft,
+                                asks: saved_asks,
+                                bindings: saved_bindings,
+                                targets: targets.clone(),
+                            });
+                        }
+                        gpui_view::intelligent::record_submission(&self.transcript_ui, message_id)
                     }
                     None => gpui_view::intelligent::store(&self.transcript_ui).clear_asks(),
                 }
@@ -3968,27 +4365,6 @@ impl Desktop {
             .copy(view::transcript_markdown(&messages.value), cx);
     }
 
-    fn restore_withdrawn(&mut self, text: String, window: &mut Window, cx: &mut Context<Root>) {
-        if self.draft.locked() || self.composer.is_composing() {
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-            self.notice = Some(
-                "The message was withdrawn. Its text is on the clipboard because the composer is busy."
-                    .into(),
-            );
-            return;
-        }
-        self.read_composer();
-        let draft = self.draft.text().to_owned();
-        self.draft.edit(if draft.trim().is_empty() {
-            text
-        } else {
-            format!("{draft}\n\n{text}")
-        });
-        self.caret = self.draft.text().encode_utf16().count();
-        self.draft_sync = true;
-        window.focus(&self.composer.focus_handle(cx), cx);
-    }
-
     fn stash(&mut self, window: &mut Window, cx: &mut App) {
         if self.draft.locked() || self.composer.is_composing() {
             return;
@@ -4424,27 +4800,11 @@ impl Desktop {
                 Page::Chat => self.chat(window, cx, submit.clone(), palette, &anchor),
                 Page::Settings => self.settings_panel(window, cx, palette).into_any_element(),
                 Page::Team if self.office_store.is_rendering() => {
-                    let snapshot = office::project_office_scoped(
-                        &state,
-                        &screen_index::review_scope(&state.settings),
-                        &self.office_store.preferences,
-                        self.office_store.selected_project_id.as_deref(),
-                    );
-                    office::render(
-                        &snapshot,
-                        &self.office_store,
-                        palette,
-                        self.office_handler(),
-                        submit.clone(),
-                        window,
-                        cx,
-                    )
+                    self.office_body(palette, submit.clone(), window, cx)
                 }
-                Page::Sessions => scroll_panel(
-                    "sessions-overview",
-                    self.sessions_panel(&state, window, cx, palette),
-                )
-                .into_any_element(),
+                Page::Sessions => self
+                    .sessions_panel(&state, window, cx, palette)
+                    .into_any_element(),
                 Page::DotThreads => scroll_panel(
                     "dot-threads-overview",
                     self.dot_threads_panel(&state, window, cx, palette),
@@ -4487,6 +4847,16 @@ impl Desktop {
             }
         };
         let strip = self.session_strip(&state, palette);
+        let office = state.page == Page::Team
+            && self.office_store.is_rendering()
+            && self.chrome_proposal.is_none()
+            && self.management_console.open.is_none()
+            && self.system.is_none();
+        let top_bar = if office {
+            self.office_bar(width, palette)
+        } else {
+            top_bar
+        };
         let page = column()
             .scene_probe("reading-track")
             .relative()
@@ -4494,9 +4864,10 @@ impl Desktop {
             .min_w_0()
             .min_h_0()
             .flex_1()
-            .when(!atelier && state.page != Page::Settings, |page| {
-                page.px(px(margin)).pt_3()
-            })
+            .when(
+                !atelier && state.page != Page::Settings && !office,
+                |page| page.px(px(margin)).pt_3(),
+            )
             .children(strip)
             .when_some(self.notice(), |view, notice| {
                 view.child(
@@ -4524,12 +4895,12 @@ impl Desktop {
             motion::enter(page, format!("management-in-{}", screen.screen_id()))
         } else if let Some(tab) = self.system {
             motion::enter(page, format!("system-in-{}", tab.page()))
-        } else if state.page != Page::Chat {
+        } else if state.page != Page::Chat && !office {
             motion::enter(page, format!("page-in-{:?}", state.page))
         } else {
             page.into_any_element()
         };
-        let show_ops_nav = self.shows_ops_nav();
+        let show_ops_nav = self.shows_ops_nav() && !office;
         let ops_nav = show_ops_nav.then(|| self.ops_nav(&state, palette, width));
         let content = div()
             .relative()
@@ -4822,8 +5193,8 @@ impl Desktop {
         self.transcript_ui.observe(&state);
         gpui_view::intelligent::observe_runtime(&self.transcript_ui, &state);
         gpui_view::intelligent::sync_retry(&self.transcript_ui, &state, &submit);
-        if let Some(text) = self.transcript_ui.take_confirmed_edit() {
-            self.restore_withdrawn(text, window, cx);
+        if let Some(item) = self.transcript_ui.take_pending_edit() {
+            self.open_pending_edit(item, window, cx);
         }
         if let Some(dot) = state.dot_thread.clone()
             && (state.connection.revision() == Some(dot.revision)
@@ -5759,6 +6130,56 @@ mod tests {
     }
 
     #[test]
+    fn sessions_panel_starts_in_the_current_repository_without_moving_a_parked_draft() {
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 5,
+            version: "test".into(),
+            pid: 1,
+        };
+        for parked in [false, true] {
+            let mut drafts = DraftSlots::default();
+            let mut draft = DraftEditor::default();
+            let mut marks = (0, 0);
+            if parked {
+                draft.directory = Some("/previous".into());
+                draft.edit("Unsent notes".into());
+            }
+            state.chat.selected_session = Some("ses_current".into());
+            drafts.sync(&mut draft, &state, &mut marks);
+            drafts.start_in("/current".into());
+            state.chat.selected_session = None;
+            drafts.sync(&mut draft, &state, &mut marks);
+            if !parked {
+                draft.edit("New question".into());
+            }
+            let Some(Intent::Send(sent)) = draft.send(&state, None, || ui::DraftIds {
+                session_id: "ses_next".into(),
+                message_id: "msg_next".into(),
+            }) else {
+                panic!("expected a new Session prompt")
+            };
+            assert_eq!(
+                sent.text,
+                if parked {
+                    "Unsent notes"
+                } else {
+                    "New question"
+                }
+            );
+            let expected = if parked { "/previous" } else { "/current" };
+            assert_eq!(
+                sent.target,
+                ui::DraftTarget::New {
+                    directory: Some(expected.into()),
+                    model: None,
+                    autonomy: None,
+                }
+            );
+        }
+    }
+
+    #[test]
     fn child_conversation_keeps_its_draft_separate_from_the_master() {
         let mut state = State::default();
         state.connection.phase = ui::ConnectionPhase::Ready {
@@ -5952,6 +6373,7 @@ mod tests {
             origin: None,
             activity: 0,
             archived: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known: true,
@@ -6074,6 +6496,7 @@ mod tests {
             origin: None,
             activity: 0,
             archived: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known: true,
@@ -6113,5 +6536,630 @@ mod tests {
             ]
             .map(palette::Effect::SessionTool)
         );
+    }
+
+    #[test]
+    fn queued_stale_answer_restores_raw_draft_attachments_and_allows_explicit_retarget() {
+        let bike_v1 = include_str!("../../schema/tests/fixtures/ui-v2/bicycle.md");
+        let bike_v2 = format!(
+            "{bike_v1}\n```ycoding-ui\n{{\"v\":2,\"op\":\"patch\",\"id\":\"bike\",\"base\":1,\"title\":\"Revised drivetrain\"}}\n```"
+        );
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 3,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_bike".into());
+        state.chat.transcript = Read::Ready(ui::AtRevision {
+            revision: 3,
+            value: vec![ui::Message {
+                id: "msg_assembly".into(),
+                created: 1,
+                streaming: false,
+                author: "assistant".into(),
+                text: bike_v1.into(),
+                from_user: false,
+                delivery: ui::DeliveryStatus::Sent,
+                parts: vec![ui::MessagePart::Text(bike_v1.into())],
+                rating: None,
+            }],
+        });
+
+        let block_v1 = ycoding_client::atelier::compile(bike_v1)
+            .block("bike")
+            .unwrap()
+            .clone();
+        let transcript_ui = gpui_view::TranscriptUi::default();
+        let store = gpui_view::intelligent::store(&transcript_ui);
+        store.enter("ses_bike");
+        let key = store.key_for("msg_assembly", 0, "bike");
+        store.prepare(&key, &block_v1.spec, block_v1.revision);
+        store.ask_part(&key, &block_v1, "sprocket-7");
+
+        let mut drafts = DraftSlots::default();
+        let mut draft = DraftEditor::default();
+        let mut marks = (0, 0);
+        drafts.sync(&mut draft, &state, &mut marks);
+        draft.edit("Explain sprocket torque ".into());
+        let pasted_caret = draft
+            .paste_text(
+                "line one\nline two\nline three\nline four",
+                draft.text().encode_utf16().count(),
+                0,
+                true,
+            )
+            .unwrap();
+        let _ = draft
+            .paste_image(
+                std::sync::Arc::from(vec![0x89, b'P', b'N', b'G']),
+                pasted_caret,
+                0,
+            )
+            .unwrap();
+        let raw_before = draft.text().to_owned();
+        let pastes_before = draft.pastes().to_vec();
+        let images_before = draft.images().to_vec();
+
+        let original_draft = draft.clone();
+        let (saved_asks, saved_bindings) = gpui_view::intelligent::snapshot_asks(&transcript_ui);
+        let mut next = draft.clone();
+        let (intent, had_asks) =
+            prepare_send_draft(&mut next, &state, None, &transcript_ui, || ui::DraftIds {
+                session_id: "ses_new".into(),
+                message_id: "msg_q1".into(),
+            });
+        assert!(had_asks);
+        let Some(Intent::Send(sent)) = intent else {
+            panic!("expected queued Intent::Send");
+        };
+        let mut queued = QueuedAnswerDrafts::default();
+        queued.record(PendingAnswerDraft {
+            session_id: sent.ids.session_id.clone(),
+            message_id: sent.ids.message_id.clone(),
+            draft: original_draft,
+            asks: saved_asks,
+            bindings: saved_bindings,
+            targets: sent.answer_targets.clone(),
+        });
+        gpui_view::intelligent::record_submission(&transcript_ui, &sent.ids.message_id);
+        draft = next;
+        assert!(draft.text().is_empty());
+        assert!(store.asks().is_empty());
+
+        state.chat.transcript = Read::Ready(ui::AtRevision {
+            revision: 3,
+            value: vec![ui::Message {
+                id: "msg_assembly".into(),
+                created: 1,
+                streaming: false,
+                author: "assistant".into(),
+                text: bike_v2.clone(),
+                from_user: false,
+                delivery: ui::DeliveryStatus::Sent,
+                parts: vec![ui::MessagePart::Text(bike_v2.clone())],
+                rating: None,
+            }],
+        });
+        state.stale_sends.push(ui::StaleSend {
+            ids: sent.ids.clone(),
+            targets: sent.answer_targets.clone(),
+            reason: view::STALE_ANSWER.into(),
+        });
+
+        let outcome = queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+        assert!(outcome.restored_active);
+        assert_eq!(outcome.notice.as_deref(), Some(view::STALE_ANSWER));
+        assert_eq!(draft.text(), raw_before);
+        assert_eq!(draft.pastes(), pastes_before.as_slice());
+        assert_eq!(draft.images(), images_before.as_slice());
+        let restored_asks = store.asks();
+        assert_eq!(restored_asks.len(), 1);
+        assert_eq!(restored_asks[0].revision, 1);
+        assert_eq!(restored_asks[0].part.as_deref(), Some("sprocket-7"));
+        assert_eq!(restored_asks[0].stale.as_deref(), Some(view::STALE_ANSWER));
+
+        let mut blocked = draft.clone();
+        let (retry_intent, retry_asks) =
+            prepare_send_draft(&mut blocked, &state, None, &transcript_ui, || {
+                ui::DraftIds {
+                    session_id: "ses_new".into(),
+                    message_id: "msg_q2".into(),
+                }
+            });
+        assert!(retry_intent.is_none());
+        assert!(retry_asks);
+
+        let block_v2 = ycoding_client::atelier::compile(&bike_v2)
+            .block("bike")
+            .unwrap()
+            .clone();
+        store.prepare(&key, &block_v2.spec, block_v2.revision);
+        store.ask_part(&key, &block_v2, "sprocket-7");
+        let mut retargeted = draft.clone();
+        let (retargeted_intent, retargeted_asks) =
+            prepare_send_draft(&mut retargeted, &state, None, &transcript_ui, || {
+                ui::DraftIds {
+                    session_id: "ses_new".into(),
+                    message_id: "msg_q3".into(),
+                }
+            });
+        assert!(retargeted_asks);
+        let Some(Intent::Send(resent)) = retargeted_intent else {
+            panic!("expected retargeted Intent::Send");
+        };
+        assert_eq!(resent.ids.message_id, "msg_q3");
+        assert_eq!(resent.answer_targets.len(), 1);
+        assert_eq!(resent.answer_targets[0].revision, 2);
+    }
+
+    #[test]
+    fn queued_stale_answer_protects_newer_edits_and_isolates_sessions() {
+        let bike_v1 = include_str!("../../schema/tests/fixtures/ui-v2/bicycle.md");
+        let block_v1 = ycoding_client::atelier::compile(bike_v1)
+            .block("bike")
+            .unwrap()
+            .clone();
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 4,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_one".into());
+        let transcript_ui = gpui_view::TranscriptUi::default();
+        let store = gpui_view::intelligent::store(&transcript_ui);
+        store.enter("ses_one");
+        let key = store.key_for("msg_assembly", 0, "bike");
+        store.prepare(&key, &block_v1.spec, block_v1.revision);
+        store.ask_part(&key, &block_v1, "sprocket-7");
+        let (asks_one, bindings_one) = gpui_view::intelligent::snapshot_asks(&transcript_ui);
+        let target_one = vec![ui::AnswerTarget {
+            key: crate::scenario_sync::Key {
+                message: "msg_assembly".into(),
+                part: 0,
+                block: "bike".into(),
+            },
+            revision: 1,
+            part: Some("sprocket-7".into()),
+        }];
+
+        let mut drafts = DraftSlots::default();
+        let mut draft = DraftEditor::default();
+        let mut marks = (0, 0);
+        drafts.sync(&mut draft, &state, &mut marks);
+
+        let mut queued = QueuedAnswerDrafts::default();
+        let mut saved_one = DraftEditor::default();
+        saved_one.edit("Original queued prompt".into());
+        queued.record(PendingAnswerDraft {
+            session_id: "ses_one".into(),
+            message_id: "msg_newer".into(),
+            draft: saved_one.clone(),
+            asks: asks_one.clone(),
+            bindings: bindings_one.clone(),
+            targets: target_one.clone(),
+        });
+        store.clear_asks();
+        draft.edit("Newer user edit".into());
+        state.stale_sends.push(ui::StaleSend {
+            ids: ui::DraftIds {
+                session_id: "ses_one".into(),
+                message_id: "msg_newer".into(),
+            },
+            targets: target_one.clone(),
+            reason: view::STALE_ANSWER.into(),
+        });
+        let outcome = queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+        assert!(!outcome.restored_active);
+        assert_eq!(draft.text(), "Newer user edit");
+        assert_eq!(outcome.notice.as_deref(), Some(view::STALE_ANSWER));
+        assert!(queued.has_deferred("ses_one"));
+
+        draft.clear();
+        queued.record(PendingAnswerDraft {
+            session_id: "ses_one".into(),
+            message_id: "msg_cross".into(),
+            draft: saved_one,
+            asks: asks_one,
+            bindings: bindings_one,
+            targets: target_one.clone(),
+        });
+        state.chat.selected_session = Some("ses_two".into());
+        drafts.sync(&mut draft, &state, &mut marks);
+        store.enter("ses_two");
+        draft.edit("Session two unsent draft".into());
+        state.stale_sends.push(ui::StaleSend {
+            ids: ui::DraftIds {
+                session_id: "ses_one".into(),
+                message_id: "msg_cross".into(),
+            },
+            targets: target_one,
+            reason: view::STALE_ANSWER.into(),
+        });
+        let cross = queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+        assert!(!cross.restored_active);
+        assert!(cross.notice.is_none());
+        assert_eq!(draft.text(), "Session two unsent draft");
+        assert!(store.asks().is_empty());
+
+        state.chat.selected_session = Some("ses_one".into());
+        drafts.sync(&mut draft, &state, &mut marks);
+        store.enter("ses_one");
+        assert_eq!(draft.text(), "Original queued prompt");
+        assert_eq!(store.asks().len(), 1);
+        assert_eq!(
+            queued.take_session_notice("ses_one").as_deref(),
+            Some(view::STALE_ANSWER)
+        );
+    }
+
+    #[test]
+    fn queued_stale_answer_recovers_multiple_parked_drafts_in_order_and_prunes_settled() {
+        let bike_v1 = include_str!("../../schema/tests/fixtures/ui-v2/bicycle.md");
+        let block_v1 = ycoding_client::atelier::compile(bike_v1)
+            .block("bike")
+            .unwrap()
+            .clone();
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 4,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_one".into());
+        let transcript_ui = gpui_view::TranscriptUi::default();
+        let store = gpui_view::intelligent::store(&transcript_ui);
+        store.enter("ses_one");
+        let key = store.key_for("msg_assembly", 0, "bike");
+        store.prepare(&key, &block_v1.spec, block_v1.revision);
+        store.ask_part(&key, &block_v1, "sprocket-7");
+        let (asks_one, bindings_one) = gpui_view::intelligent::snapshot_asks(&transcript_ui);
+        let target_one = vec![ui::AnswerTarget {
+            key: crate::scenario_sync::Key {
+                message: "msg_assembly".into(),
+                part: 0,
+                block: "bike".into(),
+            },
+            revision: 1,
+            part: Some("sprocket-7".into()),
+        }];
+
+        let mut drafts = DraftSlots::default();
+        let mut draft = DraftEditor::default();
+        let mut marks = (0, 0);
+        drafts.sync(&mut draft, &state, &mut marks);
+
+        let mut queued = QueuedAnswerDrafts::default();
+        let mut first = DraftEditor::default();
+        first.edit("First stale draft".into());
+        let mut second = DraftEditor::default();
+        second.edit("Second stale draft".into());
+        let mut settled = DraftEditor::default();
+        settled.edit("Settled valid draft".into());
+        queued.record(PendingAnswerDraft {
+            session_id: "ses_one".into(),
+            message_id: "msg_s1".into(),
+            draft: first,
+            asks: asks_one.clone(),
+            bindings: bindings_one.clone(),
+            targets: target_one.clone(),
+        });
+        queued.record(PendingAnswerDraft {
+            session_id: "ses_one".into(),
+            message_id: "msg_s2".into(),
+            draft: second,
+            asks: asks_one.clone(),
+            bindings: bindings_one.clone(),
+            targets: target_one.clone(),
+        });
+        queued.record(PendingAnswerDraft {
+            session_id: "ses_one".into(),
+            message_id: "msg_ok".into(),
+            draft: settled,
+            asks: asks_one,
+            bindings: bindings_one,
+            targets: target_one.clone(),
+        });
+        store.clear_asks();
+        draft.edit("Newer composer edit".into());
+
+        state.send = Some(ui::SendResult {
+            revision: 4,
+            attempt: 1,
+            ids: ui::DraftIds {
+                session_id: "ses_one".into(),
+                message_id: "msg_ok".into(),
+            },
+            outcome: ui::SendOutcome::Confirmed,
+        });
+        state.stale_sends.push(ui::StaleSend {
+            ids: ui::DraftIds {
+                session_id: "ses_one".into(),
+                message_id: "msg_s1".into(),
+            },
+            targets: target_one.clone(),
+            reason: view::STALE_ANSWER.into(),
+        });
+        state.stale_sends.push(ui::StaleSend {
+            ids: ui::DraftIds {
+                session_id: "ses_one".into(),
+                message_id: "msg_s2".into(),
+            },
+            targets: target_one,
+            reason: view::STALE_ANSWER.into(),
+        });
+
+        let protected =
+            queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+        assert!(!protected.restored_active);
+        assert_eq!(draft.text(), "Newer composer edit");
+        assert_eq!(protected.notice.as_deref(), Some(view::STALE_ANSWER));
+        assert_eq!(queued.deferred_len("ses_one"), 2);
+        assert_eq!(queued.pending_len(), 0);
+
+        draft.clear();
+        let first_recovery =
+            queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+        assert!(first_recovery.restored_active);
+        assert_eq!(draft.text(), "First stale draft");
+        assert_eq!(first_recovery.notice.as_deref(), Some(view::STALE_ANSWER));
+        assert_eq!(store.asks().len(), 1);
+        assert_eq!(queued.deferred_len("ses_one"), 1);
+
+        let mut blocked = draft.clone();
+        let (retry_intent, retry_asks) =
+            prepare_send_draft(&mut blocked, &state, None, &transcript_ui, || {
+                ui::DraftIds {
+                    session_id: "ses_one".into(),
+                    message_id: "msg_retry".into(),
+                }
+            });
+        assert!(retry_intent.is_none());
+        assert!(retry_asks);
+
+        draft.clear();
+        store.clear_asks();
+        state.stale_sends.clear();
+        let second_recovery =
+            queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+        assert!(second_recovery.restored_active);
+        assert_eq!(draft.text(), "Second stale draft");
+        assert_eq!(second_recovery.notice.as_deref(), Some(view::STALE_ANSWER));
+        assert_eq!(store.asks().len(), 1);
+        assert_eq!(queued.deferred_len("ses_one"), 0);
+        assert_eq!(queued.handled_stale_len(), 0);
+    }
+
+    #[test]
+    fn manage_session_row_opens_once_on_settled_root_and_clears_on_invalid_state() {
+        let pending = PendingManageRow {
+            revision: 5,
+            session_id: "ses_root".into(),
+        };
+        let opening = Some((5, "ses_root".to_owned()));
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 5,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.page = Page::Sessions;
+        assert_eq!(pending.poll(&state, opening.as_ref()), ManageRowPoll::Wait);
+
+        state.page = Page::Chat;
+        state.chat.selected_session = Some("ses_root".into());
+        state.chat.session = Some(ui::SessionRow {
+            id: "ses_root".into(),
+            title: "Root".into(),
+            directory: None,
+            parent_id: None,
+            origin: None,
+            activity: 0,
+            archived: false,
+            removed: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: false,
+            waiting: false,
+        });
+        assert_eq!(pending.poll(&state, opening.as_ref()), ManageRowPoll::Wait);
+
+        state.chat.tool_session = Some(crate::session_tools::Session {
+            id: "ses_root".into(),
+            directory: "/synthetic".into(),
+            workspace_id: None,
+            parent_id: None,
+            btw: false,
+            standalone: false,
+        });
+        assert_eq!(pending.poll(&state, None), ManageRowPoll::Open);
+
+        let mut child_state = state.clone();
+        child_state.chat.tool_session.as_mut().unwrap().parent_id = Some("ses_parent".into());
+        assert_eq!(pending.poll(&child_state, None), ManageRowPoll::Clear);
+
+        let mut failed = state.clone();
+        failed.chat.tool_session = None;
+        failed.chat.transcript = Read::Failed("Unavailable".into());
+        assert_eq!(
+            pending.poll(&failed, opening.as_ref()),
+            ManageRowPoll::Clear
+        );
+
+        let mut navigated = state.clone();
+        navigated.page = Page::Settings;
+        assert_eq!(pending.poll(&navigated, None), ManageRowPoll::Clear);
+
+        let mut switched = state.clone();
+        switched.chat.selected_session = Some("ses_other".into());
+        assert_eq!(pending.poll(&switched, None), ManageRowPoll::Clear);
+
+        let mut stale_rev = state;
+        stale_rev.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 6,
+            version: "test".into(),
+            pid: 1,
+        };
+        assert_eq!(pending.poll(&stale_rev, None), ManageRowPoll::Clear);
+    }
+
+    #[test]
+    fn two_quick_sends_before_outbox_snapshot_preserve_both_when_first_goes_stale() {
+        let bike_v1 = include_str!("../../schema/tests/fixtures/ui-v2/bicycle.md");
+        let block_v1 = ycoding_client::atelier::compile(bike_v1)
+            .block("bike")
+            .unwrap()
+            .clone();
+        let mut state = State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 4,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_one".into());
+        state.chat.transcript = Read::Ready(ui::AtRevision {
+            revision: 4,
+            value: vec![ui::Message {
+                id: "msg_assembly".into(),
+                created: 1,
+                streaming: false,
+                author: "assistant".into(),
+                text: bike_v1.into(),
+                from_user: false,
+                delivery: ui::DeliveryStatus::Sent,
+                parts: vec![ui::MessagePart::Text(bike_v1.into())],
+                rating: None,
+            }],
+        });
+
+        let transcript_ui = gpui_view::TranscriptUi::default();
+        let store = gpui_view::intelligent::store(&transcript_ui);
+        store.enter("ses_one");
+        let key = store.key_for("msg_assembly", 0, "bike");
+        store.prepare(&key, &block_v1.spec, block_v1.revision);
+        store.ask_part(&key, &block_v1, "sprocket-7");
+        let (asks_one, bindings_one) = gpui_view::intelligent::snapshot_asks(&transcript_ui);
+        let target_one = vec![ui::AnswerTarget {
+            key: crate::scenario_sync::Key {
+                message: "msg_assembly".into(),
+                part: 0,
+                block: "bike".into(),
+            },
+            revision: 1,
+            part: Some("sprocket-7".into()),
+        }];
+
+        let mut drafts = DraftSlots::default();
+        let mut draft = DraftEditor::default();
+        let mut marks = (0, 0);
+        drafts.sync(&mut draft, &state, &mut marks);
+        store.clear_asks();
+
+        let mut queued = QueuedAnswerDrafts::default();
+        let mut d1 = DraftEditor::default();
+        d1.edit("First quick send".into());
+        let mut d2 = DraftEditor::default();
+        d2.edit("Second quick send".into());
+        queued.record(PendingAnswerDraft {
+            session_id: "ses_one".into(),
+            message_id: "msg_fast_1".into(),
+            draft: d1,
+            asks: asks_one.clone(),
+            bindings: bindings_one.clone(),
+            targets: target_one.clone(),
+        });
+        queued.record(PendingAnswerDraft {
+            session_id: "ses_one".into(),
+            message_id: "msg_fast_2".into(),
+            draft: d2,
+            asks: asks_one,
+            bindings: bindings_one,
+            targets: target_one.clone(),
+        });
+
+        state.send = Some(ui::SendResult {
+            revision: 4,
+            attempt: 1,
+            ids: ui::DraftIds {
+                session_id: "ses_one".into(),
+                message_id: "msg_fast_2".into(),
+            },
+            outcome: ui::SendOutcome::Pending,
+        });
+        assert!(state.chat.outbox.is_empty());
+
+        let before_outbox =
+            queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+        assert!(!before_outbox.restored_active);
+        assert_eq!(queued.pending_len(), 2);
+
+        state.send = Some(ui::SendResult {
+            revision: 3,
+            attempt: 1,
+            ids: ui::DraftIds {
+                session_id: "ses_one".into(),
+                message_id: "msg_fast_1".into(),
+            },
+            outcome: ui::SendOutcome::Confirmed,
+        });
+        let stale_rev_confirm =
+            queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+        assert!(!stale_rev_confirm.restored_active);
+        assert_eq!(queued.pending_len(), 2);
+
+        state.send = Some(ui::SendResult {
+            revision: 4,
+            attempt: 1,
+            ids: ui::DraftIds {
+                session_id: "ses_other".into(),
+                message_id: "msg_fast_1".into(),
+            },
+            outcome: ui::SendOutcome::Confirmed,
+        });
+        let wrong_session_confirm =
+            queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+        assert!(!wrong_session_confirm.restored_active);
+        assert_eq!(queued.pending_len(), 2);
+
+        state.stale_sends.push(ui::StaleSend {
+            ids: ui::DraftIds {
+                session_id: "ses_one".into(),
+                message_id: "msg_fast_1".into(),
+            },
+            targets: target_one.clone(),
+            reason: view::STALE_ANSWER.into(),
+        });
+        let first_stale =
+            queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+        assert!(first_stale.restored_active);
+        assert_eq!(draft.text(), "First quick send");
+        assert_eq!(first_stale.notice.as_deref(), Some(view::STALE_ANSWER));
+        assert_eq!(queued.pending_len(), 1);
+
+        state.stale_sends.push(ui::StaleSend {
+            ids: ui::DraftIds {
+                session_id: "ses_one".into(),
+                message_id: "msg_fast_2".into(),
+            },
+            targets: target_one,
+            reason: view::STALE_ANSWER.into(),
+        });
+        let second_stale =
+            queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+        assert!(!second_stale.restored_active);
+        assert_eq!(draft.text(), "First quick send");
+        assert_eq!(queued.pending_len(), 0);
+        assert_eq!(queued.deferred_len("ses_one"), 1);
+
+        draft.clear();
+        store.clear_asks();
+        let recovered_second =
+            queued.reconcile(&state, &mut drafts, &mut draft, &mut marks, &transcript_ui);
+        assert!(recovered_second.restored_active);
+        assert_eq!(draft.text(), "Second quick send");
+        assert_eq!(recovered_second.notice.as_deref(), Some(view::STALE_ANSWER));
+        assert_eq!(queued.deferred_len("ses_one"), 0);
     }
 }

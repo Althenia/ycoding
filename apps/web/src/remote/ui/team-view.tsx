@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, untrack, type JSX } from "solid-js"
 import { Icon, type IconName } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
 import { TeamAnswerForm } from "./subagent-bar"
@@ -8,37 +8,39 @@ import { TeamChildren } from "./team-children"
 import { claimSessionToolJump, onSessionToolScreen } from "./session-tool-nav"
 import { SwarmHierarchy } from "./swarm-board"
 import { SwarmPane } from "./swarm-pane"
-import { AgentDetailView, OpsFilterBar, OpsUndoBar, ShellOutputView, ShellsOpsView, SubagentsOpsView, TeamTreeOpsView } from "./team-ops-views"
-import { RunningOpsDock } from "./running-sessions"
+import { AgentDetailView, OpsShellRow, OpsTaskRow, OpsFilterBar, OpsUndoBar, ShellOutputView, ShellsOpsView, SubagentsOpsView, TeamTreeOpsView } from "./team-ops-views"
+import { isServer } from "solid-js/web"
+import { createDocumentVisibility } from "./visibility"
 import {
   clearOpsFilters,
   collectOpsMachines,
   collectOpsProjects,
-  collectOwnedSubtree,
+  stopOwnedWork,
   createEmptyArchiveState,
-  createOpsScreenListener,
   defaultOpsFilters,
+  isElementCurrentlyVisible,
   machineNameOf,
-  opsActivityCounts,
+  isShellRunning,
+  isTaskRunning,
+  nextShellDetailAfterRestart,
   projectNameOf,
   removeOpsGroup,
-  resolveOpsScreenSelection,
+  resolveOpsProjectID,
   restoreLastRemovedGroup,
   sameOpsScope,
   shellPidMatches,
+  shouldPollOpsShells,
   shouldPollTeamShellOutput,
-  summarizeBatchOutcomes,
+  startOpsShellRefreshLoop,
   validateOpsRemoveShell,
   validateOpsRemoveTask,
   validateOpsRestoreGroup,
-  type OpsArchiveState,
-  type OpsFilters,
   type OpsMachineRef,
   type OpsProjectRef,
   type OpsView,
 } from "./team-ops"
 import type { ReviewItemView } from "../projection"
-import { appendTeamShellOutput, canAnswerSubagent, canCancelSubagent, canContinueRecovery, formatElapsed, isActiveSubagent, pinAction, isDeferredQuestion, shellOwnerLabel, taskStateLabel, teamActivityLabel, teamSwarmMembers, emptySwarmExecution, teamShellCommand, shellRows, taskRows, usageSlots, runningExecution, type SwarmExecutionView, type TeamActionOutcome, type TeamPanelData, type TeamShell, type TeamShellOutput, type TeamSubagent } from "./team-model"
+import { createTeamShellReader, shellExecution, taskExecution, canAnswerSubagent, canCancelSubagent, canContinueRecovery, formatElapsed, isActiveSubagent, pinAction, isDeferredQuestion, shellOwnerLabel, taskStateLabel, teamActivityLabel, teamSwarmMembers, emptySwarmExecution, teamShellCommand, shellRows, taskRows, usageSlots, runningExecution, type SwarmExecutionView, type TeamActionOutcome, type TeamPanelData, type TeamShell, type TeamShellOutput, type TeamSubagent } from "./team-model"
 import "./team-view.css"
 
 type Tab = "subagents" | "review" | "shell" | "side-chats" | "swarm"
@@ -86,25 +88,80 @@ export function TeamHeading(props: { readonly data: () => TeamPanelData }): JSX.
   return <div class="team-view__heading"><h2>Team</h2><span>{teamActivityLabel(props.data())}</span></div>
 }
 
-export function RunningExecution(props: { readonly data: () => TeamPanelData; readonly onOpen: (id: string) => void }): JSX.Element {
+function useTeamTime(data: () => TeamPanelData, now: () => number) {
+  const visible = createDocumentVisibility()
+  const [time, setTime] = createSignal(now())
+  const running = createMemo(() => visible() && (data().tasks.some(task => isActiveSubagent(task.state)) || data().shells.some(isShellRunning)))
+  createEffect(() => {
+    if (!running()) return
+    setTime(now())
+    const timer = setInterval(() => setTime(now()), 1000)
+    onCleanup(() => clearInterval(timer))
+  })
+  return time
+}
+
+function useShellReader(props: {
+  readonly data: () => TeamPanelData
+  readonly connected?: boolean
+  readonly onViewShell: (ownerID: string, shellID: string, cursor?: number) => Promise<TeamShellOutput>
+}, active: (id: string) => boolean) {
+  const visible = createDocumentVisibility()
+  const reader = createTeamShellReader(props.onViewShell)
+  const current = () => props.data().shells.find(item => item.id === reader.state()?.shell.id)
+  const enabled = createMemo(() => props.connected !== false && visible() && active(reader.state()?.shell.id ?? "") && props.data().shellStatus === "ready")
+  const pending = createMemo(() => enabled() && reader.pending())
+  createEffect(() => {
+    if (!pending()) return
+    const page = reader.state()?.page
+    const timer = setInterval(() => void reader.refresh(current()), page && page.cursor < page.size ? 100 : 1000)
+    onCleanup(() => clearInterval(timer))
+  })
+  onCleanup(reader.close)
+  return { ...reader, enabled, retry: () => enabled() && reader.retry(current()) }
+}
+
+export function RunningExecution(props: {
+  readonly data: () => TeamPanelData
+  readonly onOpen: (id: string) => void
+  readonly onInspect?: (detail: TeamOpsDetailRef) => void
+  readonly projects?: readonly OpsProjectRef[]
+  readonly now?: () => number
+  readonly onNavigate?: (screen: number) => void
+}): JSX.Element {
   const running = createMemo(() => runningExecution(props.data()))
-  const taskIDs = createMemo(() => running().tasks.map((task) => task.sessionID))
-  const shellIDs = createMemo(() => running().shells.map((shell) => shell.id))
-  const task = (id: string) => running().tasks.find((task) => task.sessionID === id)!
-  const shell = (id: string) => running().shells.find((shell) => shell.id === id)!
-  return <div class="team-view">
-    <section aria-label="Running subagents"><h3>Running subagents</h3>
-      <Show when={running().taskNotice}>{(notice) => <p role="status">{notice()}</p>}</Show>
-      <Show when={running().tasks.length > 0} fallback={<Show when={!running().taskNotice}><p>No subagents at work right now.</p></Show>}>
-        <ul class="team-view__list"><For each={taskIDs()}>{(id) => <li class="team-view__task" data-session-id={id}><div class="team-view__row"><strong class="team-view__title">{task(id).agent ?? "Agent not recorded"} · {task(id).description}</strong><button type="button" class="team-view__button" aria-label={`Open ${task(id).description}`} onClick={() => props.onOpen(id)}>Open</button></div><p class="team-view__meta">{task(id).modelLabel}</p></li>}</For></ul>
+  const now = useTeamTime(props.data, props.now ?? Date.now)
+  const taskIDs = createMemo(() => running().tasks.map(task => task.sessionID))
+  const shellIDs = createMemo(() => running().shells.map(shell => shell.id))
+  const task = (id: string) => running().tasks.find(task => task.sessionID === id)!
+  const shell = (id: string) => running().shells.find(shell => shell.id === id)!
+  const navigate = (screen: number) => props.onNavigate ? props.onNavigate(screen) : window.dispatchEvent(new CustomEvent("ycoding-navigate", { detail: screen }))
+  const heading = (title: string, count: number, screen: number, partial: boolean) => <div class="team-ops__group-head">
+    <button type="button" class="team-ops__group-link" onClick={() => navigate(screen)}>{title}<small>{count}{partial ? "+" : ""}</small><Icon name="arrow-up-right" size={14} /></button>
+    <span>Elapsed</span>
+  </div>
+  return <div class="team-view running-ops" data-ops-view="running">
+    <h3>Running<Show when={!running().taskNotice && !running().shellNotice}><small> · {taskIDs().length + shellIDs().length} active tasks</small></Show></h3>
+    <section aria-label="Running subagents">
+      <Show when={running().taskNotice}>{notice => <p role="status">{notice()}</p>}</Show>
+      <Show when={taskIDs().length} fallback={<Show when={!running().taskNotice}><p>No subagents at work right now.</p></Show>}>
+        {heading("Subagents", taskIDs().length, 9, !!props.data().next)}
+        <For each={taskIDs()}>{id => <OpsTaskRow task={task(id)} compact projects={props.projects ?? []} now={now} action={props.onInspect ? "Inspect" : "Open"}
+          onSelect={() => props.onInspect ? props.onInspect({ kind: "agent", id }) : props.onOpen(id)} />}</For>
       </Show>
     </section>
-    <section aria-label="Running shells"><h3>Running shells</h3>
-      <Show when={running().shellNotice}>{(notice) => <p role="status">{notice()}</p>}</Show>
-      <Show when={running().shells.length > 0} fallback={<Show when={!running().shellNotice}><p>No shells running right now.</p></Show>}>
-        <ul class="team-view__list"><For each={shellIDs()}>{(id) => <li class="team-view__shell" data-shell-id={id}><code class="team-view__title team-view__title--code">{shell(id).command}</code><p class="team-view__meta">{shellOwnerLabel(shell(id), props.data())}</p></li>}</For></ul>
+    <section aria-label="Running shells">
+      <Show when={running().shellNotice}>{notice => <p role="status">{notice()}</p>}</Show>
+      <Show when={shellIDs().length} fallback={<Show when={!running().shellNotice}><p>No shells running right now.</p></Show>}>
+        {heading("Shells", shellIDs().length, 10, !!props.data().shellTruncated)}
+        <For each={shellIDs()}>{id => <OpsShellRow shell={shell(id)} ownerLabel={shellOwnerLabel(shell(id), props.data())} compact projects={props.projects ?? []} now={now}
+          onSelect={() => props.onInspect ? props.onInspect({ kind: "shell", id }) : props.onOpen(shell(id).ownerID)} />}</For>
       </Show>
     </section>
+    <div class="team-ops__dock-links">
+      <button type="button" onClick={() => navigate(8)}><Icon name="team" size={18} />View team</button>
+      <button type="button" onClick={() => navigate(7)}><Icon name="folder" size={18} />View projects</button>
+    </div>
   </div>
 }
 
@@ -126,7 +183,8 @@ export function TeamView(props: {
   readonly onContinueRecovery: (childID: string) => Promise<TeamActionOutcome>
   readonly onLoadOlder: () => Promise<void>
   readonly onViewShell: (ownerID: string, shellID: string, cursor?: number) => Promise<TeamShellOutput>
-  readonly onKillShell: (shellID: string) => Promise<TeamActionOutcome>
+  readonly onKillShell: (shellID: string, expectedPid?: number) => Promise<TeamActionOutcome>
+  readonly onRefreshShells?: () => Promise<void>
   readonly onOpenSideChat: (sessionID: string) => void
   readonly onCreateSideChat: () => Promise<{ readonly status: "ok"; readonly sessionID: string } | Exclude<TeamActionOutcome, { readonly status: "ok" }>>
   readonly onLoadOlderSideChats: () => Promise<void>
@@ -154,47 +212,17 @@ export function TeamView(props: {
 }): JSX.Element {
   const [tab, setTab] = createSignal<Tab>("subagents")
   const [opsMode, setOpsMode] = createSignal<Exclude<OpsView, "projects"> | undefined>(props.opsView)
-  const [opsFilters, setOpsFilters] = createSignal<OpsFilters>({ ...defaultOpsFilters, machineID: props.activeMachineID })
-  const [opsArchive, setOpsArchive] = createSignal<OpsArchiveState>(createEmptyArchiveState())
-  const [opsMachineMenu, setOpsMachineMenu] = createSignal((props.openMachineMenu ?? 0) > 0)
-  const [opsDetail, setOpsDetail] = createSignal<{ readonly kind: "agent" | "shell"; readonly id: string }>()
-  createEffect(() => {
-    if (props.opsView !== undefined) setOpsMode(props.opsView)
-  })
-  createEffect(() => {
-    if ((props.openMachineMenu ?? 0) > 0) setOpsMachineMenu(true)
-  })
-  createEffect(() => {
-    if (props.activeMachineID !== undefined) {
-      setOpsFilters((current) => ({ ...current, machineID: props.activeMachineID }))
-    }
-  })
-  createEffect(() => {
-    const stop = createOpsScreenListener((target) => {
-      if (target.opsView === "projects") return
-      const selection = resolveOpsScreenSelection(
-        target.detailKind === "agent" ? 11 : target.detailKind === "shell" ? 12 : target.machineMenuOpen ? 39 : undefined,
-        props.data().tasks,
-        props.data().shells,
-      )
-      setOpsMode(target.opsView)
-      setOpsMachineMenu(target.machineMenuOpen)
-      if (target.detailKind === "agent") {
-        setOpsDetail({ kind: "agent", id: selection?.selectedTaskID ?? "" })
-      } else if (target.detailKind === "shell") {
-        setOpsDetail({ kind: "shell", id: selection?.selectedShellID ?? "" })
-      } else {
-        setOpsDetail(undefined)
-      }
-    })
-    onCleanup(stop)
-  })
+  const [opsDetail, setOpsDetail] = createSignal<TeamOpsDetailRef>()
+  const workspaceMode = () => {
+    const mode = opsMode()
+    return !mode || mode === "running" ? "team" : mode
+  }
+  createEffect(on(() => props.opsView, mode => { setOpsMode(mode); setOpsDetail(undefined) }, { defer: true }))
   createEffect(() => {
     const stop = onSessionToolScreen(74, (event) => {
       if (!claimSessionToolJump(event)) return
       setOpsMode(undefined)
       setOpsDetail(undefined)
-      setOpsMachineMenu(false)
       setTab("side-chats")
       queueMicrotask(() => {
         const button = section?.querySelector<HTMLButtonElement>('[data-action="new-side-chat"]')
@@ -222,13 +250,14 @@ export function TeamView(props: {
     setDescendants([])
     queueMicrotask(() => { if (childScroll) childScroll.scrollTop = childTop; childTrigger?.focus({ preventScroll: true }) })
   }
-  const [confirm, setConfirm] = createSignal<{ readonly kind: "cancel" | "kill"; readonly id: string; readonly label: string; readonly trigger: HTMLButtonElement }>()
+  const [confirm, setConfirm] = createSignal<{ readonly kind: "cancel" | "kill"; readonly id: string; readonly execution: string; readonly label: string; readonly trigger: HTMLButtonElement }>()
   const [working, setWorking] = createSignal<string>()
   const [requestedKills, setRequestedKills] = createSignal<Readonly<Record<string, true>>>({})
   const [error, setError] = createSignal<string>()
   const [answerID, setAnswerID] = createSignal<string>()
   const [continuing, setContinuing] = createSignal<string>()
-  const [output, setOutput] = createSignal<{ readonly ownerID: string; readonly shellID: string; readonly page?: TeamShellOutput; readonly loading: boolean; readonly readWhileLive?: boolean; readonly error?: string }>()
+  const reader = useShellReader(props, shellID => shouldPollTeamShellOutput({ sheet: !tabbed(), tab: tab(), opsMode: opsMode(), opsDetail: undefined, shellID }))
+  const output = reader.state
   const familyKey = () => `${props.connectionKey ?? ""}:${props.data().rootID}`
   let familyID = familyKey()
   createEffect(() => {
@@ -242,10 +271,9 @@ export function TeamView(props: {
     setWorking(undefined)
     setRequestedKills({})
     setAnswerID(undefined)
-    setOutput(undefined)
+    reader.close()
     setError(undefined)
     setOpsDetail(undefined)
-    setOpsArchive(createEmptyArchiveState())
   })
   let section: HTMLElement | undefined
   const rows = createMemo(() => taskRows(props.data().tasks))
@@ -262,9 +290,9 @@ export function TeamView(props: {
   const controlsAvailable = () => props.data().shellStatus === "ready" || props.data().sideChatStatus === "ready" || props.data().tasks.some((entry) => entry.tokens !== undefined)
   const canConfirm = () => {
     const item = confirm()
-    if (!item || !controlsAvailable() || props.data().status !== "ready") return false
-    return item.kind === "cancel" ? props.data().tasks.some((task) => task.sessionID === item.id && canCancelSubagent(task.state))
-      : props.data().shells.some((shell) => shell.id === item.id && shell.status === "running")
+    if (!item || props.connected === false || !controlsAvailable() || props.data().status !== "ready") return false
+    return item.kind === "cancel" ? props.data().tasks.some((task) => task.sessionID === item.id && taskExecution(task) === item.execution && canCancelSubagent(task.state))
+      : props.data().shellStatus === "ready" && props.data().shells.some((shell) => shell.id === item.id && shellExecution(shell) === item.execution && shell.status === "running")
   }
   const selectTab = (value: Tab) => {
     setTab(value)
@@ -277,7 +305,7 @@ export function TeamView(props: {
     event.preventDefault()
     selectTab(tabs()[next]!)
   }
-  const runAction = (item: { readonly kind: "cancel" | "kill"; readonly id: string }, action: () => Promise<TeamActionOutcome>, dismiss: () => void) => {
+  const runAction = (item: { readonly kind: "cancel" | "kill"; readonly id: string; readonly execution: string }, action: () => Promise<TeamActionOutcome>, dismiss: () => void) => {
     if (working() !== undefined) return
     const family = familyKey()
     setWorking(item.id)
@@ -285,7 +313,7 @@ export function TeamView(props: {
     void action().then((result) => {
       if (family !== familyKey()) return
       if (result.status !== "ok") setError(result.message)
-      else if (item.kind === "kill") setRequestedKills((current) => recordKillOutcome(current, item.id, result))
+      else if (item.kind === "kill") setRequestedKills((current) => recordKillOutcome(current, item.execution, result))
     },
       (cause: unknown) => { if (family === familyKey()) setError(cause instanceof Error ? cause.message : "The action could not be completed.") }).finally(() => {
       if (family !== familyKey()) return
@@ -293,40 +321,6 @@ export function TeamView(props: {
       if (confirm()?.id === item.id && confirm()?.kind === item.kind) dismiss()
     })
   }
-  const readOutput = (ownerID: string, shellID: string, cursor?: number) => {
-    if (output()?.loading) return
-    const family = familyKey()
-    const previous = output()?.shellID === shellID ? output()?.page : undefined
-    const readWhileLive = props.data().shells.some((item) => item.id === shellID && item.ownerID === ownerID && item.status === "running")
-    setOutput({ ownerID, shellID, page: previous, loading: true })
-    setError(undefined)
-    void props.onViewShell(ownerID, shellID, cursor).then((page) => {
-      if (family !== familyKey() || output()?.shellID !== shellID) return
-      setOutput({ ownerID, shellID, readWhileLive, page: previous && cursor !== undefined
-        ? { ...page, text: appendTeamShellOutput(previous.text, page.text) } : { ...page, text: appendTeamShellOutput("", page.text) }, loading: false })
-    }, (cause: unknown) => {
-      if (family !== familyKey() || output()?.shellID !== shellID) return
-      setOutput({ ownerID, shellID, page: previous, loading: false, error: cause instanceof Error ? cause.message : "Shell output is unavailable." })
-    })
-  }
-  const connected = createMemo(() => props.connected !== false)
-  const outputLive = createMemo(() => {
-    const current = output()
-    return current !== undefined && props.data().shells.some((item) => item.id === current.shellID && item.ownerID === current.ownerID && item.status === "running")
-  })
-  createEffect(() => {
-    const current = output()
-    if (!current || current.loading || current.error || !connected()) return
-    if (!shouldPollTeamShellOutput({ sheet: props.sheet, tab: tab(), opsMode: opsMode(), opsDetail: opsDetail(), shellID: current.shellID })) return
-    const live = outputLive() && (current.page?.status ?? "running") === "running"
-    const more = current.page !== undefined && current.page.cursor < current.page.size
-    if (!live && !more && !(current.readWhileLive && !outputLive())) return
-    const interval = setInterval(() => {
-      const open = output()
-      if (open) readOutput(open.ownerID, open.shellID, open.page?.cursor)
-    }, 1_000)
-    onCleanup(() => clearInterval(interval))
-  })
   const runRead = (action: () => Promise<void>) => {
     const family = familyKey()
     setError(undefined)
@@ -371,7 +365,7 @@ export function TeamView(props: {
                       (cause: unknown) => { if (family === familyKey()) setError(cause instanceof Error ? cause.message : "Pin state could not be changed.") }).finally(() => { if (family === familyKey()) setWorking(undefined) })
                   }}><Icon name="pin" size={16} /></button>
                   <Show when={!controlsUnsupported() && canCancelSubagent(task(id).state)}><button type="button" class="team-view__icon team-view__icon--danger" data-action="cancel" aria-label={`Cancel ${task(id).description}`} data-tooltip={controlsChecking() ? "Checking Team controls…" : "Cancel"}
-                    disabled={!canControl() || working() !== undefined} onClick={(event) => setConfirm({ kind: "cancel", id, label: task(id).description, trigger: event.currentTarget })}><Icon name="stop" size={16} /></button></Show>
+                    disabled={!canControl() || working() !== undefined} onClick={(event) => setConfirm({ kind: "cancel", id, execution: taskExecution(task(id)), label: task(id).description, trigger: event.currentTarget })}><Icon name="stop" size={16} /></button></Show>
                   <Show when={!controlsUnsupported() && canContinueRecovery(task(id))}><button type="button" class="team-view__answer" data-action="continue-recovery" disabled={!canControl() || working() !== undefined || continuing() === id} onClick={() => {
                     const family = familyKey()
                     setContinuing(id)
@@ -399,17 +393,17 @@ export function TeamView(props: {
           <ul class="team-view__list"><For each={shells()}>{(id) => id.startsWith("owner:")
             ? <li class="team-view__owner"><h3>{ownerLabel(id.slice(6))}</h3></li>
             : <li class="team-view__shell" data-shell-id={id}>
-            <div class="team-view__row"><span class="team-view__state"><StateMark state={shellMark[shell(id).status]} /><span>{working() === id ? "killing…" : shellStatusLabel(shell(id), requestedKills()[id] === true)}</span></span><strong class="team-view__title team-view__title--code" data-tooltip={shell(id).command}>{shell(id).command}</strong></div>
+            <div class="team-view__row"><span class="team-view__state"><StateMark state={shellMark[shell(id).status]} /><span>{working() === id ? "killing…" : shellStatusLabel(shell(id), requestedKills()[shellExecution(shell(id))] === true)}</span></span><strong class="team-view__title team-view__title--code" data-tooltip={shell(id).command}>{shell(id).command}</strong></div>
             <p class="team-view__meta">{formatElapsed(shell(id).startedAt, shell(id).completedAt ?? props.now())}</p>
-            <div class="team-view__actions"><button type="button" class="team-view__button" data-action="output" onClick={() => readOutput(shell(id).ownerID, id)}>View output</button>
-              <Show when={shell(id).status === "running" && requestedKills()[id] === undefined}><button type="button" class="team-view__button team-view__button--danger" data-action="kill" disabled={working() !== undefined} onClick={(event) => setConfirm({ kind: "kill", id, label: shell(id).command, trigger: event.currentTarget })}>Kill</button></Show></div>
+            <div class="team-view__actions"><button type="button" class="team-view__button" data-action="output" disabled={!reader.enabled() || output()?.loading && output()?.shell.id === id} onClick={() => void reader.open(shell(id))}>View output</button>
+              <Show when={shell(id).status === "running" && requestedKills()[shellExecution(shell(id))] === undefined}><button type="button" class="team-view__button team-view__button--danger" data-action="kill" disabled={props.connected === false || props.data().shellStatus !== "ready" || working() !== undefined} onClick={(event) => setConfirm({ kind: "kill", id, execution: shellExecution(shell(id)), label: shell(id).command, trigger: event.currentTarget })}>Kill</button></Show></div>
           </li>}</For></ul>
           <Show when={props.data().shellTruncated}><p role="status">Showing a limited family shell list. More shells are available on this machine.</p></Show>
-          <Show when={output()}>{(current) => <section class="team-view__output" aria-label="Shell output"><h3>Output</h3><p class="team-view__command"><span>Command</span><code>{teamShellCommand({ command: props.data().shells.find((entry) => entry.id === current().shellID)?.command ?? "" }, current().page)}</code></p><Show when={current().page?.text} fallback={current().loading ? <LoadingPlaceholder kind="output" label="Loading output…" /> : <pre tabindex="0">No output reported.</pre>}>{(text) => <pre tabindex="0">{text()}</pre>}</Show>
+          <Show when={output()}>{(current) => <section class="team-view__output" aria-label="Shell output"><h3>Output</h3><p class="team-view__command"><span>Command</span><code>{teamShellCommand(current().shell, current().page)}</code></p><Show when={current().page?.text} fallback={current().loading ? <LoadingPlaceholder kind="output" label="Loading output…" /> : <Show when={!current().error}><pre tabindex="0">No output reported.</pre></Show>}>{(text) => <pre tabindex="0">{text()}</pre>}</Show>
             <Show when={current().page && current().loading}><LoadingPlaceholder kind="history" label="Loading more output…" /></Show>
-            <Show when={current().error}>{(error) => <><p role="status">{error()}</p><button type="button" class="team-view__button" data-action="retry-output" onClick={() => readOutput(current().ownerID, current().shellID, current().page?.cursor)}>Retry output</button></>}</Show>
-            <Show when={current().page && current().page!.cursor < current().page!.size}><button type="button" class="team-view__button" disabled={current().loading} onClick={() => readOutput(current().ownerID, current().shellID, current().page?.cursor)}>Load more output</button></Show>
-            <Show when={current().page?.truncated}><p>Output was truncated on the device.</p></Show></section>}</Show>
+            <Show when={current().error}>{(error) => <><p role="status">{error()}</p><button type="button" class="team-view__button" data-action="retry-output" disabled={!reader.enabled()} onClick={() => void reader.retry()}>Retry output</button></>}</Show>
+            <Show when={current().page && current().page!.cursor < current().page!.size}><button type="button" class="team-view__button" disabled={current().loading || !reader.enabled()} onClick={() => void reader.retry()}>Load more output</button></Show>
+            <Show when={current().page?.truncated}><p>Only the retained output tail is shown.</p></Show></section>}</Show>
         </Show>
     </section>
   const sideChatsPanel = <section id="team-panel-side-chats" role={tabbed() ? "tabpanel" : "region"} aria-label={tabbed() ? "Side chats" : undefined} aria-labelledby={tabbed() ? undefined : "team-heading-side-chats"} hidden={tabbed() && tab() !== "side-chats"} inert={tabbed() && tab() !== "side-chats"}>
@@ -456,263 +450,16 @@ export function TeamView(props: {
         {props.reviewContent}</section></Show>{shellPanel}{sideChatsPanel}{swarmPanel}
     </Show>
   </section>
-  const opsProjects = createMemo(() => collectOpsProjects(props.projects ?? [], props.data().tasks, props.data().shells))
-  const opsMachines = createMemo(() => collectOpsMachines(props.machines ?? [], props.data().tasks, props.data().shells))
-  const opsStopSubtree = async (taskID: string): Promise<TeamActionOutcome> => {
-    const rootTask = props.data().tasks.find((item) => item.sessionID === taskID)
-    if (!rootTask) return { status: "ok" }
-    const subtree = collectOwnedSubtree(taskID, props.data().tasks, props.data().shells)
-    const results: { readonly id: string; readonly outcome: TeamActionOutcome }[] = []
-    for (const shellID of subtree.shellIDs) {
-      const sh = props.data().shells.find((item) => item.id === shellID)
-      if (rootTask.projectID !== undefined && sh?.projectID !== undefined && sh.projectID !== rootTask.projectID) continue
-      if (sh?.status === "running") results.push({ id: shellID, outcome: await props.onKillShell(shellID) })
-    }
-    for (const childID of [...subtree.taskIDs].reverse()) {
-      const t = props.data().tasks.find((item) => item.sessionID === childID)
-      if (rootTask.projectID !== undefined && t?.projectID !== undefined && t.projectID !== rootTask.projectID) continue
-      if (t && canCancelSubagent(t.state)) results.push({ id: childID, outcome: await props.onCancel(childID) })
-    }
-    if (results.length === 0) return { status: "ok" }
-    const summary = summarizeBatchOutcomes("Stop subtree", results)
-    if (summary.status !== "ok") setError(summary.message)
-    return summary
-  }
-  const opsRemoveTask = async (taskID: string) => {
-    const target = props.data().tasks.find((item) => item.sessionID === taskID)
-    if (!target) return
-    const allowed = validateOpsRemoveTask(props.onRemoveSubagent !== undefined)
-    if (allowed.status !== "ok") { setError(allowed.message); return }
-    if (isActiveSubagent(target.state)) {
-      const stopped = await opsStopSubtree(taskID)
-      if (stopped.status !== "ok") return
-    }
-    const outcome = await props.onRemoveSubagent!(taskID)
-    if (outcome.status !== "ok") { setError(outcome.message); return }
-    setOpsArchive((state) => removeOpsGroup(state, {
-      label: target.description,
-      taskIDs: [taskID],
-      shellIDs: [],
-      deviceID: props.activeMachineID,
-      rootID: props.data().rootID,
-    }))
-    setOpsDetail(undefined)
-  }
-  const opsRemoveShell = async (shellID: string) => {
-    const target = props.data().shells.find((item) => item.id === shellID)
-    if (!target) return
-    const allowed = validateOpsRemoveShell(target.status, props.onRemoveShell !== undefined)
-    if (allowed.status !== "ok") { setError(allowed.message); return }
-    const outcome = await props.onRemoveShell!(shellID)
-    if (outcome.status !== "ok") { setError(outcome.message); return }
-    setOpsArchive((state) => removeOpsGroup(state, {
-      label: target.command,
-      taskIDs: [],
-      shellIDs: [shellID],
-      deviceID: props.activeMachineID,
-      rootID: props.data().rootID,
-    }))
-    setOpsDetail(undefined)
-  }
-  const opsUndo = async () => {
-    const restored = restoreLastRemovedGroup(opsArchive(), {
-      deviceID: props.activeMachineID,
-      rootID: props.data().rootID,
-    })
-    if (!restored.restored) return
-    const allowed = validateOpsRestoreGroup(restored.restored, {
-      hasTaskRestore: props.onRestoreSubagent !== undefined,
-      hasShellRestore: props.onRestoreShell !== undefined,
-    })
-    if (allowed.status !== "ok") { setError(allowed.message); return }
-    const results: { readonly id: string; readonly outcome: TeamActionOutcome }[] = []
-    for (const id of restored.restored.taskIDs) {
-      if (props.onRestoreSubagent) results.push({ id, outcome: await props.onRestoreSubagent(id) })
-    }
-    for (const id of restored.restored.shellIDs) {
-      if (props.onRestoreShell) results.push({ id, outcome: await props.onRestoreShell(id) })
-    }
-    const summary = summarizeBatchOutcomes("Restore", results)
-    if (summary.status !== "ok") { setError(summary.message); return }
-    setOpsArchive(restored.state)
-  }
-  const opsSurface = () => {
-    const mode = opsMode()
-    if (!mode) return undefined
-    const detail = opsDetail()
-    const latestUndo = opsArchive().undoStack.at(-1)
-    const undo = sameOpsScope(latestUndo, props.activeMachineID, props.data().rootID) ? latestUndo : undefined
-    const inspectedTask = detail?.kind === "agent" ? props.data().tasks.find((t) => t.sessionID === detail.id) : undefined
-    const inspectedShell = detail?.kind === "shell" ? props.data().shells.find((s) => s.id === detail.id) : undefined
-    const currentOutput = output()
-    return <section class="team-view" classList={{ "team-view--sheet": props.sheet }} ref={section} aria-label="Team">
-      <Show when={error()}>{(message) => <p class="team-view__error" role="alert">{message()}</p>}</Show>
-      <Show when={undo}>{(item) => <OpsUndoBar label={item().label} onUndo={() => void opsUndo()} />}</Show>
-      <Show when={detail?.kind === "agent" && !inspectedTask}>
-        <div class="team-ops__empty" data-detail="agent" role="status">
-          <span>No subagent selected</span>
-          <button type="button" class="team-view__button" onClick={() => setOpsDetail(undefined)}>Back</button>
-        </div>
-      </Show>
-      <Show when={detail?.kind === "shell" && !inspectedShell}>
-        <div class="team-ops__empty" data-detail="shell" role="status">
-          <span>No shell selected</span>
-          <button type="button" class="team-view__button" onClick={() => setOpsDetail(undefined)}>Back</button>
-        </div>
-      </Show>
-      <Show when={inspectedTask}>{(task) => <AgentDetailView
-        task={task()}
-        rootID={props.data().rootID}
-        linkedShells={props.data().shells.filter((shell) => shell.ownerID === task().sessionID)}
-        projects={opsProjects()}
-        machines={opsMachines()}
-        now={props.now}
-        canMessage={props.onMessageSubagent !== undefined}
-        canResume={props.onResumeSubagent !== undefined}
-        onBack={() => setOpsDetail(undefined)}
-        onOpenSession={props.onOpen}
-        onOpenProject={props.onOpenProject}
-        onSelectShell={(id) => {
-          setOpsDetail({ kind: "shell", id })
-          const target = props.data().shells.find((item) => item.id === id)
-          if (target) readOutput(target.ownerID, target.id)
-        }}
-        onSteer={props.onMessageSubagent ? (text) => props.onMessageSubagent!(task().sessionID, text, "steer") : undefined}
-        onStop={() => opsStopSubtree(task().sessionID)}
-        onRestart={props.onResumeSubagent ? () => props.onResumeSubagent!(task().sessionID) : undefined}
-        onRemove={() => void opsRemoveTask(task().sessionID)}
-      />}</Show>
-      <Show when={inspectedShell}>{(shell) => {
-        const loaded = () => currentOutput && currentOutput.shellID === shell().id ? currentOutput : undefined
-        return <ShellOutputView
-          shell={shell()}
-          ownerLabel={shellOwnerLabel(shell(), props.data())}
-          projectName={projectNameOf(opsProjects(), shell().projectID)}
-          machineName={machineNameOf(opsMachines(), shell().machineID, shell().machineName)}
-          machineLocation={opsMachines().find((machine) => machine.id === shell().machineID)?.location}
-          output={{
-            loading: loaded()?.loading === true,
-            hasLoaded: loaded()?.page !== undefined,
-            text: loaded()?.page?.text ?? "",
-            error: loaded()?.error,
-            truncated: loaded()?.page?.truncated === true,
-            hasMore: loaded()?.page !== undefined && loaded()!.page!.cursor < loaded()!.page!.size,
-          }}
-          now={props.now}
-          onBack={() => setOpsDetail(undefined)}
-          onOpenOwner={() => {
-            if (shell().ownerID === props.data().rootID) props.onOpen(shell().ownerID)
-            else setOpsDetail({ kind: "agent", id: shell().ownerID })
-          }}
-          onOpenProject={shell().projectID && props.onOpenProject ? () => props.onOpenProject?.(shell().projectID!) : undefined}
-          onLoadMore={() => readOutput(shell().ownerID, shell().id, loaded()?.page?.cursor)}
-          onRetry={() => readOutput(shell().ownerID, shell().id, loaded()?.page?.cursor)}
-          onStop={() => void props.onKillShell(shell().id).then((res) => { if (res.status !== "ok") setError(res.message) })}
-          onRestart={props.onRestartShell ? (expectedPid) => {
-            if (!shellPidMatches(shell().pid, expectedPid)) { setError("Shell PID changed; refresh before restarting."); return }
-            void props.onRestartShell!(shell().id, expectedPid).then((res) => { if (res.status !== "ok") setError(res.message) })
-          } : undefined}
-          onRemove={() => void opsRemoveShell(shell().id)}
-        />
-      }}</Show>
-      <Show when={!inspectedTask && !inspectedShell}>
-        <Show when={mode === "team"}>
-          <TeamTreeOpsView
-            data={props.data}
-            projects={opsProjects()}
-            machines={opsMachines()}
-            filters={opsFilters()}
-            archive={opsArchive()}
-            now={props.now}
-            machineMenuOpen={opsMachineMenu()}
-            onFilterChange={setOpsFilters}
-            onMachineMenuOpenChange={setOpsMachineMenu}
-            onClearFilters={() => setOpsFilters(clearOpsFilters())}
-            onSelectTask={(id) => setOpsDetail({ kind: "agent", id })}
-            onSelectShell={(id) => {
-              setOpsDetail({ kind: "shell", id })
-              const target = props.data().shells.find((item) => item.id === id)
-              if (target) readOutput(target.ownerID, target.id)
-            }}
-            onToggleTask={(id, running) => {
-              if (running) void opsStopSubtree(id)
-              else if (props.onResumeSubagent) void props.onResumeSubagent(id).then((res) => { if (res.status !== "ok") setError(res.message) })
-            }}
-            onToggleShell={(id, running) => {
-              if (running) void props.onKillShell(id).then((res) => { if (res.status !== "ok") setError(res.message) })
-              else if (props.onRestartShell) {
-                const target = props.data().shells.find((item) => item.id === id)
-                void props.onRestartShell(id, target?.pid).then((res) => { if (res.status !== "ok") setError(res.message) })
-              }
-            }}
-          />
-        </Show>
-        <Show when={mode === "subagents"}>
-          <div class="team-ops">
-            <OpsFilterBar projects={opsProjects()} machines={opsMachines()} filters={opsFilters()} showState machineMenuOpen={opsMachineMenu()} onFilterChange={setOpsFilters} onMachineMenuOpenChange={setOpsMachineMenu} />
-            <SubagentsOpsView
-              tasks={props.data().tasks}
-              shells={props.data().shells}
-              projects={opsProjects()}
-              filters={opsFilters()}
-              archive={opsArchive()}
-              now={props.now}
-              onSelectTask={(id) => setOpsDetail({ kind: "agent", id })}
-              onToggleTask={(id, running) => {
-                if (running) void opsStopSubtree(id)
-                else if (props.onResumeSubagent) void props.onResumeSubagent(id).then((res) => { if (res.status !== "ok") setError(res.message) })
-              }}
-              onClearFilters={() => setOpsFilters(clearOpsFilters())}
-            />
-          </div>
-        </Show>
-        <Show when={mode === "shells"}>
-          <div class="team-ops">
-            <OpsFilterBar projects={opsProjects()} machines={opsMachines()} filters={opsFilters()} showState machineMenuOpen={opsMachineMenu()} onFilterChange={setOpsFilters} onMachineMenuOpenChange={setOpsMachineMenu} />
-            <ShellsOpsView
-              data={props.data}
-              projects={opsProjects()}
-              filters={opsFilters()}
-              archive={opsArchive()}
-              now={props.now}
-              onSelectShell={(id) => {
-                setOpsDetail({ kind: "shell", id })
-                const target = props.data().shells.find((item) => item.id === id)
-                if (target) readOutput(target.ownerID, target.id)
-              }}
-              onToggleShell={(id, running) => {
-                if (running) void props.onKillShell(id).then((res) => { if (res.status !== "ok") setError(res.message) })
-                else if (props.onRestartShell) {
-                  const target = props.data().shells.find((item) => item.id === id)
-                  void props.onRestartShell(id, target?.pid).then((res) => { if (res.status !== "ok") setError(res.message) })
-                }
-              }}
-              onClearFilters={() => setOpsFilters(clearOpsFilters())}
-            />
-          </div>
-        </Show>
-        <Show when={mode === "running"}>
-          <RunningOpsDock
-            data={props.data}
-            projects={opsProjects()}
-            archive={opsArchive()}
-            now={props.now}
-            onSelectTask={(id) => { setOpsMode("subagents"); setOpsDetail({ kind: "agent", id }) }}
-            onSelectShell={(id) => {
-              setOpsMode("shells")
-              setOpsDetail({ kind: "shell", id })
-              const target = props.data().shells.find((item) => item.id === id)
-              if (target) readOutput(target.ownerID, target.id)
-            }}
-            onOpenTeam={() => { setOpsMode("team"); setOpsDetail(undefined) }}
-            onOpenProjects={() => props.onOpenProject?.(props.projects?.[0]?.id ?? "")}
-          />
-        </Show>
-      </Show>
-    </section>
-  }
   return <>
-    <Show when={opsMode()} fallback={panel}>{opsSurface()}</Show>
+    <Show when={opsMode()} fallback={panel}>{mode => <section class="team-view" aria-label="Team">
+      <Show when={mode() === "running" && !opsDetail()} fallback={
+        <TeamOpsWorkspace {...props} embedded mode={workspaceMode()} initialDetail={opsDetail()}
+          onBackToWorkspace={() => { setOpsMode(undefined); setOpsDetail(undefined) }} />
+      }>
+        <RunningExecution data={props.data} now={props.now} projects={props.projects} onOpen={props.onOpen}
+          onInspect={detail => { setOpsDetail(detail); setOpsMode(detail.kind === "agent" ? "subagents" : "shells") }} />
+      </Show>
+    </section>}</Show>
     <Show when={expanded()}>{(trigger) => <Modal class="overlay--team-overview" label="Team overview" returnFocus={trigger()} onClose={() => setExpanded(undefined)} header={<div class="team-overview__heading"><h2>Team</h2><span>{teamActivityLabel(props.data())}</span></div>}>
       <div class="team-overview" classList={{ "team-overview--inspecting": selectedTask() !== undefined }}>
         <section class="team-overview__master" aria-label="Master session"><h3>Master session</h3><code>{props.data().rootID}</code>
@@ -782,9 +529,13 @@ const opsModeTitle: Readonly<Record<TeamOpsMode, string>> = {
   shells: "Shells",
 }
 
-export function TeamOpsWorkspace(props: {
+type WorkspaceProps = {
   readonly mode: TeamOpsMode
+  readonly embedded?: boolean
+  readonly leadName?: string
+  readonly onLoadOlder?: () => Promise<void>
   readonly initialDetail?: TeamOpsDetailRef
+  readonly initialProjectID?: string
   readonly workspaceLabel?: string
   readonly onBackToWorkspace: () => void
   readonly data: () => TeamPanelData
@@ -800,7 +551,8 @@ export function TeamOpsWorkspace(props: {
   readonly onOpenProject?: (projectID: string) => void
   readonly onCancel: (sessionID: string) => Promise<TeamActionOutcome>
   readonly onViewShell: (ownerID: string, shellID: string, cursor?: number) => Promise<TeamShellOutput>
-  readonly onKillShell: (shellID: string) => Promise<TeamActionOutcome>
+  readonly onKillShell: (shellID: string, expectedPid?: number) => Promise<TeamActionOutcome>
+  readonly onRefreshShells?: () => Promise<void>
   readonly onMessageSubagent?: (childID: string, text: string, delivery?: "steer" | "queue") => Promise<TeamActionOutcome>
   readonly onResumeSubagent?: (childID: string) => Promise<TeamActionOutcome>
   readonly onRemoveSubagent?: (childID: string) => Promise<TeamActionOutcome>
@@ -808,301 +560,350 @@ export function TeamOpsWorkspace(props: {
   readonly onRemoveShell?: (shellID: string) => Promise<TeamActionOutcome>
   readonly onRestoreShell?: (shellID: string) => Promise<TeamActionOutcome>
   readonly onRestartShell?: (shellID: string, expectedPid?: number) => Promise<TeamActionOutcome>
-}): JSX.Element {
-  const [opsFilters, setOpsFilters] = createSignal<OpsFilters>({ ...defaultOpsFilters, machineID: props.activeMachineID })
-  const [opsArchive, setOpsArchive] = createSignal<OpsArchiveState>(createEmptyArchiveState())
-  const [opsMachineMenu, setOpsMachineMenu] = createSignal((props.openMachineMenu ?? 0) > 0)
-  const [opsDetail, setOpsDetail] = createSignal<TeamOpsDetailRef | undefined>(props.initialDetail)
+}
+
+export function TeamOpsWorkspace(props: WorkspaceProps): JSX.Element {
+  const inventory = createMemo(() => {
+    const data = props.data()
+    const tasks = data.tasks.map(task => {
+      if (task.machineName) return task
+      const machineID = task.machineID ?? (task.parentID === data.rootID ? props.activeMachineID : undefined)
+      if (!machineID) return task
+      return { ...task, machineID, machineName: machineNameOf(props.machines ?? [], machineID) }
+    })
+    return { ...data, tasks }
+  })
+  const family = createMemo(() => {
+    const data = inventory()
+    const current = props.currentSessionID
+    return current === data.rootID || data.tasks.some(item => item.sessionID === current) || data.sideChats.some(item => item.id === current)
+  })
+  return <Show when={family()} fallback={<section class="op-page" data-ops-workspace={props.mode}>
+    <p role="status">Waiting for the selected session’s team.</p>
+    <button type="button" class="op-page__back" onClick={props.onBackToWorkspace}>{props.workspaceLabel ?? "Back to workspace"}</button>
+  </section>}>
+    <FamilyWorkspace {...props} data={inventory} />
+  </Show>
+}
+
+function FamilyWorkspace(props: WorkspaceProps): JSX.Element {
+  let disposed = false
+  let host: HTMLElement | undefined
+  onCleanup(() => { disposed = true })
+  const [childCursor, setChildCursor] = createSignal<string>()
+  const visible = createDocumentVisibility()
+  const group = createMemo(() => props.projects?.find(item => item.roots?.includes(props.data().rootID)))
+  const initialFilters = () => ({ ...defaultOpsFilters, projectID: props.initialProjectID })
+  const [filters, setFilters] = createSignal(initialFilters())
+  const displayData = createMemo(() => {
+    const current = props.data()
+    const projectID = resolveOpsProjectID(props.projects ?? [], current.rootID, undefined)
+    if (!projectID) return current
+    return { ...current, tasks: current.tasks.map(task => ({ ...task, projectID })), shells: current.shells.map(shell => ({ ...shell, projectID })) }
+  })
+  const [archive, setArchive] = createSignal(createEmptyArchiveState())
+  const [machineMenu, setMachineMenu] = createSignal((props.openMachineMenu ?? 0) > 0)
   const [error, setError] = createSignal<string>()
-  const [output, setOutput] = createSignal<{ readonly ownerID: string; readonly shellID: string; readonly page?: TeamShellOutput; readonly loading: boolean; readonly error?: string }>()
+  const [pending, setPending] = createSignal<string>()
+  const now = useTeamTime(props.data, props.now)
   const connected = () => props.connected !== false
-  const opsProjects = createMemo(() => collectOpsProjects(props.projects ?? [], props.data().tasks, props.data().shells))
-  const opsMachines = createMemo(() => collectOpsMachines(props.machines ?? [], props.data().tasks, props.data().shells))
-  const counts = createMemo(() => opsActivityCounts(props.data().tasks, props.data().shells, opsFilters(), opsArchive()))
-  const latestUndo = () => opsArchive().undoStack.at(-1)
+  const scope = createMemo(() => JSON.stringify([props.connectionKey, props.activeMachineID, props.data().rootID]))
+  const projects = createMemo(() => collectOpsProjects(props.projects ?? [], displayData().tasks, displayData().shells))
+  const machines = createMemo(() => collectOpsMachines(props.machines ?? [], props.data().tasks, props.data().shells))
+  const task = (id: string) => displayData().tasks.find(item => item.sessionID === id)
+  const shell = (id: string) => displayData().shells.find(item => item.id === id)
+  const bind = (item?: TeamOpsDetailRef) => {
+    if (!item) return undefined
+    const target = item.kind === "shell" ? shell(item.id) : task(item.id)
+    return { ...item, target, scope: scope() }
+  }
+  const [detail, setDetail] = createSignal(bind(props.initialDetail))
+  const select = (item?: TeamOpsDetailRef) => {
+    setChildCursor(undefined)
+    setError(undefined)
+    setDetail(bind(item))
+  }
+  const selectShell = (id: string) => select({ kind: "shell", id })
+  const selectTask = (id: string) => select({ kind: "agent", id })
+  const openOwner = (id: string) => task(id) ? selectTask(id) : props.onOpen(id)
+  const inspectedTask = createMemo(() => {
+    const item = detail()
+    if (item?.kind !== "agent" || item.scope !== scope()) return undefined
+    const current = task(item.id)
+    if (!current || !item.target || !("sessionID" in item.target) || taskExecution(current) !== taskExecution(item.target)) return undefined
+    return current
+  })
+  const inspectedShell = createMemo<TeamShell | undefined>(last => {
+    const item = detail()
+    if (item?.kind !== "shell" || item.scope !== scope() || !item.target || !("ownerID" in item.target)) return undefined
+    const current = shell(item.id)
+    if (current && shellExecution(current) !== shellExecution(item.target)) return undefined
+    if (current) return current
+    return last && shellExecution(last) === shellExecution(item.target) ? last : item.target
+  })
+  const reader = useShellReader(props, id => !!inspectedShell() && (!id || inspectedShell()?.id === id))
+  const output = reader.state
+  const execution = createMemo(() => {
+    const current = inspectedShell()
+    return current && shellExecution(current)
+  })
+  createEffect(on(execution, () => reader.close()))
+  createEffect(() => {
+    if (!execution() || !reader.enabled() || output()) return
+    const current = inspectedShell()
+    if (current) void reader.open(current)
+  })
+  createEffect(on(() => props.openMachineMenu, count => { if (count) setMachineMenu(true) }, { defer: true }))
+  createEffect(on([() => props.mode, () => props.initialDetail], () => select(props.initialDetail), { defer: true }))
+  createEffect(() => {
+    const item = detail()
+    if (!item || item.target || item.scope !== scope()) return
+    const row = item.kind === "agent" ? props.data().tasks[0]?.sessionID : props.data().shells[0]?.id
+    const next = bind({ kind: item.kind, id: item.id || row || "" })
+    if (next?.target) setDetail(next)
+  })
+  createEffect(on(() => props.initialProjectID, () => {
+    select()
+    setFilters(initialFilters())
+  }, { defer: true }))
+  createEffect(on(scope, () => {
+    select()
+    setPending(undefined)
+    setArchive(createEmptyArchiveState())
+    setFilters(initialFilters())
+    setMachineMenu(false)
+  }, { defer: true }))
   const undo = () => {
-    const item = latestUndo()
+    const item = archive().undoStack.at(-1)
     return sameOpsScope(item, props.activeMachineID, props.data().rootID) ? item : undefined
   }
+  const unavailable = (): TeamActionOutcome => ({ status: "failed", message: "The selected execution changed or is unavailable. Select it again." })
+  const run = async (subject: string, send: () => Promise<TeamActionOutcome>): Promise<TeamActionOutcome> => {
+    if (disposed || !connected() || pending()) return unavailable()
+    const source = scope()
+    const selection = detail()
+    setPending(subject)
+    setError(undefined)
+    const result = await send().catch((cause: unknown): TeamActionOutcome => ({ status: "unknown", message: cause instanceof Error ? cause.message : "No receipt received." }))
+    if (disposed || source !== scope()) return unavailable()
+    setPending(undefined)
+    if (result.status !== "ok") setError(selection?.id !== subject || selection !== detail() ? `${subject}: ${result.message}` : result.message)
+    return result
+  }
+  const ownsTask = (row: TeamSubagent) => {
+    const current = task(row.sessionID)
+    return current && props.data().status === "ready" && taskExecution(current) === taskExecution(row) && current.revision === row.revision
+  }
+  const ownsShell = (row: TeamShell) => {
+    const current = shell(row.id)
+    return current && props.data().shellStatus === "ready" && shellExecution(current) === shellExecution(row) && current.status === row.status
+  }
+  const pollingShells = createMemo(() => !isServer && !!props.onRefreshShells && shouldPollOpsShells({
+    connected: connected(),
+    visible: visible(),
+    active: (props.mode === "shells" || props.mode === "team") && props.data().shellStatus !== "unsupported",
+    hasRunningShells: props.data().shells.some(isShellRunning),
+    pollWhileIdle: props.mode === "shells",
+  }))
   createEffect(() => {
-    if ((props.openMachineMenu ?? 0) > 0) setOpsMachineMenu(true)
-  })
-  createEffect(() => {
-    if (props.initialDetail !== undefined) setOpsDetail(props.initialDetail)
-  })
-  createEffect(() => {
-    if (props.activeMachineID !== undefined) {
-      setOpsFilters((current) => ({ ...current, machineID: props.activeMachineID }))
-    }
-  })
-  createEffect(() => {
-    const stop = createOpsScreenListener((target) => {
-      if (target.opsView === "projects" || target.opsView === "running") return
-      const selection = resolveOpsScreenSelection(
-        target.detailKind === "agent" ? 11 : target.detailKind === "shell" ? 12 : target.machineMenuOpen ? 39 : undefined,
-        props.data().tasks,
-        props.data().shells,
-      )
-      setOpsMachineMenu(target.machineMenuOpen)
-      if (target.detailKind === "agent") {
-        setOpsDetail({ kind: "agent", id: selection?.selectedTaskID ?? "" })
-      } else if (target.detailKind === "shell") {
-        setOpsDetail({ kind: "shell", id: selection?.selectedShellID ?? "" })
-      }
+    const refresh = props.onRefreshShells
+    if (!pollingShells() || !refresh) return
+    void scope()
+    void props.mode
+    const stop = startOpsShellRefreshLoop({
+      refresh,
+      isVisible: () => !disposed && visible() && isElementCurrentlyVisible(host),
+      immediate: untrack(() => props.data().shellStatus !== "loading"),
     })
     onCleanup(stop)
   })
-  let familyID = `${props.connectionKey ?? ""}:${props.data().rootID}`
-  createEffect(() => {
-    const current = `${props.connectionKey ?? ""}:${props.data().rootID}`
-    if (current === familyID) return
-    familyID = current
-    setOpsDetail(undefined)
-    setOutput(undefined)
-    setError(undefined)
-    setOpsArchive(createEmptyArchiveState())
+  const stop = (row: TeamSubagent) => stopOwnedWork(row, props.data(), child => props.onCancel(child.sessionID), process => props.onKillShell(process.id, process.pid))
+  const toggleTask = (row: TeamSubagent, running: boolean) => run(row.sessionID, async () => {
+    if (!ownsTask(row) || running !== isTaskRunning(row) || running && !canCancelSubagent(row.state)) return unavailable()
+    if (running) return stop(row)
+    return props.onResumeSubagent?.(row.sessionID) ?? unavailable()
   })
-  const readOutput = (ownerID: string, shellID: string, cursor = 0) => {
-    if (!connected()) return
-    const family = familyID
-    const current = output()
-    const previous = current?.shellID === shellID ? current.page : undefined
-    setOutput({ ownerID, shellID, page: previous, loading: true })
-    void props.onViewShell(ownerID, shellID, cursor).then(
-      (next) => {
-        if (family !== familyID || output()?.shellID !== shellID) return
-        const page: TeamShellOutput = previous && cursor > 0
-          ? { ...next, text: appendTeamShellOutput(previous.text, next.text) }
-          : { ...next, text: appendTeamShellOutput("", next.text) }
-        setOutput({ ownerID, shellID, page, loading: false })
-      },
-      (cause) => {
-        if (family !== familyID || output()?.shellID !== shellID) return
-        const message = cause instanceof Error ? cause.message : "Shell output is unavailable."
-        setOutput({ ownerID, shellID, page: previous, loading: false, error: message })
-      },
-    )
-  }
-  const opsStopSubtree = async (taskID: string): Promise<TeamActionOutcome> => {
-    const subtree = collectOwnedSubtree(taskID, props.data().tasks, props.data().shells)
-    const results = await Promise.all([
-      ...subtree.shellIDs.map(async (id) => ({ id, outcome: await props.onKillShell(id) })),
-      ...subtree.taskIDs.map(async (id) => ({ id, outcome: await props.onCancel(id) })),
-    ])
-    const summary = summarizeBatchOutcomes("Stop subtree", results)
-    if (summary.status !== "ok") setError(summary.message)
-    return summary
-  }
-  const opsRemoveTask = async (taskID: string) => {
-    const target = props.data().tasks.find((item) => item.sessionID === taskID)
-    if (!target) return
-    const allowed = validateOpsRemoveTask(props.onRemoveSubagent !== undefined)
-    if (allowed.status !== "ok") { setError(allowed.message); return }
-    if (isActiveSubagent(target.state)) {
-      const stopped = await opsStopSubtree(taskID)
-      if (stopped.status !== "ok") return
-    }
-    const outcome = await props.onRemoveSubagent!(taskID)
-    if (outcome.status !== "ok") { setError(outcome.message); return }
-    const subtree = collectOwnedSubtree(taskID, props.data().tasks, props.data().shells)
-    setOpsArchive((current) => removeOpsGroup(current, { label: target.description, taskIDs: subtree.taskIDs, shellIDs: subtree.shellIDs, deviceID: props.activeMachineID, rootID: props.data().rootID }))
-    setOpsDetail(undefined)
-  }
-  const opsRemoveShell = async (shellID: string) => {
-    const target = props.data().shells.find((item) => item.id === shellID)
-    if (!target) return
-    const allowed = validateOpsRemoveShell(target.status, props.onRemoveShell !== undefined)
-    if (allowed.status !== "ok") { setError(allowed.message); return }
-    const outcome = await props.onRemoveShell!(shellID)
-    if (outcome.status !== "ok") { setError(outcome.message); return }
-    setOpsArchive((current) => removeOpsGroup(current, { label: target.command, taskIDs: [], shellIDs: [shellID], deviceID: props.activeMachineID, rootID: props.data().rootID }))
-    setOpsDetail(undefined)
-  }
-  const opsUndo = async () => {
-    const restored = restoreLastRemovedGroup(opsArchive(), { deviceID: props.activeMachineID, rootID: props.data().rootID })
-    if (!restored.restored) return
-    const allowed = validateOpsRestoreGroup(restored.restored, {
-      hasTaskRestore: props.onRestoreSubagent !== undefined,
-      hasShellRestore: props.onRestoreShell !== undefined,
+  const toggleShell = (row: TeamShell, running: boolean) => run(row.id, async () => {
+    if (!ownsShell(row) || running !== isShellRunning(row)) return unavailable()
+    if (running) return props.onKillShell(row.id, row.pid)
+    const result = await (props.onRestartShell?.(row.id, row.pid) ?? Promise.resolve(unavailable()))
+    const nextID = nextShellDetailAfterRestart(detail(), row.id, result)
+    if (nextID && !disposed) selectShell(nextID)
+    return result
+  })
+  const remove = (row: TeamSubagent | TeamShell) => {
+    const agent = "sessionID" in row
+    const key = agent ? taskExecution(row) : shellExecution(row)
+    const selection = detail()
+    const source = scope()
+    void run(agent ? row.sessionID : row.id, async () => {
+      const allowed = agent ? validateOpsRemoveTask(!!props.onRemoveSubagent) : validateOpsRemoveShell(row.status, !!props.onRemoveShell)
+      if (allowed.status !== "ok") return allowed
+      if (agent ? !ownsTask(row) : !ownsShell(row)) return unavailable()
+      if (agent && isActiveSubagent(row.state)) {
+        const stopped = await stop(row)
+        if (stopped.status !== "ok") return stopped
+        const current = task(row.sessionID)
+        if (disposed || !current || scope() !== source || taskExecution(current) !== key || !connected()) return unavailable()
+        if (isActiveSubagent(current.state)) return { status: "failed", message: "Stop requested. Remove after the task has stopped." }
+      }
+      if (agent && (props.data().shellStatus !== "ready" || props.data().shellTruncated || props.data().shells.some(shell => shell.ownerID === row.sessionID && isShellRunning(shell)))) {
+        return { status: "failed", message: "Confirm that all linked shells have stopped before removing this subagent." }
+      }
+      const result = agent ? await props.onRemoveSubagent!(row.sessionID) : await props.onRemoveShell!(row.id)
+      if (!disposed && result.status === "ok" && source === scope()) {
+        setArchive(current => removeOpsGroup(current, { executions: [key], label: agent ? row.description : row.command, taskIDs: agent ? [row.sessionID] : [],
+          shellIDs: agent ? [] : [row.id], deviceID: props.activeMachineID, rootID: props.data().rootID }))
+        if (selection === detail()) select()
+      }
+      return result
     })
-    if (allowed.status !== "ok") { setError(allowed.message); return }
-    const results: { readonly id: string; readonly outcome: TeamActionOutcome }[] = []
-    for (const id of restored.restored.taskIDs) {
-      if (props.onRestoreSubagent) results.push({ id, outcome: await props.onRestoreSubagent(id) })
-    }
-    for (const id of restored.restored.shellIDs) {
-      if (props.onRestoreShell) results.push({ id, outcome: await props.onRestoreShell(id) })
-    }
-    const summary = summarizeBatchOutcomes("Restore", results)
-    if (summary.status !== "ok") { setError(summary.message); return }
-    setOpsArchive(restored.state)
   }
-  const inspectedTask = () => {
-    const detail = opsDetail()
-    return detail?.kind === "agent" ? props.data().tasks.find((t) => t.sessionID === detail.id) : undefined
+  const restore = () => void run("restore", async () => {
+    const previous = archive()
+    const next = restoreLastRemovedGroup(previous, { deviceID: props.activeMachineID, rootID: props.data().rootID })
+    const group = next.restored
+    if (!group) return unavailable()
+    const record = group.taskIDs.length ? task(group.taskIDs[0]!) : shell(group.shellIDs[0]!)
+    if (record && ("sessionID" in record ? isTaskRunning(record) || !group.executions?.includes(taskExecution(record))
+      : isShellRunning(record) || !group.executions?.includes(shellExecution(record)))) return unavailable()
+    const allowed = validateOpsRestoreGroup(group, { hasTaskRestore: !!props.onRestoreSubagent, hasShellRestore: !!props.onRestoreShell })
+    if (allowed.status !== "ok") return allowed
+    const outcome = group.taskIDs.length ? await props.onRestoreSubagent!(group.taskIDs[0]!) : await props.onRestoreShell!(group.shellIDs[0]!)
+    if (outcome.status === "ok" && previous === archive()) setArchive(next.state)
+    return outcome
+  })
+  const onToggleTask = (id: string, running: boolean) => {
+    const row = task(id)
+    if (row) void toggleTask(row, running)
   }
-  const inspectedShell = () => {
-    const detail = opsDetail()
-    return detail?.kind === "shell" ? props.data().shells.find((s) => s.id === detail.id) : undefined
+  const onToggleShell = (id: string, running: boolean) => {
+    const row = shell(id)
+    if (row) void toggleShell(row, running)
   }
-  const selectedID = () => opsDetail()?.id
-  const detailOpen = () => opsDetail() !== undefined
-  const selectShell = (id: string) => {
-    setOpsDetail({ kind: "shell", id })
-    const target = props.data().shells.find((item) => item.id === id)
-    if (target) readOutput(target.ownerID, target.id)
+  const clear = () => setFilters(clearOpsFilters())
+  const loadOlder = () => {
+    if (disposed || !connected() || props.data().pageLoading || !props.data().next) return
+    const source = scope()
+    void props.onLoadOlder?.().catch((cause: unknown) => {
+      if (!disposed && scope() === source) setError(cause instanceof Error ? cause.message : "The page could not be loaded.")
+    })
   }
-  const currentOutput = () => output()
-  return <section class="op-page" classList={{ "op-page--with-detail": detailOpen() }} data-ops-workspace={props.mode} aria-label={opsModeTitle[props.mode]}>
-    <header class="op-page__head">
-      <div class="op-page__head-copy">
-        <h1>{opsModeTitle[props.mode]}</h1>
-        <span class="op-page__subtitle">{counts().activeTasks} active subagent{counts().activeTasks === 1 ? "" : "s"} · {counts().runningShells} running shell{counts().runningShells === 1 ? "" : "s"}</span>
-      </div>
-      <button type="button" class="op-page__back" onClick={props.onBackToWorkspace}>
-        <Icon name="arrow-left" size={14} />
-        <span>{props.workspaceLabel ?? "Back to workspace"}</span>
-      </button>
-    </header>
-    <Show when={error()}>{(message) => <p class="team-view__error" role="alert">{message()}</p>}</Show>
-    <Show when={undo()}>{(item) => <OpsUndoBar label={item().label} onUndo={() => void opsUndo()} />}</Show>
+  const selectedID = () => inspectedTask()?.sessionID ?? inspectedShell()?.id
+  const inspecting = () => !!detail()
+  const canControl = () => connected() && !pending()
+  const agentKey = createMemo(() => {
+    const row = inspectedTask()
+    return row && taskExecution(row)
+  })
+  let returnFocus: HTMLElement | undefined
+  let backButton: HTMLButtonElement | undefined
+  let panel: HTMLElement | undefined
+  const back = () => {
+    select()
+    const target = returnFocus?.isConnected && returnFocus !== document.body ? returnFocus : backButton
+    target?.focus({ preventScroll: true })
+  }
+  createEffect(on(detail, item => {
+    if (!item) return
+    if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body && !panel?.contains(document.activeElement)) returnFocus = document.activeElement
+    queueMicrotask(() => {
+      if (!panel?.isConnected) return
+      panel.scrollTop = 0
+      panel.focus({ preventScroll: true })
+    })
+  }))
+  return <section ref={element => { host = element }} class="op-page" classList={{ "op-page--with-detail": inspecting(), "op-page--embedded": props.embedded }} data-ops-workspace={props.mode} aria-label={opsModeTitle[props.mode]}>
     <div class="op-page__body">
-      <div class="op-page__main">
-        <Show when={props.mode === "team"}>
-          <TeamTreeOpsView
-            data={props.data}
-            projects={opsProjects()}
-            machines={opsMachines()}
-            filters={opsFilters()}
-            archive={opsArchive()}
-            selectedID={selectedID()}
-            now={props.now}
-            machineMenuOpen={opsMachineMenu()}
-            onFilterChange={setOpsFilters}
-            onMachineMenuOpenChange={setOpsMachineMenu}
-            onClearFilters={() => setOpsFilters(clearOpsFilters())}
-            onSelectTask={(id) => setOpsDetail({ kind: "agent", id })}
-            onSelectShell={selectShell}
-            onToggleTask={(id, running) => {
-              if (running) void opsStopSubtree(id)
-              else if (props.onResumeSubagent) void props.onResumeSubagent(id).then((res) => { if (res.status !== "ok") setError(res.message) })
-            }}
-            onToggleShell={(id, running) => {
-              if (running) void props.onKillShell(id).then((res) => { if (res.status !== "ok") setError(res.message) })
-              else if (props.onRestartShell) {
-                const target = props.data().shells.find((item) => item.id === id)
-                void props.onRestartShell(id, target?.pid).then((res) => { if (res.status !== "ok") setError(res.message) })
-              }
-            }}
-          />
-        </Show>
-        <Show when={props.mode === "subagents"}>
+      <div class="op-page__main" onKeyDown={event => {
+        if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !(event.target instanceof HTMLButtonElement) || !event.target.matches(".team-ops__hit")) return
+        if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return
+        const rows = [...event.currentTarget.querySelectorAll<HTMLButtonElement>(".team-ops__hit:not(:disabled)")]
+        const index = rows.findIndex(row => row === event.target)
+        if (index < 0) return
+        const next = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1 : index + (event.key === "ArrowDown" ? 1 : -1)
+        event.preventDefault()
+        event.stopPropagation()
+        rows[next]?.focus()
+      }}>
+        <header class="op-page__head">
+          <h1>{opsModeTitle[props.mode]}</h1>
+          <button ref={backButton} type="button" class="op-page__back" onClick={props.onBackToWorkspace}><Icon name="arrow-left" size={16} />{props.workspaceLabel ?? "Back to workspace"}</button>
+        </header>
+        <Show when={!connected()}><p role="status">Reconnect the machine to control these tasks.</p></Show>
+        <Show when={!inspecting() && error()}>{message => <p class="team-view__error" role="alert">{message()}</p>}</Show>
+        <Show when={undo()}>{item => <OpsUndoBar label={item().label} disabled={!canControl()} onUndo={restore} />}</Show>
+        <Show when={props.data().status !== "ready" && props.mode !== "shells"}><p role="status">{props.data().status === "loading" ? "Loading subagents…" : "Subagents unavailable."}</p></Show>
+        <Show when={props.data().shellStatus !== "ready" && props.mode !== "subagents"}><p role="status">{props.data().shellStatus === "loading" ? "Loading shells…" : "Shells unavailable."}</p></Show>
+        <Show when={props.mode === "team"} fallback={
           <div class="team-ops">
-            <OpsFilterBar projects={opsProjects()} machines={opsMachines()} filters={opsFilters()} showState machineMenuOpen={opsMachineMenu()} onFilterChange={setOpsFilters} onMachineMenuOpenChange={setOpsMachineMenu} />
-            <SubagentsOpsView
-              tasks={props.data().tasks}
-              shells={props.data().shells}
-              projects={opsProjects()}
-              filters={opsFilters()}
-              archive={opsArchive()}
-              selectedID={selectedID()}
-              now={props.now}
-              onSelectTask={(id) => setOpsDetail({ kind: "agent", id })}
-              onToggleTask={(id, running) => {
-                if (running) void opsStopSubtree(id)
-                else if (props.onResumeSubagent) void props.onResumeSubagent(id).then((res) => { if (res.status !== "ok") setError(res.message) })
-              }}
-              onClearFilters={() => setOpsFilters(clearOpsFilters())}
-            />
+            <OpsFilterBar projects={projects()} machines={machines()} filters={filters()} showState machineMenuOpen={machineMenu()} onFilterChange={setFilters} onMachineMenuOpenChange={setMachineMenu} />
+            <Show when={props.mode === "subagents"} fallback={
+              <ShellsOpsView disabled={!canControl() || props.data().shellStatus !== "ready"} data={displayData} projects={projects()} filters={filters()} archive={archive()} selectedID={selectedID()} now={now}
+                onSelectShell={selectShell} onToggleShell={onToggleShell} onClearFilters={clear} />
+            }>
+              <SubagentsOpsView status={props.data().status} disabled={!canControl() || props.data().status !== "ready"} tasks={displayData().tasks} shells={displayData().shells} projects={projects()} filters={filters()} archive={archive()} selectedID={selectedID()} now={now}
+                onSelectTask={selectTask} onToggleTask={onToggleTask} onClearFilters={clear} />
+            </Show>
           </div>
+        }>
+          <TeamTreeOpsView onOpenLead={props.onOpen} disabled={!canControl() || props.data().status !== "ready" || props.data().shellStatus !== "ready"} data={displayData} leadName={props.leadName} projects={projects()} machines={machines()} filters={filters()} archive={archive()}
+            selectedID={selectedID()} now={now} machineMenuOpen={machineMenu()} onFilterChange={setFilters} onMachineMenuOpenChange={setMachineMenu}
+            onClearFilters={clear} onSelectTask={selectTask} onSelectShell={selectShell} onToggleTask={onToggleTask} onToggleShell={onToggleShell} />
         </Show>
-        <Show when={props.mode === "shells"}>
-          <div class="team-ops">
-            <OpsFilterBar projects={opsProjects()} machines={opsMachines()} filters={opsFilters()} showState machineMenuOpen={opsMachineMenu()} onFilterChange={setOpsFilters} onMachineMenuOpenChange={setOpsMachineMenu} />
-            <ShellsOpsView
-              data={props.data}
-              projects={opsProjects()}
-              filters={opsFilters()}
-              archive={opsArchive()}
-              selectedID={selectedID()}
-              now={props.now}
-              onSelectShell={selectShell}
-              onToggleShell={(id, running) => {
-                if (running) void props.onKillShell(id).then((res) => { if (res.status !== "ok") setError(res.message) })
-                else if (props.onRestartShell) {
-                  const target = props.data().shells.find((item) => item.id === id)
-                  void props.onRestartShell(id, target?.pid).then((res) => { if (res.status !== "ok") setError(res.message) })
-                }
-              }}
-              onClearFilters={() => setOpsFilters(clearOpsFilters())}
-            />
-          </div>
+        <Show when={props.data().next && props.mode !== "shells" && props.onLoadOlder}>
+          <button type="button" class="team-view__button" disabled={!connected() || props.data().pageLoading} onClick={loadOlder}>{props.data().pageLoading ? "Loading older tasks…" : "Load older"}</button>
         </Show>
+        <Show when={props.data().shellTruncated && props.mode !== "subagents"}><p role="status">Only part of the family shell list is available.</p></Show>
       </div>
-      <Show when={detailOpen()}>
-        <aside class="op-page__detail" aria-label={opsDetail()?.kind === "shell" ? "Shell output" : "Agent detail"}>
-          <Show when={opsDetail()?.kind === "agent" && !inspectedTask()}>
-            <div class="team-ops__empty" data-detail="agent" role="status">
-              <span>No subagent selected</span>
-              <button type="button" class="team-view__button" onClick={() => setOpsDetail(undefined)}>Back</button>
-            </div>
-          </Show>
-          <Show when={opsDetail()?.kind === "shell" && !inspectedShell()}>
-            <div class="team-ops__empty" data-detail="shell" role="status">
-              <span>No shell selected</span>
-              <button type="button" class="team-view__button" onClick={() => setOpsDetail(undefined)}>Back</button>
-            </div>
-          </Show>
-          <Show when={inspectedTask()}>{(task) => <AgentDetailView
-            task={task()}
-            rootID={props.data().rootID}
-            linkedShells={props.data().shells.filter((shell) => shell.ownerID === task().sessionID)}
-            projects={opsProjects()}
-            machines={opsMachines()}
-            now={props.now}
-            canMessage={props.onMessageSubagent !== undefined}
-            canResume={props.onResumeSubagent !== undefined}
-            onBack={() => setOpsDetail(undefined)}
-            onOpenSession={props.onOpen}
-            onOpenProject={props.onOpenProject}
-            onSelectShell={selectShell}
-            onSteer={props.onMessageSubagent ? (text) => props.onMessageSubagent!(task().sessionID, text, "steer") : undefined}
-            onStop={() => opsStopSubtree(task().sessionID)}
-            onRestart={props.onResumeSubagent ? () => props.onResumeSubagent!(task().sessionID) : undefined}
-            onRemove={() => void opsRemoveTask(task().sessionID)}
-          />}</Show>
-          <Show when={inspectedShell()}>{(shell) => {
-            const loaded = () => currentOutput() && currentOutput()!.shellID === shell().id ? currentOutput() : undefined
-            return <ShellOutputView
-              shell={shell()}
-              ownerLabel={shellOwnerLabel(shell(), props.data())}
-              projectName={projectNameOf(opsProjects(), shell().projectID)}
-              machineName={machineNameOf(opsMachines(), shell().machineID, shell().machineName)}
-              machineLocation={opsMachines().find((machine) => machine.id === shell().machineID)?.location}
-              output={{
-                loading: loaded()?.loading === true,
-                hasLoaded: loaded()?.page !== undefined,
-                text: loaded()?.page?.text ?? "",
-                error: loaded()?.error,
-                truncated: loaded()?.page?.truncated === true,
-                hasMore: loaded()?.page !== undefined && loaded()!.page!.cursor < loaded()!.page!.size,
-              }}
-              now={props.now}
-              onBack={() => setOpsDetail(undefined)}
-              onOpenOwner={() => {
-                if (shell().ownerID === props.data().rootID) props.onOpen(shell().ownerID)
-                else setOpsDetail({ kind: "agent", id: shell().ownerID })
-              }}
-              onOpenProject={shell().projectID && props.onOpenProject ? () => props.onOpenProject?.(shell().projectID!) : undefined}
-              onLoadMore={() => readOutput(shell().ownerID, shell().id, loaded()?.page?.cursor)}
-              onRetry={() => readOutput(shell().ownerID, shell().id, loaded()?.page?.cursor)}
-              onStop={() => void props.onKillShell(shell().id).then((res) => { if (res.status !== "ok") setError(res.message) })}
-              onRestart={props.onRestartShell ? (expectedPid) => {
-                if (!shellPidMatches(shell().pid, expectedPid)) { setError("Shell PID changed; refresh before restarting."); return }
-                void props.onRestartShell!(shell().id, expectedPid).then((res) => { if (res.status !== "ok") setError(res.message) })
-              } : undefined}
-              onRemove={() => void opsRemoveShell(shell().id)}
-            />
+      <Show when={inspecting()}>
+        <aside ref={panel} class="op-page__detail" tabindex="-1" aria-label={detail()?.kind === "shell" ? "Shell output" : "Agent detail"} onKeyDown={event => {
+          if (event.key !== "Escape" || event.defaultPrevented) return
+          event.preventDefault()
+          event.stopPropagation()
+          back()
+        }}>
+          <header class="op-page__detail-bar"><h2>{detail()?.kind === "shell" ? "Shell" : "Subagent"}</h2>
+            <button type="button" class="team-view__icon" aria-label="Close detail" onClick={back}><Icon name="close" size={18} /></button>
+          </header>
+          <Show when={!connected()}><p class="team-view__note" role="status">Reconnect the machine to update this execution.</p></Show>
+          <Show when={error()}>{message => <p class="team-view__error" role="alert">{message()}</p>}</Show>
+          <Show when={!agentKey() && !execution()}><p class="team-ops__empty" role="status">{detail()?.target ? "The execution changed. Select it again." : detail()?.kind === "shell" ? "No shell selected" : "No subagent selected"}</p></Show>
+          <Show when={agentKey()} keyed>{key => {
+            const row = () => inspectedTask()!
+            const available = () => !disposed && canControl() && agentKey() === key && !!ownsTask(row())
+            return <AgentDetailView task={row()} rootID={props.data().rootID} parentName={row().parentID === props.data().rootID ? props.leadName : task(row().parentID)?.agent} linkedShells={displayData().shells.filter(item => item.ownerID === row().sessionID)}
+              projects={projects()} machines={machines()} now={now} canMessage={!!props.onMessageSubagent} canResume={!!props.onResumeSubagent}
+              disabled={!available()} onBack={back} onOpenSession={props.onOpen} onOpenProject={props.onOpenProject} onSelectShell={selectShell} onOpenParent={openOwner}
+              onSteer={props.onMessageSubagent ? text => run(row().sessionID, async () => agentKey() === key && ownsTask(row()) && canCancelSubagent(row().state) ? props.onMessageSubagent!(row().sessionID, text, "steer") : unavailable()) : undefined}
+              onStop={() => available() ? toggleTask(row(), true) : Promise.resolve(unavailable())} onRestart={props.onResumeSubagent ? () => available() ? toggleTask(row(), false) : Promise.resolve(unavailable()) : undefined}
+              onRemove={() => { if (available()) remove(row()) }}>
+              <Show when={!isServer && props.connectionKey}>
+                <TeamConversation task={row} live onOpen={() => props.onOpen(row().sessionID)} />
+                <TeamChildren familyID={props.data().rootID} task={row} cursor={childCursor} onCursor={setChildCursor}
+                  ancestors={() => [props.data().rootID, row().sessionID]} onInspect={child => openOwner(child.sessionID)} />
+              </Show>
+            </AgentDetailView>
+          }}</Show>
+          <Show when={execution()} keyed>{key => {
+            const row = () => inspectedShell()!
+            const owner = () => task(row().ownerID)
+            const loaded = () => {
+              const current = output()
+              return current && shellExecution(current.shell) === key ? current : undefined
+            }
+            const page = () => loaded()?.page
+            const available = () => !disposed && canControl() && execution() === key && !!ownsShell(row())
+            return <ShellOutputView shell={row()} ownerLabel={shellOwnerLabel(row(), props.data())} assignment={owner()?.description ?? row().ownerTitle} branch={owner()?.directory === row().cwd ? owner()?.branch : undefined} projectName={group()?.name ?? projectNameOf(projects(), row().projectID)}
+              machineName={machineNameOf(machines(), row().machineID, row().machineName)} machineLocation={machines().find(item => item.id === row().machineID)?.location}
+              output={{ loading: !!loaded()?.loading, hasLoaded: !!page(), text: page()?.text ?? "", error: loaded()?.error, truncated: !!page()?.truncated,
+                command: page()?.command, status: page()?.status, evictedLines: loaded()?.evictedLines, hasMore: !!page() && page()!.cursor < page()!.size }}
+              now={now} onBack={back} onOpenOwner={() => openOwner(row().ownerID)} onOpenSession={props.onOpen}
+              onOpenProject={props.onOpenProject && (group() || row().projectID) ? () => props.onOpenProject?.(group()?.id ?? row().projectID!) : undefined}
+              outputDisabled={!reader.enabled()} onLoadMore={() => void reader.retry()} onRetry={() => void reader.retry()} disabled={!available()} missing={!shell(row().id)}
+              onStop={() => { if (available()) void toggleShell(row(), true) }}
+              onRestart={props.onRestartShell ? pid => { if (available() && shellPidMatches(pid, row().pid)) void toggleShell(row(), false) } : undefined}
+              onRemove={() => { if (available()) remove(row()) }} />
           }}</Show>
         </aside>
       </Show>

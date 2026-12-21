@@ -50,6 +50,8 @@ pub use goal::goal_journey;
 mod pages;
 mod paging;
 pub use paging::paging_journey;
+mod real_backend;
+pub use real_backend::real_backend_journey;
 mod review;
 pub use review::review_journey;
 mod scroll;
@@ -581,6 +583,7 @@ impl Scene {
                                     .into(),
                                 start_ms: Some(32000),
                                 source: Some("remote".into()),
+                                ..Default::default()
                             }]
                         } else {
                             vec![]
@@ -827,11 +830,13 @@ impl Scene {
                 revision: 1,
                 value: vec![
                     ui::PendingInput {
+                        edit_revision: Some(0),
                         id: "msg_first".into(),
                         text: "Summarize the changes so far.".into(),
                         delivery: ui::PendingDelivery::Steer,
                     },
                     ui::PendingInput {
+                        edit_revision: Some(0),
                         id: "msg_second".into(),
                         text: "Check the remaining items.".into(),
                         delivery: ui::PendingDelivery::Queue,
@@ -865,6 +870,7 @@ impl Scene {
             origin: None,
             activity: 2,
             archived: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known: true,
@@ -1104,6 +1110,7 @@ fn atelier_state() -> State {
         origin: None,
         activity: 2,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,

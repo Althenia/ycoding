@@ -82,6 +82,20 @@ pub(super) fn compatible(old: &Spec, new: &Spec, id: &str) -> bool {
     control(old).is_some_and(|kind| control(new) == Some(kind))
 }
 
+pub(super) fn is_assembly_spec(spec: &Spec) -> bool {
+    spec.scene.is_some()
+        && spec.inputs.is_empty()
+        && !spec.views.iter().any(|view| {
+            matches!(
+                view.body,
+                ViewBody::Values { .. }
+                    | ViewBody::Chart { .. }
+                    | ViewBody::Text { .. }
+                    | ViewBody::Blur { .. }
+            )
+        })
+}
+
 fn initial_selection(spec: &Spec) -> Option<String> {
     spec.views.iter().find_map(|view| match &view.body {
         ViewBody::Scene { selected, .. } => selected.clone(),
@@ -100,7 +114,7 @@ impl Live {
             undo: Vec::new(),
             saved: Vec::new(),
             inspection: Inspection {
-                explode: 1.,
+                explode: if is_assembly_spec(spec) { 0. } else { 1. },
                 selected: initial.clone(),
                 ..Inspection::default()
             },
@@ -141,6 +155,23 @@ impl Live {
             self.inspection.select(initial.clone());
         }
         self.initial = initial;
+        let exists = |id: &String| {
+            new.scene.as_ref().is_some_and(|scene| {
+                scene
+                    .parts
+                    .iter()
+                    .any(|part| &part.id == id || part.group.as_ref() == Some(id))
+            })
+        };
+        self.inspection.hidden.retain(exists);
+        if self
+            .inspection
+            .selected
+            .as_ref()
+            .is_some_and(|id| !exists(id))
+        {
+            self.inspection.select(None);
+        }
         self.inspection.land();
         self.presenter.land();
     }

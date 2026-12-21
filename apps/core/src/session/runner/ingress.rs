@@ -1206,6 +1206,12 @@ impl Local {
             }
         }
         user.data.text = text;
+        if user.delivery == ycoding_schema::session_delivery::Delivery::Queue {
+            user.data
+                .metadata
+                .get_or_insert_with(JsonObject::new)
+                .insert("expandedCommand".into(), JsonValue::Bool(true));
+        }
         let cue = if let (Some(name), Some(arguments)) =
             (input.name.as_str(), input.arguments.as_str())
             && !name

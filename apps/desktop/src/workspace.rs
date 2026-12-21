@@ -154,6 +154,7 @@ pub struct SessionItem {
     pub updated: f64,
     pub active: Option<f64>,
     pub archived: Option<f64>,
+    pub removed: Option<f64>,
     pub pinned: Option<f64>,
     pub agent: Option<String>,
     pub origin: Option<String>,
@@ -1428,18 +1429,17 @@ impl Workspace {
                     {
                         model_usage.push((created, choice));
                     }
-                    if let Some(error) = error
-                        && text_parts.iter().all(|text| text.trim().is_empty())
-                    {
+                    if let Some(error) = error {
                         let reason = error["message"]
                             .as_str()
                             .or_else(|| error.as_str())
                             .map(crate::view::safe_text)
                             .filter(|msg| !msg.trim().is_empty())
                             .unwrap_or_else(|| "Assistant response failed".into());
-                        let label = format!("Error: {reason}");
-                        text_parts.push(label.clone());
-                        parts.push(reply(label));
+                        parts.push(MessagePart::Failure {
+                            message: format!("Error: {reason}").chars().take(16_384).collect(),
+                            completed,
+                        });
                     }
                     if parts.is_empty() {
                         continue;
@@ -1701,6 +1701,7 @@ impl Workspace {
             };
             items.push(PendingInput {
                 id: message_id.into(),
+                edit_revision: optional_integer(item, "editRevision")?,
                 text: content.into(),
                 delivery,
             });
@@ -1717,28 +1718,53 @@ impl Workspace {
     ) -> Result<(), WorkspaceError> {
         validate_session(session_id)?;
         let lease = self.lease(Some(revision), true)?;
-        let delivery = self
+        let item = self
             .pending_inputs_at(&lease, session_id)
             .await?
             .into_iter()
             .find(|item| item.id == message_id)
             .ok_or(WorkspaceError::NotSent(
                 "That message is no longer pending.",
-            ))?
-            .delivery;
-        if action == PendingInputAction::Steer && delivery == PendingDelivery::Steer {
-            return Err(WorkspaceError::NotSent(
-                "That message is already steering for the next step.",
-            ));
-        }
+            ))?;
+        let params = json!({"sessionID":session_id,"messageID":message_id});
+        let operation = match action {
+            PendingInputAction::Remove => "session.pending.remove",
+            PendingInputAction::Steer if item.delivery == PendingDelivery::Steer => {
+                return Err(WorkspaceError::NotSent(
+                    "That message is already steering for the next step.",
+                ));
+            }
+            PendingInputAction::Steer => "session.pending.steer",
+            PendingInputAction::Edit {
+                expected_revision,
+                text,
+                ..
+            } => {
+                if item.edit_revision != Some(expected_revision) {
+                    return Err(WorkspaceError::NotSent(
+                        "That pending message changed. Review the queue before editing again.",
+                    ));
+                }
+                if text.trim().is_empty() || text == item.text {
+                    return Err(WorkspaceError::NotSent("Enter different, nonempty text."));
+                }
+                let result = self.mutate(&lease, "session.pending.edit", session_scope(session_id),
+                    json!({"params":params,"payload":{"expectedRevision":expected_revision,"text":text}})).await?;
+                if !integer(&result["data"], "editRevision")
+                    .is_ok_and(|revision| revision > expected_revision)
+                {
+                    return Err(WorkspaceError::NotConfirmed(
+                        "The edit revision was not confirmed.",
+                    ));
+                }
+                return Ok(());
+            }
+        };
         self.mutate(
             &lease,
-            match action {
-                PendingInputAction::Remove => "session.pending.remove",
-                PendingInputAction::Steer => "session.pending.steer",
-            },
+            operation,
             session_scope(session_id),
-            json!({"params":{"sessionID":session_id,"messageID":message_id}}),
+            json!({"params":params}),
         )
         .await
         .map(drop)
@@ -3499,51 +3525,61 @@ impl Workspace {
 }
 
 fn parse_project_board(board: &Value) -> Result<crate::ui::ProjectBoard, WorkspaceError> {
-    let rows = |key,
-                render: fn(&Value) -> Result<String, WorkspaceError>|
-     -> Result<Vec<String>, WorkspaceError> {
-        array(field(board, key)?)?.iter().map(render).collect()
+    use crate::ui::{ProjectBoardEntry, ProjectBoardTask};
+    let session = |item: &Value, key: &str| -> Result<String, WorkspaceError> {
+        let id = text(item, key)?;
+        validate_session(id).map_err(|_| INVALID_DATA)?;
+        Ok(id.to_owned())
+    };
+    let entries = |key,
+                   render: fn(&Value) -> Result<String, WorkspaceError>|
+     -> Result<Vec<ProjectBoardEntry>, WorkspaceError> {
+        array(field(board, key)?)?
+            .iter()
+            .map(|row| {
+                Ok(ProjectBoardEntry {
+                    session_id: session(row, "sessionID")?,
+                    text: render(row)?,
+                    parent_id: row
+                        .get("parentSessionID")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                })
+            })
+            .collect()
     };
     Ok(crate::ui::ProjectBoard {
-        nodes: rows("nodes", |node| {
-            let mut row = format!(
+        nodes: entries("nodes", |node| {
+            Ok(format!(
                 "{} · {} · {}",
                 text(node, "title")?,
                 text(node, "role")?,
                 text(node, "state")?
-            );
-            if let Some(parent) = node["parentSessionID"].as_str() {
-                row.push_str(&format!(" · Parent {parent}"));
-            }
-            Ok(row)
+            ))
         })?,
-        tasks: rows("tasks", |task| {
-            let mut row = format!(
-                "{} · {} · Owner {}",
-                text(task, "title")?,
-                text(task, "state")?,
-                text(task, "ownerSessionID")?
-            );
-            let dependencies = array(field(task, "dependsOnTaskIDs")?)?;
-            if !dependencies.is_empty() {
-                let dependencies = dependencies
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                row.push_str(&format!(" · Depends on {dependencies}"));
-            }
-            if let Some(summary) = task["result"]["summary"].as_str() {
-                row.push_str(&format!(" · {summary}"));
-            }
-            Ok(row)
-        })?,
-        handoffs: rows("handoffs", |handoff| {
+        tasks: array(field(board, "tasks")?)?
+            .iter()
+            .map(|task| {
+                Ok(ProjectBoardTask {
+                    id: text(task, "taskID")?.to_owned(),
+                    session_id: session(task, "sessionID")?,
+                    owner_id: session(task, "ownerSessionID")?,
+                    title: text(task, "title")?.to_owned(),
+                    state: text(task, "state")?.to_owned(),
+                    dependencies: array(field(task, "dependsOnTaskIDs")?)?
+                        .iter()
+                        .map(|id| id.as_str().map(str::to_owned).ok_or(INVALID_DATA))
+                        .collect::<Result<_, _>>()?,
+                    summary: task["result"]["summary"].as_str().map(str::to_owned),
+                })
+            })
+            .collect::<Result<_, WorkspaceError>>()?,
+        handoffs: entries("handoffs", |handoff| {
             let from = handoff["fromSessionID"].as_str().unwrap_or("Unassigned");
             let to = handoff["toSessionID"].as_str().unwrap_or("Unassigned");
             Ok(format!("{} · {from} → {to}", text(handoff, "sessionID")?))
         })?,
-        reviews: rows("reviews", |review| {
+        reviews: entries("reviews", |review| {
             let request = field(review, "request")?;
             Ok(format!(
                 "{} · {} · {}",
@@ -3565,14 +3601,27 @@ fn project_group(detail: &Value) -> Result<Value, WorkspaceError> {
             json!({"sessionID":id,"title":text(record,"title")?,"directory":directory,"state":text(record,"state")?,"lastActivity":integer(record,"lastActivity")?}),
         )
     };
+    let outcome = match detail.get("outcome") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value))
+            if ycoding_schema::coordination::is_valid_outcome(
+                &ycoding_schema::LosslessString::from(value.as_str()),
+            ) =>
+        {
+            Some(value.as_str())
+        }
+        Some(_) => return Err(INVALID_DATA),
+    };
     let members = array(field(detail, "members")?)?
         .iter()
         .map(participant)
         .collect::<Result<Vec<_>, _>>()?;
     let settings = field(detail, "settings")?;
-    Ok(
-        json!({"id":text(detail,"id")?,"name":text(detail,"name")?,"revision":integer(detail,"revision")?,"active":boolean(detail,"active")?,"master":participant(field(detail,"master")?)?,"members":members,"settings":pick(settings,&["concurrency","delegatedDecisions"])}),
-    )
+    let mut group = json!({"id":text(detail,"id")?,"name":text(detail,"name")?,"revision":integer(detail,"revision")?,"active":boolean(detail,"active")?,"master":participant(field(detail,"master")?)?,"members":members,"settings":pick(settings,&["concurrency","delegatedDecisions"])});
+    if let Some(outcome) = outcome {
+        group["outcome"] = json!(outcome);
+    }
+    Ok(group)
 }
 
 pub(crate) fn pick(value: &Value, keys: &[&str]) -> Value {
@@ -3654,6 +3703,17 @@ pub(crate) fn check_location(
         return Err(INVALID_DATA);
     }
     Ok(())
+}
+
+pub(crate) fn valid_fork_boundary(id: &str) -> bool {
+    id.len() <= 128
+        && id.strip_prefix("msg_").is_some_and(|value| {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+        && ycoding_schema::session_message::Id::new(id).is_ok()
 }
 
 pub(crate) fn validate_session(id: &str) -> Result<(), WorkspaceError> {
@@ -3768,6 +3828,7 @@ pub(crate) fn session_record(value: &Value) -> Result<SessionRecord, WorkspaceEr
             updated: number(time, "updated")?,
             active: optional_number(time, "active")?,
             archived: optional_number(time, "archived")?,
+            removed: optional_number(time, "removed")?,
             pinned: optional_number(time, "pinned")?,
             agent: optional_text(value, "agent")?,
             origin: optional_text(value, "origin")?,
@@ -3881,6 +3942,196 @@ fn model_item(value: &Value) -> Result<ModelItem, WorkspaceError> {
             })
             .transpose()?,
     })
+}
+
+#[cfg(test)]
+mod response_visibility_tests {
+    use super::{Workspace, transcript_paging::Page};
+    use crate::{application::ui_transcript_message, atelier, ui, view};
+    use serde_json::{Value, json};
+
+    fn snapshot(content: Value, error: Value) -> Page {
+        Page::parse(
+            &json!({
+                "sourceEpoch":"epoch", "session":{"id":"ses_response"},
+                "watermark":{"aggregateID":"ses_response", "seq":20},
+                "messages":[{
+                    "type":"assistant", "id":"msg_answer", "agent":"build",
+                    "time":{"created":1,"completed":9}, "content":content, "error":error
+                }]
+            }),
+            "ses_response",
+        )
+        .unwrap()
+    }
+
+    fn project(page: Page) -> ui::Message {
+        let mut rows = Workspace::project_transcript(page).unwrap().messages;
+        assert_eq!(rows.len(), 1);
+        ui_transcript_message(rows.pop().unwrap())
+    }
+
+    #[test]
+    fn failed_partial_response_keeps_the_reported_cause_once_after_the_tool_on_reopen() {
+        let page = snapshot(
+            json!([
+                {"type":"tool","id":"call_read","name":"read","state":{"status":"completed","input":{"path":"file.txt"}}},
+                {"type":"text","text":"Partial response"}
+            ]),
+            json!({"type":"provider.invalid-output","message":"Output limit reached"}),
+        );
+        let reopened = Page::refresh(Some(&page), page.clone()).unwrap();
+        for snapshot in [page, reopened] {
+            let message = project(snapshot);
+            assert_eq!(message.text, "Partial response");
+            let blocks = view::transcript_blocks(&message, Default::default());
+            assert_eq!(blocks.len(), 3);
+            assert!(matches!(blocks[0], view::TranscriptBlock::Tools { .. }));
+            assert!(
+                matches!(&blocks[1], view::TranscriptBlock::Text { text, .. } if text == "Partial response")
+            );
+            assert_eq!(view::message_markdown(&message), "Partial response");
+            let units = atelier::units(&[message], false);
+            assert_eq!(units[0].status, atelier::Status::Failed);
+            assert_eq!(units[0].tools, 1);
+            assert_eq!(units[0].answer.as_deref(), Some("Partial response"));
+            let timeline = crate::timeline::timeline(&atelier::canvas(&atelier::Input {
+                session: Some("ses_response"),
+                units: &units,
+                children: &[],
+                origins: None,
+                gates: vec![],
+                older_history: false,
+                picked: None,
+                live: None,
+            }));
+            let replies = timeline
+                .rows
+                .iter()
+                .filter(|row| row.event == crate::timeline::Event::Reply)
+                .collect::<Vec<_>>();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0].title, "Error: Output limit reached");
+        }
+    }
+
+    #[test]
+    fn failure_without_text_is_visible_once_and_redacted() {
+        let message = project(snapshot(
+            json!([]),
+            json!({"type":"provider.invalid-output","message":"Invalid response token=private_fixture"}),
+        ));
+        assert!(message.text.is_empty());
+        let units = atelier::units(&[message], false);
+        assert_eq!(units[0].status, atelier::Status::Failed);
+        assert!(units[0].answer.is_none());
+        assert!(units[0].source.is_empty());
+        assert!(
+            matches!(&units[0].recorded[0].parts[..], [atelier::Recorded::Reply { title, .. }] if title == "Error: Invalid response token=[REDACTED]")
+        );
+    }
+
+    #[test]
+    fn unclosed_code_and_truncated_prose_cannot_absorb_the_failure() {
+        for partial in ["```rust\nfn unfinished() {".to_owned(), "x".repeat(17_000)] {
+            let message = project(snapshot(
+                json!([{"type":"text","text":partial}]),
+                json!({"type":"interrupted","message":"Stopped during reply"}),
+            ));
+            let blocks = view::transcript_blocks(&message, Default::default());
+            assert_eq!(blocks.len(), 2);
+            assert!(
+                matches!(&blocks[0], view::TranscriptBlock::Text { text, .. } if partial.starts_with(text.as_str()))
+            );
+            assert_eq!(
+                blocks[1],
+                view::TranscriptBlock::Failure("Error: Stopped during reply".into())
+            );
+            assert_eq!(view::message_markdown(&message), partial);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn focus_shows_failure_below_the_partial_reply(cx: &mut gpui::TestAppContext) {
+        use crate::{gpui_view, presentation};
+        use gpui::{Context, Window, prelude::*};
+        use std::rc::Rc;
+
+        struct Focus(
+            ui::State,
+            gpui_view::TranscriptUi,
+            presentation::Presentation,
+        );
+        impl Render for Focus {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let ui::Read::Ready(rows) = &self.0.chat.transcript else {
+                    unreachable!()
+                };
+                gpui::div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(gpui_view::focus_sheet(
+                        &self.0,
+                        &atelier::units(&rows.value, false),
+                        None,
+                        None,
+                        self.2,
+                        presentation::shell_palette(self.2.theme, false),
+                        false,
+                        Rc::new(|_| {}),
+                        Rc::new(|_, _, _, _| {}),
+                        &self.1,
+                    ))
+            }
+        }
+        for (theme, width) in [("light", 580.), ("dark", 1280.)] {
+            let mut state = ui::State::default();
+            state.connection.phase = ui::ConnectionPhase::Ready {
+                revision: 4,
+                version: "test".into(),
+                pid: 1,
+            };
+            state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+                revision: 4,
+                value: vec![project(snapshot(
+                    json!([{"type":"text","text":"```rust\nfn unfinished() {"}]),
+                    json!({"type":"interrupted","message":"Stopped during reply"}),
+                ))],
+            });
+            let (_, window) = cx.add_window_view(move |_, _| {
+                Focus(
+                    state,
+                    Default::default(),
+                    presentation::Presentation {
+                        theme,
+                        text_size: presentation::TextSize::Large,
+                        animations: false,
+                        ..Default::default()
+                    },
+                )
+            });
+            window.simulate_resize(gpui::size(gpui::px(width), gpui::px(800.)));
+            let reply = window.debug_bounds("focus-reply-msg_answer").unwrap();
+            let failure = window.debug_bounds("response-failure-msg_answer").unwrap();
+            assert!(failure.top() >= reply.bottom());
+            assert!(failure.bottom() <= gpui::px(800.) && failure.right() <= gpui::px(width));
+        }
+    }
+
+    #[test]
+    fn error_like_ordinary_prose_is_not_a_failure() {
+        let message = project(snapshot(
+            json!([{"type":"text","text":"Error: the check failed."}]),
+            Value::Null,
+        ));
+        assert_eq!(view::message_markdown(&message), "Error: the check failed.");
+        assert_eq!(
+            atelier::units(&[message], false)[0].status,
+            atelier::Status::Done
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5050,5 +5301,94 @@ mod image_tests {
             .await
             .unwrap_err();
         assert_eq!(denied.kind, crate::artifact::ArtifactErrorKind::Denied);
+    }
+
+    #[test]
+    fn project_group_reads_optional_outcome_and_enforces_utf16_2000_limit() {
+        let base = |outcome: Option<Value>| {
+            let mut detail = json!({
+                "id": "cgrp_release",
+                "name": "Release train",
+                "revision": 3,
+                "active": true,
+                "master": {
+                    "sessionID": "ses_master",
+                    "title": "Lead",
+                    "location": {"directory": "/srv/app"},
+                    "state": "idle",
+                    "lastActivity": 10
+                },
+                "members": [],
+                "settings": {}
+            });
+            if let Some(value) = outcome {
+                detail["outcome"] = value;
+            }
+            detail
+        };
+
+        let omitted = project_group(&base(None)).unwrap();
+        assert!(omitted.get("outcome").is_none());
+
+        let with_outcome = project_group(&base(Some(json!("  Keep spaces  ")))).unwrap();
+        assert_eq!(with_outcome["outcome"], "  Keep spaces  ");
+
+        let nel_outcome = project_group(&base(Some(json!("\u{0085}")))).unwrap();
+        assert_eq!(nel_outcome["outcome"], "\u{0085}");
+
+        let exact_utf16 = "😀".repeat(1000);
+        assert_eq!(exact_utf16.encode_utf16().count(), 2000);
+        let at_limit = project_group(&base(Some(json!(exact_utf16)))).unwrap();
+        assert_eq!(at_limit["outcome"], exact_utf16);
+
+        let over_utf16 = format!("{}a", "😀".repeat(1000));
+        assert_eq!(over_utf16.chars().count(), 1001);
+        assert_eq!(over_utf16.encode_utf16().count(), 2001);
+        assert!(project_group(&base(Some(json!(over_utf16)))).is_err());
+        assert!(project_group(&base(Some(json!(format!(" {}", "a".repeat(2000)))))).is_err());
+
+        assert!(project_group(&base(Some(json!("   ")))).is_err());
+        assert!(project_group(&base(Some(json!("\u{feff}")))).is_err());
+        assert!(project_group(&base(Some(json!(" \u{feff} ")))).is_err());
+        assert!(project_group(&base(Some(json!(42)))).is_err());
+    }
+
+    #[test]
+    fn session_record_parses_optional_time_removed_distinct_from_regular_archive() {
+        let make = |time: Value| {
+            json!({
+                "id": "ses_12345678",
+                "title": "Workspace session",
+                "scope": "bound",
+                "location": { "directory": "/work/alpha" },
+                "time": time,
+                "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+                "cost": 0.0
+            })
+        };
+
+        let removed = session_record(&make(json!({
+            "updated": 1000,
+            "archived": 1100,
+            "removed": 1100
+        })))
+        .unwrap();
+        assert_eq!(removed.item.archived, Some(1100.0));
+        assert_eq!(removed.item.removed, Some(1100.0));
+
+        let regular_archived = session_record(&make(json!({
+            "updated": 1000,
+            "archived": 1100
+        })))
+        .unwrap();
+        assert_eq!(regular_archived.item.archived, Some(1100.0));
+        assert_eq!(regular_archived.item.removed, None);
+
+        let active = session_record(&make(json!({
+            "updated": 1000
+        })))
+        .unwrap();
+        assert_eq!(active.item.archived, None);
+        assert_eq!(active.item.removed, None);
     }
 }

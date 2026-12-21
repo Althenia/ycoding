@@ -1,6 +1,9 @@
+import { isSessionID } from "@ycoding-ai/remote"
+import { sessionURL } from "../alert"
 import { parseScreenNumber } from "./focus-context-model"
 import type { UsageDockMetric, UsageDockRange } from "./usage-dock-model"
-import type { UsageGroupPresentation } from "./usage-filter-model"
+import type { UsageFiltersPresentation, UsageGroupPresentation } from "./usage-filter-model"
+import type { UsageReportInput, UsageReportRow, UsageSection } from "./usage-model"
 
 export type UsageScreenView = {
   readonly screen: number
@@ -175,4 +178,97 @@ export function resolveUsageDockScreen(detail: unknown): UsageDockScreenPreset |
   if (screen === 16) return { range: "7d", metric: "tokens", quotasOpen: false }
   if (screen === 17) return { range: "4w", metric: "cost", quotasOpen: true }
   return undefined
+}
+
+export function usageViewForGroup(group: UsageGroupPresentation): UsageScreenView["view"] {
+  if (group === "day") return "Daily"
+  if (group === "hour") return "Hourly"
+  if (group === "month") return "Monthly"
+  if (group === "session") return "Sessions"
+  if (group === "project") return "Projects"
+  if (group === "agent") return "Agents"
+  if (group === "prompt") return "Prompts"
+  if (group === "task") return "Tasks"
+  return "Models"
+}
+
+export type UsageRowNavigation =
+  | { readonly kind: "drill-provider-models"; readonly label: "Models"; readonly providerID: string }
+  | { readonly kind: "drill-model-id"; readonly label: "By provider"; readonly modelID: string }
+  | { readonly kind: "drill-profile"; readonly label: "Models"; readonly providerID: string; readonly profile: string }
+  | { readonly kind: "open-session"; readonly label: "Open session" | "Open task"; readonly sessionID: string; readonly href: string }
+  | { readonly kind: "open-projects"; readonly label: "Open projects"; readonly projectKey: string; readonly href: "/remote/projects" }
+
+export function usageRowNavigation(
+  row: Pick<UsageReportRow, "key" | "dimensions">,
+  group: UsageReportInput["group"],
+  deviceID?: string,
+): UsageRowNavigation | undefined {
+  const dimension = row.dimensions
+  if (dimension?.group === "provider") {
+    return { kind: "drill-provider-models", label: "Models", providerID: dimension.providerID }
+  }
+  if (dimension?.group === "model-id") {
+    return { kind: "drill-model-id", label: "By provider", modelID: dimension.modelID }
+  }
+  if (dimension?.group === "profile" && dimension.profileState === "recorded" && dimension.profile) {
+    return { kind: "drill-profile", label: "Models", providerID: dimension.providerID, profile: dimension.profile }
+  }
+  if (group === "session" && isSessionID(row.key)) {
+    return { kind: "open-session", label: "Open session", sessionID: row.key, href: sessionURL(row.key, deviceID) }
+  }
+  if (dimension?.group === "prompt" && dimension.anchor && isSessionID(dimension.anchor.sessionID)) {
+    return { kind: "open-session", label: "Open session", sessionID: dimension.anchor.sessionID, href: sessionURL(dimension.anchor.sessionID, deviceID) }
+  }
+  if (dimension?.group === "task" && dimension.sessionID && isSessionID(dimension.sessionID)) {
+    return { kind: "open-session", label: "Open task", sessionID: dimension.sessionID, href: sessionURL(dimension.sessionID, deviceID) }
+  }
+  if (group === "project" && row.key !== "global") {
+    return { kind: "open-projects", label: "Open projects", projectKey: row.key, href: "/remote/projects" }
+  }
+  return undefined
+}
+
+export const REPORT_PREPARING_SETTLE_DELAYS_MS: readonly number[] = [250, 750, 2000]
+
+export function nextPreparingSettleDelay(attempt: number): number | undefined {
+  if (attempt < 0 || attempt >= REPORT_PREPARING_SETTLE_DELAYS_MS.length) return undefined
+  return REPORT_PREPARING_SETTLE_DELAYS_MS[attempt]
+}
+
+export function shouldRetainBreakdown(
+  previous: { readonly scope: string; readonly input: { readonly group: UsageGroupPresentation } } | undefined,
+  currentScope: string,
+  currentGroup: UsageGroupPresentation,
+  currentPhase: UsageSection<unknown>["phase"] | undefined,
+): boolean {
+  return (
+    previous !== undefined &&
+    previous.scope === currentScope &&
+    previous.input.group === currentGroup &&
+    currentPhase !== "unsupported" &&
+    currentPhase !== "ready"
+  )
+}
+
+export function rebindTodayFilters(
+  filters: UsageFiltersPresentation,
+  previousToday: { readonly from: number; readonly to: number },
+  nextToday: { readonly from: number; readonly to: number },
+): UsageFiltersPresentation {
+  if (filters.range === "custom" && filters.from === previousToday.from && filters.to === previousToday.to) {
+    return { ...filters, from: nextToday.from, to: nextToday.to }
+  }
+  return filters
+}
+
+export function usageRangeLabel(
+  filters: UsageFiltersPresentation,
+  todayBounds: { readonly from: number; readonly to: number },
+): string {
+  if (filters.range === "last7") return "Last 7 days"
+  if (filters.range === "last30") return "Last 30 days"
+  if (filters.range === "all") return "All retained"
+  if (filters.from === todayBounds.from && filters.to === todayBounds.to) return "Today"
+  return "Custom UTC"
 }

@@ -34,6 +34,7 @@ pub struct Admitted {
 pub enum Promotion {
     Promoted,
     Reconciled,
+    Changed,
     Rejected,
     Missing,
 }
@@ -49,6 +50,50 @@ pub(crate) fn conflict() -> Error {
         kind: "input_identity",
         message: "input identity belongs to another session or kind, or has no admitted event",
     }
+}
+
+pub fn edit_revision(row: &Pending) -> Option<u64> {
+    if row.type_.as_str() != Some("user") || row.delivery.as_ref()?.as_str() != Some("queue") {
+        return None;
+    }
+    let JsonValue::Object(data) = &row.data else {
+        return None;
+    };
+    let JsonValue::Object(metadata) = data.get(&"metadata".into())? else {
+        return None;
+    };
+    if input_origin(Some(metadata)) != Some("direct")
+        || [
+            "nativeSource",
+            "appServerTurnID",
+            "sharedContext",
+            "coordination",
+            "expandedCommand",
+        ]
+        .iter()
+        .any(|key| metadata.get(&(*key).into()).is_some())
+    {
+        return None;
+    }
+    match data.get(&"editRevision".into()) {
+        None => Some(0),
+        Some(value) => ycoding_schema::schema::PositiveInt::decode(value)
+            .ok()
+            .map(|revision| revision.get() as u64),
+    }
+}
+
+fn pending_for_control(
+    tx: &mut Write<'_>,
+    session: &LosslessString,
+    input: &LosslessString,
+) -> Result<Pending, Error> {
+    tx.get::<PendingTable>(&key(input))?
+        .filter(|row| &row.session_id == session)
+        .ok_or(Error::Domain {
+            kind: "pending_input_not_found",
+            message: "Pending input not found",
+        })
 }
 
 impl Service {
@@ -70,6 +115,63 @@ impl Service {
         }
         Ok(Some(receipt))
     }
+
+    pub async fn edit_pending(
+        &self,
+        id: &session::Id,
+        input_id: &session_message::Id,
+        expected_revision: u64,
+        text: LosslessString,
+        now: i64,
+    ) -> Result<u64, Error> {
+        let _inbox = super::autonomy::inbox(&self.client, id).await;
+        let id = id.as_lossless().clone();
+        let input_id = input_id.as_lossless().clone();
+        self.client
+            .submit(move |tx| {
+                let row = pending_for_control(tx, &id, &input_id)?;
+                let revision = edit_revision(&row).ok_or(Error::Domain {
+                    kind: "pending_edit_invalid",
+                    message: "Only your queued prompts can be edited.",
+                })?;
+                if revision != expected_revision {
+                    return Err(Error::Domain {
+                        kind: "pending_edit_stale",
+                        message: "The queued prompt changed. Review the latest text before saving.",
+                    });
+                }
+                if text.as_str().is_none_or(|text| text.trim().is_empty()) {
+                    return Err(Error::Domain {
+                        kind: "pending_edit_invalid",
+                        message: "Enter nonempty prompt text.",
+                    });
+                }
+                let next = ycoding_schema::schema::PositiveInt::new(revision as i64 + 1).map_err(
+                    |_| Error::Domain {
+                        kind: "pending_edit_invalid",
+                        message: "The queued prompt has reached its edit limit.",
+                    },
+                )?;
+                super::projector::append(
+                    tx,
+                    &NewEvent {
+                        id: super::projector::random_event_id()?.as_lossless().clone(),
+                        aggregate_id: id.clone(),
+                        created: now,
+                        type_: "session.input.edited.1".into(),
+                        data: ObjectEncoder::new()
+                            .field("sessionID", &id)
+                            .field("inputID", &input_id)
+                            .field("text", &text)
+                            .field("editRevision", &next)
+                            .finish(),
+                    },
+                )?;
+                Ok(next.get() as u64)
+            })?
+            .await
+    }
+
     pub async fn control_pending(
         &self,
         id: &session::Id,
@@ -82,13 +184,7 @@ impl Service {
         let input_id = input_id.as_lossless().clone();
         self.client
             .submit(move |tx| {
-                let pending = tx
-                    .get::<PendingTable>(&key(&input_id))?
-                    .filter(|pending| pending.session_id == id)
-                    .ok_or(Error::Domain {
-                        kind: "pending_input_not_found",
-                        message: "Pending input not found",
-                    })?;
+                let pending = pending_for_control(tx, &id, &input_id)?;
                 if pending.type_.as_str() != Some("user") {
                     return Err(Error::Domain {
                         kind: "pending_input_invalid",
@@ -184,7 +280,7 @@ impl Service {
             match self.promote_input(id, &pending, now).await? {
                 Promotion::Promoted => promoted += 1,
                 Promotion::Reconciled | Promotion::Rejected => {}
-                Promotion::Missing => break,
+                Promotion::Changed | Promotion::Missing => break,
             }
         }
         Ok(promoted)
@@ -219,7 +315,7 @@ impl Service {
         input_id: &ycoding_schema::LosslessString,
         now: i64,
     ) -> Result<Promotion, Error> {
-        self.promote_input_with_cues(id, input_id, now, Vec::new(), Vec::new(), false)
+        self.promote_input_with_cues(id, input_id, now, Vec::new(), Vec::new(), None)
             .await
     }
 
@@ -230,7 +326,7 @@ impl Service {
         now: i64,
         cues: Vec<super::skill::LifecycleCue>,
         explicit: Vec<ycoding_schema::skill::Id>,
-        consume: bool,
+        prepared: Option<(i64, Option<u64>)>,
     ) -> Result<Promotion, Error> {
         let _inbox = super::autonomy::inbox(&self.client, id).await;
         let id = id.as_lossless().clone();
@@ -271,6 +367,11 @@ impl Service {
                 if pending.session_id != id || pending.type_.as_str() == Some("compaction") {
                     return Ok(Promotion::Missing);
                 }
+                if prepared.is_some_and(|snapshot| {
+                    snapshot != (pending.admitted_seq, edit_revision(&pending))
+                }) {
+                    return Ok(Promotion::Changed);
+                }
                 if retired_input::reject(tx, &pending, now)? {
                     return Ok(Promotion::Rejected);
                 }
@@ -288,21 +389,6 @@ impl Service {
                     },
                 )?;
                 super::skill::assign_cues(tx, &cues, &pending.id, &explicit, now)?;
-                if consume {
-                    super::projector::append(
-                        tx,
-                        &NewEvent {
-                            id: super::projector::random_event_id()?.as_lossless().clone(),
-                            aggregate_id: id.clone(),
-                            created: now,
-                            type_: "session.input.consumed.1".into(),
-                            data: ObjectEncoder::new()
-                                .field("sessionID", &id)
-                                .field("inputIDs", &vec![pending.id])
-                                .finish(),
-                        },
-                    )?;
-                }
                 Ok(Promotion::Promoted)
             })?
             .await

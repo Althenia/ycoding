@@ -4,6 +4,40 @@ use serde_json::Value;
 pub const NO_CANDIDATES: &str = "No loaded Session can be added.";
 pub const FOLDER_HINT: &str =
     "Any folder works, Git repository or not. The Session uses the exact path.";
+pub const MAX_PROJECT_OUTCOME_UTF16: usize = ycoding_schema::coordination::MAX_OUTCOME_LENGTH;
+
+fn is_js_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0009}'..='\u{000d}'
+            | '\u{0020}'
+            | '\u{00a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+            | '\u{feff}'
+    )
+}
+
+pub fn parse_project_outcome(input: &str) -> Result<Option<String>, &'static str> {
+    if input.encode_utf16().count() > MAX_PROJECT_OUTCOME_UTF16 {
+        return Err("Project outcome is at most 2000 characters.");
+    }
+    let trimmed = input.trim_matches(is_js_whitespace);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !ycoding_schema::coordination::is_valid_outcome(&ycoding_schema::LosslessString::from(
+        trimmed,
+    )) {
+        return Err("Project outcome is at most 2000 characters.");
+    }
+    Ok(Some(trimmed.to_owned()))
+}
 
 pub fn parse_group(value: &Value) -> Option<ProjectGroup> {
     let participant = |value: &Value| {
@@ -14,9 +48,21 @@ pub fn parse_group(value: &Value) -> Option<ProjectGroup> {
             state: value.get("state")?.as_str()?.into(),
         })
     };
+    let outcome = match value.get("outcome") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text))
+            if ycoding_schema::coordination::is_valid_outcome(
+                &ycoding_schema::LosslessString::from(text.as_str()),
+            ) =>
+        {
+            Some(text.clone())
+        }
+        Some(_) => return None,
+    };
     Some(ProjectGroup {
         id: value.get("id")?.as_str()?.into(),
         name: value.get("name")?.as_str()?.into(),
+        outcome,
         revision: value.get("revision")?.as_u64()?,
         active: value.get("active")?.as_bool()?,
         master: participant(value.get("master")?)?,
@@ -216,6 +262,8 @@ mod tests {
             origin: None,
             activity: 0,
             archived,
+            removed: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known: false,
@@ -376,5 +424,95 @@ mod tests {
             new_directory_project_confirmation("Launch", "/srv/app"),
             "Create project Launch with a new Master Session in /srv/app? A missing folder is created."
         );
+    }
+
+    #[test]
+    fn parse_group_rejects_invalid_and_over_2000_utf16_outcomes() {
+        let with_outcome = |outcome: Value| {
+            json!({
+                "id": "grp_1",
+                "name": "Launch",
+                "outcome": outcome,
+                "revision": 7,
+                "active": true,
+                "master": {"sessionID": "ses_master", "title": "Lead", "directory": "/srv/app", "state": "running", "lastActivity": 1},
+                "members": [],
+                "settings": {},
+            })
+        };
+        let exact_utf16 = "😀".repeat(1000);
+        assert_eq!(exact_utf16.encode_utf16().count(), 2000);
+        assert_eq!(
+            parse_group(&with_outcome(json!(exact_utf16)))
+                .unwrap()
+                .outcome
+                .as_deref(),
+            Some(exact_utf16.as_str())
+        );
+
+        assert_eq!(
+            parse_group(&with_outcome(json!("  Keep spaces  ")))
+                .unwrap()
+                .outcome
+                .as_deref(),
+            Some("  Keep spaces  ")
+        );
+        assert_eq!(
+            parse_group(&with_outcome(json!("\u{0085}")))
+                .unwrap()
+                .outcome
+                .as_deref(),
+            Some("\u{0085}")
+        );
+
+        let over_utf16 = format!("{}a", "😀".repeat(1000));
+        assert_eq!(over_utf16.chars().count(), 1001);
+        assert_eq!(over_utf16.encode_utf16().count(), 2001);
+        assert!(parse_group(&with_outcome(json!(over_utf16))).is_none());
+        assert!(parse_group(&with_outcome(json!(format!(" {}", "a".repeat(2000))))).is_none());
+        assert!(parse_group(&with_outcome(json!("   "))).is_none());
+        assert!(parse_group(&with_outcome(json!("\u{feff}"))).is_none());
+        assert!(parse_group(&with_outcome(json!(" \u{feff} "))).is_none());
+        assert!(parse_group(&with_outcome(json!(123))).is_none());
+    }
+
+    #[test]
+    fn parse_project_outcome_enforces_utf16_2000_limit() {
+        assert_eq!(parse_project_outcome(""), Ok(None));
+        assert_eq!(parse_project_outcome("   \n\t "), Ok(None));
+        assert_eq!(parse_project_outcome("\u{feff}"), Ok(None));
+        assert_eq!(parse_project_outcome(" \u{feff} "), Ok(None));
+        assert_eq!(
+            parse_project_outcome("  \u{feff}Ship v3 cleanly\u{feff}  "),
+            Ok(Some("Ship v3 cleanly".into()))
+        );
+        assert_eq!(
+            parse_project_outcome("\u{0085}"),
+            Ok(Some("\u{0085}".into()))
+        );
+        assert_eq!(
+            parse_project_outcome("\u{0085}Ship v3\u{0085}"),
+            Ok(Some("\u{0085}Ship v3\u{0085}".into()))
+        );
+
+        let exact_ascii = "a".repeat(2000);
+        assert_eq!(
+            parse_project_outcome(&exact_ascii),
+            Ok(Some(exact_ascii.clone()))
+        );
+        assert!(parse_project_outcome(&format!("{exact_ascii}a")).is_err());
+        assert!(parse_project_outcome(&format!(" {exact_ascii}")).is_err());
+        assert!(parse_project_outcome(&" ".repeat(2001)).is_err());
+
+        let exact_utf16 = "😀".repeat(1000);
+        assert_eq!(exact_utf16.encode_utf16().count(), 2000);
+        assert_eq!(
+            parse_project_outcome(&exact_utf16),
+            Ok(Some(exact_utf16.clone()))
+        );
+        let over_utf16 = format!("{exact_utf16}a");
+        assert_eq!(over_utf16.chars().count(), 1001);
+        assert_eq!(over_utf16.encode_utf16().count(), 2001);
+        assert!(parse_project_outcome(&over_utf16).is_err());
     }
 }

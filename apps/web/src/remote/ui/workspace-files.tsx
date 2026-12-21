@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { formatArtifactSize, previewable } from "../artifact"
 import type { FileFindResult, FileOption } from "../catalog"
@@ -12,8 +12,9 @@ export type WorkspaceFilesProps = {
   readonly connected: boolean
   readonly sessionDirectory?: string
   readonly initialFiles?: readonly FileOption[]
+  readonly focusPath?: string
   readonly search: (query: string) => Promise<FileFindResult>
-  readonly listDirectory?: (folderPath: string, signal: AbortSignal) => Promise<FileFindResult>
+  readonly listDirectory?: (folderPath: string, signal: AbortSignal) => Promise<FileFindResult & { readonly truncated?: boolean }>
   readonly readFile: (path: string, signal: AbortSignal) => Promise<Uint8Array>
   readonly openFile: (path: string) => Promise<void>
   readonly onOpenArtifact?: (path: string, opener: Element | null) => void
@@ -45,6 +46,17 @@ export function normalizeWorkspacePath(path: string): string {
   const normalized = path.replaceAll("\\", "/").replace(/\/+/g, "/")
   const trimmed = normalized.replace(/^(?:\.\/)+/, "").replace(/^\/+|\/+$/g, "")
   return trimmed
+}
+
+export function isSafeWorkspacePath(path: string): boolean {
+  if (!path || /^(?:[\\/]|[a-z]:|~[\\/])/i.test(path)) return false
+  for (let index = 0; index < path.length; index += 1) {
+    const code = path.charCodeAt(index)
+    if (code <= 0x1f || code === 0x7f) return false
+  }
+  const normalized = normalizeWorkspacePath(path)
+  if (!normalized) return false
+  return !normalized.split("/").some((segment) => segment === ".." || segment === ".")
 }
 
 export function parentFolderPath(path: string): string {
@@ -104,6 +116,7 @@ export function buildFileTree(entries: readonly FileOption[], scopeFolder?: stri
   const root = new Map<string, MutableTreeNode>()
 
   for (const entry of entries) {
+    if (!isSafeWorkspacePath(entry.path)) continue
     const normalized = normalizeWorkspacePath(entry.path)
     if (!normalized) continue
     if (scope && !normalized.startsWith(scopePrefix)) continue
@@ -204,11 +217,13 @@ function decodePreview(bytes: Uint8Array): { readonly text?: string; readonly no
 function mergeFileOptions(existing: readonly FileOption[], incoming: readonly FileOption[]): readonly FileOption[] {
   const map = new Map<string, FileOption>()
   for (const entry of existing) {
+    if (!isSafeWorkspacePath(entry.path)) continue
     const path = normalizeWorkspacePath(entry.path)
     if (!path) continue
     map.set(path, { ...entry, path })
   }
   for (const entry of incoming) {
+    if (!isSafeWorkspacePath(entry.path)) continue
     const path = normalizeWorkspacePath(entry.path)
     if (!path) continue
     const prev = map.get(path)
@@ -231,6 +246,7 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
   const [error, setError] = createSignal<string>()
   const [searching, setSearching] = createSignal(false)
   const [loadingFile, setLoadingFile] = createSignal(false)
+  const [truncated, setTruncated] = createSignal(false)
   const [loadingDir, setLoadingDir] = createSignal(false)
   const [statusMessage, setStatusMessage] = createSignal<string>()
   let root: HTMLElement | undefined
@@ -240,14 +256,18 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
   let dirAbort: AbortController | undefined
   const rowRefs = new Map<string, HTMLButtonElement>()
 
-  const scopeKey = () => `${props.deviceID}/${props.sessionID}`
+  const [opening, setOpening] = createSignal(false)
+  const scopeKey = createMemo(() => JSON.stringify([props.deviceID, props.sessionID, props.sessionDirectory]))
   createEffect(() => {
     void scopeKey()
     fileAbort?.abort()
     dirAbort?.abort()
     searchToken += 1
+    rowRefs.clear()
     const seeded = props.initialFiles ?? []
     setFiles(seeded)
+    setTruncated(false)
+    setQuery("")
     setActiveFolder("")
     setExpandedDirs(initialExpandedSet(seeded))
     setSelectedPath(undefined)
@@ -263,10 +283,21 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
     setStatusMessage(undefined)
   })
 
+  createEffect(() => {
+    if (props.connected) return
+    fileAbort?.abort()
+    dirAbort?.abort()
+    searchToken += 1
+    setSearching(false)
+    setLoadingDir(false)
+    setLoadingFile(false)
+  })
+
   onCleanup(() => {
     fileAbort?.abort()
     dirAbort?.abort()
     searchToken += 1
+    rowRefs.clear()
   })
 
   onCleanup(onScreenEvent((screen) => {
@@ -314,7 +345,13 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
   }
 
   const loadFolder = async (folderPath: string) => {
+    if (folderPath && !isSafeWorkspacePath(folderPath)) {
+      setError("Invalid folder path.")
+      return
+    }
     const normalized = normalizeWorkspacePath(folderPath)
+    searchToken += 1
+    setSearching(false)
     if (!props.listDirectory || !props.connected) return
     dirAbort?.abort()
     const controller = new AbortController()
@@ -328,7 +365,8 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
         setError(result.message)
         return
       }
-      setFiles((current) => mergeFileOptions(current, result.files))
+      setFiles(current => mergeFileOptions(current.filter(entry => parentFolderPath(entry.path) !== normalized), result.files))
+      setTruncated(result.truncated === true)
       if (normalized) expandAncestors(normalized)
     }, (reason: unknown) => {
       if (controller.signal.aborted) return
@@ -352,24 +390,36 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
       setError(`Search query must be ${maxSearchQueryChars} characters or fewer.`)
       return
     }
+    dirAbort?.abort()
+    setLoadingDir(false)
     const token = ++searchToken
     setSearching(true)
     setError(undefined)
     setStatusMessage(undefined)
-    const result = await props.search(trimmed)
-    if (token !== searchToken) return
-    setSearching(false)
-    if (result.status !== "ok") {
-      setError(result.message)
-      return
-    }
-    setFiles(result.files)
-    setExpandedDirs(initialExpandedSet(result.files))
-    const selected = selectedPath()
-    if (selected) expandAncestors(selected)
+    await props.search(trimmed).then((result) => {
+      if (token !== searchToken) return
+      setSearching(false)
+      if (result.status !== "ok") {
+        setError(result.message)
+        return
+      }
+      const safe = result.files.filter((entry) => isSafeWorkspacePath(entry.path))
+      setTruncated(false)
+      setFiles(safe)
+      setExpandedDirs(initialExpandedSet(safe))
+      const selected = selectedPath()
+      if (selected) expandAncestors(selected)
+    }, (reason: unknown) => {
+      if (token !== searchToken) return
+      setSearching(false)
+      setError(reason instanceof Error ? reason.message : "Could not search workspace files.")
+    })
   }
 
   const toggleDirectory = (path: string) => {
+    fileAbort?.abort()
+    setLoadingFile(false)
+    setError(undefined)
     const normalized = normalizeWorkspacePath(path)
     const isExpanded = expandedDirs().has(normalized)
     setExpandedDirs((current) => {
@@ -413,7 +463,11 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
 
   const clearSearch = () => {
     searchToken += 1
+    fileAbort?.abort()
+    dirAbort?.abort()
     setSearching(false)
+    setLoadingDir(false)
+    setLoadingFile(false)
     setQuery("")
     setActiveFolder("")
     setError(undefined)
@@ -421,10 +475,17 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
     const seeded = props.initialFiles ?? []
     setFiles(seeded)
     setExpandedDirs(initialExpandedSet(seeded))
+    setSelectedPath(undefined)
+    setContent(undefined)
+    if (props.listDirectory && props.connected) void loadFolder("")
     searchInput?.focus({ preventScroll: true })
   }
 
   const selectFile = async (path: string) => {
+    if (!isSafeWorkspacePath(path)) {
+      setError("Invalid file path.")
+      return
+    }
     const normalized = normalizeWorkspacePath(path)
     if (!props.connected) {
       setError("Connect to read workspace files.")
@@ -508,7 +569,7 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
         return
       }
       const parent = parentFolderPath(node.path)
-      if (parent) focusRow(parent)
+      if (parent && rows.some((row) => row.path === parent)) focusRow(parent)
       return
     }
     if (event.key === "Enter" || event.key === " ") {
@@ -523,18 +584,57 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
 
   const handleCopy = async (value: string, successLabel: string, failureLabel: string) => {
     if (!value) return
-    const copied = await copyText(value)
+    const path = selectedPath()
+    const owner = scopeKey()
+    const copied = await copyText(value).catch(() => false)
+    if (owner !== scopeKey() || path !== selectedPath()) return
     setStatusMessage(copied ? successLabel : failureLabel)
   }
 
   const openSelectedHtml = async () => {
     const path = selectedPath()
-    if (!path || selectedKind() !== "file" || !props.connected || !canOpenHtmlPath(path)) return
+    if (!path || !isSafeWorkspacePath(path) || selectedKind() !== "file" || !props.connected || !canOpenHtmlPath(path)) return
+    if (opening()) return
+    setOpening(true)
+    setError(undefined)
+    setStatusMessage(undefined)
+    const activeScope = scopeKey()
+    const targetPath = path
     await props.openFile(path).then(
-      () => setStatusMessage("Opened on Session machine."),
-      (reason: unknown) => setError(reason instanceof Error ? reason.message : "Could not open file."),
-    )
+      () => {
+        if (scopeKey() !== activeScope || selectedPath() !== targetPath) return
+        setStatusMessage("Opened on Session machine.")
+      },
+      (reason: unknown) => {
+        if (scopeKey() !== activeScope || selectedPath() !== targetPath) return
+        setError(reason instanceof Error ? reason.message : "Could not open file.")
+      },
+    ).finally(() => setOpening(false))
   }
+
+  const connected = createMemo(() => props.connected)
+  const focusPath = createMemo(() => props.focusPath)
+  const canList = createMemo(() => props.listDirectory !== undefined)
+  createEffect(() => {
+    scopeKey()
+    if (!connected()) return
+    const incoming = focusPath()
+    if (!incoming) {
+      if (canList()) untrack(() => void loadFolder(""))
+      return
+    }
+    if (!isSafeWorkspacePath(incoming)) {
+      setError("This change is outside the Session workspace.")
+      return
+    }
+    const normalized = normalizeWorkspacePath(incoming)
+    const parent = parentFolderPath(normalized)
+    setActiveFolder(parent)
+    untrack(() => {
+      if (props.listDirectory) void loadFolder(parent)
+      void selectFile(normalized)
+    })
+  })
 
   const openArtifactTarget = (path: string, opener: Element | null) => {
     if (!props.onOpenArtifact) return
@@ -609,6 +709,7 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
       </header>
 
       <Show when={error()}><p class="workspace-files__error" role="alert">{error()}</p></Show>
+      <Show when={truncated()}><p class="workspace-files__empty" role="status">Only part of this folder is listed. Search for a specific file.</p></Show>
       <Show when={loadingDir()}><p class="workspace-files__empty" role="status">Listing folder…</p></Show>
 
       <Show when={activeFolder()}>
@@ -736,7 +837,7 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
                 <button
                   type="button"
                   class="button button--ghost button--small"
-                  disabled={!props.connected}
+                  disabled={!props.connected || opening()}
                   onClick={() => void openSelectedHtml()}
                 >
                   <Icon name="external" size={13} />

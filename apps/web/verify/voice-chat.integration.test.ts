@@ -61,17 +61,24 @@ for (const scene of [{ width: 1440, theme: "dark", provider: "geminiLive" }, { w
       await page.evaluate(`document.querySelector('.top-bar:not([inert]) .top-bar__switcher').click()`)
       await waitFor(page, `!!document.querySelector('.overlay--sessions-sheet[open] .destinations a[data-destination="settings"]')`)
       await page.evaluate(`document.querySelector('.overlay--sessions-sheet[open] .destinations a[data-destination="settings"]').click()`)
-      const opener = `[...document.querySelectorAll('.list__row button')].find((button) => button.textContent.trim() === 'Voice & audio')`
+      const settingsNav = `[...document.querySelectorAll('.preferences button')].find((button) => button.textContent.trim() === 'Voice & audio')`
+      const opener = `document.querySelector('.voice-sec__link[aria-label="Open Choose a voice"]')`
       const dialog = `document.querySelector('dialog.voice-lab')?.open === true`
       const source = `document.querySelector('#voice-lab-source')`
+      await waitFor(page, `!!${settingsNav}`)
+      await page.evaluate(`${settingsNav}.click()`)
       await waitFor(page, `!!${opener}`)
       await page.evaluate(`${opener}.click()`)
       await waitFor(page, dialog)
       await page.evaluate(`(() => { const select = ${source}; select.value = ${JSON.stringify(scene.provider)}; select.dispatchEvent(new Event('change', { bubbles: true })) })()`)
       await waitFor(page, `${source}.value === ${JSON.stringify(scene.provider)} && !document.querySelector('.voice-lab__save').disabled`)
       await page.evaluate(`document.querySelector('.voice-lab__save').click()`)
-      await waitFor(page, `document.querySelector('dialog.voice-lab') === null && JSON.parse(localStorage.getItem('ycoding.voice.v2')).source === ${JSON.stringify(scene.provider)}`)
-      await waitFor(page, `document.querySelector('#voice-audio-detail').textContent.includes(${JSON.stringify(providerLabels[scene.provider])})`)
+      await waitFor(page, `document.querySelector('dialog.voice-lab') === null && (() => { const state = providerAuthState(); const expected = 'ycoding.voice.v2:' + JSON.stringify([state.owner?.id, state.activeDeviceID]); const raw = localStorage.getItem(expected); return state.activeDeviceID === 'dev_studio' && typeof state.owner?.id === 'string' && raw !== null && JSON.parse(raw).source === ${JSON.stringify(scene.provider)} })()`)
+      expect(await page.evaluate(`(() => { const state = providerAuthState(); return { device: state.activeDeviceID, keys: Object.keys(localStorage).filter(key => key.startsWith('ycoding.voice.v2')) } })()`)).toEqual({
+        device: "dev_studio",
+        keys: [await page.evaluate(`'ycoding.voice.v2:' + JSON.stringify([providerAuthState().owner.id, 'dev_studio'])`)],
+      })
+      await waitFor(page, `(document.querySelector('.voice-sec [data-pid="lab"] small')?.textContent ?? '').includes(${JSON.stringify(providerLabels[scene.provider])})`)
       await page.evaluate(`${opener}.click()`)
       await waitFor(page, dialog)
       expect(await page.evaluate(`${source}.value`)).toBe(scene.provider)
@@ -81,7 +88,7 @@ for (const scene of [{ width: 1440, theme: "dark", provider: "geminiLive" }, { w
       await page.navigate(fixture)
       await waitFor(page, `!!${mic} && !!document.querySelector('.composer__input:not(:disabled)')`)
       if (scene.width < 768) await page.evaluate(`document.documentElement.style.fontSize = '112.5%'`)
-      expect(await page.evaluate(`[${mic}.getAttribute('aria-label'), ${mic}.getAttribute('aria-pressed'), ${mic}.hasAttribute('popovertarget'), document.querySelector('[popover]') === null, syntheticMic.requests]`)).toEqual(["Start voice chat", "false", false, true, 0])
+      expect(await page.evaluate(`[${mic}.getAttribute('aria-label'), ${mic}.getAttribute('aria-pressed'), ${mic}.hasAttribute('popovertarget'), document.querySelector('[popover]:not(.composer-shortcuts):not(.quick-dock__fact)') === null, syntheticMic.requests]`)).toEqual(["Start voice chat", "false", false, true, 0])
       await page.evaluate(`(() => { const input = document.querySelector('.composer__input'); input.value = 'Unsent draft'; input.dispatchEvent(new InputEvent('input', { bubbles: true })) })()`)
       const draft = () => page.evaluate(`(() => { const input = document.querySelector('.composer__input'); const b = input.getBoundingClientRect(); return [input.value, b.x, b.width] })()`)
       const before = await draft()
@@ -93,7 +100,7 @@ for (const scene of [{ width: 1440, theme: "dark", provider: "geminiLive" }, { w
       await activateFocusedButton(page)
       await waitFor(page, `${mic}.dataset.voice === 'error' && ${status}.includes('permission was denied')`)
       expect(await page.evaluate(`[syntheticMic.requests, voiceFixture.report().starts.length, ${mic}.getAttribute('aria-label')]`)).toEqual([1, 0, "Start voice chat"])
-      expect(await page.evaluate(`voiceFixture.report().checks.map(check => [check.sessionID, check.provider, 'profile' in check])`)).toEqual([["ses_fixture", scene.provider, false]])
+      expect(await page.evaluate(`voiceFixture.report().checks.map(check => [check.sessionID, check.provider, check.profile, 'routeToken' in check])`)).toEqual([["ses_fixture", scene.provider, scene.provider === "openaiRealtime" ? "work" : "studio", false]])
 
       await page.evaluate(`syntheticMic.deny = false`)
       await page.evaluate(`${mic}.focus()`)
@@ -176,8 +183,8 @@ for (const route of [{ provider: "geminiLive", serverProvider: "google", profile
       await page.navigate(fixture)
       await waitFor(page, `!!${mic} && ${mic}.getAttribute('aria-disabled') === 'false' && !!document.querySelector('.composer__input:not(:disabled)')`)
       await page.evaluate(`voiceFixture.runtimeLacks(${JSON.stringify(route.profile)}, true)`)
-      const request = { sessionID: "ses_fixture", provider: route.provider, check: true, hasProfile: false }
-      const checks = () => page.evaluate(`voiceFixture.report().checks.map(check => ({ sessionID: check.sessionID, provider: check.provider, check: check.check, hasProfile: 'profile' in check, hasEpoch: typeof check.clientEpoch === 'string' && check.clientEpoch.length > 0 }))`)
+      const request = { sessionID: "ses_fixture", provider: route.provider, check: true, profile: route.profile, hasRouteToken: false }
+      const checks = () => page.evaluate(`voiceFixture.report().checks.map(check => ({ sessionID: check.sessionID, provider: check.provider, check: check.check, profile: check.profile, hasRouteToken: 'routeToken' in check, hasEpoch: typeof check.clientEpoch === 'string' && check.clientEpoch.length > 0 }))`)
       const opened = () => page.evaluate(`[syntheticMic.requests, voiceFixture.report().starts.length]`)
 
       await page.evaluate(`${mic}.click()`)
@@ -232,17 +239,22 @@ for (const gate of gates) {
 test("a new machine scope clears the previous voice readiness before its own answer and a streaming reply never asks again", async () => {
   const page = await browser.openPage()
   try {
-    await page.navigate(new URL("/verify/remote.html?scenario=reading-room-1440&theme=dark&voiceFixture", origin).href)
+    await page.navigate(new URL("/verify/remote.html?view=chat&theme=dark&voiceFixture", origin).href)
     await waitFor(page, `!!${mic} && !!document.querySelector('.composer__input:not(:disabled)')`)
     await waitFor(page, `${mic}.getAttribute('aria-disabled') === 'false' && (${mic}.getAttribute('aria-description') ?? '').includes('Gemini Live')`)
+    expect(await page.evaluate(`providerAuthState().activeDeviceID`)).toBe("dev_studio")
     const reads = await page.evaluate(`remoteCapabilityReads()`) as number
     expect(reads).toBe(1)
     for (let delta = 0; delta < 20; delta++) await page.evaluate(`transcriptDelta('streamed ')`)
     await Bun.sleep(300)
     expect(await page.evaluate(`remoteCapabilityReads()`)).toBe(reads)
     await page.evaluate(`remoteVoiceReadiness('hold')`)
-    await page.evaluate(`remoteConnect('dev_laptop')`)
-    await waitFor(page, `${mic}.getAttribute('aria-disabled') === 'true' && (${mic}.getAttribute('aria-description') ?? '').includes("Checking this machine's voice setup")`)
-    expect(await page.evaluate(`remoteCapabilityReads()`)).toBe(reads + 1)
+    await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding:open-session', { detail: { type: 'ycoding:open-session', sessionID: 'ses_fixture', deviceID: 'dev_laptop' } }))`)
+    await waitFor(page, `${mic}?.getAttribute('aria-disabled') === 'true' && (${mic}?.getAttribute('aria-description') ?? '').includes("Checking this machine's voice setup")`)
+    expect(await page.evaluate(`(() => { const state = providerAuthState(); return { device: state.activeDeviceID, urlDevice: new URL(location.href).searchParams.get('device_id'), reads: remoteCapabilityReads() } })()`)).toEqual({
+      device: "dev_laptop",
+      urlDevice: "dev_laptop",
+      reads: reads + 1,
+    })
   } finally { await page.close() }
 }, 30_000)

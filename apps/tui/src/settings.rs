@@ -259,6 +259,67 @@ impl Settings {
         Ok(archived)
     }
 
+    pub(crate) fn scrap_draft(&self, workspace: &str) -> String {
+        self.value["scrap"]["drafts"][workspace]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    pub(crate) fn set_scrap_draft(&mut self, workspace: &str, text: &str) -> Result<(), String> {
+        let mut map = self.value["scrap"]["drafts"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        if text.is_empty() {
+            map.remove(workspace);
+        } else {
+            map.insert(workspace.to_owned(), Value::String(text.to_owned()));
+        }
+        self.update(&["scrap", "drafts"], Value::Object(map))
+    }
+
+    pub(crate) fn graphics_mode(&self) -> &str {
+        match self.value["terminal"]["graphics"].as_str() {
+            Some("text") => "text",
+            _ => "kitty",
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Value {
+        self.value.clone()
+    }
+
+    pub(crate) fn office_start_view(&self) -> &str {
+        match self.value["office"]["start_view"].as_str() {
+            Some("office") => "office",
+            _ => "conversation",
+        }
+    }
+
+    pub(crate) fn office_labels(&self) -> bool {
+        self.value["office"]["labels"] != false
+    }
+
+    pub(crate) fn office_follow(&self) -> bool {
+        self.value["office"]["follow"] != false
+    }
+
+    pub(crate) fn office_bubbles(&self) -> &str {
+        match self.value["office"]["bubbles"].as_str() {
+            Some("off") => "off",
+            Some("excerpt") => "excerpt",
+            _ => "status",
+        }
+    }
+
+    pub(crate) fn office_quality(&self) -> &str {
+        match self.value["office"]["quality"].as_str() {
+            Some("battery") => "battery",
+            _ => "standard",
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with(value: Value) -> Self {
         Self { file: None, value }
@@ -587,5 +648,103 @@ mod tests {
         assert!(matches!(app.react(Key::Ctrl('c'), size), Some(Next::None)));
         assert!(matches!(app.react(Key::CtrlCPress, size), Some(Next::None)));
         assert!(app.react(Key::CtrlCPress, size).is_none());
+    }
+
+    #[test]
+    fn scrap_drafts_are_workspace_scoped_recoverable_and_prune_when_empty() {
+        let fixture = Fixture::new("scrap-drafts", Some("{}"));
+        let mut settings = Settings::read(Some(fixture.file()));
+        assert_eq!(settings.scrap_draft("/repo/a"), "");
+        settings
+            .set_scrap_draft("/repo/a", "note line 1\nnote line 2")
+            .unwrap();
+        settings
+            .set_scrap_draft("/repo/b", "other workspace")
+            .unwrap();
+
+        let reloaded = Settings::read(Some(fixture.file()));
+        assert_eq!(reloaded.scrap_draft("/repo/a"), "note line 1\nnote line 2");
+        assert_eq!(reloaded.scrap_draft("/repo/b"), "other workspace");
+        assert_eq!(reloaded.scrap_draft("/repo/c"), "");
+
+        let mut cleared = reloaded;
+        cleared.set_scrap_draft("/repo/a", "").unwrap();
+        let after_clear = Settings::read(Some(fixture.file()));
+        assert_eq!(after_clear.scrap_draft("/repo/a"), "");
+        assert_eq!(after_clear.scrap_draft("/repo/b"), "other workspace");
+    }
+
+    #[test]
+    fn graphics_mode_uses_default_and_valid_values() {
+        let defaults = Settings::with(json!({}));
+        assert_eq!(defaults.graphics_mode(), "kitty");
+
+        let text_mode = Settings::with(json!({
+            "terminal": { "graphics": "text" }
+        }));
+        assert_eq!(text_mode.graphics_mode(), "text");
+
+        let unknown = Settings::with(json!({
+            "terminal": { "graphics": "unknown" }
+        }));
+        assert_eq!(unknown.graphics_mode(), "kitty");
+    }
+
+    #[test]
+    fn office_settings_use_defaults_valid_values_and_persist_updates() {
+        let defaults = Settings::with(json!({}));
+        assert_eq!(defaults.office_start_view(), "conversation");
+        assert!(defaults.office_labels());
+        assert!(defaults.office_follow());
+        assert_eq!(defaults.office_bubbles(), "status");
+        assert_eq!(defaults.office_quality(), "standard");
+
+        let custom = Settings::with(json!({
+            "office": {
+                "start_view": "office",
+                "labels": false,
+                "follow": false,
+                "bubbles": "excerpt",
+                "quality": "battery"
+            }
+        }));
+        assert_eq!(custom.office_start_view(), "office");
+        assert!(!custom.office_labels());
+        assert!(!custom.office_follow());
+        assert_eq!(custom.office_bubbles(), "excerpt");
+        assert_eq!(custom.office_quality(), "battery");
+        assert_eq!(custom.snapshot()["office"]["start_view"], json!("office"));
+
+        let off_bubbles = Settings::with(json!({
+            "office": { "bubbles": "off" }
+        }));
+        assert_eq!(off_bubbles.office_bubbles(), "off");
+
+        let invalid = Settings::with(json!({
+            "office": {
+                "start_view": "unknown",
+                "bubbles": "verbose",
+                "quality": "ultra"
+            }
+        }));
+        assert_eq!(invalid.office_start_view(), "conversation");
+        assert_eq!(invalid.office_bubbles(), "status");
+        assert_eq!(invalid.office_quality(), "standard");
+
+        let fixture = Fixture::new("office-persist", Some("{}\n"));
+        let mut loaded = Settings::read(Some(fixture.file()));
+        loaded
+            .update(&["office", "start_view"], json!("office"))
+            .unwrap();
+        loaded
+            .update(&["office", "bubbles"], json!("excerpt"))
+            .unwrap();
+        loaded
+            .update(&["office", "quality"], json!("battery"))
+            .unwrap();
+        let reloaded = Settings::read(Some(fixture.file()));
+        assert_eq!(reloaded.office_start_view(), "office");
+        assert_eq!(reloaded.office_bubbles(), "excerpt");
+        assert_eq!(reloaded.office_quality(), "battery");
     }
 }

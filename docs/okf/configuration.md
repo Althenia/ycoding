@@ -19,7 +19,7 @@ sources:
   resource: repo:///docs/ycoding-migration.md
 generated:
   by: agent:ycoding
-  at: '2026-12-16T10:40:08Z'
+  at: '2026-12-20T07:19:04Z'
 verified: []
 ---
 
@@ -85,7 +85,7 @@ The `session_control` permission uses `get`, `todos`, `rename`, `pin` or `unpin`
 The connector and local `ycoding_app` catalog describe category changes separately from `defer` and `execution`. Local mutations require `requestID` and changes require user authorization.[^config-doc]
 Permissions Auto settles every `ask` request once, including explicit-decision requests and prior rejections, while a Project coordinator deny, an explicit deny in configured permission rules, a Session ceiling deny and native spending still apply.[^config-doc]
 Decision judgments use the `decision` tool with `provider: "agent"` and the hidden decision agent, whose model comes from `agents.decision.model`, then `efficiency.helper_models.decision`, then the owner Session or default model, and the top-level `decisions` key is rejected.[^config-doc]
-Live control preferences live in the top-level `live_control` key, read only from the global `ycoding.json` and `ycoding.jsonc`; `planner` inherits the Session model by default, `local_only` refuses a non-loopback planner instead of switching models, `visual` defaults to `off`, and the planner channel (tool call, typed JSON proposal or guidance only) follows the model's verified capabilities, never its name.[^config-doc]
+Live control preferences live in the top-level `live_control` key, read only from the global `ycoding.json` and `ycoding.jsonc`; `planner` inherits the owning Session's model by default, `local_only` refuses a non-loopback planner instead of switching models, `visual` defaults to `off`, and the planner channel (tool call, typed JSON proposal or guidance only) follows the model's verified capabilities, never its name.[^config-doc]
 
 A missing recommendation does not force Manual handling. Answers Auto can assess an eligible question on the selected route. An unsupported route leaves it unanswered without a transport switch.[^config-doc]
 
@@ -98,9 +98,11 @@ YCoding's canonical identity is the `YCoding` product name, the `ycoding` execut
 
 ## Conversational Voice
 
-The top-level `voice` block (`enable`, `provider` `openai`|`google`, `openai`/`google` blocks with `profile`, `model`, `voice`, `persona`, `locale`) serves Voice Chat and Live Control; the `meeting` block (`enable`, `provider`, `google`/`openai` blocks with `profile`, `model`, `voice`, `target_language`) serves Meeting. Each is ready only when `enable` is true and the selected provider has a nonblank API-key `profile`; otherwise controls stay visible and disabled with the server-built setup issue from `meeting.capabilities`, with no environment or active-profile fallback. The removed `voice.assistant`/`voice.interpreter` keys and `YCODING_VOICE` flags are ignored.[^config-doc]
+The top-level `voice` block serves Voice Chat and Live Control; `meeting` configures Meeting independently. Each provider block names one API-key profile. `voice.provider` sets the default. The runtime ignores `voice.assistant`, `voice.interpreter` and `YCODING_VOICE`.[^config-doc]
 
-Settings → Voice & audio keeps speaker, persona, rate and transition cues (provider and profile are read-only configuration) separate from coding model selection. Desktop and Remote retain their own preferences. Live Control recognizes and speaks locally through trusted global `live_control.speech` unless a Desktop user opts in to cloud-voice progress speech; opening the floating control grants no input authority.[^config-doc]
+Settings → Voice & audio can discover eligible Google and OpenAI profiles through `meeting.capabilities` without a Session. Global voice must be enabled and each configured route must match the effective Location settings and pass both provider policies. Discovery returns a safe label, model and opaque selection token. An empty list disables cloud selection. Without discovery, clients use the configured default. A saved choice changes neither the active account nor the coding model.[^config-doc]
+
+Desktop and Remote retain speaker, persona, rate and transition cues separately. A fixed-sample cloud audition needs an authorized account but no microphone access, Meeting or open Session. A sessionless preview uses global settings. The runtime rechecks the chosen profile and configuration on each preview, check, call and cloud summary; a stale token requires a new selection. Live Control recognizes and speaks locally through trusted global `live_control.speech` unless a Desktop user opts in to cloud-voice progress speech; opening the floating control grants no input authority.[^config-doc]
 
 Voice and Meeting use only the API-key profile named by `voice.<provider>.profile` or `meeting.<provider>.profile`; the name is looked up exactly and never falls back to the active profile, an environment key, another provider or a coding model. OAuth does not substitute. Before the microphone opens, every start, including a fresh start after connection loss, sends a route check that resolves the profile without contacting the provider. Only Ready followed by a clean End approves it, anything else leaves the microphone closed, and a reconnect never starts capture by itself. Desktop can opt in, per selected cloud source and off by default, to speaking Live Control task summaries with that cloud voice; it is output-only, refuses `local_only` and silent output, and stops with Stop, Pause or a correction. Only a same-origin Remote document can request browser microphone access, after explicit Start and subject to browser and upstream restrictions.[^config-doc]
 

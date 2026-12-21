@@ -26,6 +26,8 @@ pub(super) fn listening() -> State {
             dropped_audio_ms: 0,
             latency_ms: None,
             partial_transcript: None,
+            partial_segment_id: None,
+            partial_start_ms: None,
             source: None,
             include_mic: None,
         },
@@ -594,6 +596,121 @@ async fn duplex(provider: &'static str) {
             .input_id,
         request.input_id
     );
+    if provider == "google" {
+        let mut start = request_start("translate", "ses_translate");
+        start.live.model = Some("gemini-4-live-translate".into());
+        let translating = owner
+            .start(start, async {
+                Ok(create_session(&store, "ses_translate", "god").await)
+            })
+            .await
+            .unwrap();
+        let id = &translating.meeting_id;
+        owner
+            .join_with(id, "translate", join(), open)
+            .await
+            .unwrap();
+        let mut socket = peer.admit(id, "joined_not_recording").await;
+        let snapshot = || owner.snapshot(Some(id)).unwrap().unwrap();
+        let exercise =
+            async {
+                let mut ws = wire.connect_with_translation(true).await;
+                while snapshot().phase != Phase::Listening {
+                    exec::yield_now().await;
+                }
+                send(&mut socket, attendee::tests::mixed()).await;
+                wire.expect_input(&mut ws, true).await;
+                wire.start(&mut ws, 1, "ปล่อย").await;
+                while snapshot().partial_transcript.as_deref() != Some("ปล่อย") {
+                    exec::yield_now().await;
+                }
+                let partial = snapshot();
+                assert!(owner.evidence(id).await.unwrap().segments.is_empty());
+                send(
+                    &mut ws,
+                    json!({"serverContent":{
+                        "inputTranscription":{"text":"วันศุกร์","finished":true},
+                        "outputTranscription":{"text":"Ship on ","finished":false}
+                    }}),
+                )
+                .await;
+                send(
+                    &mut ws,
+                    json!({"serverContent":{
+                        "outputTranscription":{"text":"Friday","finished":true},"turnComplete":true
+                    }}),
+                )
+                .await;
+                while owner.evidence(id).await.unwrap().segments.is_empty() {
+                    exec::yield_now().await;
+                }
+                let stored = runtime.database().segments(id, -1, 10).unwrap();
+                assert_eq!(stored.len(), 1);
+                assert_eq!(stored[0]["text"], "Ship on Friday");
+                assert_eq!(stored[0]["originalText"], "ปล่อยวันศุกร์");
+                assert_eq!(stored[0]["translatedText"], "Ship on Friday");
+                assert_eq!(stored[0]["targetLanguage"], "en");
+                assert_eq!(stored[0]["provider"], "google");
+                assert_eq!(stored[0]["model"], "gemini-4-live-translate");
+                let evidence = owner.evidence(id).await.unwrap();
+                let segment = &evidence.segments[0];
+                assert_eq!(
+                    partial.partial_segment_id.as_deref(),
+                    Some(segment.id.as_str())
+                );
+                assert_eq!(partial.partial_start_ms, Some(segment.start_ms));
+                assert!(segment.end_ms >= segment.start_ms);
+                assert_eq!(segment.source, "remote");
+                assert_eq!(segment.original_text.as_deref(), Some("ปล่อยวันศุกร์"));
+                assert_eq!(segment.translated_text.as_deref(), Some("Ship on Friday"));
+                assert_eq!(segment.target_language.as_deref(), Some("en"));
+                assert_eq!(segment.provider.as_deref(), Some("google"));
+                assert_eq!(segment.model.as_deref(), Some("gemini-4-live-translate"));
+                assert!(snapshot().partial_segment_id.is_none());
+                assert!(snapshot().partial_start_ms.is_none());
+                send(&mut socket, attendee::tests::mixed()).await;
+                wire.expect_input(&mut ws, false).await;
+                send(
+                    &mut ws,
+                    json!({"serverContent":{
+                        "inputTranscription":{"text":"Monday","finished":true},"turnComplete":true
+                    }}),
+                )
+                .await;
+                while owner.evidence(id).await.unwrap().segments.len() < 2 {
+                    exec::yield_now().await;
+                }
+                let stored = runtime.database().segments(id, -1, 10).unwrap();
+                assert_eq!(stored.len(), 2);
+                assert_eq!(stored[1]["text"], "Monday");
+                assert!(stored[1].get("translatedText").is_none());
+                assert!(stored[1].get("targetLanguage").is_none());
+                send(&mut socket, attendee::tests::mixed()).await;
+                wire.expect_input(&mut ws, false).await;
+                send(&mut ws, json!({"serverContent":{
+                "outputTranscription":{"text":"Output only","finished":true},"turnComplete":true
+            }})).await;
+                while owner.evidence(id).await.unwrap().segments.len() < 3 {
+                    exec::yield_now().await;
+                }
+                let evidence = owner.evidence(id).await.unwrap();
+                assert_eq!(evidence.segments.len(), 3);
+                let output = &evidence.segments[2];
+                assert_ne!(segment.id, output.id);
+                assert!(output.original_text.is_none());
+                assert_eq!(output.translated_text.as_deref(), Some("Output only"));
+                provider::silent(&mut ws).await;
+                provider::silent(&mut socket).await;
+                owner.control(id, "leave", Control::Leave).await.unwrap();
+                provider::closed(&mut ws).await;
+            };
+        futures_util::future::join(exercise, peer.depart(id)).await;
+        while !snapshot().terminal() {
+            exec::yield_now().await;
+        }
+        assert_eq!(snapshot().phase, Phase::Left);
+        wire.no_connection().await;
+    }
     let denied = owner
         .start(request_start("denied", "ses_denied"), async {
             Ok(create_session(&store, "ses_denied", "god").await)
@@ -859,11 +976,15 @@ async fn coordinator_reloads_participant_setup_without_restart() {
 fn pause_resume_and_retry_controls_stay_idempotent_and_preserve_meeting_state() {
     let mut state = listening();
     state.snapshot.partial_transcript = Some("in progress".into());
+    state.snapshot.partial_segment_id = Some("meet_one:1".into());
+    state.snapshot.partial_start_ms = Some(20);
     state.control("pause-1", Control::Pause).unwrap();
     assert!(state.paused);
     assert!(state.snapshot.muted);
     assert_eq!(state.snapshot.reason, Some("Paused"));
     assert!(state.snapshot.partial_transcript.is_none());
+    assert!(state.snapshot.partial_segment_id.is_none());
+    assert!(state.snapshot.partial_start_ms.is_none());
     let paused_gen = state.generation;
     state.control("pause-1", Control::Pause).unwrap();
     assert_eq!(state.generation, paused_gen);

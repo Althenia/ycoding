@@ -1,3 +1,4 @@
+import { createSignal } from "solid-js"
 import { isRestartRecoveryPromptText, type ReviewItemView } from "../projection"
 import type { SessionInfoView } from "../store"
 import type { TeamTaskView } from "../team-read"
@@ -81,9 +82,70 @@ export type TeamPanelData = {
   readonly sideChatLoading: boolean
 }
 
-export type TeamActionOutcome = { readonly status: "ok" } | { readonly status: "failed" | "unknown"; readonly message: string }
+export type TeamActionOutcome =
+  | { readonly status: "ok"; readonly shellID?: string }
+  | { readonly status: "failed" | "unknown"; readonly message: string }
 
 export type TeamShellOutput = { readonly command?: string; readonly status?: string; readonly text: string; readonly cursor: number; readonly size: number; readonly truncated: boolean }
+
+export const shellExecution = (shell: TeamShell) => JSON.stringify([shell.machineID, shell.ownerID, shell.id, shell.startedAt, shell.pid])
+export const taskExecution = (task: TeamSubagent) => JSON.stringify([task.machineID, task.parentID, task.sessionID, task.startedAt])
+
+type ShellRead = {
+  readonly shell: TeamShell
+  readonly page?: TeamShellOutput
+  readonly loading: boolean
+  readonly live: boolean
+  readonly evictedLines: number
+  readonly error?: string
+}
+
+export function createTeamShellReader(read: (owner: string, id: string, cursor: number) => Promise<TeamShellOutput>) {
+  const [state, setState] = createSignal<ShellRead>()
+  const close = () => setState(undefined)
+  const request = async (current: ShellRead, shell?: TeamShell) => {
+    if (shell && shellExecution(shell) !== shellExecution(current.shell)) {
+      setState({ ...current, loading: false, live: false, error: "Shell execution changed. Select the new process to inspect it." })
+      return
+    }
+    const pending = { shell: shell ?? current.shell, page: current.page, loading: true, evictedLines: current.evictedLines, live: shell?.status === "running" }
+    setState(pending)
+    const previous = current.page
+    const cursor = previous?.cursor ?? 0
+    await read(pending.shell.ownerID, pending.shell.id, cursor).then(page => {
+      if (state() !== pending) return
+      if (!Number.isSafeInteger(page.cursor) || !Number.isSafeInteger(page.size) || page.cursor < cursor || page.cursor > page.size || (page.cursor === cursor && page.size > cursor)) {
+        setState({ ...pending, loading: false, error: "Shell output cursor did not advance. Retry output." })
+        return
+      }
+      if (previous && page.size < previous.size) {
+        setState({ ...pending, loading: false, error: "Shell output size decreased. Retry output from the last confirmed byte." })
+        return
+      }
+      const prefix = previous?.text ?? ""
+      const addition = page.cursor > cursor ? page.text : ""
+      const text = appendTeamShellOutput(prefix, addition)
+      const dropped = prefix.length + addition.length - text.length
+      const evictedLines = pending.evictedLines + (dropped ? prefix.slice(0, dropped).split("\n").length - 1 : 0)
+      const status = previous?.status && previous.status !== "running" ? previous.status : page.status ?? previous?.status
+      setState({ shell: pending.shell, evictedLines, loading: false, live: pending.live && (!status || status === "running"),
+        page: { ...page, command: page.command ?? previous?.command, status, text, truncated: page.truncated || !!previous?.truncated || dropped > 0 } })
+    }, (cause: unknown) => {
+      if (state() === pending) setState({ ...pending, loading: false, error: cause instanceof Error ? cause.message : "Shell output is unavailable." })
+    })
+  }
+  const open = (shell: TeamShell) => request({ shell, loading: false, live: false, evictedLines: 0 }, shell)
+  const pending = () => {
+    const current = state()
+    return !!current && !current.loading && !current.error && (current.live || !!current.page && current.page.cursor < current.page.size)
+  }
+  const retry = (shell?: TeamShell) => {
+    const current = state()
+    return current && !current.loading ? request(current, shell) : undefined
+  }
+  const refresh = (shell?: TeamShell) => pending() ? retry(shell) : undefined
+  return { state, open, close, pending, refresh, retry }
+}
 
 export function teamShellCommand(shell: Pick<TeamShell, "command">, output?: Pick<TeamShellOutput, "command">): string {
   return output?.command ?? shell.command

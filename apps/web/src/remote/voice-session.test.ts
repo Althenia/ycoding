@@ -226,3 +226,19 @@ test("a replaced attempt cannot be approved by the late verdict of the one it re
   expect(f.wireOpens).toHaveLength(0)
   expect(f.voice.state()).toMatchObject({ kind: "error" })
 })
+
+test("an interrupted reply cannot reclaim the meter or interrupt twice before the next reply", async () => {
+  const f = await fixture()
+  await f.voice.start("ses_1", "geminiLive")
+  const audio = f.audioOpens[0]![0]
+  const receive = f.wireOpens[0]![1]
+  audio.playback("out_1")
+  f.voice.interrupt()
+  audio.playback("out_1")
+  receive({ kind: "speechStarted" })
+  expect(f.voice.state()).toMatchObject({ kind: "live", playing: false })
+  expect(f.calls.filter((entry) => Array.isArray(entry) && entry[0] === "interrupt audio")).toHaveLength(1)
+  audio.playback("out_2")
+  expect(f.voice.state()).toMatchObject({ kind: "live", playing: true })
+  f.voice.stop()
+})

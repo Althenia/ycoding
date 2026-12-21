@@ -1,7 +1,7 @@
 import type { VoiceEvent, VoiceOptions, VoiceStream } from "@ycoding-ai/remote"
 import { render } from "solid-js/web"
 import { setVoiceConnection, setVoicePreviewRoute, setVoiceReadiness, setVoiceSettingsOpen, voicePreferences, voiceUnreadable, type VoiceReadiness } from "../src/remote/voice-preference"
-import { VoiceAudioDialog } from "../src/remote/ui/voice-audio-settings"
+import { VoiceAudioDialogSurface } from "../src/remote/ui/voice-audio-settings"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
 import "../src/styles/remote.css"
@@ -52,4 +52,4 @@ Object.assign(window, {
   voiceSent: () => sent,
   voiceReadinessSet: (name: string) => setVoiceReadiness(readiness[name]),
 })
-render(() => <main style={{ "min-height": "100dvh" }}><button type="button" id="opener" onClick={() => setVoiceSettingsOpen(true)}>Voice &amp; audio</button><VoiceAudioDialog /></main>, document.getElementById("root")!)
+render(() => <main style={{ "min-height": "100dvh" }}><button type="button" id="opener" onClick={() => setVoiceSettingsOpen(true)}>Voice &amp; audio</button><VoiceAudioDialogSurface /></main>, document.getElementById("root")!)

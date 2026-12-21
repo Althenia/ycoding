@@ -230,7 +230,7 @@ describe("native selection and canonical copy", () => {
 
 describe("message actions", () => {
   const queuedText = "Queued **markdown** text"
-  const queuedRow = { id: "msg_queued", sessionID: "ses_fixture", admittedSeq: 9, timeCreated: Date.now(), type: "user", delivery: "queue", data: { text: queuedText } }
+  const queuedRow = { editRevision: 0, id: "msg_queued", sessionID: "ses_fixture", admittedSeq: 9, timeCreated: Date.now(), type: "user", delivery: "queue", data: { text: queuedText } }
   const rows = [userRow("msg_sent", "Dispatched prompt", 1), assistantRow("probe_reply_4", [textPart("Agent **reply** with `code`")], 3)]
   const bubble = (id: string) => `[data-message-id="${id}"] .transcript-message__bubble-text p`
   const copy = (id: string) => `[data-message-id="${id}"] .transcript-message__copy`
@@ -282,6 +282,49 @@ describe("message actions", () => {
     } finally { await page.close() }
   }, 60_000)
 
+  test("pending edits require a revision and preserve the editor after promotion races without retrying", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      await queue(page)
+      await page.evaluate(`window.remoteSetPendingInputs(${JSON.stringify([{ ...queuedRow, editRevision: undefined }])}).then(() => true)`)
+      await wait(page, `!document.querySelector(${JSON.stringify(edit("msg_queued"))}) && !!document.querySelector(${JSON.stringify(undo("msg_queued"))})`)
+      await page.evaluate(`window.remoteSetPendingInputs(${JSON.stringify([queuedRow])}).then(() => true)`)
+      await click(page, ".pending-tray__toggle")
+      await wait(page, `document.querySelector('.pending-tray__item [aria-label="Edit queued message"]')`)
+      await click(page, '.pending-tray__item [aria-label="Edit queued message"]')
+      await wait(page, `document.activeElement?.matches('.pending-tray__editor')`)
+      await page.evaluate(`window.remoteStaleInput('msg_queued'); document.activeElement.value = 'Keep my changes'; document.activeElement.dispatchEvent(new Event('input', { bubbles: true }))`)
+      await click(page, '[aria-label="Save queued message"]')
+      await wait(page, `document.querySelector('.pending-tray__editor')?.value === 'Keep my changes' && document.querySelector('[aria-label="Save queued message"]')?.disabled && !document.querySelector('[data-message-id="msg_queued"]')`)
+      expect(await operations(page)).toEqual([{ operation: "session.pending.edit", messageID: "msg_queued" }])
+      await click(page, '[aria-label="Cancel queued edit"]')
+      expect(await operations(page)).toHaveLength(1)
+    } finally { await page.close() }
+  }, 60_000)
+
+  test("a lost edit receipt refreshes the same queued row without replay and keeps the unsaved editor", async () => {
+    const page = await browser!.openPage()
+    try {
+      await open(page)
+      await queue(page)
+      await click(page, edit("msg_queued"))
+      await wait(page, `document.activeElement?.matches('.pending-tray__editor')`)
+      await page.evaluate(`window.remoteLosePendingReceipt('msg_queued'); document.activeElement.value = 'Already saved'; document.activeElement.dispatchEvent(new Event('input', { bubbles: true }))`)
+      await click(page, '[aria-label="Save queued message"]')
+      await wait(page, `document.querySelector('[data-message-id="msg_queued"]')?.innerText.includes('Already saved') && document.querySelector('.pending-tray__note') && document.querySelector('[aria-label="Save queued message"]')?.disabled`)
+      expect(await page.evaluate(`document.querySelector('.pending-tray__editor').value`)).toBe("Already saved")
+      expect(await operations(page)).toEqual([{ operation: "session.pending.edit", messageID: "msg_queued" }])
+      await click(page, '[aria-label="Cancel queued edit"]')
+      await click(page, edit("msg_queued"))
+      await wait(page, `document.activeElement?.matches('.pending-tray__editor')`)
+      await page.evaluate(`document.activeElement.value = 'Next edit'; document.activeElement.dispatchEvent(new Event('input', { bubbles: true }))`)
+      await click(page, '[aria-label="Save queued message"]')
+      await wait(page, `!document.querySelector('.pending-tray__editor')`)
+      expect(await page.evaluate(`window.remotePendingOperations.map(entry => entry.input.expectedRevision)`)).toEqual([0, 1])
+    } finally { await page.close() }
+  }, 60_000)
+
   test("Undo and Edit icons appear only on a queued message and Undo removes it only after session.pending.remove succeeds", async () => {
     const page = await browser!.openPage()
     try {
@@ -316,7 +359,7 @@ describe("message actions", () => {
     } finally { await page.close() }
   }, 60_000)
 
-  for (const width of [1440, 390]) for (const theme of ["dark", "light"]) test(`Edit withdraws the queued message and puts its text ahead of the unsent composer draft at ${width} ${theme}`, async () => {
+  for (const width of [1440, 390]) for (const theme of ["dark", "light"]) test(`Edit changes only the selected pending message and preserves the composer draft at ${width} ${theme}`, async () => {
     const page = await browser!.openPage()
     try {
       await open(page, width, width === 390 ? 844 : 900)
@@ -331,9 +374,13 @@ describe("message actions", () => {
       await click(page, `.composer-resident .composer__input`)
       for (const character of "draft") await page.pressKey(character, "Key", character.charCodeAt(0), character)
       await click(page, edit("msg_queued"))
-      await wait(page, `document.querySelector('[data-message-id="msg_queued"]') === null`)
-      expect(await operations(page)).toEqual([{ operation: "session.pending.remove", messageID: "msg_queued" }])
-      await wait(page, `document.querySelector('.composer-resident .composer__input').value === ${JSON.stringify(`${queuedText}\n\ndraft`)}`)
+      await wait(page, `document.activeElement?.matches('.pending-tray__editor') && document.activeElement.value === ${JSON.stringify(queuedText)}`)
+      expect(await operations(page)).toEqual([])
+      await page.evaluate(`document.activeElement.value = 'Changed text'; document.activeElement.dispatchEvent(new Event('input', { bubbles: true }))`)
+      await click(page, '[aria-label="Save queued message"]')
+      await wait(page, `!document.querySelector('.pending-tray__editor') && document.querySelector('[data-message-id="msg_queued"]')?.innerText.includes('Changed text')`)
+      expect(await page.evaluate(`window.remotePendingOperations`)).toEqual([{ operation: "session.pending.edit", sessionID: "ses_fixture", input: { messageID: "msg_queued", expectedRevision: 0, text: "Changed text" } }])
+      expect(await page.evaluate(`document.querySelector('.composer-resident .composer__input').value`)).toBe("draft")
       await frames(page)
       if (output) await Bun.write(`${stem}-edited.png`, Buffer.from(await page.screenshot(), "base64"))
     } finally { await page.close() }

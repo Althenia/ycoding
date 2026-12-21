@@ -476,3 +476,25 @@ test("Escape cancels a drag from anywhere on the page, as the pill hint says, an
     await page.close()
   }
 }, 30_000)
+
+test("drawing from the active pill restores focus on Done and clears on manual takeover", async () => {
+  const page = await open(1440)
+  try {
+    await grant(page, chromeGrant("active"))
+    await settled(page)
+    const draw = 'button[aria-label="Draw on this page"]'
+    await page.evaluate(`document.querySelector('${draw}').click()`)
+    await wait(page, `document.querySelector('.interaction-control__screen-ink')?.dataset.pen === 'true'`)
+    await page.mouse("mousePressed", 400, 450)
+    await page.mouse("mouseMoved", 500, 550)
+    await page.mouse("mouseReleased", 500, 550)
+    expect(await page.evaluate(`document.querySelectorAll('.interaction-control__screen-ink path').length`)).toBe(1)
+    await page.evaluate(`document.querySelector('.interaction-draw-tools button[aria-label="Done drawing"]').click()`)
+    expect(await page.evaluate(`document.activeElement === document.querySelector('${draw}')`)).toBe(true)
+    expect(await page.evaluate(`getComputedStyle(document.querySelector('.interaction-control__screen-ink')).pointerEvents`)).toBe("none")
+    await grant(page, chromeGrant("paused"))
+    await wait(page, `!document.querySelector('.interaction-control__screen-ink')`)
+    expect(await page.evaluate(`document.querySelectorAll('${draw}').length`)).toBe(0)
+    expect(await page.evaluate(`requestLog.filter(call => call.operation === 'session.interaction.resume')`)).toEqual([])
+  } finally { await page.close() }
+}, 30_000)

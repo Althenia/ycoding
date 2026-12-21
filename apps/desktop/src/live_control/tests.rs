@@ -704,3 +704,32 @@ fn ink_scope_tracks_display_origin_scale_and_viewport_and_converts_points() {
     assert!(ink.strokes.is_empty());
     assert!(!ink.drawing);
 }
+
+#[test]
+fn anchor_store_reset_clears_display_even_when_sibling_display_is_saved() {
+    let wide = (1280.0_f32, 800.0_f32);
+    let saved_a = PillAnchor::from_point(100.0, 120.0, wide);
+    let saved_b = PillAnchor::from_point(900.0, 400.0, wide);
+    let mut store = AnchorStore::default();
+    store.set("display-a", saved_a);
+    store.set("display-b", saved_b);
+    assert_eq!(store.get("display-b"), Some(saved_b));
+    store.reset("display-b");
+    assert_eq!(
+        store.get("display-b"),
+        None,
+        "resetting display-b must return top-center default instead of falling back to display-a"
+    );
+    assert_eq!(store.get("display-a"), Some(saved_a));
+    store.reset("display-c");
+    assert_eq!(
+        store.get("display-c"),
+        None,
+        "explicitly resetting an unvisited display must not fall back to another display"
+    );
+    assert_eq!(
+        store.get("display-new"),
+        Some(saved_a),
+        "a newly seen display still inherits a saved anchor until reset"
+    );
+}

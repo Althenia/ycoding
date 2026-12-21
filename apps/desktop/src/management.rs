@@ -7,12 +7,29 @@ pub const TITLE: &str = "System and Session tools";
 pub const PLUGINS_NOTE: &str = "Plugin discovery is read-only. Configure plugin changes in ycoding.json and restart the backend.";
 const PLUGINS_READ_FAILED: &str = "Plugins could not be read. Refresh to retry.";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginEntry<'a> {
+    pub id: &'a str,
+    pub kind: Option<&'a str>,
+    pub tools: Option<Vec<&'a str>>,
+}
+
+impl<'a> PluginEntry<'a> {
+    pub const fn id_only(id: &'a str) -> Self {
+        Self {
+            id,
+            kind: None,
+            tools: None,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PluginInventory<'a> {
     Missing,
     Empty,
     Failed,
-    Loaded(Vec<&'a str>),
+    Loaded(Vec<PluginEntry<'a>>),
 }
 
 impl<'a> PluginInventory<'a> {
@@ -26,14 +43,32 @@ impl<'a> PluginInventory<'a> {
         match view.sections.get("Plugins") {
             Some(DisplayValue::List(entries)) if entries.is_empty() => Self::Empty,
             Some(DisplayValue::List(entries)) => {
-                let ids: Vec<_> = entries
+                let items: Vec<_> = entries
                     .iter()
-                    .filter_map(|entry| text(entry, "id").filter(|id| !id.is_empty()))
+                    .filter_map(|entry| {
+                        let id = text(entry, "id").filter(|id| !id.is_empty())?;
+                        let kind =
+                            text(entry, "kind").filter(|k| matches!(*k, "builtin" | "extension"));
+                        let tools = match property(entry, "tools") {
+                            Some(DisplayValue::List(list)) => Some(
+                                list.iter()
+                                    .filter_map(|item| match item {
+                                        DisplayValue::Text(name) if !name.is_empty() => {
+                                            Some(name.as_str())
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect(),
+                            ),
+                            _ => None,
+                        };
+                        Some(PluginEntry { id, kind, tools })
+                    })
                     .collect();
-                if ids.is_empty() {
+                if items.is_empty() {
                     Self::Missing
                 } else {
-                    Self::Loaded(ids)
+                    Self::Loaded(items)
                 }
             }
             _ => Self::Missing,
@@ -1084,19 +1119,48 @@ mod tests {
             PluginInventory::Missing
         );
 
-        let plugin = |id: &str| {
-            DisplayValue::Fields(BTreeMap::from([
+        let plugin = |id: &str, kind: Option<&str>, tools: Option<Vec<&str>>| {
+            let mut fields = BTreeMap::from([
                 ("id".into(), DisplayValue::Text(id.into())),
                 ("private".into(), DisplayValue::Text("not displayed".into())),
-            ]))
+            ]);
+            if let Some(kind) = kind {
+                fields.insert("kind".into(), DisplayValue::Text(kind.into()));
+            }
+            if let Some(tools) = tools {
+                fields.insert(
+                    "tools".into(),
+                    DisplayValue::List(
+                        tools
+                            .into_iter()
+                            .map(|name| DisplayValue::Text(name.into()))
+                            .collect(),
+                    ),
+                );
+            }
+            DisplayValue::Fields(fields)
         };
         state.sections.insert(
             "Plugins".into(),
-            DisplayValue::List(vec![plugin("z"), plugin("a")]),
+            DisplayValue::List(vec![
+                plugin("z", Some("builtin"), Some(vec!["read_file", "grep"])),
+                plugin("a", Some("extension"), Some(vec!["docs.search"])),
+            ]),
         );
         assert_eq!(
             PluginInventory::from_view(Some(&state)),
-            PluginInventory::Loaded(vec!["z", "a"])
+            PluginInventory::Loaded(vec![
+                PluginEntry {
+                    id: "z",
+                    kind: Some("builtin"),
+                    tools: Some(vec!["read_file", "grep"]),
+                },
+                PluginEntry {
+                    id: "a",
+                    kind: Some("extension"),
+                    tools: Some(vec!["docs.search"]),
+                },
+            ])
         );
         state.notices.push("Plugins".into());
         assert_eq!(

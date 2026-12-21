@@ -36,7 +36,7 @@ import { isIdentityAllowed } from "./auth/allowlist"
 import { base64UrlDecode } from "./auth/crypto"
 import { authorizationUrl, exchangeCode, verifyIdToken } from "./auth/google"
 import { createJwksCache, type JwksCache } from "./auth/jwks"
-import type { createInviteService } from "./invite/service"
+import { maxInviteTtlSeconds, type createInviteService } from "./invite/service"
 import { moqAttachmentProtocol } from "./relay/moq-attachment-wire"
 import { MOQ_SUBPROTOCOL } from "../../../apps/shared/src/protocol/v5/moq"
 import {
@@ -320,14 +320,18 @@ async function adminRoute(deps: RouterDeps, request: Request, url: URL, rateLimi
   if (url.pathname === "/api/admin/invites") {
     if (request.method === "GET") {
       const invites = await deps.invite.list()
-      return jsonResponse({ invites: invites.map((row) => ({ id: row.id, label: row.label, createdAt: row.createdAt, redeemedAt: row.redeemedAt })) })
+      return jsonResponse({ invites: invites.map((row) => ({ id: row.id, label: row.label, createdAt: row.createdAt, expiresAt: row.expiresAt, redeemedAt: row.redeemedAt })) })
     }
     if (request.method !== "POST") return methodNotAllowed()
     const value = await readJsonBody(request)
-    if (!isRecord(value) || Object.keys(value).some((key) => key !== "label") || ("label" in value &&
+    if (!isRecord(value) || Object.keys(value).some((key) => key !== "label" && key !== "expiresInSeconds") || ("label" in value &&
       (typeof value.label !== "string" || value.label.trim().length < 1 || value.label.trim().length > 64)))
       return apiError(400, "invalid_message", "Invalid invite label")
-    return jsonResponse(await deps.invite.create(typeof value.label === "string" ? value.label.trim() : null, url.origin), { status: 201 })
+    if ("expiresInSeconds" in value && (typeof value.expiresInSeconds !== "number" || !Number.isSafeInteger(value.expiresInSeconds) ||
+      value.expiresInSeconds < 1 || value.expiresInSeconds > maxInviteTtlSeconds))
+      return apiError(400, "invalid_message", "Invalid invite expiration")
+    return jsonResponse(await deps.invite.create(typeof value.label === "string" ? value.label.trim() : null, url.origin,
+      typeof value.expiresInSeconds === "number" ? value.expiresInSeconds : undefined), { status: 201 })
   }
   const id = /^\/api\/admin\/invites\/(inv_[A-Za-z0-9_-]+)$/.exec(url.pathname)?.[1]
   if (!id) return apiError(404, "not_found", "Not found")
@@ -356,7 +360,8 @@ async function signInWithInvite(deps: RouterDeps, request: Request, redeem: bool
     const token = body.token
     if (typeof token !== "string" || base64UrlDecode(token)?.length !== 32) return apiError(404, "not_found", "Invite is not available")
     const created = await deps.invite.redeem(token)
-    if (!created) return apiError(404, "not_found", "Invite is not available")
+    if (created.status === "expired") return apiError(410, "not_found", "Invite has expired")
+    if (created.status !== "redeemed") return apiError(404, "not_found", "Invite is not available")
     await replaceBrowserSession(deps, request)
     return jsonResponse({ accessKey: created.accessKey }, { status: 201, cookies: [setCookie(sessionCookieName, created.cookieToken,
       { maxAgeSeconds: browserSessionTtlMs / 1000, path: "/" })] })
@@ -802,7 +807,12 @@ async function postRelay(
   path: "revoke-session" | "close-device" | "renew-agent",
   extra?: Readonly<Record<string, string>>,
 ): Promise<boolean> {
-  const headers = new Headers({ "x-ycoding-internal": "1", ...extra })
+  const headers = new Headers({
+    "x-ycoding-internal": "1",
+    "x-ycoding-owner": ownerID,
+    "x-ycoding-device": deviceID,
+    ...extra,
+  })
   const target = relayTarget(ownerID, deviceID, protocol)
   try {
     const response = await deps.relay

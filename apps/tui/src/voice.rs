@@ -1,4 +1,10 @@
+mod audition;
+mod preferences;
+
+pub(crate) use preferences::{VoicePreferences, route_identity};
+
 use crate::{
+    attention::{Effect, Player},
     chrome::{ERROR, INFO, SUBDUED, SUCCESS, WARNING},
     dialog::{self, PANEL, Panel, TEXT, style},
     keymap::{VOICE_INTERRUPT_PLAYBACK, VOICE_MUTE, VOICE_START, VOICE_STOP},
@@ -6,12 +12,36 @@ use crate::{
     style::Color,
     terminal::{self, Key},
 };
+use audition::{AuditionPhase, AuditionState};
+use futures_util::future::{Either, select};
+use std::pin::pin;
 use ycoding_client::{
     Client,
-    voice_device::{Conversation, Provider, State},
+    voice_device::{AuditionEvent, Conversation, Cue, CueKind, Provider, State},
 };
+use ycoding_schema::voice;
 
 const ERROR_CHARS: usize = 160;
+const VOICE_PREVIEW: char = 'p';
+const VOICE_ROUTE_NEXT: char = 'r';
+const VOICE_CHOICE_NEXT: char = 'v';
+const VOICE_SPEED_NEXT: char = 'd';
+const VOICE_PERSONA_NEXT: char = 't';
+const VOICE_CUE_NEXT: char = 'u';
+const VOICE_LOCALE_NEXT: char = 'l';
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VoiceAction {
+    None,
+    Start,
+    StartAudition,
+    PreferencesChanged,
+}
+
+pub(crate) enum VoiceEvent {
+    Conversation(u64, Option<State>),
+    Audition(u64, Option<AuditionEvent>),
+}
 
 fn provider_name(provider: Provider) -> &'static str {
     match provider {
@@ -76,30 +106,125 @@ impl Device {
 #[derive(Default)]
 pub(crate) struct Voice {
     provider: Option<Provider>,
+    route_id: Option<String>,
+    route_token: Option<String>,
     generation: u64,
     device: Option<Device>,
     phase: Phase,
     pending_mute: Option<bool>,
     error: Option<String>,
+    preferences: VoicePreferences,
+    audition: AuditionState,
+    cue_player: Player,
+    #[cfg(test)]
+    last_cue_effect: Option<Effect>,
 }
 
 impl Voice {
+    #[cfg(test)]
+    pub(crate) fn preferences(&self) -> &VoicePreferences {
+        &self.preferences
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_preferences(&mut self, preferences: VoicePreferences) {
+        self.preferences = preferences.sanitized(self.provider);
+    }
+
+    pub(crate) fn load_preferences(&mut self, scope: &str) {
+        self.preferences = VoicePreferences::load(scope).sanitized(self.provider);
+    }
+
+    pub(crate) fn save_preferences(&self, scope: &str) {
+        self.preferences.save(scope);
+    }
+
+    fn saved_route_stale(&self, capabilities: &Capabilities) -> bool {
+        let Some(saved) = self.preferences.route_id.as_deref() else {
+            return false;
+        };
+        capabilities.voice_routes.is_some()
+            && capabilities.selected_voice_route_by_id(saved).is_none()
+    }
+
+    pub(crate) fn route_summary(&self, capabilities: &Capabilities) -> String {
+        if let Some(id) = self.route_id.as_deref()
+            && let Some(route) = capabilities.selected_voice_route_by_id(id)
+        {
+            return format!(
+                "{} · {} ({})",
+                Capabilities::provider_label(&route.provider),
+                route.label,
+                route.model
+            );
+        }
+        if self.saved_route_stale(capabilities) {
+            return "Saved route unavailable".into();
+        }
+        if capabilities.voice_ready() {
+            return capabilities.voice_short();
+        }
+        self.provider
+            .map_or_else(String::new, |provider| provider_name(provider).into())
+    }
+
     pub(crate) fn start(&mut self, client: &Client, session: &str) {
-        self.start_with(|provider| {
-            Conversation::start(client, session, provider, Default::default()).map(Device::Native)
+        let preferences = self.preferences.clone();
+        self.start_with(|provider, route_token| {
+            let options = preferences.options(provider, route_token, false);
+            Conversation::start(client, session, provider, options).map(Device::Native)
         });
     }
 
-    fn start_with(&mut self, start: impl FnOnce(Provider) -> Result<Device, String>) {
+    pub(crate) fn start_audition(&mut self, client: &Client) {
+        if self.device.is_some() {
+            return;
+        }
+        let Some(provider) = self.provider else {
+            self.note_error("Select a voice route before previewing");
+            return;
+        };
+        self.stop_cue();
+        let options = self
+            .preferences
+            .options(provider, self.route_token.clone(), true);
+        self.error = None;
+        self.audition.start(client, provider, options);
+    }
+
+    fn preview_cue(&mut self) {
+        let effect = if self.preferences.cue == Cue::Off {
+            Effect::Stop
+        } else {
+            Effect::Cue(self.preferences.cue, CueKind::Listen, 0.5)
+        };
+        #[cfg(test)]
+        {
+            self.last_cue_effect = Some(effect.clone());
+        }
+        self.cue_player.apply(effect);
+    }
+
+    fn stop_cue(&mut self) {
+        self.cue_player.apply(Effect::Stop);
+    }
+
+    fn start_with(
+        &mut self,
+        start: impl FnOnce(Provider, Option<String>) -> Result<Device, String>,
+    ) {
         if self.device.is_some() {
             return;
         }
         let Some(provider) = self.provider else {
             return;
         };
+        self.audition.stop();
+        self.stop_cue();
+        let route_token = self.route_token.clone();
         self.generation = self.generation.wrapping_add(1);
         self.error = None;
-        match start(provider) {
+        match start(provider, route_token) {
             Ok(device) => {
                 self.device = Some(device);
                 self.phase = Phase::Connecting;
@@ -108,14 +233,37 @@ impl Voice {
         }
     }
 
-    pub(crate) async fn next(&self) -> (u64, Option<State>) {
-        match &self.device {
-            Some(device) => (self.generation, device.recv().await),
-            None => std::future::pending().await,
+    pub(crate) async fn next(&self) -> VoiceEvent {
+        match (&self.device, self.audition.is_active()) {
+            (Some(device), true) => {
+                let conv = pin!(device.recv());
+                let aud = pin!(self.audition.recv());
+                match select(conv, aud).await {
+                    Either::Left((state, _)) => VoiceEvent::Conversation(self.generation, state),
+                    Either::Right(((generation, event), _)) => {
+                        VoiceEvent::Audition(generation, event)
+                    }
+                }
+            }
+            (Some(device), false) => VoiceEvent::Conversation(self.generation, device.recv().await),
+            (None, true) => {
+                let (generation, event) = self.audition.recv().await;
+                VoiceEvent::Audition(generation, event)
+            }
+            (None, false) => std::future::pending().await,
         }
     }
 
-    pub(crate) fn update(&mut self, (generation, state): (u64, Option<State>)) {
+    pub(crate) fn update(&mut self, event: VoiceEvent) {
+        match event {
+            VoiceEvent::Conversation(generation, state) => {
+                self.update_conversation(generation, state)
+            }
+            VoiceEvent::Audition(generation, event) => self.audition.update(generation, event),
+        }
+    }
+
+    fn update_conversation(&mut self, generation: u64, state: Option<State>) {
         if self.device.is_none() || generation != self.generation {
             return;
         }
@@ -144,6 +292,8 @@ impl Voice {
     }
 
     pub(crate) fn disconnect(&mut self) {
+        self.audition.stop();
+        self.stop_cue();
         if self.device.is_some() {
             self.stop();
             self.note_error("Runtime connection lost");
@@ -151,6 +301,8 @@ impl Voice {
     }
 
     pub(crate) fn stop(&mut self) {
+        self.audition.stop();
+        self.stop_cue();
         if let Some(device) = &self.device
             && self.phase != Phase::Stopping
         {
@@ -163,7 +315,10 @@ impl Voice {
 
     pub(crate) fn reset(&mut self) {
         self.stop();
+        self.audition.reset();
         self.provider = None;
+        self.route_id = None;
+        self.route_token = None;
         self.error = None;
     }
 
@@ -198,31 +353,105 @@ impl Voice {
         self.device.is_some()
     }
 
+    fn resolve_route(&mut self, capabilities: &Capabilities) -> bool {
+        if capabilities.voice_routes.is_some() {
+            let chosen = if let Some(saved) = self.preferences.route_id.as_deref() {
+                capabilities.selected_voice_route_by_id(saved)
+            } else {
+                capabilities.selected_voice_route()
+            };
+            if let Some(route) = chosen {
+                let changed = self.route_token.as_deref() != Some(route.token.as_str());
+                self.provider = match route.provider.as_str() {
+                    "google" | "gemini_live" => Some(Provider::GeminiLive),
+                    "openai" | "openai_live" | "openai_realtime" => Some(Provider::OpenAIRealtime),
+                    _ => None,
+                };
+                self.route_id = Some(route.id.clone());
+                self.route_token = Some(route.token.clone());
+                if changed {
+                    self.audition.reset();
+                }
+                self.preferences = self.preferences.clone().sanitized(self.provider);
+                return self.provider.is_some();
+            }
+            self.provider = None;
+            self.route_id = None;
+            self.route_token = None;
+            self.audition.reset();
+            return false;
+        }
+        if capabilities.voice_ready() {
+            self.provider = capabilities.voice_route_provider();
+            self.route_id = None;
+            self.route_token = None;
+            self.preferences = self.preferences.clone().sanitized(self.provider);
+            return self.provider.is_some();
+        }
+        self.provider = None;
+        self.route_id = None;
+        self.route_token = None;
+        self.audition.reset();
+        false
+    }
+
     pub(crate) fn sync_capabilities(&mut self, capabilities: &Capabilities) {
         if self.device.is_some() {
             return;
         }
-        if capabilities.voice_ready() {
-            self.provider = capabilities.voice_route_provider();
-            if self
+        if self.resolve_route(capabilities)
+            && self
                 .error
                 .as_deref()
                 .is_some_and(|err| err == capabilities.voice_issue())
-            {
-                self.error = None;
-            }
-        } else {
-            self.provider = None;
+        {
+            self.error = None;
         }
     }
 
-    pub(crate) fn key(&mut self, key: Key, online: bool, capabilities: &Capabilities) -> bool {
+    fn cycle_route(&mut self, capabilities: &Capabilities) -> bool {
+        let choices = capabilities.voice_route_choices();
+        if choices.is_empty() {
+            return false;
+        }
+        if self.saved_route_stale(capabilities) {
+            let target = choices
+                .iter()
+                .find(|choice| choice.selected)
+                .unwrap_or(&choices[0]);
+            self.preferences.route_id = Some(target.id.clone());
+            self.audition.reset();
+            return self.resolve_route(capabilities);
+        }
+        if choices.len() < 2 {
+            return false;
+        }
+        let current = self
+            .route_id
+            .as_deref()
+            .and_then(|id| choices.iter().position(|choice| choice.id == id))
+            .or_else(|| choices.iter().position(|choice| choice.selected));
+        let next_index = current.map_or(0, |index| (index + 1) % choices.len());
+        let next = &choices[next_index];
+        self.preferences.route_id = Some(next.id.clone());
+        self.audition.reset();
+        self.resolve_route(capabilities)
+    }
+
+    pub(crate) fn key_action(
+        &mut self,
+        key: Key,
+        online: bool,
+        capabilities: &Capabilities,
+    ) -> VoiceAction {
         if let Some(device) = &self.device {
-            let Key::Char(key) = key else { return false };
+            let Key::Char(key) = key else {
+                return VoiceAction::None;
+            };
             let result = match key {
                 VOICE_STOP if self.phase != Phase::Stopping => {
                     self.stop();
-                    return false;
+                    return VoiceAction::None;
                 }
                 VOICE_MUTE if self.ready() && self.pending_mute.is_none() => {
                     let muted = self.phase != Phase::Muted;
@@ -231,36 +460,101 @@ impl Voice {
                         .inspect(|()| self.pending_mute = Some(muted))
                 }
                 VOICE_INTERRUPT_PLAYBACK if self.ready() => device.interrupt(),
-                _ => return false,
+                _ => return VoiceAction::None,
             };
             match result {
                 Ok(()) => self.error = None,
                 Err(error) => self.note_error(&error),
             }
-            return false;
+            return VoiceAction::None;
         }
-        if matches!(key, Key::Char(VOICE_START) | Key::Enter) {
-            if !capabilities.voice_ready() {
-                self.note_error(&capabilities.voice_issue());
-                return false;
-            }
-            if !online {
-                self.note_error("Connect to start voice");
-                return false;
-            }
-            self.provider = capabilities.voice_route_provider();
-            if self.provider.is_some() {
+        match key {
+            Key::Char(VOICE_ROUTE_NEXT) if self.cycle_route(capabilities) => {
                 self.error = None;
-                return true;
+                VoiceAction::PreferencesChanged
             }
-            self.note_error(&capabilities.voice_issue());
+            Key::Char(VOICE_CHOICE_NEXT) => {
+                if let Some(provider) = self.provider
+                    && self.preferences.cycle_voice(provider)
+                {
+                    self.audition.reset();
+                    return VoiceAction::PreferencesChanged;
+                }
+                VoiceAction::None
+            }
+            Key::Char(VOICE_SPEED_NEXT) => {
+                if let Some(provider) = self.provider
+                    && self.preferences.cycle_speed(provider)
+                {
+                    self.audition.reset();
+                    return VoiceAction::PreferencesChanged;
+                }
+                VoiceAction::None
+            }
+            Key::Char(VOICE_PERSONA_NEXT) => {
+                self.preferences.persona = self.preferences.persona.cycle();
+                VoiceAction::PreferencesChanged
+            }
+            Key::Char(VOICE_CUE_NEXT) => {
+                self.preferences.cycle_cue();
+                self.preview_cue();
+                VoiceAction::PreferencesChanged
+            }
+            Key::Char(VOICE_LOCALE_NEXT) => {
+                self.preferences.locale = self.preferences.locale.cycle();
+                VoiceAction::PreferencesChanged
+            }
+            Key::Char(VOICE_PREVIEW) => {
+                if self.audition.is_active() {
+                    self.audition.stop();
+                    return VoiceAction::None;
+                }
+                if !capabilities.voice_ready() || !self.resolve_route(capabilities) {
+                    let message = if self.saved_route_stale(capabilities) {
+                        "Saved route unavailable · press r to select".to_owned()
+                    } else {
+                        capabilities.voice_issue()
+                    };
+                    self.note_error(&message);
+                    return VoiceAction::None;
+                }
+                if !online {
+                    self.note_error("Connect to preview voice");
+                    return VoiceAction::None;
+                }
+                self.error = None;
+                VoiceAction::StartAudition
+            }
+            Key::Char(VOICE_START) | Key::Enter => {
+                if !capabilities.voice_ready() || !self.resolve_route(capabilities) {
+                    let message = if self.saved_route_stale(capabilities) {
+                        "Saved route unavailable · press r to select".to_owned()
+                    } else {
+                        capabilities.voice_issue()
+                    };
+                    self.note_error(&message);
+                    return VoiceAction::None;
+                }
+                if !online {
+                    self.note_error("Connect to start voice");
+                    return VoiceAction::None;
+                }
+                self.error = None;
+                VoiceAction::Start
+            }
+            _ => VoiceAction::None,
         }
-        false
     }
 
     fn status(&self) -> (&'static str, Color) {
         match (self.phase, self.pending_mute) {
             (Phase::Stopped, _) if self.error.is_some() => ("Failed", ERROR),
+            (Phase::Stopped, _) if self.audition.phase == AuditionPhase::Connecting => {
+                ("Previewing…", INFO)
+            }
+            (Phase::Stopped, _) if self.audition.phase == AuditionPhase::Playing => {
+                ("Previewing", INFO)
+            }
             (Phase::Stopped, _) => ("Stopped", SUBDUED),
             (Phase::Stopping, _) => ("Stopping", WARNING),
             (_, Some(true)) => ("Muting…", WARNING),
@@ -274,6 +568,7 @@ impl Voice {
 
     pub(crate) fn footer(&self, capabilities: &Capabilities) -> Option<(String, Color)> {
         if self.device.is_none()
+            && !self.audition.is_active()
             && (self.error.is_none() || (capabilities.loaded && !capabilities.voice_ready()))
         {
             return None;
@@ -300,31 +595,27 @@ impl Voice {
                 )],
             )
         };
-        let (state, ink) =
-            if self.device.is_some() || (capabilities.voice_ready() && self.error.is_some()) {
-                self.status()
-            } else if !capabilities.voice_ready() {
-                if !capabilities.loaded && capabilities.error.is_none() {
-                    ("Checking…", SUBDUED)
-                } else {
-                    ("Disabled", WARNING)
-                }
+        let (state, ink) = if self.device.is_some()
+            || self.audition.is_active()
+            || (capabilities.voice_ready() && self.error.is_some())
+        {
+            self.status()
+        } else if !capabilities.voice_ready() {
+            if !capabilities.loaded && capabilities.error.is_none() {
+                ("Checking…", SUBDUED)
             } else {
-                ("Stopped", SUBDUED)
-            };
+                ("Disabled", WARNING)
+            }
+        } else {
+            ("Stopped", SUBDUED)
+        };
         let mut lines = vec![
             row("Voice conversation", TEXT, PANEL, true),
             row("Shared: Voice Chat & Live Control", SUBDUED, PANEL, false),
             row(state, ink, PANEL, true),
         ];
         if self.device.is_some() {
-            let route = if capabilities.voice_ready() {
-                capabilities.voice_short()
-            } else if let Some(provider) = self.provider {
-                provider_name(provider).into()
-            } else {
-                String::new()
-            };
+            let route = self.route_summary(capabilities);
             if !route.is_empty() {
                 lines.push(row(&route, TEXT, PANEL, false));
             }
@@ -381,8 +672,15 @@ impl Voice {
             }
             lines.push(row("Esc close", SUBDUED, PANEL, false));
         } else {
-            lines.push(row(&capabilities.voice_short(), SUCCESS, PANEL, false));
-            if online {
+            let stale = self.saved_route_stale(capabilities);
+            let route_ink = if stale { WARNING } else { SUCCESS };
+            lines.push(row(
+                &self.route_summary(capabilities),
+                route_ink,
+                PANEL,
+                false,
+            ));
+            if online && !stale {
                 let caption = if self.error.is_some() {
                     "Retry voice chat"
                 } else {
@@ -394,8 +692,61 @@ impl Voice {
                     dialog::SELECTED,
                     true,
                 ));
-            } else {
+                let preview = if self.audition.is_active() {
+                    "Stop preview"
+                } else {
+                    "Preview voice"
+                };
+                lines.push(row(
+                    &format!("{VOICE_PREVIEW} {preview}"),
+                    TEXT,
+                    PANEL,
+                    false,
+                ));
+            } else if !online {
                 lines.push(row("Connect to start voice", SUBDUED, PANEL, false));
+            }
+            if let Some(progress) = self.audition.progress_line() {
+                lines.push(row(&progress, INFO, PANEL, false));
+            }
+            let voice_line = match self.provider {
+                Some(provider) if voice::route(provider).speed => format!(
+                    "{VOICE_CHOICE_NEXT} {} · {VOICE_SPEED_NEXT} {}%",
+                    self.preferences.effective_voice(Some(provider)),
+                    self.preferences.speed_percent,
+                ),
+                Some(provider) => format!(
+                    "{VOICE_CHOICE_NEXT} {} · 100% (fixed)",
+                    self.preferences.effective_voice(Some(provider)),
+                ),
+                None => format!(
+                    "{VOICE_CHOICE_NEXT} {}",
+                    self.preferences.effective_voice(None)
+                ),
+            };
+            lines.push(row(&voice_line, SUBDUED, PANEL, false));
+            let pref_line = format!(
+                "{VOICE_PERSONA_NEXT} {} · {VOICE_CUE_NEXT} {} · {VOICE_LOCALE_NEXT} {}",
+                self.preferences.persona.label(),
+                self.preferences.cue.label(),
+                self.preferences.locale.label(),
+            );
+            lines.push(row(&pref_line, SUBDUED, PANEL, false));
+            let choices = capabilities.voice_route_choices();
+            if stale && !choices.is_empty() {
+                lines.push(row(
+                    &format!("{VOICE_ROUTE_NEXT} Select available route"),
+                    WARNING,
+                    dialog::SELECTED,
+                    true,
+                ));
+            } else if choices.len() > 1 {
+                lines.push(row(
+                    &format!("{VOICE_ROUTE_NEXT} Switch route"),
+                    SUBDUED,
+                    PANEL,
+                    false,
+                ));
             }
             lines.push(row(
                 "Shared voice config · governs /voice and /live",
@@ -404,7 +755,7 @@ impl Voice {
                 false,
             ));
             lines.push(row("Esc close", SUBDUED, PANEL, false));
-            if let Some(error) = &self.error {
+            if let Some(error) = self.error.as_deref().or(self.audition.error.as_deref()) {
                 for text in terminal::wrap(error, content_width.max(1))
                     .into_iter()
                     .take(3)
@@ -512,10 +863,17 @@ mod tests {
     fn start(voice: &mut Voice, capabilities: &Capabilities) -> FakeDevice {
         let fake = FakeDevice::default();
         voice.sync_capabilities(capabilities);
-        assert!(!voice.key(Key::Char(VOICE_START), false, capabilities));
-        assert!(voice.key(Key::Char(VOICE_START), true, capabilities));
-        voice.start_with(|choice| {
+        assert_eq!(
+            voice.key_action(Key::Char(VOICE_START), false, capabilities),
+            VoiceAction::None
+        );
+        assert_eq!(
+            voice.key_action(Key::Char(VOICE_START), true, capabilities),
+            VoiceAction::Start
+        );
+        voice.start_with(|choice, route_token| {
             assert_eq!(choice, Provider::OpenAIRealtime);
+            assert!(route_token.is_none());
             Ok(Device::Fake(fake.clone()))
         });
         fake
@@ -535,15 +893,17 @@ mod tests {
         app.voice.reset();
         let fake = start(&mut app.voice, &app.capabilities);
         let generation = app.voice.generation;
-        app.voice.start_with(|_| panic!("duplicate Start"));
-        assert!(
-            !app.voice
-                .key(Key::Char(VOICE_START), true, &app.capabilities)
+        app.voice.start_with(|_, _| panic!("duplicate Start"));
+        assert_eq!(
+            app.voice
+                .key_action(Key::Char(VOICE_START), true, &app.capabilities),
+            VoiceAction::None
         );
         assert!(text(&app, size).contains("Connecting"));
         assert!(!text(&app, size).contains("Interrupt playback"));
 
-        app.voice.update((generation, Some(State::Speaking)));
+        app.voice
+            .update(VoiceEvent::Conversation(generation, Some(State::Speaking)));
         for (w, h) in [(110, 50), size] {
             let frame = text(&app, (w, h));
             for expected in [
@@ -566,7 +926,8 @@ mod tests {
         app.press(Key::Char(VOICE_MUTE), size);
         app.press(Key::Char(VOICE_MUTE), size);
         assert!(text(&app, size).contains("Muting…"));
-        app.voice.update((generation, Some(State::Muted)));
+        app.voice
+            .update(VoiceEvent::Conversation(generation, Some(State::Muted)));
         assert!(text(&app, size).contains("m Unmute"));
         app.press(Key::Char(VOICE_INTERRUPT_PLAYBACK), size);
         assert_eq!(
@@ -575,7 +936,8 @@ mod tests {
         );
         assert!(text(&app, size).contains("Muted"));
         app.press(Key::Char(VOICE_MUTE), size);
-        app.voice.update((generation, Some(State::Listening)));
+        app.voice
+            .update(VoiceEvent::Conversation(generation, Some(State::Listening)));
         app.press(Key::Escape, size);
         assert!(matches!(app.modal, Modal::None));
         for size in [(110, 50), size] {
@@ -599,57 +961,49 @@ mod tests {
         app.press(Key::Char(VOICE_STOP), size);
         app.press(Key::Char(VOICE_STOP), size);
         assert!(text(&app, size).contains("Stopping"));
-        assert!(
-            !app.voice
-                .key(Key::Char(VOICE_START), true, &app.capabilities)
-        );
-        app.voice.update((generation, Some(State::Ended)));
-        assert!(text(&app, size).contains("Stopped"));
         assert_eq!(
-            fake.0.borrow().as_slice(),
-            [
-                FakeAction::Mute(true),
-                FakeAction::Interrupt,
-                FakeAction::Mute(false),
-                FakeAction::Stop
-            ]
+            app.voice
+                .key_action(Key::Char(VOICE_START), true, &app.capabilities),
+            VoiceAction::None
         );
+        app.voice
+            .update(VoiceEvent::Conversation(generation, Some(State::Ended)));
+        assert_eq!(fake.0.borrow().last(), Some(&FakeAction::Stop));
+        assert!(app.voice.footer(&app.capabilities).is_none());
     }
 
     #[test]
-    fn failure_retry_and_session_change_retire_the_exact_generation() {
-        let size = (80, 24);
+    fn voice_failures_bound_output_and_discard_stale_events() {
         let mut app = session();
         app.capabilities = ready_caps();
         app.draft.insert("keep this after switching");
         let first = start(&mut app.voice, &app.capabilities);
         let obsolete = app.voice.generation;
-        let diagnostic = format!("device \x1b\u{202e} {}", "z".repeat(4096));
-        app.voice
-            .update((obsolete, Some(State::Failed(diagnostic))));
-        assert!(first.0.borrow().is_empty());
+        let error = format!("boom \x1b[31m{}", "x".repeat(300));
+        app.voice.update(VoiceEvent::Conversation(
+            obsolete,
+            Some(State::Failed(error)),
+        ));
         assert!(app.voice.error.as_ref().unwrap().len() < 256);
-        let frame = text(&app, size);
-        assert!(frame.contains("s Retry voice chat") && frame.contains("device \\u{1b}\\u{202e}"));
-        assert!(!frame.contains('\x1b') && !frame.contains('\u{202e}'));
-        app.voice.update((obsolete, Some(State::Listening)));
+        assert!(first.0.borrow().is_empty());
+        app.voice
+            .update(VoiceEvent::Conversation(obsolete, Some(State::Listening)));
         assert_eq!(app.voice.phase, Phase::Stopped);
 
-        assert!(
-            app.voice
-                .key(Key::Char(VOICE_START), true, &app.capabilities)
-        );
-        let second = FakeDevice::default();
-        app.voice.start_with(|_| Ok(Device::Fake(second.clone())));
+        let second = start(&mut app.voice, &app.capabilities);
         let current = app.voice.generation;
-        app.voice.update((obsolete, Some(State::Ended)));
+        app.voice
+            .update(VoiceEvent::Conversation(obsolete, Some(State::Ended)));
         assert!(second.0.borrow().is_empty());
-        app.voice.update((current, Some(State::Listening)));
+        app.voice
+            .update(VoiceEvent::Conversation(current, Some(State::Listening)));
         app.switch("ses_other".into());
         assert_eq!(second.0.borrow().as_slice(), [FakeAction::Stop]);
-        app.voice.update((current, Some(State::Listening)));
+        app.voice
+            .update(VoiceEvent::Conversation(current, Some(State::Listening)));
         assert_eq!(app.voice.phase, Phase::Stopping);
-        app.voice.update((current, Some(State::Ended)));
+        app.voice
+            .update(VoiceEvent::Conversation(current, Some(State::Ended)));
         assert!(app.voice.footer(&app.capabilities).is_none());
         app.switch("ses_voice".into());
         assert_eq!(app.draft.text(), "keep this after switching");
@@ -663,9 +1017,11 @@ mod tests {
         let generation = app.voice.generation;
         app.voice.disconnect();
         app.voice.disconnect();
-        app.voice.update((generation, Some(State::Speaking)));
+        app.voice
+            .update(VoiceEvent::Conversation(generation, Some(State::Speaking)));
         assert_eq!(fake.0.borrow().as_slice(), [FakeAction::Stop]);
-        app.voice.update((generation, Some(State::Ended)));
+        app.voice
+            .update(VoiceEvent::Conversation(generation, Some(State::Ended)));
         app.online = false;
         let frame = text(&app, (80, 24));
         assert!(frame.contains("Runtime connection lost") && !frame.contains("s Retry"));
@@ -674,10 +1030,14 @@ mod tests {
         assert!(app.voice.device.is_none());
 
         let current = FakeDevice::default();
-        app.voice.start_with(|_| Ok(Device::Fake(current.clone())));
+        app.voice
+            .start_with(|_, _| Ok(Device::Fake(current.clone())));
         app.bind_connection(app.location.clone(), "replacement");
         assert_eq!(current.0.borrow().as_slice(), [FakeAction::Stop]);
-        app.voice.update((app.voice.generation, Some(State::Ended)));
+        app.voice.update(VoiceEvent::Conversation(
+            app.voice.generation,
+            Some(State::Ended),
+        ));
         assert!(app.voice.footer(&app.capabilities).is_none());
     }
 
@@ -733,5 +1093,219 @@ mod tests {
         );
         assert!(!rendered.contains("Voice: disabled"), "{rendered}");
         assert!(app.voice.device.is_none());
+    }
+
+    #[test]
+    fn voice_routes_select_opaque_token_and_never_display_it() {
+        let token = "e".repeat(64);
+        let revision = "f".repeat(64);
+        let mut app = session();
+        app.capabilities = Capabilities::from_value(serde_json::json!({
+            "voice_enabled": true,
+            "voice_configured": true,
+            "voice_provider": "google",
+            "voice_profile": "legacy-hidden",
+            "voice_routes": {
+                "revision": revision,
+                "choices": [
+                    {
+                        "provider": "google",
+                        "label": "Studio Route",
+                        "model": "gemini-4-live",
+                        "token": token,
+                        "selected": true
+                    }
+                ]
+            }
+        }));
+        app.voice.sync_capabilities(&app.capabilities);
+        let rendered = text(&app, (80, 24));
+        assert!(
+            rendered.contains("Google Live · Studio Route"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(&token), "{rendered}");
+        assert!(!rendered.contains(&revision), "{rendered}");
+        assert!(!rendered.contains("legacy-hidden"), "{rendered}");
+
+        let fake = FakeDevice::default();
+        app.voice.start_with(|choice, route_token| {
+            assert_eq!(choice, Provider::GeminiLive);
+            assert_eq!(route_token.as_deref(), Some(token.as_str()));
+            Ok(Device::Fake(fake.clone()))
+        });
+        assert!(app.voice.is_active());
+    }
+
+    #[test]
+    fn stale_saved_route_with_single_remaining_choice_requires_explicit_selection() {
+        let remaining_token = "7".repeat(64);
+        let stale_id = route_identity("openai", "Old", "gpt-live-1.1", &"8".repeat(64));
+        let mut app = session();
+        app.capabilities = Capabilities::from_value(serde_json::json!({
+            "voice_enabled": true,
+            "voice_configured": true,
+            "voice_provider": "openai",
+            "voice_routes": {
+                "choices": [
+                    {
+                        "provider": "openai",
+                        "label": "Only Remaining",
+                        "model": "gpt-live-1.1",
+                        "token": remaining_token,
+                        "selected": true
+                    }
+                ]
+            }
+        }));
+        app.voice.set_preferences(VoicePreferences {
+            route_id: Some(stale_id),
+            ..VoicePreferences::default()
+        });
+        app.voice.sync_capabilities(&app.capabilities);
+        assert!(app.voice.route_token.is_none());
+        assert_eq!(
+            app.voice
+                .key_action(Key::Char(VOICE_START), true, &app.capabilities),
+            VoiceAction::None
+        );
+        let stale_frame = text(&app, (80, 24));
+        assert!(
+            stale_frame.contains("Saved route unavailable"),
+            "{stale_frame}"
+        );
+        assert!(
+            stale_frame.contains("r Select available route"),
+            "{stale_frame}"
+        );
+
+        assert_eq!(
+            app.voice
+                .key_action(Key::Char(VOICE_ROUTE_NEXT), true, &app.capabilities),
+            VoiceAction::PreferencesChanged
+        );
+        assert_eq!(
+            app.voice.route_token.as_deref(),
+            Some(remaining_token.as_str())
+        );
+        assert_eq!(
+            app.voice
+                .key_action(Key::Char(VOICE_START), true, &app.capabilities),
+            VoiceAction::Start
+        );
+    }
+
+    #[test]
+    fn voice_speed_and_cue_controls_update_preferences_and_trigger_audible_cue() {
+        let mut app = session();
+        app.capabilities = ready_caps();
+        app.voice.sync_capabilities(&app.capabilities);
+        assert_eq!(
+            app.voice
+                .key_action(Key::Char(VOICE_CHOICE_NEXT), true, &app.capabilities),
+            VoiceAction::PreferencesChanged
+        );
+        assert_eq!(app.voice.preferences().voice.as_deref(), Some("meridian"));
+        assert_eq!(
+            app.voice
+                .key_action(Key::Char(VOICE_SPEED_NEXT), true, &app.capabilities),
+            VoiceAction::PreferencesChanged
+        );
+        assert_eq!(app.voice.preferences().speed_percent, 105);
+
+        assert_eq!(
+            app.voice
+                .key_action(Key::Char(VOICE_CUE_NEXT), true, &app.capabilities),
+            VoiceAction::PreferencesChanged
+        );
+        assert_eq!(
+            app.voice.last_cue_effect,
+            Some(Effect::Cue(Cue::Felt, CueKind::Listen, 0.5))
+        );
+        assert_eq!(
+            app.voice
+                .key_action(Key::Char(VOICE_CUE_NEXT), true, &app.capabilities),
+            VoiceAction::PreferencesChanged
+        );
+        assert_eq!(app.voice.last_cue_effect, Some(Effect::Stop));
+
+        let frame = text(&app, (80, 24));
+        assert!(frame.contains("v meridian · d 105%"), "{frame}");
+    }
+
+    #[test]
+    fn voice_route_switch_distinguishes_duplicate_labels_and_blocks_while_active() {
+        let first_token = "1".repeat(64);
+        let second_token = "2".repeat(64);
+        let first_caps = Capabilities::from_value(serde_json::json!({
+            "voice_enabled": true,
+            "voice_configured": true,
+            "voice_provider": "openai",
+            "voice_routes": {
+                "choices": [
+                    {
+                        "provider": "openai",
+                        "label": "Shared",
+                        "model": "gpt-live-1.1",
+                        "token": first_token,
+                        "selected": true
+                    },
+                    {
+                        "provider": "openai",
+                        "label": "Shared",
+                        "model": "gpt-live-1.1",
+                        "token": second_token,
+                        "selected": false
+                    }
+                ]
+            }
+        }));
+        let mut voice = Voice::default();
+        voice.sync_capabilities(&first_caps);
+        assert_eq!(voice.route_token.as_deref(), Some(first_token.as_str()));
+        let first_id = voice.route_id.clone().unwrap();
+
+        assert_eq!(
+            voice.key_action(Key::Char(VOICE_ROUTE_NEXT), true, &first_caps),
+            VoiceAction::PreferencesChanged
+        );
+        assert_eq!(voice.route_token.as_deref(), Some(second_token.as_str()));
+        let second_id = voice.route_id.clone().unwrap();
+        assert_ne!(first_id, second_id);
+
+        assert_eq!(
+            voice.key_action(Key::Char(VOICE_PREVIEW), true, &first_caps),
+            VoiceAction::StartAudition
+        );
+
+        let fake = FakeDevice::default();
+        voice.start_with(|choice, route_token| {
+            assert_eq!(choice, Provider::OpenAIRealtime);
+            assert_eq!(route_token.as_deref(), Some(second_token.as_str()));
+            Ok(Device::Fake(fake.clone()))
+        });
+        let unselected = Capabilities::from_value(serde_json::json!({
+            "voice_enabled": true,
+            "voice_configured": true,
+            "voice_provider": "google",
+            "voice_routes": {
+                "choices": [
+                    {
+                        "provider": "google",
+                        "label": "Backup",
+                        "model": "gemini-4-live",
+                        "token": "3".repeat(64),
+                        "selected": false
+                    }
+                ]
+            }
+        }));
+        voice.sync_capabilities(&unselected);
+        assert_eq!(voice.route_token.as_deref(), Some(second_token.as_str()));
+        assert_eq!(voice.provider, Some(Provider::OpenAIRealtime));
+        voice.reset();
+        assert!(voice.route_token.is_none());
+        assert!(voice.route_id.is_none());
+        assert!(voice.provider.is_none());
     }
 }

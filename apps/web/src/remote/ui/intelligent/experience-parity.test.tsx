@@ -281,3 +281,74 @@ test("assembly without inputs or readouts uses v3 compact layout with header sav
   expect(blockState(scope).explode).toBe(1)
   expect(blockState(scope).hidden).toEqual([])
 })
+
+test("unfinalized open block only shows Still arriving while actively streaming", async () => {
+  const { IntelligentBlock } = await import("./intelligent-block")
+  const { Interleaved } = await import("./interleaved")
+  const { Markdown } = await import("../markdown")
+  const unfinalized = (await corpus("bicycle")).replace(/^\{"v":2,"op":"finalize","id":"bike","base":1\}\n?/m, "")
+  const compiled = AtelierStream.compile(unfinalized)
+  expect(compiled.blocks[0]?.state.type).toBe("open")
+
+  const completedHtml = renderToString(() => IntelligentBlock({
+    block: { id: bike.id, revision: bike.revision, state: "open", spec: bike.spec },
+    scope: "acct/dev/ses/msg_done/0/bike",
+    origin: { messageID: "msg_done", ordinal: 0 },
+  }))
+  expect(completedHtml).not.toContain("Still arriving")
+  expect(completedHtml).not.toContain('data-arriving="true"')
+
+  const explicitDoneHtml = renderToString(() => IntelligentBlock({
+    block: { id: bike.id, revision: bike.revision, state: "open", spec: bike.spec },
+    scope: "acct/dev/ses/msg_done2/0/bike",
+    origin: { messageID: "msg_done2", ordinal: 0 },
+    streaming: false,
+  }))
+  expect(explicitDoneHtml).not.toContain("Still arriving")
+
+  const streamingHtml = renderToString(() => IntelligentBlock({
+    block: { id: bike.id, revision: bike.revision, state: "open", spec: bike.spec },
+    scope: "acct/dev/ses/msg_live/0/bike",
+    origin: { messageID: "msg_live", ordinal: 0 },
+    streaming: true,
+  }))
+  expect(streamingHtml).toContain("Still arriving")
+  expect(streamingHtml).toContain('data-arriving="true"')
+
+  const finalWhileStreamingHtml = renderToString(() => IntelligentBlock({
+    block: { id: bike.id, revision: bike.revision, state: "final", spec: bike.spec },
+    scope: "acct/dev/ses/msg_final/0/bike",
+    origin: { messageID: "msg_final", ordinal: 0 },
+    streaming: true,
+  }))
+  expect(finalWhileStreamingHtml).not.toContain("Still arriving")
+
+  const interleavedDone = renderToString(() => Interleaved({
+    compiled,
+    origin: { messageID: "msg_int_done", ordinal: 0 },
+    text: props => props.text,
+  }))
+  expect(interleavedDone).not.toContain("Still arriving")
+
+  const interleavedLive = renderToString(() => Interleaved({
+    compiled,
+    origin: { messageID: "msg_int_live", ordinal: 0 },
+    streaming: true,
+    text: props => props.text,
+  }))
+  expect(interleavedLive).toContain("Still arriving")
+
+  const markdownDone = renderToString(() => Markdown({
+    text: unfinalized,
+    assistant: { messageID: "msg_md_done", ordinal: 0 },
+    streaming: false,
+  }))
+  expect(markdownDone).not.toContain("Still arriving")
+
+  const markdownLive = renderToString(() => Markdown({
+    text: unfinalized,
+    assistant: { messageID: "msg_md_live", ordinal: 0 },
+    streaming: true,
+  }))
+  expect(markdownLive).toContain("Still arriving")
+})

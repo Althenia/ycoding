@@ -1124,12 +1124,13 @@ impl MeetingRuntime {
                 return Err(error.into());
             }
         };
-        let (mut provisional, mut previous, model) = {
+        let (mut provisional, mut previous, model, provider) = {
             let state = self.state();
             (
                 state.provisional.clone(),
                 state.previous.clone(),
                 state.health.model.clone(),
+                state.health.provider.clone(),
             )
         };
         let (meeting, id) = (meeting_id.to_owned(), chunk.id.clone());
@@ -1159,7 +1160,7 @@ impl MeetingRuntime {
                         promoted = true;
                     }
                     let sequence = records::next_sequence_tx(tx, &meeting.as_str().into())?;
-                    let segment = json!({
+                    let mut segment = json!({
                         "id": format!("{id}:{index}"),
                         "meetingID": meeting,
                         "sequence": sequence,
@@ -1171,8 +1172,12 @@ impl MeetingRuntime {
                         "text": text,
                         "state": "temporary",
                         "model": model,
+                        "provider": provider,
                         "createdAt": now(),
                     });
+                    if let Some(translation) = &result.translation {
+                        translation.record(&mut segment, &result.text);
+                    }
                     records::put_segment(tx, &record(&segment)?)?;
                     previous.insert(key, segment.clone());
                     provisional = Some(segment);

@@ -307,6 +307,7 @@ struct AcpSlot {
 const ACP_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const ACP_PARKED: usize = 32;
 const MAX_COMPACTION_RESTARTS: usize = 8;
+const MAX_PROJECT_REPREPARES: usize = 4;
 
 struct ToolMeasurement {
     started: std::time::Instant,
@@ -382,6 +383,7 @@ enum AttemptError {
         stream: bool,
     },
     Local(Error),
+    RefreshProject,
 }
 impl AttemptError {
     fn opening(failure: ycoding_ai::Error) -> Self {
@@ -395,6 +397,7 @@ impl AttemptError {
 enum AttemptEnd {
     Finished,
     Unfinished(Error),
+    RefreshProject,
 }
 
 #[derive(Clone, Copy)]
@@ -1161,6 +1164,22 @@ impl Local {
         })
     }
 
+    async fn refresh_prepared_input(
+        &self,
+        session: &session::Id,
+        input: &ycoding_store::session::Pending,
+    ) -> Result<Option<ycoding_store::session::Pending>, Error> {
+        let id = session_message::Id::new(input.id.clone())
+            .map_err(|_| error("pending.invalid", "Invalid pending message ID"))?;
+        let admitted_seq = input.admitted_seq;
+        self.read_session(session, move |store, session| {
+            Ok(store.pending(&id)?.filter(|current| {
+                &current.session_id == session.as_lossless() && current.admitted_seq == admitted_seq
+            }))
+        })
+        .await
+    }
+
     async fn resolve_requested_skills(
         &self,
         session: &session::Info,
@@ -1178,7 +1197,10 @@ impl Local {
         {
             let data = session_pending::UserData::decode(&input.data)
                 .map_err(|_| error("skill.unavailable", "Pending skill metadata is invalid"))?;
-            requested.extend(skill::selected(data.metadata.as_ref()));
+            requested.extend(skill::selected_for_text(
+                data.metadata.as_ref(),
+                Some(&data.text),
+            ));
         }
         if inputs.is_empty() {
             requested.extend(
@@ -1211,7 +1233,6 @@ impl Local {
         {
             let data = session_pending::UserData::decode(&input.data)
                 .map_err(|_| error("skill.unavailable", "Pending skill metadata is invalid"))?;
-            requested.extend(skill::selected(data.metadata.as_ref()));
             requested.extend(skill::mentions(
                 &super::shared_context::task_text(&data.text, data.metadata.as_ref()),
                 &available,
@@ -1692,11 +1713,14 @@ impl Local {
         let mut recovery = false;
         let mut recovery_used = false;
         let mut continuation = false;
+        let mut user_reply_pending = false;
         let mut overflow = None;
         let mut reloading_compaction = false;
         let mut auth_refreshed = false;
         let mut restart: Option<Restart> = None;
         let mut compaction_restarts = 0usize;
+        let mut project_reprepare: Option<project_context::Fence> = None;
+        let mut project_reprepares = 0usize;
         let mut prior_route_usage = AttemptUsage::default();
         let mut route = Route::default();
         let mut request_skills: Vec<(skill_schema::Info, ycoding_schema::LosslessString, bool)> =
@@ -1829,7 +1853,7 @@ impl Local {
                     },
                 ),
             };
-            let restarting = restart.is_some();
+            let restarting = restart.is_some() || project_reprepare.is_some();
             if !restarting
                 || local
                     .read_session(&session.id, |store, id| {
@@ -2074,7 +2098,7 @@ impl Local {
                 if !voice_only {
                     *request.cancellation.voice_turn().await = None;
                 }
-                for input in to_promote {
+                'inputs: for mut input in to_promote {
                     if services
                         .store
                         .reject_retired_pending(&session.id, &input.id, services.clock.now())
@@ -2087,54 +2111,83 @@ impl Local {
                             Ok(skill::lifecycle_cues(&store.client.snapshot()?, id)?)
                         })
                         .await?;
-                    let mut trace = super::activation::Trace::new();
-                    let prepared = Box::pin(local.resolve_requested_skills(
-                        &session,
-                        agent,
-                        &ceiling,
-                        std::slice::from_ref(&input),
-                        &lifecycle,
-                        &mut trace,
-                    ))
-                    .await?;
-                    match services
-                        .store
-                        .promote_input_with_cues(
-                            &session.id,
-                            &input.id,
-                            services.clock.now(),
-                            lifecycle.clone(),
-                            prepared
-                                .iter()
-                                .filter(|(_, _, automatic)| !automatic)
-                                .map(|(info, _, _)| info.id.clone())
-                                .collect(),
-                            false,
-                        )
-                        .await?
-                    {
-                        super::pending::Promotion::Promoted => {
-                            promoted += 1;
-                            if input.type_.as_str() == Some("user")
-                                && session.parent_id.is_none()
-                                && let Some(title) = &local.0.title
-                                && services
-                                    .store
-                                    .first_user_message_if_only(&session.id)?
-                                    .is_some_and(|user| user.id.as_lossless() == &input.id)
-                            {
-                                self.start_title(
-                                    title.clone(),
-                                    session.clone(),
-                                    request.cancellation.clone(),
-                                    refreshed.as_ref().map(|current| current.owner.clone()),
-                                );
+                    let (prepared, mut trace) = loop {
+                        let mut trace = super::activation::Trace::new();
+                        let revision = super::pending::edit_revision(&input);
+                        let prepared = match Box::pin(local.resolve_requested_skills(
+                            &session,
+                            agent,
+                            &ceiling,
+                            std::slice::from_ref(&input),
+                            &lifecycle,
+                            &mut trace,
+                        ))
+                        .await
+                        {
+                            Ok(prepared) => prepared,
+                            Err(failure) if revision.is_some() => {
+                                let Some(current) =
+                                    local.refresh_prepared_input(&session.id, &input).await?
+                                else {
+                                    continue 'inputs;
+                                };
+                                if super::pending::edit_revision(&current) == revision {
+                                    return Err(failure);
+                                }
+                                input = current;
+                                continue;
                             }
+                            Err(failure) => return Err(failure),
+                        };
+                        match services
+                            .store
+                            .promote_input_with_cues(
+                                &session.id,
+                                &input.id,
+                                services.clock.now(),
+                                lifecycle.clone(),
+                                prepared
+                                    .iter()
+                                    .filter(|(_, _, automatic)| !automatic)
+                                    .map(|(info, _, _)| info.id.clone())
+                                    .collect(),
+                                Some((input.admitted_seq, revision)),
+                            )
+                            .await?
+                        {
+                            super::pending::Promotion::Promoted => {
+                                promoted += 1;
+                                if input.type_.as_str() == Some("user")
+                                    && session.parent_id.is_none()
+                                    && let Some(title) = &local.0.title
+                                    && services
+                                        .store
+                                        .first_user_message_if_only(&session.id)?
+                                        .is_some_and(|user| user.id.as_lossless() == &input.id)
+                                {
+                                    self.start_title(
+                                        title.clone(),
+                                        session.clone(),
+                                        request.cancellation.clone(),
+                                        refreshed.as_ref().map(|current| current.owner.clone()),
+                                    );
+                                }
+                            }
+                            super::pending::Promotion::Reconciled => promoted += 1,
+                            super::pending::Promotion::Changed => {
+                                let Some(current) =
+                                    local.refresh_prepared_input(&session.id, &input).await?
+                                else {
+                                    continue 'inputs;
+                                };
+                                input = current;
+                                continue;
+                            }
+                            super::pending::Promotion::Rejected
+                            | super::pending::Promotion::Missing => continue 'inputs,
                         }
-                        super::pending::Promotion::Reconciled => promoted += 1,
-                        super::pending::Promotion::Rejected => continue,
-                        super::pending::Promotion::Missing => continue,
-                    }
+                        break (prepared, trace);
+                    };
                     if voice_only {
                         super::voice::promoted(&request, &input).await;
                     }
@@ -2656,11 +2709,19 @@ impl Local {
             let inputs = loaded
                 .iter()
                 .filter_map(|message| {
-                    if let session_message::Info::User(user) = message {
-                        user.time.consumed.is_none().then(|| user.id.clone())
-                    } else {
-                        None
+                    let session_message::Info::User(user) = message else {
+                        return None;
+                    };
+                    if user.time.consumed.is_some() {
+                        return None;
                     }
+                    user_reply_pending |= match super::pending::input_origin(user.metadata.as_ref())
+                    {
+                        Some("direct") => true,
+                        None => session.parent_id.is_none(),
+                        Some(_) => false,
+                    };
+                    Some(user.id.clone())
                 })
                 .collect::<Vec<_>>();
             let permissions = super::instruction_assembly::tool_permissions(agent, &ceiling);
@@ -2776,12 +2837,27 @@ impl Local {
                         && project_context::permitted(context, &session, agent)
                 })
                 .map(|(project, context)| (project, context.coordination.clone()));
-            let (accounts, states, mut project) = local
+            if project_reprepare.is_some() && project_scope.is_none() {
+                let failure = project_context::changed();
+                self.fail_restarted(local, &session.id, &mut restart, &failure)
+                    .await;
+                return Err(failure);
+            }
+            let project_session = session.clone();
+            let project_agent = agent.clone();
+            let project_expected = project_reprepare.clone();
+            let read = local
                 .read_session(&session.id, move |store, id| {
                     let project = match project_scope {
-                        Some((role, coordination)) => {
-                            project_context::Package::load(&coordination, store, id, role)?
-                        }
+                        Some((role, coordination)) => project_context::Package::load(
+                            &coordination,
+                            store,
+                            id,
+                            &project_session,
+                            &project_agent,
+                            role,
+                            project_expected.as_ref(),
+                        )?,
                         None => None,
                     };
                     let accounts = match &account {
@@ -2795,7 +2871,15 @@ impl Local {
                     };
                     Ok((accounts, states, project))
                 })
-                .await?;
+                .await;
+            let (accounts, states, mut project) = match read {
+                Ok(value) => value,
+                Err(failure) => {
+                    self.fail_restarted(local, &session.id, &mut restart, &failure)
+                        .await;
+                    return Err(failure);
+                }
+            };
             let replay = messages::Replay {
                 model: selection.clone(),
                 metadata_key: metadata_key.clone(),
@@ -3402,6 +3486,29 @@ impl Local {
             if overflow == Some(Overflow::Pending) {
                 overflow = Some(Overflow::Used);
             }
+            if let Some(package) = &project {
+                match package.fence().check(local, &session.id).await? {
+                    project_context::Check::Current => {}
+                    project_context::Check::Refresh => {
+                        if project_reprepares < MAX_PROJECT_REPREPARES {
+                            project_reprepares += 1;
+                            project_reprepare = Some(package.fence().clone());
+                            force = true;
+                            continue;
+                        }
+                        let failure = project_context::changed();
+                        self.fail_restarted(local, &session.id, &mut restart, &failure)
+                            .await;
+                        return Err(failure);
+                    }
+                    project_context::Check::Rejected => {
+                        let failure = project_context::changed();
+                        self.fail_restarted(local, &session.id, &mut restart, &failure)
+                            .await;
+                        return Err(failure);
+                    }
+                }
+            }
             let project = match project {
                 Some(package) => {
                     package
@@ -3851,6 +3958,9 @@ impl Local {
             let tools = local.join_tools(&work).await;
             let result = result.and_then(|end| tools.map(|()| end));
             let result = result.and_then(|end| {
+                if matches!(end, AttemptEnd::RefreshProject) {
+                    return Ok(end);
+                }
                 match publisher.settlement.as_ref().map(|finish| finish.reason) {
                     Some(llm::FinishReason::ContentFilter) => Err(error(
                         "provider.content-filter",
@@ -4080,11 +4190,56 @@ impl Local {
                     self.remove(&session.id);
                     return Err(failure);
                 }
+                Ok(AttemptEnd::RefreshProject) => {
+                    if let Some(expected) = tracked.project.clone()
+                        && project_reprepares < MAX_PROJECT_REPREPARES
+                    {
+                        project_reprepares += 1;
+                        project_reprepare = Some(expected);
+                        restart = Some(Restart {
+                            assistant: assistant.clone(),
+                            attempts: work.attempts.load(std::sync::atomic::Ordering::Relaxed),
+                            pending: Some(tracked.pending.clone()),
+                            usage: *work
+                                .abandoned_usage
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()),
+                        });
+                        force = true;
+                        continue;
+                    }
+                    let failure = project_context::changed();
+                    local.fail(&session.id, &work, &failure).await?;
+                    if work.attempts.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                        let _ = local
+                            .record_request(
+                                &tracked,
+                                &agent.id,
+                                &work,
+                                (
+                                    publisher.settlement.as_ref(),
+                                    super::generation_meter::Outcome::Failed,
+                                ),
+                                &served,
+                                &prepared.model.route.id,
+                                prepared.model.id.as_str().unwrap_or_default(),
+                                publisher.settlement.as_ref().and_then(|settlement| {
+                                    diagnostics::context(&prepared, settlement)
+                                        .0
+                                        .map(|value| value.get() as f64)
+                                }),
+                            )
+                            .await;
+                    }
+                    self.remove(&session.id);
+                    return Err(failure);
+                }
                 Ok(end) => {
                     let settlement = publisher.settlement.as_ref();
                     let malformed = match end {
                         AttemptEnd::Unfinished(failure) => Some(failure),
                         AttemptEnd::Finished => None,
+                        AttemptEnd::RefreshProject => unreachable!("handled above"),
                     };
                     if malformed.is_some()
                         || (observed_finish == Some(llm::FinishReason::ToolCalls)
@@ -4225,6 +4380,8 @@ impl Local {
             route.fallback_metric = None;
             prior_route_usage = AttemptUsage::default();
             compaction_restarts = 0;
+            project_reprepare = None;
+            project_reprepares = 0;
             step += 1;
             overflow = None;
             auth_refreshed = false;
@@ -4233,6 +4390,7 @@ impl Local {
                 && !publisher.continuation
                 && !publisher.has_tool_call()
                 && !recovery
+                && !user_reply_pending
                 && inputs.is_empty()
                 && step_input != react::StepInput::Work
                 && ((!continuation && step_input == react::StepInput::Observations)
@@ -4276,11 +4434,35 @@ impl Local {
             recovery_used |= recovery;
             continuation = force;
             if !continuation {
+                user_reply_pending = false;
                 super::voice::finish_turn(&request).await;
             }
             step_input = react::StepInput::None;
             drop(step_guard.take());
         }
+    }
+
+    async fn fail_restarted(
+        &self,
+        local: &Local,
+        session: &session::Id,
+        restart: &mut Option<Restart>,
+        failure: &Error,
+    ) {
+        let work = if restart.take().is_some() {
+            self.0
+                .active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(session)
+                .cloned()
+        } else {
+            None
+        };
+        if let Some(work) = work {
+            let _ = local.fail(session, &work, failure).await;
+        }
+        self.remove(session);
     }
 
     async fn attempt(
@@ -4297,16 +4479,10 @@ impl Local {
             observed: false,
         };
         let mut current = std::borrow::Cow::Borrowed(request);
-        let mut attempt = 0;
+        let mut attempt = work.attempts.load(std::sync::atomic::Ordering::Relaxed);
         let mut observed_output = false;
         loop {
             attempt += 1;
-            work.attempts
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            work.timing
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .ended = None;
             match Box::pin(self.physical(
                 &current,
                 publisher,
@@ -4318,6 +4494,15 @@ impl Local {
             .await
             {
                 Ok(()) => return Ok(AttemptEnd::Finished),
+                Err(AttemptError::RefreshProject) => {
+                    if !publisher.evidence
+                        && !publisher.has_tool_call()
+                        && !publisher.has_unsettled_provider_tool()
+                    {
+                        return Ok(AttemptEnd::RefreshProject);
+                    }
+                    return Err(project_context::changed());
+                }
                 Err(AttemptError::Local(error)) => {
                     if matches!(&error, Error::Runner(failure) if failure.r#type.as_str() == Some("provider.invalid-output"))
                         && unfinished_ending::can_retry_stream(&current, publisher)
@@ -4572,6 +4757,25 @@ impl Local {
             )
             .await?
         };
+        if let Some(fence) = project {
+            match fence
+                .check(self, &publisher.session)
+                .await
+                .map_err(AttemptError::Local)?
+            {
+                project_context::Check::Current => {}
+                project_context::Check::Refresh => return Err(AttemptError::RefreshProject),
+                project_context::Check::Rejected => {
+                    return Err(AttemptError::Local(project_context::changed()));
+                }
+            }
+        }
+        work.attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        work.timing
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .ended = None;
         let waits = stall
             .as_ref()
             .map(|_| {
@@ -4603,9 +4807,6 @@ impl Local {
             outcome: super::generation_meter::Outcome::Cancelled,
         };
         let result = async {
-            if let Some(fence) = project {
-                fence.check(self, &publisher.session).await.map_err(AttemptError::Local)?;
-            }
             if let Some((_, dispatched)) = work
                 .model_fallback
                 .lock()
@@ -5929,6 +6130,11 @@ impl execution::Runner for Local {
                     ObjectEncoder::new()
                         .field("id", &skill.id)
                         .field("name", &skill.name)
+                        .optional(
+                            "textMention",
+                            &(user.delivery == ycoding_schema::session_delivery::Delivery::Queue)
+                                .then_some(true),
+                        )
                         .finish()
                 })
                 .filter_map(|value| match value {
@@ -6102,6 +6308,9 @@ fn ai_error(error_: ycoding_ai::Error) -> Error {
             provider_error::Reason::Authentication => "Provider authentication failed",
             provider_error::Reason::RateLimit => "Provider rate limit reached",
             provider_error::Reason::QuotaExceeded => "Provider quota exhausted",
+            provider_error::Reason::InvalidProviderOutput => {
+                "Provider returned an invalid response"
+            }
             _ => error_.message.as_str(),
         }
     };
@@ -6736,6 +6945,11 @@ mod tests {
                 Reason::QuotaExceeded,
                 "provider.quota",
                 "Provider quota exhausted",
+            ),
+            (
+                Reason::InvalidProviderOutput,
+                "provider.invalid-output",
+                "Provider returned an invalid response",
             ),
         ] {
             let mut detailed = Error::new(reason, "Upstream account suspended");

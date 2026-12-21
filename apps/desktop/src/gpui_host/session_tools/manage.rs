@@ -5,6 +5,7 @@ pub(super) struct SessionSummary<'a> {
     pub id: &'a str,
     pub directory: Option<&'a str>,
     pub archived: bool,
+    pub removed: bool,
     pub pinned: bool,
     pub status_known: bool,
     pub running: bool,
@@ -47,8 +48,8 @@ pub(super) fn move_targets(
     result
 }
 
-pub(super) fn archive_action(archived: bool) -> (ui::SessionManage, &'static str) {
-    if archived {
+pub(super) fn archive_action(archived: bool, removed: bool) -> (ui::SessionManage, &'static str) {
+    if archived || removed {
         (ui::SessionManage::Unarchive, "Restore")
     } else {
         (ui::SessionManage::Archive, "Archive")
@@ -56,7 +57,9 @@ pub(super) fn archive_action(archived: bool) -> (ui::SessionManage, &'static str
 }
 
 pub(super) fn status_label(summary: &SessionSummary<'_>) -> (&'static str, &'static str) {
-    if summary.archived {
+    if summary.removed {
+        ("Removed", "warning")
+    } else if summary.archived {
         ("Archived", "warning")
     } else if !summary.status_known {
         ("Status unknown", "muted")
@@ -121,6 +124,7 @@ pub(super) fn render(
         id: &row.id,
         directory: row.directory.as_deref(),
         archived: row.archived,
+        removed: row.removed,
         pinned: row.pinned,
         status_known: row.status_known,
         running: row.running,
@@ -139,7 +143,7 @@ pub(super) fn render(
     let valid_move = selected_move
         .filter(|path| targets.iter().any(|dir| dir.path == *path))
         .map(str::to_owned);
-    let (archive_change, archive_label) = archive_action(summary.archived);
+    let (archive_change, archive_label) = archive_action(summary.archived, summary.removed);
     let compact_enabled = can_compact(&summary, can_write);
     let undo_enabled = can_undo(&summary, can_write);
 
@@ -283,6 +287,14 @@ pub(super) fn render(
                     can_write,
                     Event::Manage(archive_change),
                 ))
+                .when(!summary.removed, |row| {
+                    row.child(buttons.action_id(
+                        "manage-remove".into(),
+                        "Remove",
+                        can_write,
+                        Event::Manage(ui::SessionManage::RemoveFromWorkspace),
+                    ))
+                })
                 .child(buttons.action_id(
                     "manage-compact".into(),
                     "Compact",
@@ -306,8 +318,8 @@ pub(super) fn render(
                     ))
                 })
                 .child(buttons.danger_action_id(
-                    "manage-remove".into(),
-                    "Remove",
+                    "manage-delete".into(),
+                    "Delete permanently",
                     can_write,
                     Event::Manage(ui::SessionManage::Delete),
                 )),
@@ -316,7 +328,7 @@ pub(super) fn render(
             div()
                 .text_size(px(12.))
                 .text_color(rgb(palette.tertiary_ink))
-                .child("Fork, archive, restore, move, and remove require explicit confirmation and preserve repository files."),
+                .child("Archive or remove hides this Session reversibly (Restore brings it back). Delete permanently removes Session history and cannot be undone; repository files stay untouched."),
         );
     if summary.has_revert {
         lifecycle = lifecycle.child(
@@ -367,6 +379,7 @@ mod tests {
             origin: None,
             activity: 100,
             archived,
+            removed: false,
             pinned: true,
             ordinary: true,
             status_known,
@@ -415,11 +428,15 @@ mod tests {
     #[test]
     fn archive_and_restore_match_current_archived_state() {
         assert_eq!(
-            archive_action(false),
+            archive_action(false, false),
             (ui::SessionManage::Archive, "Archive")
         );
         assert_eq!(
-            archive_action(true),
+            archive_action(true, false),
+            (ui::SessionManage::Unarchive, "Restore")
+        );
+        assert_eq!(
+            archive_action(true, true),
             (ui::SessionManage::Unarchive, "Restore")
         );
         let idle = SessionSummary {
@@ -427,6 +444,7 @@ mod tests {
             id: "s",
             directory: None,
             archived: false,
+            removed: false,
             pinned: false,
             status_known: true,
             running: false,
@@ -434,6 +452,12 @@ mod tests {
             has_revert: false,
         };
         assert_eq!(status_label(&idle), ("Idle", "success"));
+        let removed = SessionSummary {
+            archived: true,
+            removed: true,
+            ..idle
+        };
+        assert_eq!(status_label(&removed), ("Removed", "warning"));
         assert!(can_compact(&idle, true));
         assert!(can_undo(&idle, true));
         let reverted = SessionSummary {
@@ -446,12 +470,15 @@ mod tests {
 
     #[gpui::test]
     fn manage_panel_emits_distinct_actions_for_real_session(cx: &mut gpui::TestAppContext) {
+        let (tx, rx) = async_channel::unbounded::<Event>();
         struct View {
             row: ui::SessionRow,
             dirs: Vec<ui::Directory>,
+            tx: async_channel::Sender<Event>,
         }
         impl Render for View {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let tx = self.tx.clone();
                 render(
                     Some(&self.row),
                     &self.dirs,
@@ -462,7 +489,9 @@ mod tests {
                     true,
                     &ToolControls {
                         palette: presentation::shell_palette("dark", true),
-                        emit: Rc::new(|_| {}),
+                        emit: Rc::new(move |event| {
+                            let _ = tx.try_send(event);
+                        }),
                     },
                 )
             }
@@ -473,6 +502,7 @@ mod tests {
                 path: "/repo/lab".into(),
                 name: "lab".into(),
             }],
+            tx,
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("manage-session-identity").is_some());
@@ -480,8 +510,21 @@ mod tests {
         assert!(cx.debug_bounds("manage-move-submit").is_some());
         assert!(cx.debug_bounds("manage-fork").is_some());
         assert!(cx.debug_bounds("manage-archive").is_some());
-        assert!(cx.debug_bounds("manage-remove").is_some());
+        let remove_bounds = cx.debug_bounds("manage-remove").unwrap();
+        let delete_bounds = cx.debug_bounds("manage-delete").unwrap();
         assert!(cx.debug_bounds("manage-link-library").is_some());
         assert!(cx.debug_bounds("manage-link-conversation").is_some());
+
+        cx.simulate_click(remove_bounds.center(), Default::default());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::Manage(ui::SessionManage::RemoveFromWorkspace))
+        ));
+
+        cx.simulate_click(delete_bounds.center(), Default::default());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::Manage(ui::SessionManage::Delete))
+        ));
     }
 }

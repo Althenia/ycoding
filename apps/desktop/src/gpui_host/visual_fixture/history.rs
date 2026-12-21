@@ -68,6 +68,7 @@ fn initial() -> Result<State, String> {
         origin: None,
         activity: 1,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,

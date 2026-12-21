@@ -16,6 +16,7 @@ async fn fixture() -> (
             name: "Admission checks".into(),
             master_session_id: session::Id::new("ses_one").unwrap(),
             member_session_ids: vec![session::Id::new("ses_two").unwrap()],
+            outcome: None,
         })
         .await
         .unwrap();

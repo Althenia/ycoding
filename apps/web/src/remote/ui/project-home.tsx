@@ -138,7 +138,8 @@ export function ProjectHomeView(props: {
   }
   return <div class="project-home" onFocusIn={anchorAction} onFocusOut={releaseAnchor}>
     <HomeSection title="Outcome" kind="outcome">
-      <Show when={outcome()} fallback={<p class="project-home__objective">{snapshot() ? "No outcome in this publication" : "Outcome not confirmed"}</p>}>
+      <Show when={props.project.outcome}>{(note) => <p class="project-home__objective" data-project-outcome>{note()}</p>}</Show>
+      <Show when={outcome()} fallback={<p class={props.project.outcome ? "field__hint" : "project-home__objective"}>{snapshot() ? (props.project.outcome ? "No continuity outcome in this publication." : "No outcome in this publication") : (props.project.outcome ? "Continuity outcome not confirmed." : "Outcome not confirmed")}</p>}>
         {(entry) => <><p class="project-home__objective">{entry().objective}</p><p class="project-home__acceptance">Acceptance: {entry().acceptance}</p></>}
       </Show>
       <p class="project-home__freshness field__hint" data-stale={stale()} role="status">{message()}<Show when={snapshot() && props.error}> Showing the last confirmed publication.</Show></p>
@@ -171,9 +172,11 @@ export function ProjectHomeView(props: {
       <Show when={outcomes().some(responsibility)}><HomeRows rows={outcomes().filter(responsibility)} identity={(entry) => entry.workID} empty="">
         {(entry) => <OutcomeRecord entry={entry()} titleFor={titleFor} />}
       </HomeRows></Show>
-      <HomeRows rows={snapshot()?.workers ?? []} identity={(entry) => entry.sessionID} empty={missing("No worker responsibilities reported.")}>
-        {(entry) => <WorkerRecord worker={entry()} titleFor={titleFor} />}
-      </HomeRows>
+      <Show when={(snapshot()?.workers ?? []).length > 0 || !outcomes().some(responsibility)}>
+        <HomeRows rows={snapshot()?.workers ?? []} identity={(entry) => entry.sessionID} empty={missing("No worker responsibilities reported.")}>
+          {(entry) => <WorkerRecord worker={entry()} titleFor={titleFor} />}
+        </HomeRows>
+      </Show>
     </HomeSection>
     <HomeSection title="Verified results" kind="verified">
       <HomeRows rows={outcomes().filter((entry) => entry.state === "verified")} identity={(entry) => entry.workID} empty={missing("No verified results reported.")}>

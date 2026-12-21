@@ -245,7 +245,8 @@ impl World {
             Arc::new(WallClock),
             directory,
             None,
-        );
+        )
+        .with_shell_jobs(self.jobs.clone());
         self.runners
             .lock()
             .unwrap()
@@ -283,6 +284,7 @@ pub fn record(id: &str) -> store_session::Session {
         time_created: 1,
         time_updated: 1,
         time_archived: None,
+        time_removed: None,
         time_active: None,
         time_pinned: None,
         time_suspended: None,

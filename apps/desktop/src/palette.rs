@@ -854,11 +854,30 @@ impl PaletteState {
         };
     }
 
+    pub fn click(
+        &mut self,
+        actions: &[Action],
+        selected: &Run,
+        owner_session: Option<&str>,
+    ) -> Option<Run> {
+        if !self.open {
+            return None;
+        }
+        let row = sections(actions, &self.query)
+            .into_iter()
+            .flat_map(|(_, rows)| rows)
+            .find(|action| &action.run == selected)?;
+        self.settle(&row.run, owner_session)
+    }
+
     pub fn choose(&mut self, flat: &[&Action], owner_session: Option<&str>) -> Option<Run> {
         if !self.open {
             return None;
         }
-        let run = &flat.get(self.active)?.run;
+        self.settle(&flat.get(self.active)?.run, owner_session)
+    }
+
+    fn settle(&mut self, run: &Run, owner_session: Option<&str>) -> Option<Run> {
         if run
             .session()
             .is_some_and(|session| session.is_some() && session != owner_session)

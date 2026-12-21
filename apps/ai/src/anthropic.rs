@@ -1256,13 +1256,21 @@ impl Parser {
                     .and_then(|delta| get(delta, "stop_reason"))
                     .and_then(json::text);
                 let reason = match stop {
-                    Some("end_turn" | "stop_sequence" | "pause_turn") => FinishReason::Stop,
-                    Some("max_tokens") => FinishReason::Length,
+                    Some("end_turn" | "stop_sequence") => FinishReason::Stop,
+                    Some("pause_turn") => FinishReason::Incomplete,
+                    Some("max_tokens" | "model_context_window_exceeded") => FinishReason::Length,
                     Some("tool_use") => FinishReason::ToolCalls,
                     Some("refusal") => FinishReason::ContentFilter,
                     _ => FinishReason::Unknown,
                 };
                 if stop.is_some() {
+                    if self
+                        .stop
+                        .as_ref()
+                        .is_some_and(|(prior, _)| *prior != reason)
+                    {
+                        return Err(Error::output("Anthropic Messages changed its stop reason"));
+                    }
                     let metadata = delta
                         .and_then(|delta| get(delta, "stop_sequence"))
                         .and_then(json::string)
@@ -1272,8 +1280,13 @@ impl Parser {
                 }
             }
             "message_stop" => {
-                let (reason, mut provider_metadata) =
+                let (mut reason, mut provider_metadata) =
                     self.stop.take().ok_or_else(Error::missing_terminal)?;
+                if matches!(reason, FinishReason::Stop | FinishReason::ToolCalls)
+                    && !self.tools.is_empty()
+                {
+                    reason = FinishReason::Incomplete;
+                }
                 if let Some(transformations) = self.input_transformations.take() {
                     let mut anthropic = provider_metadata
                         .as_ref()

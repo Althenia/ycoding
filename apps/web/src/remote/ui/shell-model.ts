@@ -1,9 +1,11 @@
 import { readSessionSearch, sessionSearch } from "../alert"
 import { contextWindowDisplay, dotSteerDisplay, modelLabel, type ModelRefView, type RemoteMessageView, type SessionView } from "../projection"
 import { approvalModeWord, executionModeWord } from "../autonomy"
+import type { CatalogTarget } from "../catalog"
 import type { SessionInfoView } from "../store"
 import type { RemoteTransportStatus } from "../transport"
 import type { IconName } from "../../ui/icon"
+import { formatScreenHash, isValidScreenNumber } from "./screen-index-model"
 import { WORKSPACE_DESTINATIONS } from "./shared-workspace"
 import {
   connectionDetail,
@@ -194,7 +196,7 @@ export function groupRailSessions(sessions: readonly SessionInfoView[], view?: S
   for (const session of sessions) {
     const project = projectOf?.(session.id)
     const signal = sessionRowSignal(session, view).kind
-    const status = session.archived ? "Archived" : signal === "idle" && session.running === undefined && view?.id !== session.id ? "Status not received" : signal[0]!.toUpperCase() + signal.slice(1)
+    const status = session.removed ? "Removed" : session.archived ? "Archived" : signal === "idle" && session.running === undefined && view?.id !== session.id ? "Status not received" : signal[0]!.toUpperCase() + signal.slice(1)
     const environment = session.scope === "standalone" ? "Standalone" : session.scope === "bound" ? "Bound" : "Environment not received"
     const key = JSON.stringify([deviceID ?? null, project?.id ?? null, status, session.scope ?? null, session.workspaceID ?? null, session.directory ?? null])
     const group = groups.get(key)
@@ -264,7 +266,7 @@ export function filterSessions(
   const needle = query.trim().toLowerCase()
   return sessions.filter((session) => {
     if (filter !== "all" && sessionActivityGroup(session) !== filter) return false
-    if (filter === "idle" && session.archived) return false
+    if (filter === "idle" && (session.archived || session.removed)) return false
     if (needle.length === 0) return true
     return [session.title, session.agent ?? "", session.modelLabel ?? ""].some((value) => value.toLowerCase().includes(needle))
   })
@@ -375,4 +377,33 @@ export function visibleCarouselSessions<T extends { readonly id: string; readonl
   if (!carousel || carousel.length === 0) return []
   const archivedIDs = new Set(sessions.filter((row) => row.archived).map((row) => row.id))
   return carousel.filter((row) => !row.archived && !archivedIDs.has(row.id))
+}
+
+export function screenRouteHash(screen: number, preserveHash: boolean): string | undefined {
+  if (!preserveHash || !isValidScreenNumber(screen)) return undefined
+  return formatScreenHash(screen).slice(1)
+}
+
+export function resolveSettingsCatalogTarget(input: {
+  readonly activeDeviceID?: string
+  readonly ownerID?: string
+  readonly activeSessionID?: string
+  readonly settingsSession?: unknown
+  readonly newSessionWorkspace?: { readonly deviceID?: string; readonly workspaceID: string }
+  readonly selectedWorkspaceID?: string
+  readonly sessionGroups: readonly { readonly id: string }[]
+}): CatalogTarget | undefined {
+  if (!input.activeDeviceID) return undefined
+  if (input.activeSessionID) return { sessionID: input.activeSessionID }
+  const restored = settingsSessionReturn(input.settingsSession, input.ownerID, input.activeDeviceID)
+  if (restored) return { sessionID: restored.session_id }
+  const composerWorkspaceID =
+    input.newSessionWorkspace && input.newSessionWorkspace.deviceID === input.activeDeviceID
+      ? input.newSessionWorkspace.workspaceID
+      : undefined
+  if (composerWorkspaceID) return { workspaceID: composerWorkspaceID }
+  if (input.selectedWorkspaceID && input.sessionGroups.some((group) => group.id === input.selectedWorkspaceID)) {
+    return { workspaceID: input.selectedWorkspaceID }
+  }
+  return undefined
 }

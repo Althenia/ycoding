@@ -254,6 +254,22 @@ test("a failed decision keeps the form input and the item visible without automa
   } finally { await page.close() }
 }, 30_000)
 
+async function openMachineSettings(page: Page) {
+  await wait(page, `document.querySelector('.top-bar__switcher') !== null`)
+  await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+  await wait(page, `document.querySelector('a[href*="/remote/settings"]') !== null`)
+  await page.evaluate(`document.querySelector('a[href*="/remote/settings"]').click()`)
+  await wait(page, `document.location.pathname.includes('/remote/settings')`)
+  await page.evaluate(`(() => {
+    const visible = (el) => el && el.getClientRects().length > 0;
+    const machine = () => [...document.querySelectorAll('nav button, nav a, [role="tab"]')].find(el => el.textContent?.trim() === 'Machine & pairing');
+    const all = () => [...document.querySelectorAll('button')].find(el => el.textContent?.trim() === 'All settings');
+    if (!visible(machine()) && visible(all())) all().click();
+  })()`)
+  await wait(page, `[...document.querySelectorAll('nav button, nav a, [role="tab"]')].some(el => el.textContent?.trim() === 'Machine & pairing' && el.getClientRects().length > 0)`)
+  await page.evaluate(`[...document.querySelectorAll('nav button, nav a, [role="tab"]')].find(el => el.textContent?.trim() === 'Machine & pairing').click()`)
+}
+
 test("keep-awake stays in Machine settings instead of the conversation header", async () => {
   for (const width of [1440, 390]) {
     const page = await browser!.openPage()
@@ -262,9 +278,7 @@ test("keep-awake stays in Machine settings instead of the conversation header", 
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&goal=none&keepAwake=on`)
       await wait(page, `document.querySelector('[aria-label="Open Team"]:not([disabled])') !== null`)
       expect(await page.evaluate(`!document.querySelector('.top-bar').innerText.includes('keep-awake') && document.querySelector('.keep-awake-indicator') === null`)).toBe(true)
-      await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
-      await wait(page, `document.querySelector('a[href*="/remote/settings"]') !== null`)
-      await page.evaluate(`document.querySelector('a[href*="/remote/settings"]').click()`)
+      await openMachineSettings(page)
       await wait(page, `document.querySelector('input[aria-labelledby="machine-awake-label"]')?.checked === true`)
     } finally { await page.close() }
   }
@@ -282,9 +296,7 @@ test("Machine settings reflect the palette's keep-awake change without reloading
     await wait(page, `document.getElementById('command-palette-option-machine.keepAwake') !== null`)
     await page.evaluate(`document.getElementById('command-palette-option-machine.keepAwake').click()`)
     await wait(page, `window.remoteMutationReport().some(entry => entry.operation === 'keepAwake.set')`)
-    await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
-    await wait(page, `document.querySelector('a[href*="/remote/settings"]') !== null`)
-    await page.evaluate(`document.querySelector('a[href*="/remote/settings"]')?.click()`)
+    await openMachineSettings(page)
     await wait(page, `document.querySelector('input[aria-labelledby="machine-awake-label"]')?.checked === true`)
     await page.evaluate(`document.querySelector('input[aria-labelledby="machine-awake-label"]').click()`)
     await wait(page, `window.remoteMutationReport().filter(entry => entry.operation === 'keepAwake.set').length === 2`)
@@ -328,8 +340,23 @@ async function wait(page: Page, expression: string) {
   throw new Error(`Timed out: ${expression}`)
 }
 async function scrollTranscript(page: Page, edge: "start" | "end") {
-  const point = await page.evaluate(`(() => { const rect = document.querySelector('.workspace__scroll').getBoundingClientRect(); return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } })()`, (value) => { const record = decodeRecord(value); return { x: decodeNumber(record.x), y: decodeNumber(record.y) } })
-  await page.wheel(point.x, point.y, 0, edge === "start" ? -10000 : 10000)
+  await wait(page, `document.querySelectorAll('.workspace__scroll .transcript-navigation__item').length > 0`)
+  const point = await page.evaluate(`(() => {
+    const sc = document.querySelector('.workspace__scroll');
+    const rect = sc.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    for (const frac of [0.25, 0.15, 0.35, 0.5, 0.1]) {
+      const y = rect.top + rect.height * frac;
+      if (sc.contains(document.elementFromPoint(x, y))) return { x, y };
+    }
+    return { x, y: rect.top + rect.height / 2 };
+  })()`, (value) => { const record = decodeRecord(value); return { x: decodeNumber(record.x), y: decodeNumber(record.y) } })
+  for (let pass = 0; pass < 5; pass++) {
+    await page.wheel(point.x, point.y, 0, edge === "start" ? -10000 : 10000)
+    await Bun.sleep(80)
+    const settled = await page.evaluate(`(() => { const el = document.querySelector('.workspace__scroll'); if (!el) return false; return ${edge === "start" ? "el.scrollTop <= 1" : "el.scrollTop + el.clientHeight >= el.scrollHeight - 2"} })()`)
+    if (settled) return
+  }
 }
 
 test("permission display uses readable escaped names and current-Session patterns without changing reply identity", async () => {
@@ -400,10 +427,10 @@ test("guardrail rows, review items, and decision tools show every grade with lit
       await scrollTranscript(page, "end")
       await openReview(page)
       await page.evaluate(`document.querySelector('[data-review-row="rvw_delete"]').click()`)
-      await wait(page, `document.querySelector('${item("rvw_delete")}') !== null && [...document.querySelectorAll('.transcript-tool__name')].some(name => name.textContent.includes('decision'))`)
+      await wait(page, `document.querySelector('${item("rvw_delete")}') !== null && [...document.querySelectorAll('.transcript-tool__name')].some(name => name.textContent.toLowerCase().includes('decision'))`)
       expect(await page.evaluate(`document.querySelector('${item("rvw_delete")} .decision-grades [data-selected="true"]').textContent`)).toContain("Escalate")
       expect(await page.evaluate(`document.querySelectorAll('${item("rvw_delete")} .decision-grades li').length`)).toBe(4)
-      await page.evaluate(`(() => { const block = [...document.querySelectorAll('.transcript-tool')].find(block => block.querySelector('.transcript-tool__name').textContent.includes('decision')); window.gradedTool = block; block.querySelector('button').click() })()`)
+      await page.evaluate(`(() => { const block = [...document.querySelectorAll('.transcript-tool')].find(block => block.querySelector('.transcript-tool__name').textContent.toLowerCase().includes('decision')); window.gradedTool = block; block.querySelector('button').click() })()`)
       await wait(page, `window.gradedTool.querySelectorAll('.decision-grades li').length === 4`)
       expect(await page.evaluate(`window.gradedTool.querySelectorAll('[data-selected="true"]').length`)).toBe(0)
       expect(await page.evaluate(`window.gradedTool.textContent`)).toContain("The helper completed its judgments.")
@@ -420,3 +447,45 @@ test("guardrail rows, review items, and decision tools show every grade with lit
     } finally { await page.close() }
   }
 }, 120_000)
+
+test("Review jumps select only the matching kind, keyboard shortcuts ignore held keys and dispatch once", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.setViewport(375, 812)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&goal=none&review=1&grades=1`)
+    await openReview(page)
+    await wait(page, `document.querySelectorAll('[data-review-row]').length === 5`)
+    const jump = (number: number) => page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-screen', {detail:${number}}))`)
+    const selected = () => page.evaluate(`document.querySelector('.review-box [data-review-row][aria-pressed=true]')?.dataset.reviewRow ?? null`)
+    await jump(89)
+    expect(await selected()).toBe("rvw_question")
+    await wait(page, `(() => {const r = document.querySelector('${item("rvw_question")}').getBoundingClientRect(); return r.height > 0 && r.top < innerHeight && r.bottom > 0})()`)
+    await jump(90)
+    expect(await selected()).toBeNull()
+    expect(await page.evaluate(`document.querySelector('.review-box').innerText`)).toContain("No pending structured request")
+    await jump(91)
+    expect(await selected()).toBe("rvw_delete")
+    await jump(94)
+    expect(await page.evaluate(`document.querySelector('.review-box').innerText`)).toContain("Decision history")
+    expect(await page.evaluate(`document.querySelector('.review-box [data-guardrail-request=grq_graded] time')?.dateTime`)).toBeTruthy()
+    await jump(88)
+    expect(await page.evaluate(`document.querySelector('[data-review-row=rvw_permission]').innerText`)).toContain("Waiting")
+    await page.evaluate(`document.querySelector('[data-review-row=rvw_question]').focus()`)
+    await page.pressKey("End", "End", 35)
+    expect(await page.evaluate(`document.activeElement.dataset.reviewRow`)).toBe("rvw_permission")
+    await page.pressKey("Enter", "Enter", 13)
+    expect(await selected()).toBe("rvw_permission")
+    await page.pressKey("Escape", "Escape", 27)
+    expect(await page.evaluate(`document.activeElement.dataset.reviewRow`)).toBe("rvw_permission")
+    await jump(92)
+    expect(await selected()).toBe("rvw_permission")
+    await page.evaluate(`(() => { const button = document.querySelector('${item("rvw_permission")} [data-decision-key=y]'); button.focus(); button.dispatchEvent(new KeyboardEvent('keydown',{key:'n',repeat:true,bubbles:true})) })()`)
+    await page.pressKey("n", "KeyN", 78, undefined, 8)
+    expect(await page.evaluate(`document.activeElement.dataset.decisionKey`)).toBe("y")
+    expect(await decisions(page)).toEqual([])
+    await page.pressKey("n", "KeyN", 78)
+    await wait(page, `!document.querySelector('[data-review-row=rvw_permission]')`)
+    expect(await decisions(page)).toEqual([{ itemID: "rvw_permission", decision: { kind: "permission", reply: "reject" } }])
+    expect(await page.evaluate(`document.documentElement.scrollWidth - innerWidth`)).toBe(0)
+  } finally { await page.close() }
+}, 30_000)

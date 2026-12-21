@@ -89,3 +89,28 @@ export function readTeamChildren(value: unknown, parentID: string) {
   if (tasks.length !== data.length || tasks.some(task => task.parentID !== parentID || task.sessionID === parentID) || new Set(tasks.map(task => task.sessionID)).size !== tasks.length) return undefined
   return { tasks, ...(typeof next === "string" ? { next } : {}) }
 }
+
+export type TeamShellView = { readonly id: string; readonly ownerID: string; readonly ownerAgent?: string; readonly ownerTitle?: string; readonly cwd?: string; readonly pid?: number; readonly exit?: number; readonly shell?: string; readonly projectID?: string; readonly machineID?: string; readonly machineName?: string; readonly command: string; readonly status: "running" | "exited" | "timeout" | "memory-limit" | "killed"; readonly startedAt: number; readonly completedAt?: number }
+
+export function readTeamShell(value: unknown): TeamShellView | undefined {
+  if (typeof value !== "object" || value === null) return undefined
+  const id = Reflect.get(value, "id")
+  const ownerID = Reflect.get(value, "ownerID")
+  const ownerAgent = Reflect.get(value, "ownerAgent")
+  const ownerTitle = Reflect.get(value, "ownerTitle")
+  const command = Reflect.get(value, "command")
+  const status = Reflect.get(value, "status")
+  const startedAt = Reflect.get(value, "startedAt")
+  const completedAt = Reflect.get(value, "completedAt")
+  if (typeof id !== "string" || typeof ownerID !== "string" || typeof command !== "string" ||
+    !["running", "exited", "timeout", "memory-limit", "killed"].includes(status) || typeof startedAt !== "number" || !Number.isFinite(startedAt)) return undefined
+  const cwd = Reflect.get(value, "cwd")
+  const pid = Reflect.get(value, "pid")
+  const exit = Reflect.get(value, "exit")
+  const shell = Reflect.get(value, "shell")
+  const projectID = Reflect.get(value, "projectID")
+  return { id, ownerID, ...(typeof cwd === "string" ? { cwd } : {}), ...(typeof shell === "string" ? { shell } : {}),
+    ...(typeof projectID === "string" ? { projectID } : {}), ...(Number.isSafeInteger(pid) && pid > 0 ? { pid } : {}), ...(Number.isSafeInteger(exit) ? { exit } : {}),
+    ...(typeof ownerAgent === "string" ? { ownerAgent } : {}), ...(typeof ownerTitle === "string" ? { ownerTitle } : {}), command, status,
+    startedAt, ...(typeof completedAt === "number" && Number.isFinite(completedAt) ? { completedAt } : {}) } as TeamShellView
+}

@@ -158,6 +158,7 @@ fn saving_a_transcript_attachment_preserves_its_owner_and_digest(cx: &mut TestAp
         origin: None,
         activity: 0,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,
@@ -389,6 +390,7 @@ fn transcript_retains_content_and_expanded_disclosure_across_reconnect_and_reval
         origin: None,
         activity: 0,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,
@@ -696,6 +698,7 @@ fn queued_prompts_show_undo_and_edit_icons_and_undo_uses_the_pending_remove_inte
         origin: None,
         activity: 0,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,
@@ -707,6 +710,7 @@ fn queued_prompts_show_undo_and_edit_icons_and_undo_uses_the_pending_remove_inte
         value: vec![ui::PendingInput {
             id: "msg_queued".into(),
             text: "queued prompt".into(),
+            edit_revision: Some(0),
             delivery: ui::PendingDelivery::Queue,
         }],
     });
@@ -722,6 +726,11 @@ fn queued_prompts_show_undo_and_edit_icons_and_undo_uses_the_pending_remove_inte
     let edit = window.debug_bounds("message-edit-msg_queued").unwrap();
     let undo = window.debug_bounds("message-undo-msg_queued").unwrap();
     assert!(undo.top() >= queued.bottom() && edit.top() >= queued.bottom());
+    window.simulate_click(edit.center(), Default::default());
+    assert!(
+        actions.borrow().is_empty(),
+        "opening Edit must not withdraw the message"
+    );
     window.simulate_click(undo.center(), Default::default());
     assert!(matches!(
         &actions.borrow()[..],
@@ -794,6 +803,7 @@ fn focus_tool(id: &str, name: &str, status: &str) -> ui::MessagePart {
 
 #[derive(Default)]
 struct FocusSheet {
+    presentation: Presentation,
     state: ui::State,
     session: Vec<ui::Message>,
     saved: Rc<RefCell<Vec<Saved>>>,
@@ -813,7 +823,7 @@ impl Render for FocusSheet {
                 &units,
                 None,
                 Some(gpui::div().child("Decision dock").into_any_element()),
-                Presentation::default(),
+                self.presentation,
                 ycoding_desktop::presentation::shell_palette("dark", true),
                 false,
                 Rc::new(|_: Intent| {}),
@@ -976,6 +986,42 @@ fn focus_prompts_use_body_lines_and_show_delivery_and_step_metadata(cx: &mut Tes
 }
 
 #[gpui::test]
+fn focus_text_preferences_preserve_distinct_prompt_and_reply_lines(cx: &mut TestAppContext) {
+    use ycoding_desktop::presentation::TextSize;
+    let session = vec![
+        message("ask", true, "Review paging"),
+        message("answer", false, "Done"),
+    ];
+    let (view, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state: interactive_state(session.clone()),
+        session,
+        ..Default::default()
+    });
+    for (size, prompt, reply) in [
+        (TextSize::Small, 20.3, 20.3),
+        (TextSize::Large, 26.1, 26.1),
+        (TextSize::Default, 22., 23.2),
+    ] {
+        view.update(cx, |sheet, cx| {
+            sheet.presentation.text_size = size;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("transcript-4-ask-0").unwrap().size.height,
+            cx.update(|window, _| window.pixel_snap(gpui::px(prompt)))
+        );
+        assert_eq!(
+            cx.debug_bounds("transcript-4-answer-0-0")
+                .unwrap()
+                .size
+                .height,
+            cx.update(|window, _| window.pixel_snap(gpui::px(reply)))
+        );
+    }
+}
+
+#[gpui::test]
 fn focus_groups_sent_images_in_attachment_order(cx: &mut TestAppContext) {
     let text = "[Image 2] [Image 7] Compare with [Image 1]";
     let mut prompt = message("photos", true, text);
@@ -1009,6 +1055,7 @@ fn focus_groups_sent_images_in_attachment_order(cx: &mut TestAppContext) {
         origin: None,
         activity: 1,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,
@@ -1036,6 +1083,7 @@ fn focus_groups_sent_images_in_attachment_order(cx: &mut TestAppContext) {
         session,
         interaction: ui,
         saved: output,
+        presentation: Presentation::default(),
     });
     cx.run_until_parked();
     for (_, bytes) in images {
@@ -1303,6 +1351,7 @@ fn desktop_atelier_focus_shows_resident_steps_and_notices_without_details(cx: &m
         origin: None,
         activity: 2_200,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,
@@ -1468,6 +1517,7 @@ fn reaction_state(running: bool) -> ui::State {
         origin: None,
         activity: 0,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,

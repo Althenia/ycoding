@@ -2288,11 +2288,17 @@ message plugin_list_Result {
 }
 
 message plugin_list_Result_data {
-  repeated Plugin_Info items = 1;
+  repeated Plugin_Info items = 1 [(ycoding.v5.constraints) = { count_max: 200 }];
+}
+
+message Plugin_Info_tools {
+  repeated LosslessString items = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 count_max: 256 }];
 }
 
 message Plugin_Info {
-  required LosslessString id = 1;
+  required LosslessString id = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional Plugin_Kind kind = 2;
+  optional Plugin_Info_tools tools = 3;
 }
 
 message project_current_Request {
@@ -2749,6 +2755,7 @@ message Skill_Info {
   optional Skill_Conflicts conflicts = 6;
   required LosslessString location = 7;
   required LosslessString content = 8;
+  optional Skill_Source source = 10;
 }
 
 message UsageDashboard_Input {
@@ -4063,11 +4070,6 @@ service server_usage {
       sensitivity: PRIVATE
     };
   }
-}
-
-enum ConfigurationScope {
-  CONFIGURATIONSCOPE_GLOBAL = 1 [(ycoding.v5.domain_label) = "global"];
-  CONFIGURATIONSCOPE_PROJECT = 2 [(ycoding.v5.domain_label) = "project"];
 }
 
 message ConfigurationTarget {

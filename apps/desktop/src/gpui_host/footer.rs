@@ -16,7 +16,7 @@ pub(super) struct FooterMetrics {
 }
 
 pub(super) fn footer_metrics(width: f32) -> FooterMetrics {
-    if width < 768. {
+    if width < 1100. {
         FooterMetrics {
             gap: GAP_COMPACT,
             inset: INSET_COMPACT,
@@ -27,6 +27,18 @@ pub(super) fn footer_metrics(width: f32) -> FooterMetrics {
             inset: INSET,
         }
     }
+}
+
+pub(super) fn shows_footer_connection_for(
+    page: Page,
+    atelier_view: crate::atelier::View,
+    has_session: bool,
+    has_dot_thread: bool,
+    tools_open: bool,
+) -> bool {
+    !tools_open
+        && page == Page::Chat
+        && (!has_session || has_dot_thread || atelier_view == crate::atelier::View::Focus)
 }
 
 pub(super) fn visible_for_width(id: &str, width: f32) -> bool {
@@ -711,22 +723,34 @@ impl Desktop {
                 left.insert(usize::from(changing).min(left.len()), item);
             }
         }
+        let connected = self.state.connection.revision().is_some();
+        let show_connection = shows_footer_connection_for(
+            self.state.page,
+            self.atelier_view,
+            self.state.chat.session.is_some(),
+            self.state.dot_thread.is_some(),
+            self.tools.is_some(),
+        );
         let phase = phase(
             self.state.chat.session.as_ref().filter(|_| {
                 self.state.page == Page::Chat
                     && self.state.dot_thread.is_none()
                     && self.tools.is_none()
             }),
-            self.state.connection.revision().is_some(),
-        );
+            connected,
+        )
+        .filter(|phase| !(show_connection && connected && *phase == Phase::Ready));
         let metrics = footer_metrics(width);
         let phase_width = phase.map_or(0., |phase| {
             13. + phase.label().chars().count() as f32 * CHAR + metrics.gap
         });
-        let connected = self.state.connection.revision().is_some();
         let conn_item =
             connection_item(connected, view::connection_activity(&self.state.connection));
-        let conn_width = 17. + conn_item.width() + metrics.gap;
+        let conn_width = if show_connection {
+            17. + conn_item.width() + metrics.gap
+        } else {
+            0.
+        };
         let shortcuts = Item::new("footer-shortcuts", None, SHORTCUTS, Tone::Strong);
         left.retain(|item| visible_for_width(item.id, width));
         let right: Vec<Item> = right
@@ -774,7 +798,10 @@ impl Desktop {
                     .min_w_0()
                     .overflow_hidden()
                     .children(phase.map(|phase| self.footer_phase(phase, palette)))
-                    .child(self.footer_connection(&conn_item, connected, palette))
+                    .children(
+                        show_connection
+                            .then(|| self.footer_connection(&conn_item, connected, palette)),
+                    )
                     .children(left.iter().map(|item| self.footer_item(item, palette))),
             )
             .child(
@@ -935,6 +962,7 @@ mod tests {
             origin: None,
             activity: 1,
             archived: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known: true,
@@ -1172,6 +1200,8 @@ mod tests {
             origin: None,
             activity: 0,
             archived: false,
+            removed: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known,
@@ -1259,5 +1289,91 @@ mod tests {
         for id in ["composer-agent", "commands", "footer-shortcuts"] {
             assert!(visible_for_width(id, 480.), "{id} always stays visible");
         }
+    }
+
+    #[test]
+    fn footer_connection_is_confined_to_focus_while_shared_footer_stays_on_every_page() {
+        assert!(shows_footer_connection_for(
+            Page::Chat,
+            crate::atelier::View::Focus,
+            true,
+            false,
+            false
+        ));
+        assert!(shows_footer_connection_for(
+            Page::Chat,
+            crate::atelier::View::Canvas,
+            false,
+            false,
+            false
+        ));
+        assert!(!shows_footer_connection_for(
+            Page::Chat,
+            crate::atelier::View::Canvas,
+            true,
+            false,
+            false
+        ));
+        assert!(!shows_footer_connection_for(
+            Page::Chat,
+            crate::atelier::View::Timeline,
+            true,
+            false,
+            false
+        ));
+        for page in [
+            Page::Sessions,
+            Page::Settings,
+            Page::Usage,
+            Page::Projects,
+            Page::Workspaces,
+            Page::Team,
+        ] {
+            assert!(
+                !shows_footer_connection_for(
+                    page,
+                    crate::atelier::View::Focus,
+                    false,
+                    false,
+                    false
+                ),
+                "{page:?} must not render the Focus-only connection item"
+            );
+        }
+    }
+
+    #[test]
+    fn focus_footer_keeps_security_controls_accessible_at_950() {
+        let policy = policy(ui::ExecutionMode::Sandboxed, false);
+        let (mut left, mut right) = items(&Facts {
+            agent: Some("Default agent".into()),
+            model: Some("gpt-5.4-mini".into()),
+            policy: Some(&policy),
+            ..Facts::default()
+        });
+        let width = 950.;
+        let metrics = footer_metrics(width);
+        assert_eq!((metrics.gap, metrics.inset), (GAP_COMPACT, INSET_COMPACT));
+        left.retain(|item| visible_for_width(item.id, width));
+        right.retain(|item| visible_for_width(item.id, width));
+        let conn = connection_item(true, "Connected");
+        let conn_width = 17. + conn.width() + metrics.gap;
+        let shortcuts = Item::new("footer-shortcuts", None, SHORTCUTS, Tone::Strong);
+        let fitted = fit_with(
+            left,
+            &right,
+            width - conn_width - shortcuts.width() - metrics.gap,
+            metrics.gap,
+            metrics.inset,
+        );
+        let ids: Vec<&str> = fitted.iter().map(|item| item.id).collect();
+        assert!(
+            ids.contains(&"composer-approval"),
+            "Approval must stay accessible at 950px: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"composer-execution"),
+            "Execution mode (Sandboxed) must stay accessible at 950px: {ids:?}"
+        );
     }
 }

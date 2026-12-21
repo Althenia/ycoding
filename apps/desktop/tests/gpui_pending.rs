@@ -42,6 +42,7 @@ fn pending_actions_are_keyboard_accessible(cx: &mut TestAppContext) {
         origin: None,
         activity: 0,
         archived: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,
@@ -52,11 +53,13 @@ fn pending_actions_are_keyboard_accessible(cx: &mut TestAppContext) {
         revision: 7,
         value: vec![
             ui::PendingInput {
+                edit_revision: None,
                 id: "msg_12345678-1234-4abc-8def-123456789abc".into(),
                 text: "Queued text".into(),
                 delivery: ui::PendingDelivery::Queue,
             },
             ui::PendingInput {
+                edit_revision: None,
                 id: "msg_second".into(),
                 text: "A long pending message\n".repeat(120),
                 delivery: ui::PendingDelivery::Steer,

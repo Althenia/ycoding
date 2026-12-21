@@ -46,6 +46,8 @@ fn row(id: &str, title: &str) -> SessionRow {
         origin: None,
         activity: 1,
         archived: false,
+        removed: false,
+        removed: false,
         pinned: false,
         ordinary: true,
         status_known: true,
@@ -433,6 +435,28 @@ fn keyboard_navigation_wraps_and_one_activation_runs_once() {
     assert_eq!(state.query, "");
     state.key("Escape", flat.len());
     assert!(!state.is_open());
+}
+
+#[test]
+fn pointer_selection_requires_a_visible_current_action_and_settles_only_once() {
+    let owner = session_owner("ses_a");
+    let list = actions(&context(&[], Some(&owner)));
+    let selected = Run::Command {
+        name: "compact",
+        session: Some("ses_a".into()),
+    };
+    let mut state = PaletteState::default();
+    state.open();
+    state.set_query("no such command".into());
+    assert_eq!(state.click(&list, &selected, Some("ses_a")), None);
+    state.set_query("compact".into());
+    assert_eq!(state.click(&list, &selected, Some("ses_b")), None);
+    assert!(state.is_open());
+    assert_eq!(
+        state.click(&list, &selected, Some("ses_a")),
+        Some(selected.clone())
+    );
+    assert_eq!(state.click(&list, &selected, Some("ses_a")), None);
 }
 
 #[test]

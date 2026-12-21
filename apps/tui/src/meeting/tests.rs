@@ -871,3 +871,345 @@ fn capabilities_fallback_issue_names_provider_and_rpc_error_disables_start() {
     let retry = take(&mut failed, "meeting.capabilities");
     assert_eq!(retry.call.operation, "meeting.capabilities");
 }
+
+#[test]
+fn voice_routes_validate_redact_and_select_without_exposing_tokens() {
+    let valid_token = "a".repeat(64);
+    let revision = "c".repeat(64);
+    let leaked_label = format!("Studio {}", "d".repeat(64));
+    let caps = Capabilities::from_value(json!({
+        "voice_enabled": true,
+        "voice_configured": true,
+        "voice_provider": "google",
+        "voice_profile": "legacy-profile",
+        "voice_routes": {
+            "revision": revision,
+            "choices": [
+                {"provider": "google", "label": "Studio", "model": "gemini-4-live", "token": valid_token, "selected": true},
+                {"provider": "other", "label": "Unknown", "model": "other", "token": "b".repeat(64), "selected": false},
+                {"provider": "google", "label": "Corrupt", "model": "live", "token": "z".repeat(64), "selected": false},
+                {"provider": "google", "label": leaked_label, "model": "live", "token": "d".repeat(64), "selected": false}
+            ]
+        }
+    }));
+    let debug = format!("{caps:?}");
+    assert!(!debug.contains(&valid_token));
+    assert!(!debug.contains(&revision));
+    assert!(caps.voice_ready());
+    assert!(caps.voice_profile.is_none());
+    let routes = caps.voice_routes.as_ref().unwrap();
+    assert_eq!(routes.choices.len(), 1);
+    assert_eq!(
+        caps.selected_voice_route().map(|r| r.token.as_str()),
+        Some(valid_token.as_str())
+    );
+    assert_eq!(caps.voice_route_provider(), Some(Provider::GeminiLive));
+    assert_eq!(caps.voice_short(), "Google Live · Studio");
+    assert!(!caps.voice_short().contains(&valid_token));
+
+    let empty = Capabilities::from_value(json!({
+        "voice_enabled": true,
+        "voice_configured": true,
+        "voice_provider": "openai",
+        "voice_routes": {
+            "choices": [
+                {"provider": "openai", "label": "Bad", "model": "live", "token": "INVALID", "selected": true}
+            ]
+        }
+    }));
+    assert!(!empty.voice_ready());
+    assert!(empty.selected_voice_route().is_none());
+}
+
+#[test]
+fn contract_opt_in_gates_meeting_reads_and_never_writes() {
+    let mut caps_body = json!({"include_voice_routes": true, "query": {}});
+    sanitize_request("meeting.capabilities", &mut caps_body, false);
+    assert_eq!(caps_body, json!({"query": {}}));
+
+    let mut caps_match = json!({"query": {}});
+    sanitize_request("meeting.capabilities", &mut caps_match, true);
+    assert_eq!(
+        caps_match,
+        json!({"include_voice_routes": true, "query": {}})
+    );
+
+    for op in ["meeting.snapshot", "meeting.intelligence"] {
+        let mut body =
+            json!({"meeting_id": "meet_1", "include_transcript_channels": true, "query": {}});
+        sanitize_request(op, &mut body, false);
+        assert_eq!(body, json!({"meeting_id": "meet_1", "query": {}}));
+
+        let mut matched = json!({"meeting_id": "meet_1", "query": {}});
+        sanitize_request(op, &mut matched, true);
+        assert_eq!(
+            matched,
+            json!({"meeting_id": "meet_1", "include_transcript_channels": true, "query": {}})
+        );
+    }
+
+    for write_op in [
+        "meeting.start",
+        "meeting.control",
+        "meeting.speak",
+        "meeting.leave",
+    ] {
+        let mut body = json!({
+            "request_id": "req_1",
+            "include_voice_routes": true,
+            "include_transcript_channels": true,
+            "query": {}
+        });
+        sanitize_request(write_op, &mut body, true);
+        assert_eq!(body, json!({"request_id": "req_1", "query": {}}));
+    }
+
+    let mut app = app();
+    open(&mut app);
+    let caps_job = take(&mut app, "meeting.capabilities");
+    assert_eq!(caps_job.call.request["include_voice_routes"], json!(true));
+    assert!(
+        caps_job
+            .call
+            .request
+            .get("include_transcript_channels")
+            .is_none()
+    );
+    reply(&mut app, caps_job, ready_caps());
+
+    let snap_job = take(&mut app, "meeting.snapshot");
+    assert_eq!(
+        snap_job.call.request["include_transcript_channels"],
+        json!(true)
+    );
+    assert!(snap_job.call.request.get("include_voice_routes").is_none());
+    reply(&mut app, snap_job, room("listening", 1));
+
+    press(&mut app, Item::Transcript);
+    let intel_job = take(&mut app, "meeting.intelligence");
+    assert_eq!(
+        intel_job.call.request["include_transcript_channels"],
+        json!(true)
+    );
+}
+
+#[test]
+fn transcript_channels_retain_provenance_only_for_same_segment_and_source() {
+    let mut app = live();
+    press(&mut app, Item::Transcript);
+    let first = take(&mut app, "meeting.intelligence");
+    reply(
+        &mut app,
+        first,
+        json!({
+            "meeting_id": "meet_1",
+            "segments": [{
+                "id": "s1",
+                "source": "remote",
+                "text": "Launch on Monday",
+                "original_text": "Launch on Monday",
+                "translated_text": "เปิดตัววันจันทร์",
+                "target_language": "th",
+                "provider": "google",
+                "model": "paired"
+            }],
+            "findings": [],
+            "proposals": []
+        }),
+    );
+
+    press(&mut app, Item::Refresh);
+    let _snap = take(&mut app, "meeting.snapshot");
+    reply(&mut app, _snap, room("listening", 2));
+    let same = take(&mut app, "meeting.intelligence");
+    reply(
+        &mut app,
+        same,
+        json!({
+            "meeting_id": "meet_1",
+            "segments": [
+                {"id": "s1", "source": "remote", "text": "Launch on Monday"},
+                {"id": "s1", "source": "microphone", "text": "Launch on Monday"},
+                {"id": "s2", "source": "remote", "text": "Launch on Monday"}
+            ],
+            "findings": [],
+            "proposals": []
+        }),
+    );
+    let segs = app.meeting.notes["segments"].as_array().unwrap();
+    assert_eq!(segs[0]["translated_text"], "เปิดตัววันจันทร์");
+    assert_eq!(segs[0]["target_language"], "th");
+    assert_eq!(segs[0]["provider"], "google");
+    assert_eq!(segs[0]["model"], "paired");
+    assert!(segs[1].get("translated_text").is_none());
+    assert!(segs[2].get("translated_text").is_none());
+}
+
+#[test]
+fn live_partial_and_audio_ignore_paused_disconnected_and_finalized_segments() {
+    let mut app = live();
+    app.meeting.room["partial_transcript"] = json!("Draft speech");
+    app.meeting.room["partial_segment_id"] = json!("s1");
+    assert_eq!(app.meeting.live_partial(), Some("Draft speech"));
+    assert!(app.meeting.has_audio());
+
+    app.meeting.notes = json!({
+        "meeting_id": "meet_1",
+        "segments": [{"id": "s1", "source": "remote", "text": "Final speech"}],
+        "findings": [],
+        "proposals": []
+    });
+    assert_eq!(app.meeting.live_partial(), None);
+    assert!(app.meeting.has_audio());
+
+    app.meeting.notes["segments"] = json!([
+        {"id": "s1", "source": "remote", "text": "Final speech"},
+        {"id": "g1", "source": "gap", "text": "Connection lost"}
+    ]);
+    assert!(!app.meeting.has_audio());
+
+    app.meeting.room["partial_segment_id"] = json!("s2");
+    app.meeting.room["reason"] = json!("Paused");
+    assert_eq!(app.meeting.live_partial(), None);
+    assert!(!app.meeting.has_audio());
+    assert!(!app.meeting.can_speak());
+
+    app.meeting.room["reason"] = json!("Track lost");
+    assert_eq!(app.meeting.live_partial(), None);
+    assert!(!app.meeting.has_audio());
+    assert!(!app.meeting.can_speak());
+}
+
+#[test]
+fn transcript_renders_channels_and_capture_metadata_without_leaking_tokens() {
+    let mut app = live();
+    app.meeting.room["source"] = json!("meet-tab");
+    app.meeting.room["include_mic"] = json!(false);
+    app.meeting.room["partial_transcript"] = json!("Still talking");
+    app.meeting.room["partial_segment_id"] = json!("s2");
+    press(&mut app, Item::Transcript);
+    let intel = take(&mut app, "meeting.intelligence");
+    reply(
+        &mut app,
+        intel,
+        json!({
+            "meeting_id": "meet_1",
+            "segments": [{
+                "id": "s1",
+                "source": "remote",
+                "text": "Launch on Monday",
+                "original_text": "Launch on Monday",
+                "translated_text": "เปิดตัววันจันทร์",
+                "target_language": "th",
+                "provider": "google",
+                "model": "paired"
+            }],
+            "findings": [],
+            "proposals": []
+        }),
+    );
+    let transcript = frame(&app);
+    assert!(transcript.contains("Remote / Meet tab"), "{transcript}");
+    assert!(transcript.contains("Launch on Monday"), "{transcript}");
+    assert!(transcript.contains("เปิดตัววันจันทร์"), "{transcript}");
+    assert!(transcript.contains("Still talking"), "{transcript}");
+
+    app.press(Key::Escape, SIZE);
+    press(&mut app, Item::Activity);
+    let activity = frame(&app);
+    assert!(activity.contains("Meet tab · Mic off"), "{activity}");
+}
+
+#[test]
+fn selected_voice_route_fails_closed_when_none_selected_or_token_stale() {
+    let first_token = "1".repeat(64);
+    let second_token = "2".repeat(64);
+    let stale_token = "9".repeat(64);
+    let none_selected = Capabilities::from_value(json!({
+        "voice_enabled": true,
+        "voice_configured": true,
+        "voice_provider": "openai",
+        "voice_routes": {
+            "choices": [
+                {"provider": "openai", "label": "Primary", "model": "gpt-live-1.1", "token": first_token, "selected": false},
+                {"provider": "google", "label": "Backup", "model": "gemini-4-live", "token": second_token, "selected": false}
+            ]
+        }
+    }));
+    assert!(none_selected.selected_voice_route().is_none());
+    assert!(none_selected.voice_route_provider().is_none());
+    assert!(!none_selected.voice_ready());
+
+    let explicit = Capabilities::from_value(json!({
+        "voice_enabled": true,
+        "voice_configured": true,
+        "voice_provider": "openai",
+        "voice_routes": {
+            "choices": [
+                {"provider": "openai", "label": "Primary", "model": "gpt-live-1.1", "token": first_token, "selected": true},
+                {"provider": "google", "label": "Backup", "model": "gemini-4-live", "token": second_token, "selected": false}
+            ]
+        }
+    }));
+    assert!(explicit.voice_ready());
+    assert_eq!(
+        explicit
+            .selected_voice_route_by_token(&second_token)
+            .map(|r| r.label.as_str()),
+        Some("Backup")
+    );
+    assert!(
+        explicit
+            .selected_voice_route_by_token(&stale_token)
+            .is_none()
+    );
+    assert_eq!(explicit.voice_route_choices().len(), 2);
+}
+
+#[test]
+fn transcript_channel_switching_filters_original_translated_and_both() {
+    let mut app = live();
+    press(&mut app, Item::Transcript);
+    let intel = take(&mut app, "meeting.intelligence");
+    reply(
+        &mut app,
+        intel,
+        json!({
+            "meeting_id": "meet_1",
+            "segments": [{
+                "id": "s1",
+                "source": "remote",
+                "text": "Launch on Monday",
+                "original_text": "Launch on Monday",
+                "translated_text": "เปิดตัววันจันทร์",
+                "target_language": "th",
+                "provider": "google",
+                "model": "paired"
+            }],
+            "findings": [],
+            "proposals": []
+        }),
+    );
+
+    let both = frame(&app);
+    assert!(both.contains("Both"), "{both}");
+    assert!(both.contains("Original · Launch on Monday"), "{both}");
+    assert!(both.contains("Translated · เปิดตัววันจันทร์"), "{both}");
+
+    app.press(Key::Char('c'), SIZE);
+    let original = frame(&app);
+    assert!(original.contains("Original"), "{original}");
+    assert!(original.contains("Launch on Monday"), "{original}");
+    assert!(!original.contains("เปิดตัววันจันทร์"), "{original}");
+
+    app.press(Key::Tab, SIZE);
+    let translated = frame(&app);
+    assert!(translated.contains("Translated"), "{translated}");
+    assert!(!translated.contains("Launch on Monday"), "{translated}");
+    assert!(translated.contains("เปิดตัววันจันทร์"), "{translated}");
+
+    app.press(Key::Char('c'), SIZE);
+    let wrapped = frame(&app);
+    assert!(wrapped.contains("Original · Launch on Monday"), "{wrapped}");
+    assert!(wrapped.contains("Translated · เปิดตัววันจันทร์"), "{wrapped}");
+}

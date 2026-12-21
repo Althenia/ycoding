@@ -242,6 +242,54 @@ fn participant_session_is_separate_and_cannot_be_rebound_by_replay() {
 }
 
 #[test]
+fn translated_segment_reopens_with_immutable_channels_beside_legacy_speech() {
+    const TRANSLATED: &str = r#"{"id":"translated","meetingID":"m","sequence":2,"source":"remote","speakerID":"remote","startMs":400,"endMs":600,"rawText":"Hello","text":"Hello","state":"final","model":"gemini-4-live-translate","createdAt":"2026-01-01T00:00:00.000Z","originalText":"สวัสดี","translatedText":"Hello","targetLanguage":"en","provider":"google"}"#;
+    let fixture = Fixture::new();
+    let store = meeting::initialize(fixture.file(), Metadata::new([9; 16], 1)).unwrap();
+    store
+        .submit(|tx| {
+            meeting::create_meeting(
+                tx,
+                &json(r#"{"id":"m","title":"Design","sessionID":"session"}"#),
+                fixture::NOW,
+            )?;
+            meeting::put_segment(tx, &json(fixture::SEGMENT))?;
+            meeting::put_segment(tx, &json(TRANSLATED))?;
+            meeting::correct_segment(tx, &"translated".into(), &"Edited".into())?;
+            meeting::put_segment(tx, &json(TRANSLATED))
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    for name in [
+        "originalText",
+        "translatedText",
+        "targetLanguage",
+        "provider",
+    ] {
+        let altered = changed(json(TRANSLATED), name, JsonValue::String("other".into()));
+        assert!(
+            store
+                .submit(move |tx| meeting::put_segment(tx, &altered))
+                .unwrap()
+                .wait()
+                .is_err()
+        );
+    }
+    store.shutdown().unwrap();
+    let reopened = meeting::open(fixture.file()).unwrap();
+    let segments = meeting::segments(&reopened.snapshot().unwrap(), &"m".into(), -1, 10).unwrap();
+    assert_eq!(
+        segments,
+        [
+            json(fixture::SEGMENT),
+            changed(json(TRANSLATED), "text", JsonValue::String("Edited".into()))
+        ]
+    );
+    reopened.shutdown().unwrap();
+}
+
+#[test]
 fn segment_replay_correction_promotion_sequence_and_restart_match_sqlite() {
     let fixture = Fixture::new();
     let store = meeting::initialize(fixture.file(), Metadata::new([9; 16], 1)).unwrap();

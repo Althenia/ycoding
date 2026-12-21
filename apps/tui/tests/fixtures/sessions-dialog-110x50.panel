@@ -95,7 +95,7 @@ panel 0 0 110 50
 ~1:-/07080b 108:101115/07080b 1:-/07080b
 |
 ~110:-/0a0b0e
-| Build   ϟ test/Test Model   Approval: Always Ask   Sandboxed   Goal off             ⌃x⇧u usage   ⌃p commands
-~1:-/0a0b0e 5:5c5d62/0a0b0eb 3:-/0a0b0e 1:3a3b41/0a0b0eb 1:-/0a0b0e 9:5c5d62/0a0b0e 1:-/0a0b0e 5:5c5d62/0a0b0e 3:-/0a0b0e 9:694a42/0a0b0e 1:-/0a0b0e 6:694a42/0a0b0e 1:-/0a0b0e 3:694a42/0a0b0e 3:-/0a0b0e 9:505258/0a0b0e 3:-/0a0b0e 4:505258/0a0b0e 1:-/0a0b0e 3:505258/0a0b0e 13:-/0a0b0e 4:5c5d62/0a0b0eb 1:-/0a0b0e 5:3a3b41/0a0b0e 3:-/0a0b0e 2:5c5d62/0a0b0eb 1:-/0a0b0e 8:3a3b41/0a0b0e 1:-/0a0b0e
+| Build   ϟ test/Test Model   Approval: Always Ask              gfx:kitty   ⌃x⇧u usage   ⌃p commands   F1 keys
+~1:-/0a0b0e 5:5c5d62/0a0b0eb 3:-/0a0b0e 1:3a3b41/0a0b0eb 1:-/0a0b0e 9:5c5d62/0a0b0e 1:-/0a0b0e 5:5c5d62/0a0b0e 3:-/0a0b0e 9:694a42/0a0b0e 1:-/0a0b0e 6:694a42/0a0b0e 1:-/0a0b0e 3:694a42/0a0b0e 14:-/0a0b0e 9:3a3b41/0a0b0e 3:-/0a0b0e 4:5c5d62/0a0b0eb 1:-/0a0b0e 5:3a3b41/0a0b0e 3:-/0a0b0e 2:5c5d62/0a0b0eb 1:-/0a0b0e 8:3a3b41/0a0b0e 3:-/0a0b0e 2:5c5d62/0a0b0eb 1:-/0a0b0e 4:3a3b41/0a0b0e 1:-/0a0b0e
 |
 ~110:-/0a0b0e

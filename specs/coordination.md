@@ -18,7 +18,7 @@ Schema owns the wire shapes and durable events. Core owns Project storage, membe
 | --- | --- | --- |
 | `coordination.settings` | — | Resolved user-level delegated-decision policy |
 | `coordination.list` | — | Project summaries |
-| `coordination.create` | `name`, `masterSessionID`, `memberSessionIDs` | Project detail |
+| `coordination.create` | `name`, `masterSessionID`, `memberSessionIDs`, optional `outcome` | Project detail |
 | `coordination.get` | `groupID` | Project detail |
 | `coordination.board` | `groupID` | Read-only Board with nodes, tasks, handoffs and reviews |
 | `coordination.continuity` | `groupID`, optional `sinceRevision` | [Bounded Project snapshot](#project-continuity) or an unchanged receipt |
@@ -28,7 +28,7 @@ Schema owns the wire shapes and durable events. Core owns Project storage, membe
 | `coordination.detach` | `groupID`, `sessionID` | `sessionID`, `removed: true` |
 | [`coordination.memberExecution`](#member-execution-control) (local client only) | `groupID`, `masterSessionID`, `revision`, `execution`, `memberCount` | Execution readback for each current member |
 
-Data responses use `{ data }`. Revision conflicts and invalid membership are explicit failures. Omitted update fields retain their values. Supplied member lists and settings replace their previous values. Settings contain `concurrency` (positive integer or null) and optional `delegatedDecisions` narrowing. New Projects default to null concurrency and inherited decision policy.
+Data responses use `{ data }`. Revision conflicts and invalid membership are explicit failures. Omitted update fields retain their values. Supplied member lists and settings replace their previous values. Settings contain `concurrency` (positive integer or null) and optional `delegatedDecisions` narrowing. New Projects default to null concurrency and inherited decision policy. `coordination.create` accepts an optional `outcome` (non-whitespace string of 1 to 2,000 UTF-16 code units; omitted when unset) that persists atomically with the Project record, is returned on `coordination.create` and `coordination.get` Project detail when set, and survives `coordination.update` and store reopen. Initial `outcome` is inert Project metadata: it creates no tracked work, Goal, permission, or prompt input and triggers no automatic dispatch. Existing Projects without a stored `outcome` omit the field unchanged.
 
 Creating a Session for a Project composes `session.create` at the chosen Location with `coordination.create` for a new Master or `coordination.attach` for a new member. The Location can be any authorized directory, with or without version control. The backend records the actual directory; the coordination group does not derive its identity from Git. `coordination.attach` acts as the recorded Master with the Master as default owner. It uses the root Session's recorded Location without changing its state. An identical retry returns `reconciled: true`. `coordination.detach` refuses while the member has active work or pending requests in its family; successful detachment keeps the Session, Location and both histories. `coordination.update` is a revision-bound replacement of group metadata and any supplied roster. Deleting a member Session removes its membership. Deleting the Master Session deletes its Project. Deleting only the Project preserves all Sessions and their histories.
 
@@ -121,7 +121,7 @@ Core derives model context from the current binding, not from the request text o
 
 Each worker checkpoint identifies the earliest outstanding Board assignment or the last recorded task in this membership. The state distinguishes dependency blocks, pending input, active work, reviews, stops and uncertainty. A task result is not independent verification. Native receipts and current state supersede notes. When dispatch cannot be confirmed, inspect the destination and existing receipt instead of replaying the operation. The read contains no transcript, assignment body, tool arguments, permission details, private scratchpad or recalled memory.
 
-The read preserves the full objective and acceptance check of every included item. It limits evidence to 500 characters and sets `truncated` when it shortens evidence or omits older closed work. Use `work` with the exact ID for the full record. Older archives without a recent-ID list use a bounded work-ID window rather than claiming chronological order.
+The read preserves the full objective and acceptance check of every included item. It limits evidence to 500 characters and sets `truncated` when it shortens evidence or omits older closed work. For runner model-context injection, the 32 KiB budget counts escaped UTF-8 bytes including headers; valid overflow does not fail dispatch, retaining whole role-scoped entries with discoverable omissions under unchanged full scoped revision fences while leaving full stored records unaffected and granting no new tool rights (`project continuity` leaves a receipt and `work` remains Master-only). Older archives without a recent-ID list use a bounded work-ID window rather than claiming chronological order.
 
 ## Member execution control
 

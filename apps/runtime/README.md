@@ -249,7 +249,7 @@ Each native `event.subscribe` stream reads a strict feed subscriber with a bound
 
 The native client resumes from its last durable `sequence` through `session.log` with `after`, which replays missed durable events without gaps or duplicates. `tests/events.rs` drives overflow with a late same-scope sibling through the wire. Clients that only need Recall, lifecycle, or execution history use the paged [`session.log.read`](../../specs/session.md#runtime-observations) operation instead.
 
-A connector connection also sends `InventoryInvalidated` once it is established. When the derived views still lag at that moment, the connector keeps one invalidation pending and sends it on the first view-progress commit; when the views are current it sends nothing more. `tests/connector_view_push.rs` covers both cases.
+A connector connection also sends `InventoryInvalidated` once it is established. When the derived views still lag at that moment, the connector keeps one invalidation pending and sends it on the first view-progress commit; when the views are current it sends nothing more. A local archive or restore also invalidates remote inventory once the views are current, even for a Session with no live subscription. Repeating the same change publishes no new lifecycle event. `tests/connector_view_push.rs` covers these cases.
 
 ## Dots conversations
 

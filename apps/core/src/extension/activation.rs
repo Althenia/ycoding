@@ -418,28 +418,74 @@ impl Activation {
     pub async fn declared_plugins(&self) -> Vec<plugin::Info> {
         self.parent_extensions()
             .into_iter()
-            .filter_map(|extension| extension.declared_id().cloned())
-            .map(|id| plugin::Info { id })
+            .filter_map(|extension| {
+                let id = extension.declared_id()?.clone();
+                Some(plugin::Info {
+                    id,
+                    kind: Some(plugin::Kind::Extension),
+                    tools: extension.registered_tools(),
+                })
+            })
             .collect()
     }
 
     pub async fn plugin_list(&self) -> Vec<plugin::Info> {
-        let disabled = self.disabled_builtins().await;
+        let state = self.state.lock().await;
+        let disabled = state.builtins.disabled.clone();
+        let active: Vec<(LosslessString, Arc<Extension>)> = state
+            .active
+            .iter()
+            .map(|(configuration, extension)| {
+                let id = extension
+                    .declared_id()
+                    .cloned()
+                    .unwrap_or_else(|| LosslessString::from(configuration.identity.clone()));
+                (id, extension.clone())
+            })
+            .collect();
+        drop(state);
+        let parents = self.parent_extensions();
+        let mut seen_extensions = BTreeSet::new();
+        let mut extensions = Vec::new();
+        for extension in parents {
+            if let Some(id) = extension.declared_id()
+                && seen_extensions.insert(id.clone())
+            {
+                extensions.push(plugin::Info {
+                    id: id.clone(),
+                    kind: Some(plugin::Kind::Extension),
+                    tools: extension.registered_tools(),
+                });
+            }
+        }
+        for (id, extension) in active {
+            if seen_extensions.insert(id.clone()) {
+                extensions.push(plugin::Info {
+                    id,
+                    kind: Some(plugin::Kind::Extension),
+                    tools: extension.registered_tools(),
+                });
+            }
+        }
+        let builtin = |id: &&str| plugin::Info {
+            id: (*id).into(),
+            kind: Some(plugin::Kind::Builtin),
+            tools: Some(
+                capabilities::tool_name(id)
+                    .map(|name| vec![name.into()])
+                    .unwrap_or_default(),
+            ),
+        };
         capabilities::PRE
             .iter()
             .filter(|id| !disabled.contains(**id))
-            .map(|id| plugin::Info { id: (*id).into() })
-            .chain(
-                self.list()
-                    .await
-                    .into_iter()
-                    .map(|id| plugin::Info { id: id.into() }),
-            )
+            .map(builtin)
+            .chain(extensions)
             .chain(
                 capabilities::POST
                     .iter()
                     .filter(|id| !disabled.contains(**id))
-                    .map(|id| plugin::Info { id: (*id).into() }),
+                    .map(builtin),
             )
             .collect()
     }

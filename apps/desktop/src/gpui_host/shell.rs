@@ -635,7 +635,7 @@ pub(super) fn header_glyph(glyph: HeaderGlyph, dimension: f32, color: u32) -> im
             let mut path = if matches!(glyph, HeaderGlyph::Ellipsis) {
                 gpui::PathBuilder::fill()
             } else {
-                gpui::PathBuilder::stroke(px(1.85 * scale.max(0.65)))
+                gpui::PathBuilder::stroke(px(1.85 * scale.max(0.75)))
             };
             match glyph {
                 HeaderGlyph::AudioLines => {
@@ -796,12 +796,22 @@ pub(super) fn header_shortcuts(live_meeting: bool) -> [HeaderShortcut; 5] {
     ]
 }
 
-pub(super) fn show_header_shortcuts(width: f32, has_session: bool) -> bool {
-    if has_session {
-        width >= 1320.
-    } else {
-        width >= 950.
-    }
+pub(super) fn show_header_shortcuts(width: f32, _has_session: bool) -> bool {
+    width >= 950.
+}
+
+pub(super) fn shows_ops_nav_for(
+    meeting_open: bool,
+    chrome_proposal: bool,
+    management_open: bool,
+    system_open: bool,
+    page: Page,
+) -> bool {
+    !meeting_open
+        && !chrome_proposal
+        && !management_open
+        && !system_open
+        && !matches!(page, Page::Settings | Page::Usage | Page::Sessions)
 }
 
 pub(super) fn shows_view_tabs(tabs_fit: bool, chat: bool, has_dot_thread: bool) -> bool {
@@ -865,11 +875,13 @@ impl Desktop {
     }
 
     pub(super) fn shows_ops_nav(&self) -> bool {
-        self.meeting.is_none()
-            && self.chrome_proposal.is_none()
-            && self.management_console.open.is_none()
-            && self.system.is_none()
-            && self.state.page != Page::Settings
+        shows_ops_nav_for(
+            self.meeting.is_some(),
+            self.chrome_proposal.is_some(),
+            self.management_console.open.is_some(),
+            self.system.is_some(),
+            self.state.page,
+        )
     }
 
     pub(super) fn atelier_tab(&self) -> &FocusHandle {
@@ -1014,6 +1026,7 @@ impl Desktop {
         }
         div()
             .id("atelier-views")
+            .scene_probe("atelier-views")
             .role(Role::TabList)
             .aria_label("Session view")
             .relative()
@@ -1088,17 +1101,10 @@ impl Desktop {
             .room
             .as_ref()
             .is_some_and(crate::meeting::Room::active);
-        let shortcut_slot = if session.is_none() && width >= 1200. {
-            36.
-        } else {
-            32.
-        };
-        let shortcut_glyph = if shortcut_slot >= 36. { 19. } else { 18. };
-        let shortcut_gap = if session.is_none() && width >= 1200. {
-            7.
-        } else {
-            4.
-        };
+        let wide_shortcuts = width >= 1360.;
+        let shortcut_slot = if wide_shortcuts { 32. } else { 28. };
+        let shortcut_glyph = if wide_shortcuts { 18. } else { 16. };
+        let shortcut_gap = if wide_shortcuts { 4. } else { 2. };
         let shortcuts = show_header_shortcuts(width, session.is_some()).then(|| {
             header_shortcuts(live_meeting).into_iter().map(|entry| {
                 let active = match entry.id {
@@ -1270,6 +1276,7 @@ impl Desktop {
         } else {
             (palette.warning_tonal, palette.warning_graphic)
         });
+        let compact_bell = tight || (!wide_shortcuts && connected && !attention);
         let bell = gpui_view::action_button_with_body(
             "atelier-bell".into(),
             div()
@@ -1284,7 +1291,7 @@ impl Desktop {
                         && !attention
                         && session.is_some_and(|row| row.status_known && row.running),
                 ))
-                .when(!tight, |bell| {
+                .when(!compact_bell, |bell| {
                     bell.child(
                         div()
                             .max_w(px(240.))
@@ -1294,7 +1301,7 @@ impl Desktop {
                             .child(activity.clone()),
                     )
                 }),
-            match (connected, tight) {
+            match (connected, compact_bell) {
                 (true, false) => "Requests and notifications".into(),
                 (true, true) => format!("{activity}. Requests and notifications"),
                 (false, _) => view::connection_status(&state.connection),
@@ -1446,8 +1453,8 @@ impl Desktop {
                         ),
                         _ => bell.into_any_element(),
                     })
-                    .children(cost.filter(|_| !narrow))
-                    .children(execution.filter(|_| !narrow))
+                    .children(cost.filter(|_| width >= 1200.))
+                    .children(execution.filter(|_| width >= 1200.))
                     .when_some(shortcuts, |side, buttons| side.children(buttons))
                     .when(session.is_some() && self.atelier_workspace(), |side| {
                         side.child(self.panel_controls(width, palette))
@@ -2742,7 +2749,28 @@ mod brand_tests {
         assert!(show_header_shortcuts(950., false));
         assert!(!show_header_shortcuts(949., false));
         assert!(show_header_shortcuts(1363., true));
-        assert!(!show_header_shortcuts(1280., true));
+        assert!(show_header_shortcuts(950., true));
+        assert!(!show_header_shortcuts(949., true));
+    }
+
+    #[test]
+    fn ops_nav_hides_on_usage_settings_and_session_library_while_keeping_projects_and_home() {
+        for hidden in [Page::Settings, Page::Usage, Page::Sessions] {
+            assert!(
+                !shows_ops_nav_for(false, false, false, false, hidden),
+                "{hidden:?} must hide ops-nav"
+            );
+        }
+        for visible in [Page::Chat, Page::Projects, Page::Team, Page::Workspaces] {
+            assert!(
+                shows_ops_nav_for(false, false, false, false, visible),
+                "{visible:?} must keep ops-nav"
+            );
+        }
+        assert!(!shows_ops_nav_for(true, false, false, false, Page::Chat));
+        assert!(!shows_ops_nav_for(false, true, false, false, Page::Chat));
+        assert!(!shows_ops_nav_for(false, false, true, false, Page::Chat));
+        assert!(!shows_ops_nav_for(false, false, false, true, Page::Chat));
     }
 
     #[test]

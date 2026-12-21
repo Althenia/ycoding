@@ -208,7 +208,13 @@ const imageSnapshot = () => readSnapshot({ sourceEpoch: "epoch_1", session: { id
     ...(streamedImageText ? [{ type: "text", text: streamedImageText }] : []),
   ] },
 ] })?.messages ?? imageMessages
-const [messages, setMessages] = createSignal(markdown ? markdownMessages : dotSteerMode ? dotSteerMessages : longMode ? longMessages("long", 150) : synthetic ? syntheticMessages(synthetic === "compacted") : fileChangesMode ? fileChangeMessages : costsMode ? costMessages : toolOutput === "long-lines" ? shellLayoutMessages : toolOutput !== null ? outputMessages : historyMode ? navigationMessages.slice(12) : imagesMode ? imageMessages : oversizedMode ? [{ kind: "oversized", id: "msg_big", projected: !pendingOversized, state: pendingOversized ? "pending" : "loading" }] as const : navigation ? navigationMessages : runningStep ? runningMessages : visibility ? visibilityMessages : notification ? notificationMessages : compactionMode ? compactionMessages : initial)
+const toolNavigation: readonly RemoteMessageView[] = [
+  { kind: "lifecycle", id: "step", created: 1, entry: { id: "step", created: 1, kind: "step", step: 1, decision: "recover", basis: "silent", recovery: true, recalled: false } },
+  { kind: "recall", id: "receipt", created: 2, entry: { id: "receipt", key: "receipt", created: 2, trigger: "prompt", outcome: "injected", elapsedMs: 12, injectedTokens: 10, methods: ["exact"], items: [{ kind: "memory", id: "notes", stage: "injected", method: "exact", reason: "matched", source: { id: "notes", revision: "1" } }] } },
+  ...initial.filter(message => message.kind === "assistant"),
+  ...new URLSearchParams(location.search).has("olderTools") ? longMessages("later", 50) : [],
+]
+const [messages, setMessages] = createSignal(new URLSearchParams(location.search).has("sessionTools") ? toolNavigation : markdown ? markdownMessages : dotSteerMode ? dotSteerMessages : longMode ? longMessages("long", 150) : synthetic ? syntheticMessages(synthetic === "compacted") : fileChangesMode ? fileChangeMessages : costsMode ? costMessages : toolOutput === "long-lines" ? shellLayoutMessages : toolOutput !== null ? outputMessages : historyMode ? navigationMessages.slice(12) : imagesMode ? imageMessages : oversizedMode ? [{ kind: "oversized", id: "msg_big", projected: !pendingOversized, state: pendingOversized ? "pending" : "loading" }] as const : navigation ? navigationMessages : runningStep ? runningMessages : visibility ? visibilityMessages : notification ? notificationMessages : compactionMode ? compactionMessages : initial)
 const [compactionHistory, setCompactionHistory] = createSignal(compactionMode && compactionMode !== "old" ? {
   data: [{ jobID: "cmp_old", trigger: "auto", status: "completed" as const, metrics: { ...compressionMetrics, inputTokens: 500, retainedTokens: 200 }, created: 2 }, { jobID: "cmp_live", trigger: "manual", status: "running" as const, created: 3 }],
   truncated: compactionMode === "truncated", completedBefore: compactionMode === "truncated" ? 2 : 0, completedCount: compactionMode === "truncated" ? 3 : 1, totalSavedTokens: compactionMode === "truncated" ? 900 : 300,
@@ -230,7 +236,7 @@ const store = createRemoteStore({
   createTransport: (_id, handlers) => {
     if (!imagesMode) throw new Error("Fixture transport must not connect")
     return {
-      connect: () => handlers.onStatus?.({ kind: "open" }), close: () => {}, setPriority: () => {}, status: () => ({ kind: "open" }),
+      connect: () => handlers.onStatus?.({ kind: "open" }), close: () => {}, setPriority: () => {}, status: () => ({ kind: "open" }), hasMatchingContract: () => true,
       request: async (operation, input) => {
         const digest = input?.input?.digest
         if (operation !== "session.attachment.read" || typeof digest !== "string" || digest === "c".repeat(64))

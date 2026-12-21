@@ -863,6 +863,7 @@ message Connector_Catalog {
   required Connector_Catalog_skills skills = 5;
   required Connector_Catalog_references references = 6;
   required Connector_Catalog_resources resources = 7;
+  optional Connector_Catalog_plugins plugins = 8;
 }
 
 message Connector_Catalog_agents {
@@ -929,6 +930,9 @@ message Connector_Catalog_skillsItem {
   required LosslessString name = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/cli/src/remote-operations.ts#run" utf16_min: 0 utf16_max: 9007199254740991 }];
   optional LosslessString description = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/cli/src/remote-operations.ts#run" utf16_min: 0 utf16_max: 9007199254740991 }];
   required bool slash = 4;
+  optional Skill_Source source = 5;
+  optional ConfigurationScope scope = 6;
+  optional bool autoinvoke = 7;
 }
 
 message Connector_Catalog_references {
@@ -949,6 +953,20 @@ message Connector_Catalog_resourcesItem {
   required LosslessString name = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/cli/src/remote-operations.ts#run" utf16_min: 0 utf16_max: 9007199254740991 }];
   required LosslessString uri = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/cli/src/remote-operations.ts#run" utf16_min: 0 utf16_max: 9007199254740991 }];
   optional LosslessString description = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/cli/src/remote-operations.ts#run" utf16_min: 0 utf16_max: 9007199254740991 }];
+}
+
+message Connector_Catalog_plugins {
+  repeated Connector_Catalog_pluginsItem items = 1 [(ycoding.v5.constraints) = { count_max: 200 }];
+}
+
+message Connector_Catalog_pluginsItem {
+  required LosslessString id = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional Plugin_Kind kind = 2;
+  optional Connector_Catalog_pluginsItem_tools tools = 3;
+}
+
+message Connector_Catalog_pluginsItem_tools {
+  repeated LosslessString items = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 count_max: 256 }];
 }
 
 message catalog_get_Result {

@@ -338,3 +338,111 @@ export function ScreenReviewBar(props: {
     </Show>
   )
 }
+const suiteGroups = SCREEN_GROUPS.filter(group => group.items[0]!.number >= 64)
+
+export function SuitePages(props: {
+  readonly screen: number
+  readonly group: string
+  readonly wide?: boolean
+  readonly hideHeading?: boolean
+  readonly class?: string
+  readonly onNavigate: (screen: number) => void
+  readonly onIndex: () => void
+  readonly onCommands?: (button: HTMLButtonElement) => void
+  readonly children: JSX.Element
+}) {
+  const [query, setQuery] = createSignal("")
+  const [list, setList] = createSignal(false)
+  const matches = createMemo(() => filterScreenGroups(suiteGroups, query()).groups)
+  let search!: HTMLInputElement
+  let navigation!: HTMLElement
+  let heading: HTMLHeadingElement | undefined
+  let body!: HTMLElement
+  const showPage = (focusHeading = true) => {
+    setList(false)
+    setQuery("")
+    queueMicrotask(() => {
+      navigation.querySelector<HTMLElement>('[aria-current="page"]')?.scrollIntoView({ block: "center" })
+      if (focusHeading) heading?.focus({ preventScroll: true })
+    })
+  }
+  const showList = () => {
+    setList(true)
+    queueMicrotask(() => search.focus())
+  }
+  const select = (screen: number) => {
+    showPage(true)
+    if (screen !== props.screen) props.onNavigate(screen)
+  }
+  createEffect(on(() => props.screen, () => {
+    body.scrollTop = 0
+    showPage(!props.hideHeading)
+  }, { defer: props.hideHeading === true }))
+  const key = (event: KeyboardEvent) => {
+    if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.altKey || event.metaKey || document.querySelector("dialog[open]")) return
+    if (event.key === "/" && !(event.target instanceof HTMLElement && event.target.closest("input,textarea,select,[contenteditable]"))) {
+      event.preventDefault()
+      showList()
+    }
+    if (event.key === "Escape" && (list() || query() || document.activeElement === search)) {
+      event.preventDefault()
+      if (query()) setQuery("")
+      else showPage(!props.hideHeading)
+    }
+  }
+  document.addEventListener("keydown", key, true)
+  onCleanup(() => document.removeEventListener("keydown", key, true))
+  const sectionClass = () => {
+    if (props.class) return `preferences ${props.class}`
+    return props.wide ? "preferences suite-page suite-page--wide" : "preferences suite-page"
+  }
+  return <section class={sectionClass()} classList={{ "preferences--list": list() }} aria-label={props.group}>
+    <aside class="preferences__rail">
+      <label><Icon name="search" size={17} /><input ref={search} type="search" aria-label="Find a page" placeholder="Find a page" value={query()} onInput={event => setQuery(event.currentTarget.value)} onKeyDown={event => {
+        const first = matches()[0]?.items[0]
+        if (!event.isComposing && event.key === "Enter" && first) {
+          event.preventDefault()
+          select(first.number)
+        }
+      }} /><kbd>/</kbd></label>
+      <nav ref={navigation} aria-label="All pages">
+        <For each={matches()} fallback={<p>No matching pages.</p>}>{group => <>
+          <h3>{group.title}</h3>
+          <For each={group.items}>{entry => <button type="button" aria-current={entry.number === props.screen ? "page" : undefined} onClick={() => select(entry.number)}>
+            <Icon name={entry.number === 113 ? "globe" : entry.number === 114 ? "microphone-off" : entry.number === 115 ? "monitor" : group.icon} size={16} />{entry.name}
+          </button>}</For>
+        </>}</For>
+      </nav>
+      <button type="button" onClick={props.onIndex}><GridGlyph />Screen index<Icon name="chevron-right" size={16} /></button>
+    </aside>
+    <article ref={body} class="preferences__body" aria-label="Page content">
+      <div class="preferences__inner">
+        <button type="button" class="preferences__back" aria-label="All pages" onClick={showList}><Icon name="arrow-left" size={16} />All pages</button>
+        <Show when={!props.hideHeading}>
+          <div class="preferences__heading">
+            <div><span class="audio-access__group">{props.group}</span><h1 tabindex="-1" ref={heading}>{screenByNumber(props.screen)?.name}</h1></div>
+            <Show when={props.onCommands}>{(openCommands) => <button class="button button--ghost button--icon" type="button" aria-label="Commands" onClick={event => openCommands()(event.currentTarget)}><Icon name="terminal" size={18} /></button>}</Show>
+          </div>
+        </Show>
+        {props.children}
+      </div>
+    </article>
+  </section>
+}
+
+export function AudioAccessPages(props: {
+  readonly screen: number
+  readonly onNavigate: (screen: number) => void
+  readonly onIndex: () => void
+  readonly onCommands: (button: HTMLButtonElement) => void
+  readonly children: JSX.Element
+}) {
+  return <SuitePages
+    screen={props.screen}
+    group="Audio & access"
+    class="audio-access"
+    onNavigate={props.onNavigate}
+    onIndex={props.onIndex}
+    onCommands={props.onCommands}
+  >{props.children}</SuitePages>
+}

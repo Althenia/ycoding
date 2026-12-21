@@ -46,14 +46,26 @@ export function AccessNavigation(props: { children: JSX.Element }) {
     return items.length ? [{ ...group, items }] : []
   })
   onMount(() => {
-    const sync = () => setDestination(parseScreenHash(location.hash))
+    const sync = () => {
+      setDestination(parseScreenHash(location.hash))
+      showList(false)
+      queueMicrotask(() => search.closest("aside")?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest" }))
+    }
     sync()
     window.addEventListener("hashchange", sync)
     onCleanup(() => window.removeEventListener("hashchange", sync))
     const key = (event: KeyboardEvent) => {
       if (indexOpen() || event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return
-      if (event.key === "/" && !(event.target instanceof HTMLInputElement)) { event.preventDefault(); open() }
-      if (event.key === "Escape" && (list() || query())) { event.preventDefault(); setQuery(""); showList(false); heading.focus() }
+      if (event.key === "/" && !(event.target instanceof HTMLElement && event.target.closest("input,textarea,select,[contenteditable]"))) { event.preventDefault(); open() }
+      if (event.key !== "Escape" || !(list() || query())) return
+      event.preventDefault()
+      if (query()) {
+        setQuery("")
+        if (search.getClientRects().length) search.focus()
+        return
+      }
+      showList(false)
+      heading.focus({ preventScroll: true })
     }
     document.addEventListener("keydown", key)
     onCleanup(() => document.removeEventListener("keydown", key))
@@ -69,7 +81,7 @@ export function AccessNavigation(props: { children: JSX.Element }) {
     <div class="preferences sign-in__layout" classList={{ "preferences--list": list() }}>
     <aside class="preferences__rail"><label><Icon name="search" /><input ref={search} type="search" aria-label="Find a page" placeholder="Find a page" value={query()} onInput={(event) => setQuery(event.currentTarget.value)} onKeyDown={(event) => {
       const first = results()[0]?.items[0]
-      if (first && event.key === "Enter" && !event.isComposing) select(first.number)
+      if (first && query().trim() && event.key === "Enter" && !event.isComposing) { event.preventDefault(); select(first.number) }
     }} /><kbd>/</kbd></label>
     <nav aria-label="Workspace pages"><For each={results()} fallback={<p>No matching pages.</p>}>{(group) => <><h3>{group.title}</h3><For each={group.items}>{(item) =>
       <button type="button" aria-current={item.number === (destination() ?? 65) ? "page" : undefined} onClick={() => select(item.number)}><Icon name={accessIcons[item.number] ?? group.icon} />{item.name}</button>}</For></>}</For></nav>

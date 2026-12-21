@@ -450,3 +450,62 @@ fn live_control_footer_omits_idle_voice_and_meeting_badges() {
     assert!(!row.contains("Voice: disabled"), "{row}");
     assert!(!row.contains("Meeting: disabled"), "{row}");
 }
+
+#[test]
+fn live_control_uses_voice_route_label_and_never_displays_token() {
+    let token = "a".repeat(64);
+    let mut app = session("ses_live");
+    app.capabilities = crate::meeting::Capabilities::from_value(json!({
+        "voice_enabled": true,
+        "voice_configured": true,
+        "voice_provider": "google",
+        "voice_profile": "legacy-hidden",
+        "voice_routes": {
+            "revision": "b".repeat(64),
+            "choices": [
+                {
+                    "provider": "google",
+                    "label": "Room Route",
+                    "model": "gemini-4-live",
+                    "token": token,
+                    "selected": true
+                }
+            ]
+        }
+    }));
+    app.modal = Modal::Interaction;
+    let rendered = text(&app, NARROW);
+    assert!(
+        rendered.contains("v Start Live Control voice · Google Live · Room Route"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains(&token), "{rendered}");
+    assert!(!rendered.contains("legacy-hidden"), "{rendered}");
+    assert_eq!(app.probe(Key::Char('v'), NARROW), "voice start");
+}
+
+#[test]
+fn live_control_takeover_displays_stepped_back_and_resumes_with_generation() {
+    let mut app = session("ses_live");
+    read_with(
+        &mut app,
+        json!({
+            "state": "paused",
+            "reason": "user_takeover",
+            "platform": "macos",
+            "generation": FIRST,
+            "control": "attended",
+            "machine": "studio",
+        }),
+    );
+    app.modal = Modal::Interaction;
+    let rendered = text(&app, NARROW);
+    assert!(rendered.contains("Resume when ready"), "{rendered}");
+    let row = footer_row(&app, (160, 40));
+    assert!(row.contains("Stepped back"), "{row}");
+    app.press(Key::Char(INTERACTION_RESUME), NARROW);
+    let job = due(&mut app).expect("resume job");
+    let (op, _, payload) = call(&job);
+    assert_eq!(op, "session.interaction.resume");
+    assert_eq!(payload["params"]["generation"], FIRST);
+}

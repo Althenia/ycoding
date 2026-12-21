@@ -362,6 +362,10 @@ impl StreamParser for Parser {
                 "Gemini stream failed",
             ));
         }
+        let blocked = get(event, "promptFeedback")
+            .and_then(|value| get(value, "blockReason"))
+            .and_then(json::text)
+            .is_some_and(|reason| !matches!(reason, "" | "BLOCK_REASON_UNSPECIFIED"));
         let event = decode_event(event)?;
         if let Some(usage) = get(&event, "usageMetadata") {
             self.usage = Some(map_usage(usage));
@@ -369,12 +373,30 @@ impl StreamParser for Parser {
         let candidate = get(&event, "candidates")
             .and_then(json::array)
             .and_then(|candidates| candidates.first());
-        let mut events = Vec::new();
-        if let Some(parts) = candidate
+        let parts = candidate
             .and_then(|candidate| get(candidate, "content"))
             .and_then(|content| get(content, "parts"))
-            .and_then(json::array)
+            .and_then(json::array);
+        let reason = candidate
+            .and_then(|candidate| get(candidate, "finishReason"))
+            .and_then(json::string)
+            .filter(|reason| !reason.is_empty());
+        if self.terminal
+            || self.finish_reason.as_ref().is_some_and(|prior| {
+                parts.is_some_and(|parts| !parts.is_empty())
+                    || reason.is_some_and(|next| prior != next)
+            })
         {
+            self.terminal = true;
+            return Err(Error::output("Gemini changed its completed candidate"));
+        }
+        if blocked {
+            self.finish_reason = Some("SAFETY".into());
+        } else if let Some(reason) = reason {
+            self.finish_reason = Some(reason.clone());
+        }
+        let mut events = Vec::new();
+        if let Some(parts) = parts {
             for part in parts {
                 let signature = get(part, "thoughtSignature")
                     .and_then(json::string)
@@ -440,28 +462,13 @@ impl StreamParser for Parser {
                 }
             }
         }
-        if let Some(reason) = candidate
-            .and_then(|candidate| get(candidate, "finishReason"))
-            .and_then(json::string)
-        {
-            self.finish_reason = Some(reason.clone());
-        }
-        if self.terminal && !events.is_empty() {
-            return Err(Error::output(
-                "Provider emitted an event after the terminal event",
-            ));
-        }
         Ok(events)
     }
     fn finish(&mut self) -> Result<Vec<Event>, Error> {
         if self.terminal {
             return Ok(Vec::new());
         }
-        if self
-            .finish_reason
-            .as_ref()
-            .is_none_or(LosslessString::is_empty)
-        {
+        if self.finish_reason.is_none() {
             return Err(Error::missing_terminal());
         }
         let mut events = Vec::new();
@@ -488,10 +495,23 @@ impl StreamParser for Parser {
             }
             Some("MAX_TOKENS") => FinishReason::Length,
             Some(
-                "IMAGE_SAFETY" | "RECITATION" | "SAFETY" | "BLOCKLIST" | "PROHIBITED_CONTENT"
-                | "SPII",
+                "IMAGE_SAFETY"
+                | "RECITATION"
+                | "SAFETY"
+                | "BLOCKLIST"
+                | "PROHIBITED_CONTENT"
+                | "SPII"
+                | "IMAGE_PROHIBITED_CONTENT"
+                | "IMAGE_RECITATION"
+                | "ESCALATION",
             ) => FinishReason::ContentFilter,
-            Some("MALFORMED_FUNCTION_CALL") => FinishReason::Error,
+            Some(
+                "MALFORMED_FUNCTION_CALL"
+                | "MALFORMED_RESPONSE"
+                | "UNEXPECTED_TOOL_CALL"
+                | "TOO_MANY_TOOL_CALLS"
+                | "MISSING_THOUGHT_SIGNATURE",
+            ) => FinishReason::Error,
             _ => FinishReason::Unknown,
         };
         if reason == FinishReason::ToolCalls {
@@ -639,18 +659,24 @@ fn decode_part(raw: &JsonValue) -> Result<JsonValue, Error> {
             }
             continue;
         }
-        if key == "functionCall" && !optional_signature {
-            continue;
-        }
-        let argument = if key == "functionCall" {
-            "args"
+        let (argument, value) = if key == "functionCall" {
+            if !optional_signature
+                || get(value, "willContinue") == Some(&JsonValue::Bool(true))
+                || get(value, "partialArgs")
+                    .is_some_and(|parts| json::array(parts).is_none_or(|parts| !parts.is_empty()))
+            {
+                return Err(Error::output("Invalid or partial Gemini function call"));
+            }
+            (
+                "args",
+                get(value, "args").cloned().unwrap_or_else(json::empty),
+            )
+        } else if let Some(response) = get(value, "response") {
+            ("response", response.clone())
         } else {
-            "response"
-        };
-        let Some(value) = get(value, argument) else {
             continue;
         };
-        let decoded = json::object([(field, name.clone()), (argument, value.clone())]);
+        let decoded = json::object([(field, name.clone()), (argument, value)]);
         let mut part = json::object([(key, decoded)]);
         if key == "functionCall"
             && let Some(signature) = get(raw, "thoughtSignature")

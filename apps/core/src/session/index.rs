@@ -271,6 +271,7 @@ pub struct SessionEntry {
     pub active: i64,
     pub pinned: Option<i64>,
     pub archived: bool,
+    pub removed: Option<i64>,
     pub is_dots_unattributed: bool,
 }
 
@@ -309,6 +310,7 @@ impl SessionEntry {
         let active = row.time_active.unwrap_or(updated);
         let pinned = row.time_pinned;
         let archived = row.time_archived.is_some();
+        let removed = row.time_removed;
         let is_dots_unattributed = info.origin == Some(session::Origin::DotsUnattributed);
         let normalized_directory =
             ycoding_store::workspace_view::normalize(info.location.directory.as_lossless());
@@ -328,6 +330,7 @@ impl SessionEntry {
             active,
             pinned,
             archived,
+            removed,
             is_dots_unattributed,
         })
     }
@@ -365,6 +368,7 @@ impl SessionEntry {
             && self.active == other.active
             && self.pinned == other.pinned
             && self.archived == other.archived
+            && self.removed == other.removed
             && self.is_dots_unattributed == other.is_dots_unattributed
             && self.normalized_directory == other.normalized_directory
             && self.fork_source == other.fork_source
@@ -385,6 +389,7 @@ impl SessionEntry {
             || self.active != other.active
             || self.pinned != other.pinned
             || self.archived != other.archived
+            || self.removed != other.removed
             || self.is_dots_unattributed != other.is_dots_unattributed
             || self.info.project_id != other.info.project_id
             || self.info.location != other.info.location
@@ -2667,10 +2672,14 @@ impl SessionIndex {
                         next.projects.session(old.as_deref(), Some(&entry));
                         let old_root = next.sessions.root_by_id.get(&sid).cloned();
 
+                        let archived_changed =
+                            old.as_ref().is_none_or(|o| o.archived != entry.archived);
                         if next.tasks.get(&sid).is_some()
-                            && old.as_ref().is_none_or(|prior| {
-                                prior.pinned != entry.pinned || prior.info.model != entry.info.model
-                            })
+                            && (archived_changed
+                                || old.as_ref().is_some_and(|prior| {
+                                    prior.pinned != entry.pinned
+                                        || prior.info.model != entry.info.model
+                                }))
                         {
                             task_keys.insert(raw_key.to_owned());
                         }
@@ -2684,8 +2693,6 @@ impl SessionIndex {
                         let fork_changed = old
                             .as_ref()
                             .is_none_or(|o| o.fork_source != entry.fork_source);
-                        let archived_changed =
-                            old.as_ref().is_none_or(|o| o.archived != entry.archived);
                         let goal_changed = old
                             .as_ref()
                             .is_none_or(|o| o.goal_active != entry.goal_active);
@@ -5268,6 +5275,55 @@ mod tests {
             Some(true)
         );
         drop((before, after, service));
+        store.shutdown().unwrap();
+    }
+
+    #[compio::test]
+    async fn index_tracks_archive_to_removed_transition_and_clears_on_unarchive() {
+        let store = new_store();
+        let service = Service::new(store.client());
+        let sid = session::Id::new("ses_idx_rm").unwrap();
+        service
+            .create(create_event("ses_idx_rm", None, "Removable", 100))
+            .await
+            .unwrap();
+
+        assert!(
+            service
+                .change(&sid, crate::session::lifecycle::Change::Archive)
+                .await
+                .unwrap()
+        );
+        let archived_snap = service.index_snapshot().unwrap();
+        let archived_entry = archived_snap.get(&"ses_idx_rm".into()).unwrap();
+        assert!(archived_entry.archived);
+        assert!(archived_entry.removed.is_none());
+        let archived_rev = archived_snap.active_order_revision;
+
+        assert!(
+            service
+                .change(&sid, crate::session::lifecycle::Change::RemoveFromWorkspace)
+                .await
+                .unwrap()
+        );
+        let removed_snap = service.index_snapshot().unwrap();
+        let removed_entry = removed_snap.get(&"ses_idx_rm".into()).unwrap();
+        assert!(removed_entry.archived);
+        assert!(removed_entry.removed.is_some());
+        assert!(removed_snap.active_order_revision > archived_rev);
+
+        assert!(
+            service
+                .change(&sid, crate::session::lifecycle::Change::Unarchive)
+                .await
+                .unwrap()
+        );
+        let restored_snap = service.index_snapshot().unwrap();
+        let restored_entry = restored_snap.get(&"ses_idx_rm".into()).unwrap();
+        assert!(!restored_entry.archived);
+        assert!(restored_entry.removed.is_none());
+
+        drop((archived_snap, removed_snap, restored_snap, service));
         store.shutdown().unwrap();
     }
 }

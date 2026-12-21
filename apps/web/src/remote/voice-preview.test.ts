@@ -92,3 +92,24 @@ test("a preview names the selected API-key profile only when one was chosen", as
   expect(named.starts[0]).toMatchObject({ provider: "openaiRealtime", profile: "work", preview: true })
   expect("profile" in active.starts[0]!).toBe(false)
 })
+
+test("a blocked audio output closes the preview once and ignores late progress", async () => {
+  const run = fixture([{ type: "audio", pcm: new Uint8Array(960), outputID: "out_1" }, { type: "end" }])
+  const playback = run.engine(request, run.reported)
+  await Bun.sleep(0)
+  run.handlers().blocked?.()
+  run.handlers().progress(1, 1)
+  run.handlers().idle()
+  playback.stop()
+  expect(run.outcome).toEqual(["failed Audio output is blocked. Allow audio in this browser, then retry the preview."])
+  expect(run.log).toEqual(["play 960", "stream stopped", "output closed"])
+})
+
+test("audition sends exactly the advertised route reference instead of the legacy profile", async () => {
+  const run = fixture([{ type: "end" }])
+  const routeToken = "b".repeat(64)
+  run.engine({ ...request, routeToken }, run.reported)
+  await Bun.sleep(0)
+  expect(run.starts[0]).toMatchObject({ provider: "openaiRealtime", routeToken, voice: "cedar", preview: true })
+  expect(run.starts[0]).not.toHaveProperty("profile")
+})

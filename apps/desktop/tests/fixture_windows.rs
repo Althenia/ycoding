@@ -57,3 +57,82 @@ fn drivers_reject_pre_isolation_binaries_before_launching_a_scene() {
     }
     assert!(include_str!("../examples/visual_scene.rs").contains("\"--offscreen\""));
 }
+
+#[test]
+fn real_backend_journey_is_offscreen_only_and_keeps_foreground_exclusions() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let scene_cli = fs::read_to_string(root.join("examples/visual_scene.rs")).unwrap();
+    assert!(
+        scene_cli.contains("\"--real-backend-journey\""),
+        "examples/visual_scene.rs must wire --real-backend-journey"
+    );
+    assert!(
+        scene_cli.contains("real_backend_journey("),
+        "examples/visual_scene.rs must dispatch to visual_fixture::real_backend_journey"
+    );
+    let foreground_gate = scene_cli
+        .split("if foreground")
+        .nth(1)
+        .and_then(|rest| rest.split("return Err(").next())
+        .expect("foreground exclusion gate must remain intact");
+    assert!(
+        !foreground_gate.contains("--real-backend-journey"),
+        "--real-backend-journey must never be permitted with --allow-foreground"
+    );
+    let runner_path = root.join("src/gpui_host/visual_fixture/real_backend.rs");
+    assert!(
+        runner_path.exists(),
+        "real_backend.rs offscreen runner must exist"
+    );
+    let runner = fs::read_to_string(&runner_path).unwrap();
+    assert!(
+        runner.contains("offscreen::run("),
+        "real_backend.rs must run exclusively through offscreen::run"
+    );
+    assert!(
+        !runner.contains("Foreground::require"),
+        "real_backend.rs must never opt into Foreground"
+    );
+}
+
+#[test]
+fn real_backend_journey_uses_real_application_without_fixture_data() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let runner =
+        fs::read_to_string(root.join("src/gpui_host/visual_fixture/real_backend.rs")).unwrap();
+    for required in [
+        "DesktopApplication::start",
+        "NativeBackend::new",
+        "NativeClientFactory::new",
+        "Selection::Shared(",
+    ] {
+        assert!(
+            runner.contains(required),
+            "real_backend.rs must use real controller path `{required}`"
+        );
+    }
+    for forbidden in ["Fixture::new", "Scene::", "include_str!("] {
+        assert!(
+            !runner.contains(forbidden),
+            "real_backend.rs must not use synthetic fixture source `{forbidden}`"
+        );
+    }
+}
+
+#[test]
+fn real_backend_journey_enforces_loopback_isolation_and_honest_acceptance_label() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let runner =
+        fs::read_to_string(root.join("src/gpui_host/visual_fixture/real_backend.rs")).unwrap();
+    for required in [
+        "is_loopback()",
+        "deny_unknown_fields",
+        "\"installedWindowAcceptance\": false",
+        "\"visual-scene-offscreen-real-backend\"",
+    ] {
+        assert!(
+            runner.contains(required),
+            "real_backend.rs must enforce `{required}`"
+        );
+    }
+}

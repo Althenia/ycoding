@@ -43,6 +43,7 @@ pub struct Time {
     pub active: Option<schema::DateTimeUtcFromMillis>,
     pub archived: Option<schema::DateTimeUtcFromMillis>,
     pub pinned: Option<schema::DateTimeUtcFromMillis>,
+    pub removed: Option<schema::DateTimeUtcFromMillis>,
 }
 impl DomainDecode for Time {
     fn decode_at(v: &JsonValue, p: &JsonPath) -> Result<Self, DecodeError> {
@@ -53,6 +54,7 @@ impl DomainDecode for Time {
             active: o.optional("active")?,
             archived: o.optional("archived")?,
             pinned: o.optional("pinned")?,
+            removed: o.optional("removed")?,
         })
     }
 }
@@ -64,6 +66,7 @@ impl DomainEncode for Time {
             .optional("active", &self.active)
             .optional("archived", &self.archived)
             .optional("pinned", &self.pinned)
+            .optional("removed", &self.removed)
             .finish()
     }
 }

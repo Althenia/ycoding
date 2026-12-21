@@ -43,9 +43,22 @@ pub enum Event {
     Ready,
     SpeechStarted,
     Interrupted,
-    Transcript { text: String, finalized: bool },
-    Audio { generation: u64, pcm: Vec<i16> },
-    TurnEnd { generation: u64 },
+    Transcript {
+        text: String,
+        finalized: bool,
+    },
+    Translation {
+        original: Option<String>,
+        text: String,
+        target_language: String,
+    },
+    Audio {
+        generation: u64,
+        pcm: Vec<i16>,
+    },
+    TurnEnd {
+        generation: u64,
+    },
 }
 
 pub async fn run(
@@ -203,6 +216,8 @@ struct Turn {
     input_id: Option<String>,
     transcript: String,
     translated: String,
+    input_finished: bool,
+    output_finished: bool,
     finalized: bool,
     started: bool,
     committed: Option<Value>,
@@ -452,7 +467,9 @@ impl Session {
             self.turn = Turn::default();
             self.emit(Event::Interrupted)?;
         }
-        if let Some(input) = content.get("inputTranscription") {
+        if let Some(input) = content.get("inputTranscription")
+            && !self.turn.input_finished
+        {
             let text = input
                 .get("text")
                 .map_or(Ok(""), |v| v.as_str().ok_or(VoiceError::Protocol))?;
@@ -460,8 +477,12 @@ impl Session {
                 .get("finished")
                 .map_or(Ok(false), |v| v.as_bool().ok_or(VoiceError::Protocol))?;
             self.transcript(text, finished && !self.gemini_translate)?;
+            self.turn.input_finished = finished;
         }
         if self.gemini_translate
+            && self.received_input
+            && self.turn.generation == 0
+            && !self.turn.output_finished
             && let Some(output) = content.get("outputTranscription")
         {
             let text = output
@@ -470,13 +491,40 @@ impl Session {
             let finished = output
                 .get("finished")
                 .map_or(Ok(false), |v| v.as_bool().ok_or(VoiceError::Protocol))?;
-            if self.turn.translated.len() + text.len() <= 65536 {
-                self.turn.translated.push_str(text);
+            if !self.turn.started {
+                self.start(None)?;
             }
-            if finished && !self.turn.translated.trim().is_empty() {
+            if self.turn.translated.len() + text.len() > 65536 {
+                return Err(VoiceError::Protocol);
+            }
+            self.turn.translated.push_str(text);
+            if self.turn.translated.encode_utf16().count() > 16384 {
+                return Err(VoiceError::Protocol);
+            }
+            self.turn.output_finished = finished;
+        }
+        if self.gemini_translate
+            && !self.turn.finalized
+            && (content["turnComplete"] == true
+                || (self.turn.input_finished && self.turn.output_finished))
+        {
+            let original = self.turn.transcript.trim();
+            let translated = self.turn.translated.trim();
+            if !translated.is_empty() {
+                self.turn.finalized = true;
+                self.emit(Event::Translation {
+                    original: (!original.is_empty()).then(|| original.to_owned()),
+                    text: translated.to_owned(),
+                    target_language: config
+                        .translation
+                        .as_ref()
+                        .map_or("en", |c| c.target_language_code.as_str())
+                        .to_owned(),
+                })?;
+            } else if !original.is_empty() {
                 self.turn.finalized = true;
                 self.emit(Event::Transcript {
-                    text: self.turn.translated.clone(),
+                    text: original.to_owned(),
                     finalized: true,
                 })?;
             }
@@ -585,20 +633,6 @@ impl Protocol for Session {
             })?;
         }
         if self.provider == Provider::Gemini && message["serverContent"]["turnComplete"] == true {
-            if self.gemini_translate && !self.turn.finalized {
-                let text = if !self.turn.translated.trim().is_empty() {
-                    self.turn.translated.clone()
-                } else {
-                    self.turn.transcript.clone()
-                };
-                if !text.trim().is_empty() {
-                    self.turn.finalized = true;
-                    self.emit(Event::Transcript {
-                        text,
-                        finalized: true,
-                    })?;
-                }
-            }
             self.end()?;
         }
         if self.openai_live

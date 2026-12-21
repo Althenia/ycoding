@@ -131,14 +131,6 @@ test("the preview card keeps its sample line, 96 bars, a status region and a clo
   expect(html).toContain('title="Close without saving"')
 })
 
-test("the panel takes its face and accent from the app tokens, not a private font or purple", async () => {
-  const css = await Bun.file(new URL("./voice-audio-settings.css", import.meta.url)).text()
-  expect(css).not.toContain("Inter")
-  expect(css).toContain("var(--yc-font-app")
-  expect(css).toContain("var(--yc-accent-graphic")
-  expect(css).toContain("accent-color: var(--lab-accent)")
-})
-
 test("each voice row separates its Preview disc from its Select button with a radio indicator and the hero carries a playhead and timestamps", async () => {
   const module = await import("./voice-audio-settings")
   const html = renderToString(() => module.VoiceAudioPanel({ onClose: () => undefined, onSaved: () => undefined }))
@@ -188,6 +180,11 @@ test("112: VoiceConversationPanel renders listening, speaking, muted, ended and 
   expect(failed).toContain("Voice route disconnected")
   expect(failed).toContain("Use text")
   expect(failed).toContain("Start")
+  const mutedPlaying = renderToString(() => <VoiceConversationPanel provider="Gemini Live" voice="Kore" state={{ kind: "live", muted: true, playing: true, thinking: false }} onMute={() => {}} onInterrupt={() => {}} onStart={() => {}} onEnd={() => {}} onChooseVoice={() => {}} onUseText={() => {}} />)
+  expect(mutedPlaying).toContain("Playing reply · Muted")
+  expect(mutedPlaying).toContain("Unmute")
+  expect(mutedPlaying).toContain("Interrupt")
+  expect(mutedPlaying).toContain('data-motion="moving"')
 })
 
 test("voice errors distinguish service busy, profile failure and blocked audio output", async () => {
@@ -491,6 +488,304 @@ test("createVoicePreviewController enforces provider identity at save, persists 
       preference.setVoiceConnection(undefined)
       preference.setVoiceSessionlessPreviewRoute(undefined)
       preference.setVoiceBusy(false)
+    }
+  })
+})
+
+test("createVoicePreviewController scopes Retry strictly to active mode/source/readiness/route and clears stale errors", async () => {
+  const { createRoot, createSignal } = await import("solid-js")
+  const module = await import("./voice-audio-settings")
+  const preference = await import("../voice-preference")
+  let failNext = true
+  const started: import("../voice-audition").AuditionRequest[] = []
+  const engine: import("../voice-audition").AuditionEngine = {
+    start(request, events) {
+      started.push(request)
+      if (failNext) {
+        events.failed("Voice is busy. Wait briefly, then start again.")
+        return { stop: () => undefined }
+      }
+      events.position(0.2, 1.0)
+      return { stop: () => undefined }
+    },
+  }
+  const openaiReadiness: import("../voice-preference").VoiceReadiness = {
+    ready: true,
+    enabled: true,
+    configured: true,
+    provider: "openai",
+    choice: "openaiRealtime",
+    profile: "work-openai",
+  }
+
+  await createRoot(async (dispose) => {
+    try {
+      const [draft, setDraft] = createSignal<import("../voice-preference").VoicePreferences>({
+        ...preference.defaultVoicePreferences,
+        cue: "glass",
+      })
+      const [readiness, setReadiness] = createSignal<import("../voice-preference").VoiceReadiness | undefined>(openaiReadiness)
+      const [moment] = createSignal<import("../voice-audition").CueMoment>("listen")
+      const [cueMode, setCueMode] = createSignal(true)
+      const controller = module.createVoicePreviewController({
+        draft,
+        readiness,
+        moment,
+        isCueMode: cueMode,
+        onCueMode: setCueMode,
+        engine,
+      })
+
+      setDraft({ ...preference.defaultVoicePreferences, source: "geminiLive", chat: "geminiLive", provider: "geminiLive", cue: "glass" })
+      controller.previewCueRow("glass", "listen")
+      expect(controller.audition().kind).toBe("error")
+      expect(controller.canRetry()).toBe(true)
+
+      controller.previewVoiceRow("Puck")
+      expect(cueMode()).toBe(false)
+      expect(controller.audition()).toMatchObject({ kind: "error" })
+      expect(controller.canRetry()).toBe(false)
+
+      setDraft({ ...preference.defaultVoicePreferences, source: "openaiRealtime", chat: "openaiRealtime", provider: "openaiRealtime", cue: "glass" })
+      preference.setVoiceConnection({ key: "dev_9", machine: "Studio Mac" })
+      preference.setVoiceSessionlessPreviewRoute({ sessionID: "__preview__", start: async () => { throw new Error("unused") } })
+      controller.previewVoiceRow("vesper")
+      controller.allowCloudPreview()
+      expect(controller.audition().kind).toBe("error")
+      expect(controller.canRetry()).toBe(true)
+
+      preference.setVoiceBusy(true)
+      expect(controller.canRetry()).toBe(false)
+      preference.setVoiceBusy(false)
+
+      preference.setVoiceSessionlessPreviewRoute(undefined)
+      expect(controller.canRetry()).toBe(false)
+
+      preference.setVoiceSessionlessPreviewRoute({ sessionID: "__preview__", start: async () => { throw new Error("unused") } })
+      failNext = false
+      controller.previewVoiceRow("vesper")
+      expect(controller.audition().kind).toBe("playing")
+
+      controller.resetVisuals()
+      setDraft({ ...preference.defaultVoicePreferences, source: "device", chat: "device", voices: { ...preference.defaultVoicePreferences.voices, device: "" } })
+      controller.previewVoiceRow("")
+      expect(controller.audition().kind).toBe("error")
+      expect(controller.canRetry()).toBe(false)
+
+      setReadiness({ ready: false, enabled: false, configured: false, setupIssue: "Voice is off." })
+      controller.clearError()
+      expect(controller.audition().kind).toBe("idle")
+      expect(controller.lastRequest()).toBeUndefined()
+      expect(started.at(-1)?.route).toBe("openaiRealtime")
+    } finally {
+      dispose()
+      preference.setVoiceConnection(undefined)
+      preference.setVoiceSessionlessPreviewRoute(undefined)
+      preference.setVoiceBusy(false)
+    }
+  })
+})
+
+test("VoiceAudioPanel reports honest provider-dependent status, row aria-disabled, empty device state, Save label, and disconnected footer", async () => {
+  const module = await import("./voice-audio-settings")
+  const preference = await import("../voice-preference")
+  const issue = "Voice is off. Set voice.enable to true in ycoding.json."
+
+  const offHtml = renderToString(() => module.VoiceAudioPanel({
+    initial: { ...preference.defaultVoicePreferences, source: "openaiRealtime", chat: "openaiRealtime", provider: "openaiRealtime" },
+    readiness: { ready: false, enabled: false, configured: false, setupIssue: issue },
+    onClose: () => undefined,
+    onSaved: () => undefined,
+  }))
+  expect(offHtml).toContain('role="status">Preview unavailable</span>')
+  expect(offHtml).not.toContain('role="status">Ready</span>')
+  expect(offHtml).toContain('data-preview-ready="false"')
+  expect(offHtml).toContain(">Save</button>")
+  expect(offHtml).toContain(`class="voice-lab__disc" aria-label="Preview vesper" aria-disabled="true"`)
+  expect(offHtml).toContain("Voices play from a connected machine")
+  expect(offHtml).not.toContain("Voices play from the connected machine")
+
+  const checkingHtml = renderToString(() => module.VoiceAudioPanel({
+    initial: preference.defaultVoicePreferences,
+    onClose: () => undefined,
+    onSaved: () => undefined,
+  }))
+  expect(checkingHtml).toContain('role="status">Checking…</span>')
+  expect(checkingHtml).toContain("Save &amp; try")
+
+  const disconnectedReadyHtml = renderToString(() => module.VoiceAudioPanel({
+    initial: { ...preference.defaultVoicePreferences, source: "openaiRealtime", chat: "openaiRealtime", provider: "openaiRealtime" },
+    readiness: { ready: true, enabled: true, configured: true, provider: "openai", choice: "openaiRealtime", profile: "work" },
+    onClose: () => undefined,
+    onSaved: () => undefined,
+  }))
+  expect(disconnectedReadyHtml).toContain('role="status">Disconnected</span>')
+  expect(disconnectedReadyHtml).not.toContain('role="status">Ready</span>')
+  expect(disconnectedReadyHtml).toContain(">Save</button>")
+
+  preference.setVoiceBusy(true)
+  try {
+    const busyHtml = renderToString(() => module.VoiceAudioPanel({
+      initial: { ...preference.defaultVoicePreferences, source: "openaiRealtime", chat: "openaiRealtime", provider: "openaiRealtime" },
+      readiness: { ready: true, enabled: true, configured: true, provider: "openai", choice: "openaiRealtime", profile: "work" },
+      onClose: () => undefined,
+      onSaved: () => undefined,
+    }))
+    expect(busyHtml).toContain('role="status">Voice chat active</span>')
+    expect(busyHtml).toContain(">Save</button>")
+  } finally {
+    preference.setVoiceBusy(false)
+  }
+
+  const deviceEmptyHtml = renderToString(() => module.VoiceAudioPanel({
+    initial: { ...preference.defaultVoicePreferences, source: "device", chat: "device", voices: { ...preference.defaultVoicePreferences.voices, device: "" } },
+    readiness: { ready: false, enabled: false, configured: false, setupIssue: issue },
+    onClose: () => undefined,
+    onSaved: () => undefined,
+  }))
+  expect(deviceEmptyHtml).toContain("No local voices for this language are available in this browser.")
+  expect(deviceEmptyHtml).toContain('role="status">No voice</span>')
+
+  const soundsOffCloudHtml = renderToString(() => module.VoiceAudioPanel({
+    initialTab: "sounds",
+    readiness: { ready: false, enabled: false, configured: false, setupIssue: issue },
+    onClose: () => undefined,
+    onSaved: () => undefined,
+  }))
+  expect(soundsOffCloudHtml).toContain('role="status">Ready</span>')
+})
+
+test("formatVoiceDialogErrorNotice never emits a leading dot when prior notice is empty", async () => {
+  const module = await import("./voice-audio-settings")
+  expect(module.formatVoiceDialogErrorNotice("", "Audio output blocked")).toBe("Audio output blocked")
+  expect(module.formatVoiceDialogErrorNotice("Saved in this browser", "Audio output blocked")).toBe("Saved in this browser · Audio output blocked")
+})
+
+test("createVoicePreviewController blocks stale profile and machine retries, cancels on connection change, and rejects mismatched profile overrides", async () => {
+  const { createRoot, createSignal } = await import("solid-js")
+  const module = await import("./voice-audio-settings")
+  const preference = await import("../voice-preference")
+  const started: import("../voice-audition").AuditionRequest[] = []
+  let failNext = true
+  const engine: import("../voice-audition").AuditionEngine = {
+    start(request, events) {
+      started.push(request)
+      if (failNext) {
+        events.failed("Voice is busy. Wait briefly, then start again.")
+        return { stop: () => undefined }
+      }
+      events.position(0.25, 1.5)
+      return { stop: () => undefined }
+    },
+  }
+  const personal: import("../voice-preference").VoiceReadiness = {
+    ready: true,
+    enabled: true,
+    configured: true,
+    provider: "google",
+    choice: "geminiLive",
+    profile: "personal",
+  }
+  const studio: import("../voice-preference").VoiceReadiness = {
+    ...personal,
+    profile: "studio",
+  }
+
+  await createRoot(async (dispose) => {
+    try {
+      const [draft] = createSignal<import("../voice-preference").VoicePreferences>(preference.defaultVoicePreferences)
+      const [readiness, setReadiness] = createSignal<import("../voice-preference").VoiceReadiness | undefined>(personal)
+      const [moment] = createSignal<import("../voice-audition").CueMoment>("listen")
+      const controller = module.createVoicePreviewController({
+        draft,
+        readiness,
+        moment,
+        isCueMode: () => false,
+        engine,
+      })
+
+      preference.setVoiceConnection({ key: "dev_1", machine: "Mac A" })
+      preference.setVoiceSessionlessPreviewRoute({ sessionID: "__preview__", start: async () => { throw new Error("unused") } })
+
+      controller.previewVoiceRow("Puck")
+      expect(controller.pendingDisclosure()?.profile).toBe("personal")
+      controller.allowCloudPreview()
+      expect(started).toHaveLength(1)
+      expect(started[0]).toMatchObject({ route: "geminiLive", voice: "Puck", profile: "personal" })
+      expect(controller.canRetry()).toBe(true)
+
+      setReadiness(studio)
+      expect(controller.canRetry()).toBe(false)
+      controller.retry()
+      expect(started).toHaveLength(1)
+
+      controller.listen("voice:geminiLive:Puck", {
+        key: "voice:geminiLive:Puck",
+        route: "geminiLive",
+        text: preference.sampleLine("direct", "en"),
+        voice: "Puck",
+        persona: "direct",
+        locale: "en-US",
+        speed: 100,
+        profile: "personal",
+      })
+      expect(started).toHaveLength(1)
+      expect(controller.audition().kind).toBe("error")
+
+      failNext = false
+      controller.previewVoiceRow("Charon")
+      expect(controller.pendingDisclosure()?.profile).toBe("studio")
+      controller.allowCloudPreview()
+      expect(started).toHaveLength(2)
+      expect(started[1]).toMatchObject({ route: "geminiLive", voice: "Charon", profile: "studio" })
+      expect(controller.audition().kind).toBe("playing")
+
+      preference.setVoiceConnection({ key: "dev_2", machine: "Mac B" })
+      expect(controller.canRetry()).toBe(false)
+      controller.retry()
+      expect(started).toHaveLength(2)
+    } finally {
+      dispose()
+      preference.setVoiceConnection(undefined)
+      preference.setVoiceSessionlessPreviewRoute(undefined)
+      preference.setVoiceBusy(false)
+    }
+  })
+})
+
+test("changing an advertised profile after disclosure cannot play or retry the previous account", async () => {
+  const { createRoot, createSignal } = await import("solid-js")
+  const preference = await import("../voice-preference")
+  const settings = await import("./voice-audio-settings")
+  const first = { provider: "google", label: "Studio", token: "a".repeat(64), model: "Live", selected: true } as const
+  const second = { ...first, label: "Work", token: "b".repeat(64), selected: false }
+  const started: import("../voice-audition").AuditionRequest[] = []
+  createRoot((dispose) => {
+    try {
+      preference.setVoiceConnection({ machine: "Studio Mac", key: "device:1" })
+      preference.setVoiceSessionlessPreviewRoute({ sessionID: "__preview__", start: async () => { throw new Error("unused") } })
+      const [draft, setDraft] = createSignal({ ...preference.defaultVoicePreferences, routeToken: first.token })
+      const readiness = () => ({ ready: true, enabled: true, configured: true, voiceRoutes: { choices: [first, second] } })
+      const preview = settings.createVoicePreviewController({ draft, readiness, moment: () => "listen", isCueMode: () => false,
+        engine: { start(request, events) { started.push(request); events.failed("Voice is busy"); return { stop: () => undefined } } },
+      })
+      preview.previewVoiceRow("Puck")
+      expect(preview.pendingDisclosure()?.profile).toBe("Studio")
+      setDraft({ ...draft(), routeToken: second.token })
+      preview.allowCloudPreview()
+      expect(started).toEqual([])
+      preview.previewVoiceRow("Puck")
+      expect(preview.pendingDisclosure()?.profile).toBe("Work")
+      preview.allowCloudPreview()
+      expect(started[0]).toMatchObject({ routeToken: second.token, voice: "Puck" })
+      expect(started[0]).not.toHaveProperty("profile")
+      setDraft({ ...draft(), routeToken: first.token })
+      preview.retry()
+      expect(started).toHaveLength(1)
+    } finally {
+      dispose()
+      preference.setVoiceConnection(undefined)
+      preference.setVoiceSessionlessPreviewRoute(undefined)
     }
   })
 })

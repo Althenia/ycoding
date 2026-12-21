@@ -83,6 +83,7 @@ fn make_session(id: LosslessString) -> session::Session {
         time_created: 0,
         time_updated: 0,
         time_archived: None,
+        time_removed: None,
         time_active: None,
         time_pinned: None,
         time_suspended: None,

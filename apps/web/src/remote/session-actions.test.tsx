@@ -508,7 +508,7 @@ describe("Web 73 session action commands and UI", () => {
       expect(panelHtml).toContain("Fork session")
       expect(panelHtml).toContain("Workspace Two")
       expect(panelHtml).toContain("Move session")
-      expect(panelHtml).toContain("Delete…")
+      expect(panelHtml).toContain("Delete permanently")
     } finally {
       if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
       else delete (globalThis as { window?: unknown }).window
@@ -549,7 +549,7 @@ describe("Web 73 session action commands and UI", () => {
     expect(panelHtml).toContain("Move session")
     expect(panelHtml).not.toContain(">Pin<")
     expect(panelHtml).not.toContain(">Unpin<")
-    expect(panelHtml).not.toContain("Delete…")
+    expect(panelHtml).not.toContain("Delete permanently")
   })
 
   test("SessionManageActions clears aria-expanded on dismiss, hides duplicate Pin/Delete in manageOnly modal, and keeps screen 73 focus inside the dialog", async () => {
@@ -576,5 +576,148 @@ describe("Web 73 session action commands and UI", () => {
     expect(declarationsWhere(sheet, (rule) => rule.header === ".session-actions__input,\n.session-actions__select" || rule.header.includes(".session-actions__select"))["max-inline-size"]).toBe("100%")
     expect(declarationsWhere(sheet, (rule) => rule.header.includes(".session-actions__select"))["min-inline-size"]).toBe("0")
     expect(declarationsWhere(sheet, (rule) => rule.header === ".session-actions__form")["max-inline-size"]).toBe("100%")
+  })
+
+  test("archiveSession never fabricates removedAt, preserves removed on plain archive retry, and clears only on confirmed restore", async () => {
+    const requests: { readonly operation: string; readonly sessionID?: string; readonly input?: unknown }[] = []
+    const f = storeTracksFixture({
+      respond: (request, dispatch, peer) => {
+        requests.push({ operation: request.operation, sessionID: request.sessionID, input: request.input })
+        if (request.operation === "session.archive" || request.operation === "session.unarchive") {
+          peer.result(dispatch, { data: {} })
+          return true
+        }
+        return false
+      },
+    })
+    try {
+      await f.flushMicrotasks()
+      f.store.container.setState((current) => ({
+        ...current,
+        sessions: [
+          { id: "ses_a", title: "Alpha", updatedAt: 10, archived: false },
+          { id: "ses_b", title: "Beta", updatedAt: 10, archived: false },
+          { id: "ses_c", title: "Gamma", updatedAt: 10, archived: true, removed: true, removedAt: 77 },
+        ],
+      }))
+      requests.length = 0
+
+      const remResult = await f.store.archiveSession("ses_a", true, { removed: true })
+      expect(remResult).toEqual({ status: "ok", message: "" })
+      expect(requests.filter((entry) => entry.operation === "session.archive")).toEqual([
+        { operation: "session.archive", sessionID: "ses_a", input: { removed: true } },
+      ])
+      const removedRow = f.store.state().sessions.find((entry) => entry.id === "ses_a")
+      expect(removedRow?.archived).toBe(true)
+      expect(removedRow?.removed).toBe(true)
+      expect(removedRow?.removedAt).toBeUndefined()
+
+      // Plain archive retry on an already-removed row MUST NOT strip removed or removedAt.
+      const retryResult = await f.store.archiveSession("ses_c", true)
+      expect(retryResult).toEqual({ status: "ok", message: "" })
+      const retriedRow = f.store.state().sessions.find((entry) => entry.id === "ses_c")
+      expect(retriedRow?.archived).toBe(true)
+      expect(retriedRow?.removed).toBe(true)
+      expect(retriedRow?.removedAt).toBe(77)
+
+      const archResult = await f.store.archiveSession("ses_b", true)
+      expect(archResult).toEqual({ status: "ok", message: "" })
+      const archivedRow = f.store.state().sessions.find((entry) => entry.id === "ses_b")
+      expect(archivedRow?.archived).toBe(true)
+      expect(archivedRow?.removed).toBeUndefined()
+
+      const restoreResult = await f.store.restoreSession("ses_c")
+      expect(restoreResult).toEqual({ status: "ok", message: "" })
+      const restoredRow = f.store.state().sessions.find((entry) => entry.id === "ses_c")
+      expect(restoredRow?.archived).toBe(false)
+      expect(restoredRow?.removed).toBe(false)
+      expect(restoredRow?.removedAt).toBeUndefined()
+    } finally {
+      f.cleanup()
+    }
+  })
+
+  test("filterSessionLibraryRows keeps Recent, Archived, and Removed strictly disjoint and undoArchive guards scope", async () => {
+    const { filterSessionLibraryRows } = await import("./ui/shell")
+    const rows = [
+      { id: "ses_recent", title: "Recent", updatedAt: 3, archived: false },
+      { id: "ses_archived", title: "Archived", updatedAt: 2, archived: true },
+      { id: "ses_removed", title: "Removed", updatedAt: 1, archived: true, removed: true, removedAt: 1 },
+    ]
+    const recent = filterSessionLibraryRows(rows, "recent").map((row) => row.id)
+    const archived = filterSessionLibraryRows(rows, "archived").map((row) => row.id)
+    const removed = filterSessionLibraryRows(rows, "removed").map((row) => row.id)
+    expect(recent).toEqual(["ses_recent"])
+    expect(archived).toEqual(["ses_archived"])
+    expect(removed).toEqual(["ses_removed"])
+    expect(filterSessionLibraryRows(rows, "all").map((row) => row.id)).toEqual(["ses_recent", "ses_archived", "ses_removed"])
+
+    const shellSource = await Bun.file(new URL("./ui/shell.tsx", import.meta.url)).text()
+    expect(shellSource).toContain("undoRevision")
+    expect(shellSource).toContain("revision !== undoRevision")
+  })
+
+  test("SessionManagePanel distinguishes Remove from workspace, Archive, and permanent Delete", () => {
+    const activeHtml = renderToString(() => (
+      <SessionManagePanel
+        sessionTitle="Alpha"
+        pinned={false}
+        archived={false}
+        busy={undefined}
+        pinDisabled={false}
+        archiveDisabled={false}
+        renameDisabled={false}
+        forkDisabled={false}
+        moveDisabled={false}
+        deleteDisabled={false}
+        workspaces={[]}
+        currentWorkspaceID={undefined}
+        selectedWorkspaceID=""
+        renameDraft="Alpha"
+        error=""
+        notice=""
+        onRenameDraft={() => {}}
+        onRenameSubmit={() => {}}
+        onFork={() => {}}
+        onSelectWorkspace={() => {}}
+        onMove={() => {}}
+        onArchiveToggle={() => {}}
+        onRemoveFromWorkspace={() => {}}
+        onDelete={() => {}}
+      />
+    ))
+    expect(activeHtml).toContain("Archive")
+    expect(activeHtml).toContain("Remove from workspace")
+    expect(activeHtml).toContain(">Delete permanently</button>")
+
+    const removedHtml = renderToString(() => (
+      <SessionManagePanel
+        sessionTitle="Alpha"
+        pinned={false}
+        archived={true}
+        removed={true}
+        busy={undefined}
+        pinDisabled={false}
+        archiveDisabled={false}
+        renameDisabled={false}
+        forkDisabled={false}
+        moveDisabled={false}
+        deleteDisabled={false}
+        workspaces={[]}
+        currentWorkspaceID={undefined}
+        selectedWorkspaceID=""
+        renameDraft="Alpha"
+        error=""
+        notice=""
+        onRenameDraft={() => {}}
+        onRenameSubmit={() => {}}
+        onFork={() => {}}
+        onSelectWorkspace={() => {}}
+        onMove={() => {}}
+        onArchiveToggle={() => {}}
+      />
+    ))
+    expect(removedHtml).toContain("Restore")
+    expect(removedHtml).toContain("removed session")
   })
 })

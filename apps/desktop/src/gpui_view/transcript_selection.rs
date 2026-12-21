@@ -46,7 +46,6 @@ struct Segment {
 
 struct Withdrawal {
     message_id: String,
-    edit_text: Option<String>,
     seen_busy: bool,
 }
 
@@ -70,7 +69,7 @@ struct Model {
     hover: Option<(SharedString, Range<usize>)>,
     withdrawal: Option<Withdrawal>,
     still_queued: Option<String>,
-    confirmed_edit: Option<String>,
+    pending_edit: Option<(u64, String, ui::PendingInput)>,
     feedback: Option<Feedback>,
     feedback_sequence: u64,
     revision: Option<u64>,
@@ -98,7 +97,7 @@ impl Default for Model {
             hover: None,
             withdrawal: None,
             still_queued: None,
-            confirmed_edit: None,
+            pending_edit: None,
             feedback: None,
             feedback_sequence: 0,
             revision: None,
@@ -666,6 +665,20 @@ impl TranscriptUi {
 
     pub fn observe(&self, state: &ui::State) {
         let mut model = self.model.borrow_mut();
+        if model
+            .pending_edit
+            .as_ref()
+            .is_some_and(|(revision, session_id, _)| {
+                state.connection.revision() != Some(*revision)
+                    || state
+                        .chat
+                        .session
+                        .as_ref()
+                        .is_none_or(|row| &row.id != session_id)
+            })
+        {
+            model.pending_edit = None;
+        }
         let Some(withdrawal) = model.withdrawal.as_mut() else {
             return;
         };
@@ -678,16 +691,19 @@ impl TranscriptUi {
         withdrawal.seen_busy |= busy;
         let queued = items.iter().any(|item| item.id == withdrawal.message_id);
         if !queued {
-            let withdrawal = model.withdrawal.take().expect("withdrawal");
-            model.confirmed_edit = withdrawal.edit_text;
+            model.withdrawal = None;
         } else if withdrawal.seen_busy && !busy {
             let withdrawal = model.withdrawal.take().expect("withdrawal");
             model.still_queued = Some(withdrawal.message_id);
         }
     }
 
-    pub fn take_confirmed_edit(&self) -> Option<String> {
-        self.model.borrow_mut().confirmed_edit.take()
+    pub fn take_pending_edit(&self) -> Option<ui::PendingInput> {
+        self.model
+            .borrow_mut()
+            .pending_edit
+            .take()
+            .map(|(_, _, item)| item)
     }
 }
 
@@ -1313,14 +1329,15 @@ pub(crate) fn queued_actions(
     };
     let mut actions: Vec<AnyElement> = offered
         .iter()
+        .filter(|kind| **kind != Queued::Edit || item.edit_revision.is_some())
         .map(|kind| match kind {
             Queued::Undo => ("undo", Icon::Undo, "Undo queued message", false),
             Queued::Edit => ("edit", Icon::Edit, "Edit queued message", true),
         })
         .map(|(name, glyph, label, edit)| {
             let (ui, submit) = (ui.clone(), submit.clone());
-            let (session_id, message_id, text) =
-                (session_id.clone(), item.id.clone(), item.text.clone());
+            let (session_id, message_id, item) =
+                (session_id.clone(), item.id.clone(), item.clone());
             message_icon(
                 format!("{prefix}-{name}-{message_id}"),
                 glyph,
@@ -1328,9 +1345,15 @@ pub(crate) fn queued_actions(
                 palette,
                 Rc::new(move |cx| {
                     let mut model = ui.model.borrow_mut();
+                    if edit {
+                        model.pending_edit = Some((revision, session_id.clone(), item.clone()));
+                        if let Some(view) = model.view {
+                            cx.notify(view);
+                        }
+                        return;
+                    }
                     model.withdrawal = Some(Withdrawal {
                         message_id: message_id.clone(),
-                        edit_text: edit.then(|| text.clone()),
                         seen_busy: false,
                     });
                     model.still_queued = None;

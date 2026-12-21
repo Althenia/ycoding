@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js"
 import {
   isRemoteSessionActionAuthorized,
   remoteSessionActionEligibilityReason,
@@ -22,6 +22,7 @@ export function SessionManagePanel(props: {
   readonly sessionTitle: string
   readonly pinned: boolean
   readonly archived: boolean
+  readonly removed?: boolean
   readonly busy: SessionActionBusy | undefined
   readonly pinDisabled: boolean
   readonly archiveDisabled: boolean
@@ -45,6 +46,7 @@ export function SessionManagePanel(props: {
   readonly onMove: () => void
   readonly onPin?: () => void
   readonly onArchiveToggle: () => void
+  readonly onRemoveFromWorkspace?: () => void
   readonly onDelete?: () => void
 }): JSX.Element {
   const renameSaveDisabled = () =>
@@ -74,10 +76,19 @@ export function SessionManagePanel(props: {
         <li class="session-actions__row">
           <div class="session-actions__meta">
             <span class="session-actions__label">{props.archived ? "Restore" : "Archive"}</span>
-            <span class="session-actions__reason">{props.archived ? "Uses session.unarchive to restore this session." : "Uses session.archive to hide this session without deleting history."}</span>
+            <span class="session-actions__reason">{props.archived ? props.removed ? "Uses session.unarchive to restore this removed session." : "Uses session.unarchive to restore this session." : "Uses session.archive to hide this session without deleting history."}</span>
           </div>
           <button type="button" class="button button--secondary button--small" disabled={props.archiveDisabled} onClick={() => props.onArchiveToggle()}>{props.busy === "archive" ? "Saving…" : props.archived ? "Restore" : "Archive"}</button>
         </li>
+        <Show when={!props.archived && !props.removed && props.onRemoveFromWorkspace}>{(onRemove) => (
+          <li class="session-actions__row">
+            <div class="session-actions__meta">
+              <span class="session-actions__label">Remove from workspace</span>
+              <span class="session-actions__reason">Uses session.archive with removed marker; can be restored from Removed.</span>
+            </div>
+            <button type="button" class="button button--secondary button--small" disabled={props.archiveDisabled} onClick={() => onRemove()()}>{props.busy === "archive" ? "Saving…" : "Remove from workspace"}</button>
+          </li>
+        )}</Show>
         <li class="session-actions__row">
           <div class="session-actions__meta">
             <span class="session-actions__label">Rename</span>
@@ -116,9 +127,7 @@ export function SessionManagePanel(props: {
               disabled={props.moveDisabled || targetWorkspaces().length === 0}
               onChange={(event) => props.onSelectWorkspace(event.currentTarget.value)}
             >
-              <Show when={targetWorkspaces().length === 0}>
-                <option value="">No other advertised workspace</option>
-              </Show>
+              <option value="" disabled>{targetWorkspaces().length ? "Choose workspace" : "No other advertised workspace"}</option>
               <For each={targetWorkspaces()}>{(workspace) => (
                 <option value={workspace.id}>{workspace.label}</option>
               )}</For>
@@ -129,10 +138,10 @@ export function SessionManagePanel(props: {
         <Show when={props.onDelete}>{(onDelete) => (
           <li class="session-actions__row">
             <div class="session-actions__meta">
-              <span class="session-actions__label">Delete</span>
-              <span class="session-actions__reason">Uses session.remove to delete this session and its history.</span>
+              <span class="session-actions__label">Delete permanently</span>
+              <span class="session-actions__reason">Uses session.remove to permanently delete this session and its history.</span>
             </div>
-            <button type="button" class="button button--danger button--small" disabled={props.deleteDisabled} onClick={() => onDelete()()}>Delete…</button>
+            <button type="button" class="button button--danger button--small" disabled={props.deleteDisabled} onClick={() => onDelete()()}>Delete permanently</button>
           </li>
         )}</Show>
       </ul>
@@ -146,6 +155,8 @@ export function SessionManageActions(props: {
   readonly session: SessionInfoView
   readonly disabled?: boolean
   readonly manageOnly?: boolean
+  readonly onArchived?: (session: SessionInfoView) => void
+  readonly onRemoved?: (session: SessionInfoView) => void
 }): JSX.Element {
   const remote = useRemote()
   const [busy, setBusy] = createSignal<SessionActionBusy>()
@@ -162,8 +173,21 @@ export function SessionManageActions(props: {
   let closeMenu: (() => void) | undefined
   let closeConfirm: (() => void) | undefined
 
+  const owner = createMemo(() => JSON.stringify([remote.state().activeDeviceID, props.session.id]))
+  let revision = 0
+  createEffect(on(owner, () => {
+    revision++
+    setMenuOpen(false)
+    setMenuExpanded(false)
+    setConfirmDelete(false)
+    setBusy(undefined)
+    setNotice("")
+    setError("")
+  }, { defer: true }))
+  onCleanup(() => { revision++ })
   const pinned = () => props.session.pinnedAt !== undefined
   const archived = () => props.session.archived
+  const removed = () => props.session.removed === true
   const offline = () => remote.state().transport.kind !== "open" || remote.state().connection.kind === "offline"
   const isChildOrManaged = () => props.session.parentID !== undefined
     || remote.state().team?.tasks.some((task) => task.sessionID === props.session.id && task.parentID !== undefined) === true
@@ -173,19 +197,24 @@ export function SessionManageActions(props: {
     remote.state().sessionGroups.map((group) => ({ id: group.id, label: group.name ?? group.id })),
   )
   const currentWorkspaceID = createMemo(() => {
-    const match = remote.state().sessionGroups.find((group) =>
-      (props.session.workspaceID !== undefined && group.workspaceID === props.session.workspaceID)
-      || (props.session.projectID !== undefined && group.projectID === props.session.projectID && group.directory === props.session.directory),
-    )
+    const match = remote.state().sessionGroups.find(group => props.session.workspaceID !== undefined
+      ? group.workspaceID === props.session.workspaceID
+      : props.session.projectID !== undefined && group.projectID === props.session.projectID && group.directory === props.session.directory)
     return match?.id
   })
   const targetWorkspaces = createMemo(() => workspaces().filter((entry) => entry.id !== currentWorkspaceID()))
 
-  createEffect(() => {
-    if (!menuOpen()) return
+  const openMenu = () => {
+    if (menuOpen()) return
+    setError("")
+    setNotice("")
     setRenameDraft(props.session.title)
-    const options = targetWorkspaces()
-    if (!options.some((entry) => entry.id === selectedWorkspaceID())) setSelectedWorkspaceID(options[0]?.id ?? "")
+    setSelectedWorkspaceID("")
+    setMenuExpanded(true)
+    setMenuOpen(true)
+  }
+  createEffect(() => {
+    if (selectedWorkspaceID() && !targetWorkspaces().some(entry => entry.id === selectedWorkspaceID())) setSelectedWorkspaceID("")
   })
 
   const eligibilityTarget = () => ({
@@ -211,10 +240,7 @@ export function SessionManageActions(props: {
       if (props.disabled === true) return
       if (remote.state().activeSessionID !== undefined && remote.state().activeSessionID !== props.session.id) return
       if (!claimSessionToolJump(event)) return
-      setError("")
-      setNotice("")
-      setMenuExpanded(true)
-      setMenuOpen(true)
+      openMenu()
     })
     onCleanup(stop)
   })
@@ -224,21 +250,46 @@ export function SessionManageActions(props: {
     setBusy("pin")
     setError("")
     setNotice("")
+    const scope = revision
     const result = await remote.store.pinSession(props.session.id, !pinned())
+    if (scope !== revision) return
     setBusy(undefined)
     if (result.status !== "ok") setError(result.message)
   }
 
   const runArchiveToggle = async () => {
     if (archiveDisabled()) return
+    const wasArchived = archived()
     setBusy("archive")
     setError("")
     setNotice("")
-    const result = archived()
+    const scope = revision
+    const result = wasArchived
       ? await remote.store.restoreSession(props.session.id)
       : await remote.store.archiveSession(props.session.id, true)
+    if (scope !== revision) return
     setBusy(undefined)
-    if (result.status !== "ok") setError(result.message)
+    if (result.status !== "ok") {
+      setError(result.message)
+      return
+    }
+    if (!wasArchived) props.onArchived?.(props.session)
+  }
+
+  const runRemoveFromWorkspace = async () => {
+    if (archiveDisabled() || archived() || removed()) return
+    setBusy("archive")
+    setError("")
+    setNotice("")
+    const scope = revision
+    const result = await remote.store.archiveSession(props.session.id, true, { removed: true })
+    if (scope !== revision) return
+    setBusy(undefined)
+    if (result.status !== "ok") {
+      setError(result.message)
+      return
+    }
+    props.onRemoved?.(props.session)
   }
 
   const runRename = async () => {
@@ -246,7 +297,9 @@ export function SessionManageActions(props: {
     setBusy("rename")
     setError("")
     setNotice("")
+    const scope = revision
     const result = await remote.store.renameSession(props.session.id, renameDraft())
+    if (scope !== revision) return
     setBusy(undefined)
     if (result.status !== "ok") setError(result.message)
     else setNotice("Session title updated.")
@@ -257,18 +310,22 @@ export function SessionManageActions(props: {
     setBusy("fork")
     setError("")
     setNotice("")
+    const scope = revision
     const result = await remote.store.forkSession(props.session.id)
+    if (scope !== revision) return
     setBusy(undefined)
     if (result.status !== "ok") setError(result.message)
     else setNotice(result.message || "Session forked.")
   }
 
   const runMove = async () => {
-    if (moveDisabled()) return
+    if (moveDisabled() || !targetWorkspaces().some(entry => entry.id === selectedWorkspaceID())) return
     setBusy("move")
     setError("")
     setNotice("")
+    const scope = revision
     const result = await remote.store.moveSession(props.session.id, selectedWorkspaceID())
+    if (scope !== revision) return
     setBusy(undefined)
     if (result.status !== "ok") setError(result.message)
     else setNotice("Session moved.")
@@ -279,7 +336,9 @@ export function SessionManageActions(props: {
     setBusy("delete")
     setError("")
     setNotice("")
+    const scope = revision
     const result = await remote.store.deleteSession(props.session.id)
+    if (scope !== revision) return
     setBusy(undefined)
     if (result.status === "ok") {
       closeConfirm?.()
@@ -341,7 +400,7 @@ export function SessionManageActions(props: {
         aria-expanded={menuExpanded()}
         data-tooltip="Manage session"
         disabled={props.disabled === true}
-        onClick={() => { setError(""); setNotice(""); setMenuExpanded(true); setMenuOpen(true) }}
+        onClick={openMenu}
       >
         <Icon name="more" size={16} />
       </button>
@@ -359,6 +418,7 @@ export function SessionManageActions(props: {
             sessionTitle={props.session.title}
             pinned={pinned()}
             archived={archived()}
+            removed={removed()}
             busy={busy()}
             pinDisabled={pinDisabled()}
             archiveDisabled={archiveDisabled()}
@@ -382,6 +442,7 @@ export function SessionManageActions(props: {
             onMove={() => void runMove()}
             onPin={props.manageOnly ? undefined : () => void runPin()}
             onArchiveToggle={() => void runArchiveToggle()}
+            onRemoveFromWorkspace={() => void runRemoveFromWorkspace()}
             onDelete={props.manageOnly ? undefined : () => { closeMenu?.(); setConfirmDelete(true) }}
           />
         </Modal>

@@ -16,7 +16,7 @@ const SEARCH_ITEMS: &[SearchItem] = &[
     SearchItem {
         page_id: 49,
         label: "Theme",
-        detail: "color scheme dark light system",
+        detail: "color scheme dark light system follow your device",
     },
     SearchItem {
         page_id: 49,
@@ -89,6 +89,26 @@ const SEARCH_ITEMS: &[SearchItem] = &[
         detail: "variant link",
     },
     SearchItem {
+        page_id: 50,
+        label: "Workspaces",
+        detail: "working directory location project",
+    },
+    SearchItem {
+        page_id: 50,
+        label: "Thinking",
+        detail: "reasoning show hide transcript",
+    },
+    SearchItem {
+        page_id: 51,
+        label: "Enable attention",
+        detail: "questions finishes errors waiting",
+    },
+    SearchItem {
+        page_id: 51,
+        label: "Native attention notifications",
+        detail: "show alerts outside ycoding",
+    },
+    SearchItem {
         page_id: 51,
         label: "Needs your input",
         detail: "attention focus questions decisions waiting",
@@ -110,6 +130,11 @@ const SEARCH_ITEMS: &[SearchItem] = &[
     },
     SearchItem {
         page_id: 51,
+        label: "Sound volume",
+        detail: "playback level 0 25 50 75 100",
+    },
+    SearchItem {
+        page_id: 51,
         label: "System alerts",
         detail: "delivery push notifications outside ycoding",
     },
@@ -117,6 +142,26 @@ const SEARCH_ITEMS: &[SearchItem] = &[
         page_id: 51,
         label: "Notification content",
         detail: "external status only include text lock screen",
+    },
+    SearchItem {
+        page_id: 51,
+        label: "Voice & audio",
+        detail: "preview or change alert sounds",
+    },
+    SearchItem {
+        page_id: 52,
+        label: "Record shortcut",
+        detail: "edit binding stop recording",
+    },
+    SearchItem {
+        page_id: 52,
+        label: "Unbind",
+        detail: "remove shortcut binding",
+    },
+    SearchItem {
+        page_id: 52,
+        label: "Use default",
+        detail: "reset all shortcuts",
     },
     SearchItem {
         page_id: 52,
@@ -169,6 +214,16 @@ const SEARCH_ITEMS: &[SearchItem] = &[
         detail: "office performance standard battery saver",
     },
     SearchItem {
+        page_id: 53,
+        label: "Open Office floor",
+        detail: "live activity floor",
+    },
+    SearchItem {
+        page_id: 54,
+        label: "Providers & accounts",
+        detail: "configured providers accounts models",
+    },
+    SearchItem {
         page_id: 54,
         label: "Default model",
         detail: "conversation auto openai gemini claude local custom",
@@ -219,6 +274,11 @@ const SEARCH_ITEMS: &[SearchItem] = &[
         detail: "trace agent running processes",
     },
     SearchItem {
+        page_id: 55,
+        label: "Workspace",
+        detail: "autonomy sandbox session goal",
+    },
+    SearchItem {
         page_id: 56,
         label: "Voice preview",
         detail: "current voice audition",
@@ -226,17 +286,17 @@ const SEARCH_ITEMS: &[SearchItem] = &[
     SearchItem {
         page_id: 56,
         label: "Choose a voice",
-        detail: "voice lab",
+        detail: "gemini live openai realtime voice lab",
     },
     SearchItem {
         page_id: 56,
         label: "Persona",
-        detail: "voice chat live control",
+        detail: "voice chat live control direct guide coach",
     },
     SearchItem {
         page_id: 56,
         label: "Sounds",
-        detail: "tone start pause end cues",
+        detail: "tone start pause end cues glass felt off",
     },
     SearchItem {
         page_id: 56,
@@ -289,6 +349,21 @@ const SEARCH_ITEMS: &[SearchItem] = &[
         detail: "accessibility screen capture microphone browser",
     },
     SearchItem {
+        page_id: 58,
+        label: "Stop immediately",
+        detail: "reserved interrupting control esc",
+    },
+    SearchItem {
+        page_id: 58,
+        label: "Browser targets",
+        detail: "chrome mac access",
+    },
+    SearchItem {
+        page_id: 58,
+        label: "Open Live Control",
+        detail: "move pill draw editor",
+    },
+    SearchItem {
         page_id: 59,
         label: "Active machine",
         detail: "connection host endpoint",
@@ -309,6 +384,16 @@ const SEARCH_ITEMS: &[SearchItem] = &[
         detail: "pairing other devices",
     },
     SearchItem {
+        page_id: 59,
+        label: "Remote & pairing",
+        detail: "paired devices register revoke",
+    },
+    SearchItem {
+        page_id: 59,
+        label: "Shared backend endpoint",
+        detail: "connect disconnect discovery",
+    },
+    SearchItem {
         page_id: 60,
         label: "Plugins",
         detail: "connections expose tools enabled",
@@ -327,6 +412,11 @@ const SEARCH_ITEMS: &[SearchItem] = &[
         page_id: 60,
         label: "Browser profile",
         detail: "isolated current",
+    },
+    SearchItem {
+        page_id: 60,
+        label: "Saved permissions",
+        detail: "review access device",
     },
     SearchItem {
         page_id: 61,
@@ -354,9 +444,39 @@ const SEARCH_ITEMS: &[SearchItem] = &[
         detail: "rules remembered workspace",
     },
     SearchItem {
+        page_id: 61,
+        label: "Diagnostics",
+        detail: "connection latency details",
+    },
+    SearchItem {
+        page_id: 61,
+        label: "Manage browser access",
+        detail: "browser permissions",
+    },
+    SearchItem {
         page_id: 62,
         label: "Check for updates",
         detail: "application releases automatically",
+    },
+    SearchItem {
+        page_id: 62,
+        label: "App mode",
+        detail: "application mode runtime",
+    },
+    SearchItem {
+        page_id: 62,
+        label: "Machine status",
+        detail: "connection background runtime",
+    },
+    SearchItem {
+        page_id: 62,
+        label: "Updates",
+        detail: "relaunch release",
+    },
+    SearchItem {
+        page_id: 62,
+        label: "Operational monitoring",
+        detail: "health monitoring",
     },
     SearchItem {
         page_id: 62,
@@ -369,6 +489,11 @@ const SEARCH_ITEMS: &[SearchItem] = &[
         detail: "diagnostics provider connection",
     },
     SearchItem {
+        page_id: 62,
+        label: "Privacy & permissions",
+        detail: "diagnostic data storage",
+    },
+    SearchItem {
         page_id: 63,
         label: "Profile",
         detail: "personal studio",
@@ -378,6 +503,16 @@ const SEARCH_ITEMS: &[SearchItem] = &[
         label: "Registered devices",
         detail: "paired mac windows account",
     },
+    SearchItem {
+        page_id: 63,
+        label: "Machine & pairing",
+        detail: "choose machine remote pairing",
+    },
+    SearchItem {
+        page_id: 63,
+        label: "Remote & pairing",
+        detail: "offline revoked devices",
+    },
 ];
 
 fn category_group(id: usize) -> Option<&'static str> {
@@ -385,6 +520,7 @@ fn category_group(id: usize) -> Option<&'static str> {
         49 => Some("Preferences"),
         54 => Some("Intelligence"),
         59 => Some("System"),
+        101 => Some("Management"),
         _ => None,
     }
 }
@@ -398,7 +534,7 @@ pub(super) const PREF_SEGMENT_HEIGHT: f32 = 37.;
 pub(super) const PREF_VOLUME_PRESETS: [u8; 5] = [0, 25, 50, 75, 100];
 
 pub(super) fn is_flat_settings_page(id: usize) -> bool {
-    (49..=55).contains(&id)
+    (49..=55).contains(&id) || (59..=63).contains(&id)
 }
 
 pub(super) fn category_icon(id: usize) -> icons::Icon {
@@ -417,7 +553,8 @@ pub(super) fn category_icon(id: usize) -> icons::Icon {
         60 => icons::Icon::Plus,
         61 => icons::Icon::Pin,
         62 => icons::Icon::Sliders,
-        _ => icons::Icon::People,
+        _ => management_console::Page::from_screen(id)
+            .map_or(icons::Icon::People, |page| page.icon()),
     }
 }
 
@@ -428,6 +565,86 @@ fn matches_query(haystack: &str, query: &str) -> bool {
         .to_lowercase()
         .split_whitespace()
         .all(|word| lower.contains(word))
+}
+
+const MAX_SAVED_SCROLL_ENTRIES: usize = 64;
+
+#[derive(Default)]
+struct SettingsNavState {
+    scroll_offsets: HashMap<(gpui::WindowId, usize), gpui::Point<gpui::Pixels>>,
+}
+
+impl gpui::Global for SettingsNavState {}
+
+fn store_scroll_offset<W: Eq + std::hash::Hash + Copy>(
+    offsets: &mut HashMap<(W, usize), gpui::Point<gpui::Pixels>>,
+    window_id: W,
+    page_id: usize,
+    offset: gpui::Point<gpui::Pixels>,
+) {
+    let key = (window_id, page_id);
+    if !offsets.contains_key(&key) && offsets.len() >= MAX_SAVED_SCROLL_ENTRIES {
+        offsets.retain(|(id, _), _| *id == window_id);
+        if offsets.len() >= MAX_SAVED_SCROLL_ENTRIES {
+            offsets.clear();
+        }
+    }
+    offsets.insert(key, offset);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClearOutcome {
+    ClearQuery,
+    CloseList,
+    FocusBody,
+}
+
+fn clear_outcome(query: &str, list_open: bool) -> ClearOutcome {
+    if !query.is_empty() {
+        ClearOutcome::ClearQuery
+    } else if list_open {
+        ClearOutcome::CloseList
+    } else {
+        ClearOutcome::FocusBody
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SearchResult {
+    Category(&'static screen_index::ScreenEntry),
+    Item(&'static SearchItem),
+}
+
+impl SearchResult {
+    fn page_id(self) -> usize {
+        match self {
+            Self::Category(entry) => entry.id,
+            Self::Item(item) => item.page_id,
+        }
+    }
+}
+
+fn navigation_pages() -> impl Iterator<Item = &'static screen_index::ScreenEntry> {
+    (49..=63).chain(101..=111).filter_map(screen_index::entry)
+}
+
+fn search_results(query: &str) -> Vec<SearchResult> {
+    let search = query.trim();
+    if search.is_empty() {
+        return Vec::new();
+    }
+    let mut pages = navigation_pages()
+        .filter(|entry| matches_query(entry.label, search))
+        .collect::<Vec<_>>();
+    pages.sort_by_key(|entry| !entry.label.eq_ignore_ascii_case(search));
+    let mut results = pages
+        .into_iter()
+        .map(SearchResult::Category)
+        .collect::<Vec<_>>();
+    for item in search_hits(search) {
+        results.push(SearchResult::Item(item));
+    }
+    results
 }
 
 fn search_hits(query: &str) -> Vec<&'static SearchItem> {
@@ -448,15 +665,71 @@ fn search_hits(query: &str) -> Vec<&'static SearchItem> {
 }
 
 fn first_match_page(query: &str) -> Option<usize> {
-    let search = query.trim();
-    if search.is_empty() {
-        return None;
+    search_results(query)
+        .first()
+        .copied()
+        .map(SearchResult::page_id)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AppearanceMetrics {
+    theme_gap: f32,
+    theme_aspect: f32,
+    theme_radius: f32,
+    theme_caption_gap: f32,
+    theme_label_size: f32,
+    swatch_size: f32,
+    swatch_gap: f32,
+    seg_min_width: f32,
+    seg_height: f32,
+}
+
+fn appearance_metrics(width: f32) -> AppearanceMetrics {
+    let width = if width > 0. { width } else { 1363. };
+    if width <= 760. {
+        AppearanceMetrics {
+            theme_gap: 14.,
+            theme_aspect: 1.4,
+            theme_radius: 9.,
+            theme_caption_gap: 5.,
+            theme_label_size: 14.,
+            swatch_size: 22.,
+            swatch_gap: 10.,
+            seg_min_width: 186.,
+            seg_height: 40.,
+        }
+    } else if width <= 1000. {
+        AppearanceMetrics {
+            theme_gap: 14.,
+            theme_aspect: 1.82,
+            theme_radius: 14.,
+            theme_caption_gap: 9.,
+            theme_label_size: 15.,
+            swatch_size: 24.,
+            swatch_gap: 9.,
+            seg_min_width: 166.,
+            seg_height: PREF_SEGMENT_HEIGHT,
+        }
+    } else {
+        AppearanceMetrics {
+            theme_gap: 17.,
+            theme_aspect: 1.82,
+            theme_radius: 14.,
+            theme_caption_gap: 9.,
+            theme_label_size: 15.,
+            swatch_size: 24.,
+            swatch_gap: 12.,
+            seg_min_width: 230.,
+            seg_height: PREF_SEGMENT_HEIGHT,
+        }
     }
-    (49..=63)
-        .filter_map(screen_index::entry)
-        .find(|entry| matches_query(entry.label, search))
-        .map(|entry| entry.id)
-        .or_else(|| search_hits(search).first().map(|item| item.page_id))
+}
+
+fn is_dark_canvas(palette: ShellPalette) -> bool {
+    let r = (palette.canvas >> 16) & 0xff;
+    let g = (palette.canvas >> 8) & 0xff;
+    let b = palette.canvas & 0xff;
+    r * 299 + g * 587 + b * 114 < 128_000
 }
 
 pub(super) fn chevron_right(dimension: f32, color: u32) -> impl IntoElement {
@@ -815,6 +1088,52 @@ pub(super) fn pref_value_badge(
         .child(text.into())
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum Navigation {
+    Stay,
+    List,
+    ClearQuery,
+    FocusManagement,
+    FocusSettings,
+    Management(management_console::Page),
+    LeaveManagement(usize),
+    Settings(usize),
+}
+
+fn navigation_action(
+    id: usize,
+    query: &str,
+    list_open: bool,
+    current: Option<management_console::Page>,
+) -> Navigation {
+    if id == 0 {
+        return Navigation::List;
+    }
+    if id == CLEAR {
+        return match clear_outcome(query, list_open) {
+            ClearOutcome::ClearQuery => Navigation::ClearQuery,
+            _ if current.is_some() => Navigation::FocusManagement,
+            _ => Navigation::FocusSettings,
+        };
+    }
+    let page = if id == MATCH {
+        let Some(first) = first_match_page(query) else {
+            return Navigation::Stay;
+        };
+        first
+    } else {
+        id
+    };
+    if let Some(destination) = management_console::Page::from_screen(page) {
+        return Navigation::Management(destination);
+    }
+    match page {
+        49..=63 if current.is_some() => Navigation::LeaveManagement(page),
+        49..=63 => Navigation::Settings(page),
+        _ => Navigation::Stay,
+    }
+}
+
 impl Desktop {
     pub(super) fn open_settings_page(
         &mut self,
@@ -822,32 +1141,72 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Root>,
     ) {
-        if id == 0 {
-            self.settings_list_open = true;
-            self.focus_field(SEARCH, window, cx);
-            return;
-        }
-        if id == CLEAR {
-            if let Some(input) = self.inputs.get(SEARCH) {
-                input.set_text("");
-            }
-            self.focus_field(SEARCH, window, cx);
-            return;
-        }
-        let page = if id == MATCH {
-            let Some(first) = first_match_page(&self.field_text(SEARCH)) else {
+        let action = navigation_action(
+            id,
+            &self.field_text(SEARCH),
+            self.settings_list_open,
+            self.management_console.open,
+        );
+        let page = match action {
+            Navigation::Stay => return,
+            Navigation::List => {
+                self.management_console.rail_page = None;
+                self.settings_list_open = true;
+                self.focus_field(SEARCH, window, cx);
                 return;
-            };
-            first
-        } else {
-            id
+            }
+            Navigation::ClearQuery => {
+                if let Some(input) = self.inputs.get(SEARCH) {
+                    input.set_text("");
+                }
+                self.management_console.rail_page = None;
+                self.focus_field(SEARCH, window, cx);
+                return;
+            }
+            Navigation::FocusSettings | Navigation::FocusManagement => {
+                self.settings_list_open = false;
+                let target = if action == Navigation::FocusManagement {
+                    &self.system_close_focus
+                } else {
+                    &self.settings_body_focus
+                };
+                window.focus(target, cx);
+                return;
+            }
+            Navigation::Management(destination) => {
+                self.open_management_screen(destination.screen_id(), window, cx);
+                return;
+            }
+            Navigation::LeaveManagement(page) => {
+                self.close_management(window, cx);
+                page
+            }
+            Navigation::Settings(page) => page,
         };
-        if !(49..=63).contains(&page) {
-            return;
-        }
+        let prev_page = self.settings_page;
+        let window_id = window.window_handle().window_id();
+        let restored = if page != prev_page {
+            let current_offset = self.settings_scroll.offset();
+            if !cx.has_global::<SettingsNavState>() {
+                cx.set_global(SettingsNavState::default());
+            }
+            let nav = cx.global_mut::<SettingsNavState>();
+            store_scroll_offset(
+                &mut nav.scroll_offsets,
+                window_id,
+                prev_page,
+                current_offset,
+            );
+            nav.scroll_offsets
+                .get(&(window_id, page))
+                .copied()
+                .unwrap_or_else(|| gpui::point(px(0.), px(0.)))
+        } else {
+            self.settings_scroll.offset()
+        };
         self.settings_page = page;
         self.settings_list_open = false;
-        self.settings_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        self.settings_scroll.set_offset(restored);
         if self.state.page != Page::Settings {
             self.dispatch(Intent::Show(Page::Settings));
         } else {
@@ -863,7 +1222,12 @@ impl Desktop {
     ) -> gpui::Stateful<Div> {
         let width = f32::from(window.viewport_size().width);
         let narrow = width <= 760.;
+        if !narrow {
+            self.settings_list_open = false;
+        }
         let compact = self.appearance.compact;
+        let management = self.management_console.open;
+        let selected = management.map_or(self.settings_page, management_console::Page::screen_id);
         let field = self.field(
             SEARCH,
             "Search settings",
@@ -878,13 +1242,13 @@ impl Desktop {
             div()
                 .flex_none()
                 .px(px(6.))
-                .py(px(1.))
+                .py(px(2.))
                 .rounded(px(6.))
                 .bg(rgb(palette.recess))
                 .border_1()
                 .border_color(rgb(palette.divider))
                 .font_family(crate::fonts::MONO_FAMILY)
-                .text_size(px(12.))
+                .text_size(px(13.))
                 .text_color(rgb(palette.secondary_ink))
                 .child("/")
                 .into_any_element()
@@ -924,7 +1288,7 @@ impl Desktop {
             .bg(rgb(palette.chrome))
             .border_r_1()
             .border_color(rgb(palette.divider))
-            .pt(px(if narrow { 18. } else { 24. }))
+            .pt(px(if narrow { 16. } else { 18. }))
             .px(px(if narrow {
                 18.
             } else if width <= 1000. {
@@ -939,9 +1303,9 @@ impl Desktop {
                     .flex()
                     .items_center()
                     .gap(px(9.))
-                    .h(px(41.))
+                    .h(px(38.))
                     .mx(px(4.))
-                    .mb(px(13.))
+                    .mb(px(10.))
                     .px(px(12.))
                     .rounded(px(11.))
                     .border_1()
@@ -953,112 +1317,127 @@ impl Desktop {
             );
         let mut list = column()
             .id("settings-sections")
+            .track_scroll(&self.management_console.rail)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .pb(px(16.));
-        let mut account = None;
+        let account = screen_index::entry(63).map(|page| {
+            let active = selected == 63;
+            let sender = self.sender.clone();
+            let id = if trimmed.is_empty() {
+                "settings-category-63"
+            } else {
+                "settings-account-footer"
+            };
+            let avatar = div()
+                .flex_none()
+                .size(px(34.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::linear_gradient(
+                    145.,
+                    gpui::linear_color_stop(rgb(0xccbdfe), 0.),
+                    gpui::linear_color_stop(rgb(0x82d4e2), 1.),
+                ))
+                .text_size(px(15.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(0x131927))
+                .child("P");
+            let body = div()
+                .flex()
+                .items_center()
+                .gap(px(11.))
+                .w_full()
+                .child(avatar)
+                .child(
+                    column()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(if active {
+                                    palette.current_ink
+                                } else {
+                                    palette.ink
+                                }))
+                                .truncate()
+                                .child("Personal"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .text_color(rgb(palette.secondary_ink))
+                                .truncate()
+                                .child(page.label),
+                        ),
+                )
+                .child(chevron_right(
+                    16.,
+                    if active {
+                        palette.current_ink
+                    } else {
+                        palette.secondary_ink
+                    },
+                ));
+            gpui_view::action_button_with_body(
+                id.into(),
+                body,
+                page.label.into(),
+                Some(active),
+                Rc::new(move || {
+                    let _ = sender.try_send(Action::SettingsPage(63));
+                }),
+            )
+            .flex_none()
+            .w_full()
+            .px(px(10.))
+            .py(px(12.))
+            .rounded_none()
+            .bg(rgb(if active {
+                palette.current
+            } else {
+                palette.chrome
+            }))
+            .shadow(Vec::new())
+            .border_t_1()
+            .border_color(rgb(palette.divider))
+            .hover(move |style| style.bg(rgb(palette.hover)))
+        });
         let row_height = if narrow {
-            43.
+            40.
         } else if compact {
-            34.
+            32.
         } else {
-            39.
+            36.
         };
+        let reveal = self.management_console.rail_page != Some(selected);
+        self.management_console.rail_page = Some(selected);
         if trimmed.is_empty() {
-            for page in (49..=63).filter_map(screen_index::entry) {
+            let mut index = 0;
+            for page in navigation_pages() {
                 if let Some(group) = category_group(page.id) {
+                    index += 1;
                     list = list.child(
                         panels::caps(group, palette)
                             .px(px(12.))
-                            .pt(px(if page.id == 49 { 6. } else { 18. }))
-                            .pb(px(7.)),
+                            .pt(px(if page.id == 49 { 4. } else { 14. }))
+                            .pb(px(5.)),
                     );
                 }
-                let active = page.id == self.settings_page;
-                let id = format!("settings-category-{}", page.id);
                 if page.id == 63 {
-                    let sender = self.sender.clone();
-                    let avatar = div()
-                        .flex_none()
-                        .size(px(34.))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(gpui::linear_gradient(
-                            145.,
-                            gpui::linear_color_stop(rgb(0xccbdfe), 0.),
-                            gpui::linear_color_stop(rgb(0x82d4e2), 1.),
-                        ))
-                        .text_size(px(15.))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(0x131927))
-                        .child("P");
-                    let body = div()
-                        .flex()
-                        .items_center()
-                        .gap(px(11.))
-                        .w_full()
-                        .child(avatar)
-                        .child(
-                            column()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(px(15.))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(rgb(if active {
-                                            palette.current_ink
-                                        } else {
-                                            palette.ink
-                                        }))
-                                        .truncate()
-                                        .child("Personal"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .text_color(rgb(palette.secondary_ink))
-                                        .truncate()
-                                        .child(page.label),
-                                ),
-                        )
-                        .child(chevron_right(
-                            16.,
-                            if active {
-                                palette.current_ink
-                            } else {
-                                palette.secondary_ink
-                            },
-                        ));
-                    let footer = gpui_view::action_button_with_body(
-                        id,
-                        body,
-                        page.label.into(),
-                        Some(active),
-                        Rc::new(move || {
-                            let _ = sender.try_send(Action::SettingsPage(63));
-                        }),
-                    )
-                    .flex_none()
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(13.))
-                    .rounded_none()
-                    .bg(rgb(if active {
-                        palette.current
-                    } else {
-                        palette.chrome
-                    }))
-                    .shadow(Vec::new())
-                    .border_t_1()
-                    .border_color(rgb(palette.divider))
-                    .hover(move |style| style.bg(rgb(palette.hover)));
-                    account = Some(footer);
                     continue;
                 }
+                let active = page.id == selected;
+                if active && reveal {
+                    self.management_console.rail.scroll_to_item(index);
+                }
+                index += 1;
+                let id = format!("settings-category-{}", page.id);
                 let sender = self.sender.clone();
                 let target = page.id;
                 let row = gpui_view::action_button_with_body(
@@ -1083,7 +1462,13 @@ impl Desktop {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(if narrow { 16. } else { 15. }))
+                                .text_size(px(if management.is_some() {
+                                    14.5
+                                } else if narrow {
+                                    16.
+                                } else {
+                                    15.
+                                }))
                                 .font_weight(if active {
                                     gpui::FontWeight::SEMIBOLD
                                 } else {
@@ -1127,134 +1512,137 @@ impl Desktop {
                 list = list.child(row);
             }
         } else {
-            let mut empty = true;
-            for entry in (49..=63)
-                .filter_map(screen_index::entry)
-                .filter(|entry| matches_query(entry.label, &trimmed))
-            {
-                empty = false;
-                let active = entry.id == self.settings_page;
-                let id = format!("settings-category-{}", entry.id);
-                let sender = self.sender.clone();
-                let target = entry.id;
-                let row = gpui_view::action_button_with_body(
-                    id,
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .w_full()
-                        .min_w_0()
-                        .child(icons::icon(
-                            category_icon(entry.id),
-                            16.,
-                            if active {
-                                palette.current_ink
-                            } else {
-                                palette.secondary_ink
-                            },
-                        ))
-                        .child(
+            let results = search_results(&trimmed);
+            let empty = results.is_empty();
+            for (index, result) in results.into_iter().enumerate() {
+                let row = match result {
+                    SearchResult::Category(entry) => {
+                        let active = entry.id == selected;
+                        if active && reveal {
+                            self.management_console.rail.scroll_to_item(index);
+                        }
+                        let id = format!("settings-category-{}", entry.id);
+                        let sender = self.sender.clone();
+                        let target = entry.id;
+                        gpui_view::action_button_with_body(
+                            id,
                             div()
-                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .w_full()
                                 .min_w_0()
-                                .truncate()
-                                .text_size(px(15.))
-                                .font_weight(if active {
-                                    gpui::FontWeight::SEMIBOLD
-                                } else {
-                                    gpui::FontWeight::NORMAL
-                                })
-                                .text_color(rgb(if active {
-                                    palette.current_ink
-                                } else {
-                                    palette.ink
-                                }))
-                                .child(entry.label),
-                        ),
-                    entry.label.into(),
-                    Some(active),
-                    Rc::new(move || {
-                        let _ = sender.try_send(Action::SettingsPage(target));
-                    }),
-                )
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_start()
-                .w_full()
-                .min_h(px(48.))
-                .px(px(12.))
-                .py(px(7.))
-                .mb(px(2.))
-                .rounded(px(10.))
-                .bg(if active {
-                    rgb(palette.current).into()
-                } else {
-                    gpui::transparent_black()
-                })
-                .shadow(Vec::new())
-                .hover(move |style| style.bg(rgb(palette.hover)));
-                list = list.child(row);
-            }
-            for (index, hit) in search_hits(&trimmed).into_iter().enumerate() {
-                empty = false;
-                let category = screen_index::entry(hit.page_id).map_or("", |entry| entry.label);
-                let label = format!("{category} · {}", hit.label);
-                let sender = self.sender.clone();
-                let target = hit.page_id;
-                let row = gpui_view::action_button_with_body(
-                    format!("settings-hit-{}-{index}", hit.page_id),
-                    div()
+                                .child(icons::icon(
+                                    category_icon(entry.id),
+                                    16.,
+                                    if active {
+                                        palette.current_ink
+                                    } else {
+                                        palette.secondary_ink
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(15.))
+                                        .font_weight(if active {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .text_color(rgb(if active {
+                                            palette.current_ink
+                                        } else {
+                                            palette.ink
+                                        }))
+                                        .child(entry.label),
+                                ),
+                            entry.label.into(),
+                            Some(active),
+                            Rc::new(move || {
+                                let _ = sender.try_send(Action::SettingsPage(target));
+                            }),
+                        )
+                        .flex_none()
                         .flex()
                         .items_center()
-                        .gap(px(12.))
+                        .justify_start()
                         .w_full()
-                        .min_w_0()
-                        .child(icons::icon(
-                            category_icon(hit.page_id),
-                            16.,
-                            palette.secondary_ink,
-                        ))
-                        .child(
-                            column()
-                                .flex_1()
+                        .min_h(px(48.))
+                        .px(px(12.))
+                        .py(px(7.))
+                        .mb(px(2.))
+                        .rounded(px(10.))
+                        .bg(if active {
+                            rgb(palette.current).into()
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .shadow(Vec::new())
+                        .hover(move |style| style.bg(rgb(palette.hover)))
+                    }
+                    SearchResult::Item(hit) => {
+                        let category =
+                            screen_index::entry(hit.page_id).map_or("", |entry| entry.label);
+                        let label = format!("{category} · {}", hit.label);
+                        let sender = self.sender.clone();
+                        let target = hit.page_id;
+                        gpui_view::action_button_with_body(
+                            format!("settings-hit-{}-{index}", hit.page_id),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.))
+                                .w_full()
                                 .min_w_0()
-                                .gap(px(2.))
+                                .child(icons::icon(
+                                    category_icon(hit.page_id),
+                                    16.,
+                                    palette.secondary_ink,
+                                ))
                                 .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(rgb(palette.secondary_ink))
-                                        .truncate()
-                                        .child(category),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .text_color(rgb(palette.ink))
-                                        .truncate()
-                                        .child(hit.label),
+                                    column()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .text_color(rgb(palette.secondary_ink))
+                                                .truncate()
+                                                .child(category),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(15.))
+                                                .text_color(rgb(palette.ink))
+                                                .truncate()
+                                                .child(hit.label),
+                                        ),
                                 ),
-                        ),
-                    label,
-                    None,
-                    Rc::new(move || {
-                        let _ = sender.try_send(Action::SettingsPage(target));
-                    }),
-                )
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_start()
-                .w_full()
-                .min_h(px(48.))
-                .px(px(12.))
-                .py(px(7.))
-                .mb(px(2.))
-                .rounded(px(10.))
-                .bg(gpui::transparent_black())
-                .shadow(Vec::new())
-                .hover(move |style| style.bg(rgb(palette.hover)));
+                            label,
+                            None,
+                            Rc::new(move || {
+                                let _ = sender.try_send(Action::SettingsPage(target));
+                            }),
+                        )
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .w_full()
+                        .min_h(px(48.))
+                        .px(px(12.))
+                        .py(px(7.))
+                        .mb(px(2.))
+                        .rounded(px(10.))
+                        .bg(gpui::transparent_black())
+                        .shadow(Vec::new())
+                        .hover(move |style| style.bg(rgb(palette.hover)))
+                    }
+                };
                 list = list.child(row);
             }
             if empty {
@@ -1315,6 +1703,8 @@ impl Desktop {
         use crate::workbench::{Command, Edge, PanelId, Placement};
         use presentation::{Accent, CompanionLaunch, TextSize};
         let display = self.appearance;
+        let metrics = appearance_metrics(self.viewport.get().0);
+        let dark_canvas = is_dark_canvas(palette);
         let heading = |label: &'static str, first: bool| pref_heading(label, first, palette);
         let row = |label: &'static str, hint: &'static str, controls: AnyElement| {
             pref_row(label, hint, display.compact, palette, controls)
@@ -1325,8 +1715,8 @@ impl Desktop {
                 .items_center()
                 .gap(px(2.))
                 .p(px(3.))
-                .min_w(px(230.))
-                .h(px(PREF_SEGMENT_HEIGHT))
+                .min_w(px(metrics.seg_min_width))
+                .h(px(metrics.seg_height))
                 .rounded(px(10.))
                 .bg(rgb(palette.chrome))
                 .border_1()
@@ -1338,6 +1728,8 @@ impl Desktop {
                 selected,
                 palette,
             )
+            .h_full()
+            .overflow_hidden()
         };
         let toggle = |id: &'static str, label: &'static str, on: bool, change| {
             let sender = self.sender.clone();
@@ -1352,94 +1744,103 @@ impl Desktop {
                 }),
             )
         };
-        let cards = div().flex().gap(px(17.)).mb(px(8.)).w_full().children(
-            [("dark", "Dark"), ("light", "Light"), ("system", "System")]
-                .into_iter()
-                .enumerate()
-                .map(|(index, (id, label))| {
-                    let selected = display.theme == id;
-                    let sender = self.sender.clone();
-                    let image = div()
-                        .w_full()
-                        .aspect_ratio(264. / 150.)
-                        .rounded(px(14.))
-                        .overflow_hidden()
-                        .border_2()
-                        .border_color(rgb(if selected {
-                            palette.accent_graphic
-                        } else {
-                            palette.divider
-                        }))
-                        .hover(move |style| {
-                            style.border_color(rgb(if selected {
+        let cards = div()
+            .flex()
+            .gap(px(metrics.theme_gap))
+            .mb(px(8.))
+            .w_full()
+            .children(
+                [("dark", "Dark"), ("light", "Light"), ("system", "System")]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (id, label))| {
+                        let selected = display.theme == id;
+                        let sender = self.sender.clone();
+                        let image = div()
+                            .w_full()
+                            .aspect_ratio(metrics.theme_aspect)
+                            .rounded(px(metrics.theme_radius))
+                            .overflow_hidden()
+                            .border_2()
+                            .border_color(rgb(if selected {
                                 palette.accent_graphic
                             } else {
-                                palette.field_edge
+                                palette.divider
                             }))
-                        })
-                        .child(
-                            gpui::img(scheme_art()[index].clone())
-                                .size_full()
-                                .object_fit(gpui::ObjectFit::Cover),
-                        );
-                    let caption = div()
-                        .flex()
-                        .items_center()
-                        .gap(px(9.))
-                        .px(px(2.))
-                        .text_size(px(15.))
-                        .font_weight(if selected {
-                            gpui::FontWeight::MEDIUM
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
-                        .text_color(rgb(if selected {
-                            palette.ink
-                        } else {
-                            palette.secondary_ink
-                        }))
-                        .child(
-                            div()
-                                .size(px(17.))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .border_1()
-                                .border_color(rgb(if selected {
+                            .hover(move |style| {
+                                style.border_color(rgb(if selected {
                                     palette.accent_graphic
                                 } else {
-                                    palette.secondary_ink
+                                    palette.field_edge
                                 }))
-                                .when(selected, |mark| {
-                                    mark.bg(rgb(palette.accent_solid)).child(icons::icon(
-                                        icons::Icon::Check,
-                                        13.,
-                                        palette.on_accent,
-                                    ))
-                                }),
+                            })
+                            .child(
+                                gpui::img(scheme_art()[index].clone())
+                                    .size_full()
+                                    .object_fit(gpui::ObjectFit::Cover),
+                            );
+                        let caption = div()
+                            .flex()
+                            .items_center()
+                            .gap(px(metrics.theme_caption_gap))
+                            .px(px(2.))
+                            .text_size(px(metrics.theme_label_size))
+                            .font_weight(if selected {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(rgb(if selected {
+                                palette.ink
+                            } else {
+                                palette.secondary_ink
+                            }))
+                            .child(
+                                div()
+                                    .size(px(17.))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .border_1()
+                                    .border_color(rgb(if selected {
+                                        palette.accent_graphic
+                                    } else {
+                                        palette.secondary_ink
+                                    }))
+                                    .when(selected, |mark| {
+                                        mark.bg(rgb(palette.accent_solid)).child(icons::icon(
+                                            icons::Icon::Check,
+                                            13.,
+                                            palette.on_accent,
+                                        ))
+                                    }),
+                            )
+                            .child(label);
+                        gpui_view::action_button_with_body(
+                            format!("appearance-{id}"),
+                            column().w_full().gap(px(11.)).child(image).child(caption),
+                            label.into(),
+                            Some(selected),
+                            Rc::new(move || {
+                                let _ = sender
+                                    .try_send(Action::Presentation(PresentationChange::Theme(id)));
+                            }),
                         )
-                        .child(label);
-                    gpui_view::action_button_with_body(
-                        format!("appearance-{id}"),
-                        column().w_full().gap(px(11.)).child(image).child(caption),
-                        label.into(),
-                        Some(selected),
-                        Rc::new(move || {
-                            let _ = sender
-                                .try_send(Action::Presentation(PresentationChange::Theme(id)));
-                        }),
-                    )
-                    .flex_1()
-                    .min_w_0()
-                    .p_0()
-                    .bg(rgb(palette.canvas))
-                    .shadow(Vec::new())
-                    .text_color(rgb(palette.ink))
-                }),
-        );
-        let swatches = div().flex().items_center().gap(px(12.)).p(px(5.)).children(
-            Accent::ALL.into_iter().map(|accent| {
+                        .flex_1()
+                        .min_w_0()
+                        .p_0()
+                        .bg(rgb(palette.canvas))
+                        .shadow(Vec::new())
+                        .text_color(rgb(palette.ink))
+                    }),
+            );
+        let swatches = div()
+            .flex()
+            .items_center()
+            .gap(px(metrics.swatch_gap))
+            .p(px(5.))
+            .children(Accent::ALL.into_iter().map(|accent| {
                 let selected = display.accent == accent;
                 let sender = self.sender.clone();
                 let mark = div()
@@ -1447,7 +1848,7 @@ impl Desktop {
                     .items_center()
                     .justify_center()
                     .rounded_full()
-                    .size(px(24.))
+                    .size(px(metrics.swatch_size))
                     .bg(rgb(accent.color(true)))
                     .when(selected, |dot| {
                         dot.child(icons::icon(icons::Icon::Check, 15., 0x0c2621))
@@ -1468,12 +1869,11 @@ impl Desktop {
                 .shadow(Vec::new())
                 .border_1()
                 .border_color(rgb(if selected {
-                    palette.current_ink
+                    accent.color(dark_canvas)
                 } else {
                     palette.canvas
                 }))
-            }),
-        );
+            }));
         let density =
             segmented().children([("Comfortable", false), ("Compact", true)].into_iter().map(
                 |(label, compact)| {
@@ -1641,6 +2041,19 @@ mod tests {
     }
 
     #[test]
+    fn settings_search_opens_management_by_title_without_displacing_preferences() {
+        for page in management_console::Page::ALL {
+            let id = page.screen_id();
+            assert_eq!(first_match_page(page.label()), Some(id), "{}", page.label());
+        }
+        assert_eq!(first_match_page("machine"), Some(59));
+        assert_eq!(first_match_page("providers"), Some(54));
+        assert_eq!(first_match_page("battery saver"), Some(53));
+        assert_eq!(first_match_page(""), None);
+        assert_eq!(category_group(101), Some("Management"));
+    }
+
+    #[test]
     fn search_clear_sentinel_does_not_collide_with_pages_or_match_sentinel() {
         assert_ne!(CLEAR, MATCH);
         assert!(!(49..=63).contains(&CLEAR));
@@ -1693,10 +2106,16 @@ mod tests {
                 "expected page {id} to use flat layout"
             );
         }
-        for id in 56..=63 {
+        for id in 56..=58 {
             assert!(
                 !is_flat_settings_page(id),
                 "expected page {id} to remain on existing layout"
+            );
+        }
+        for id in 59..=63 {
+            assert!(
+                is_flat_settings_page(id),
+                "expected system page {id} to use flat v3 layout"
             );
         }
     }
@@ -1771,5 +2190,172 @@ mod tests {
         }
         let (_, cx) = cx.add_window_view(|_, _| Fixture);
         cx.update(|_, _| {});
+    }
+
+    #[test]
+    fn search_hits_cover_all_real_native_and_v3_controls_on_49_to_63() {
+        let cases = [
+            (49, "follow your device", "Theme"),
+            (50, "working directory", "Workspaces"),
+            (50, "reasoning", "Thinking"),
+            (51, "enable attention", "Enable attention"),
+            (
+                51,
+                "native attention notifications",
+                "Native attention notifications",
+            ),
+            (51, "sound volume", "Sound volume"),
+            (51, "alert sounds", "Voice & audio"),
+            (52, "record shortcut", "Record shortcut"),
+            (52, "unbind", "Unbind"),
+            (52, "use default", "Use default"),
+            (53, "open office floor", "Open Office floor"),
+            (54, "providers & accounts", "Providers & accounts"),
+            (55, "session goal", "Workspace"),
+            (56, "gemini live", "Choose a voice"),
+            (56, "coach", "Persona"),
+            (56, "felt", "Sounds"),
+            (58, "stop immediately", "Stop immediately"),
+            (58, "browser targets", "Browser targets"),
+            (58, "open live control", "Open Live Control"),
+            (59, "remote & pairing", "Remote & pairing"),
+            (59, "shared backend endpoint", "Shared backend endpoint"),
+            (60, "saved permissions", "Saved permissions"),
+            (61, "diagnostics", "Diagnostics"),
+            (61, "manage browser access", "Manage browser access"),
+            (62, "app mode", "App mode"),
+            (62, "machine status", "Machine status"),
+            (62, "updates", "Updates"),
+            (62, "operational monitoring", "Operational monitoring"),
+            (62, "diagnostic data", "Privacy & permissions"),
+            (63, "machine & pairing", "Machine & pairing"),
+            (63, "offline revoked", "Remote & pairing"),
+        ];
+        for (expected_page, query, expected_label) in cases {
+            let hits = search_hits(query);
+            assert!(
+                hits.iter()
+                    .any(|hit| hit.page_id == expected_page && hit.label == expected_label),
+                "missing hit ({expected_page}, {expected_label}) for query {query:?}: {hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_match_page_prefers_category_over_link_row_for_v3_titles() {
+        for (query, expected) in [
+            ("appearance", Some(49)),
+            ("workspace", Some(50)),
+            ("notifications", Some(51)),
+            ("voice", Some(56)),
+            ("meetings", Some(57)),
+            ("machine", Some(59)),
+            ("privacy", Some(61)),
+            ("account", Some(63)),
+        ] {
+            let results = search_results(query);
+            assert_eq!(
+                results.first().copied().map(SearchResult::page_id),
+                expected,
+                "first rendered search result for {query:?} must match Enter target {expected:?}"
+            );
+            assert_eq!(
+                first_match_page(query),
+                expected,
+                "first_match_page({query:?}) must prefer category {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clear_outcome_clears_query_then_closes_list_then_focuses_body() {
+        assert_eq!(clear_outcome("accent", true), ClearOutcome::ClearQuery);
+        assert_eq!(clear_outcome("accent", false), ClearOutcome::ClearQuery);
+        assert_eq!(clear_outcome("", true), ClearOutcome::CloseList);
+        assert_eq!(clear_outcome("", false), ClearOutcome::FocusBody);
+    }
+
+    #[test]
+    fn management_escape_keeps_the_system_page_until_a_valid_destination_is_selected() {
+        use management_console::Page as Management;
+        let current = Some(Management::ProviderRegistry);
+        assert_eq!(
+            navigation_action(CLEAR, "accounts", true, current),
+            Navigation::ClearQuery
+        );
+        assert_eq!(
+            navigation_action(CLEAR, "", true, current),
+            Navigation::FocusManagement
+        );
+        assert_eq!(
+            navigation_action(CLEAR, "", false, current),
+            Navigation::FocusManagement
+        );
+        assert_eq!(
+            navigation_action(MATCH, "zz-no-page", false, current),
+            Navigation::Stay
+        );
+        assert_eq!(
+            navigation_action(MATCH, "Provider accounts", false, current),
+            Navigation::Management(Management::ProviderAccounts)
+        );
+        assert_eq!(
+            navigation_action(MATCH, "Appearance", false, current),
+            Navigation::LeaveManagement(49)
+        );
+        assert_eq!(
+            navigation_action(111, "accounts", false, current),
+            Navigation::Management(Management::Updates)
+        );
+        assert_eq!(
+            navigation_action(49, "accounts", false, None),
+            Navigation::Settings(49)
+        );
+    }
+
+    #[test]
+    fn settings_nav_state_restores_and_bounds_scroll_offsets() {
+        let mut offsets = HashMap::new();
+        let offset_a = gpui::point(px(0.), px(-260.));
+        let offset_b = gpui::point(px(0.), px(-120.));
+        store_scroll_offset(&mut offsets, 1u64, 49, offset_a);
+        store_scroll_offset(&mut offsets, 1u64, 59, offset_b);
+        assert_eq!(offsets.get(&(1u64, 49)), Some(&offset_a));
+        assert_eq!(offsets.get(&(1u64, 59)), Some(&offset_b));
+        for window_id in 2u64..80u64 {
+            store_scroll_offset(&mut offsets, window_id, 49, gpui::point(px(0.), px(-10.)));
+        }
+        assert!(offsets.len() <= MAX_SAVED_SCROLL_ENTRIES);
+    }
+
+    #[test]
+    fn appearance_metrics_match_v3_breakpoints_and_canvas_luminance() {
+        let desktop = appearance_metrics(1363.);
+        assert_eq!(desktop.theme_gap, 17.);
+        assert_eq!(desktop.theme_aspect, 1.82);
+        assert_eq!(desktop.swatch_size, 24.);
+        assert_eq!(desktop.swatch_gap, 12.);
+        assert_eq!(desktop.seg_min_width, 230.);
+        assert_eq!(desktop.seg_height, 37.);
+        assert_eq!(appearance_metrics(0.), desktop);
+
+        let medium = appearance_metrics(1000.);
+        assert_eq!(medium.theme_gap, 14.);
+        assert_eq!(medium.swatch_gap, 9.);
+        assert_eq!(medium.seg_min_width, 166.);
+        assert_eq!(medium.seg_height, 37.);
+
+        let narrow = appearance_metrics(760.);
+        assert_eq!(narrow.theme_aspect, 1.4);
+        assert_eq!(narrow.theme_radius, 9.);
+        assert_eq!(narrow.theme_caption_gap, 5.);
+        assert_eq!(narrow.theme_label_size, 14.);
+        assert_eq!(narrow.swatch_size, 22.);
+        assert_eq!(narrow.swatch_gap, 10.);
+        assert_eq!(narrow.seg_min_width, 186.);
+        assert_eq!(narrow.seg_height, 40.);
+
+        assert!(is_dark_canvas(presentation::shell_palette("dark", true)));
+        assert!(!is_dark_canvas(presentation::shell_palette("light", false)));
     }
 }

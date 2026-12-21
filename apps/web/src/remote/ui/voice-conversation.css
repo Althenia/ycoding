@@ -126,6 +126,17 @@
   color: var(--yc-danger-ink);
 }
 
+@media (forced-colors: active) {
+  .voice-conversation__card,
+  .voice-conversation__button {
+    border-color: ButtonText;
+  }
+
+  .voice-conversation__button:focus-visible {
+    outline-color: Highlight;
+  }
+}
+
 @media (pointer: coarse) {
   .voice-conversation__button {
     min-block-size: 44px;

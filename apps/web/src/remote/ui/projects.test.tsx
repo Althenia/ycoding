@@ -63,7 +63,7 @@ function projectData(groups: NonNullable<ReturnType<ProjectsData["query"]>["data
     overviewOpen: () => true,
     toggleOverview: () => { throw new Error("Unexpected overview change") },
     run: async () => false,
-    report: (result): result is { readonly reached: true } => result.reached,
+    report: (result) => result.reached,
     refresh: () => { throw new Error("Unexpected refresh") },
     membership: () => undefined,
     currentSessionID: () => currentSessionID,
@@ -269,7 +269,7 @@ test("Atelier gap: Project coordination uses open rows and serif hierarchy", asy
   expect(css).toMatch(/\.project-coordination__list li \+ li \{[^}]*var\(--yc-line-divider\)/)
 })
 
-test("Screen 07 ProjectsPage renders real team and task actions only when backed by handlers", () => {
+test("Screen 07 ProjectsPage does not offer restart without a confirmed stop", () => {
   const html = renderToString(() => (
     <ProjectsPage
       data={projectData([{
@@ -284,7 +284,7 @@ test("Screen 07 ProjectsPage renders real team and task actions only when backed
   expect(html).toContain("Project Home")
   expect(html).toContain("View team")
   expect(html).toContain("Stop tasks")
-  expect(html).toContain("Restart tasks")
+  expect(html).not.toContain("Restart tasks")
 })
 
 test("Screens 82-86 preserve distinct jump targets and defer tab selection until a project resolves", () => {
@@ -310,7 +310,7 @@ test("Screens 82-86 preserve distinct jump targets and defer tab selection until
   })
 })
 
-test("Screen 82 opens the created Project Home when the roster includes the new group", () => {
+test("Screen 82 resolves only a verified created Project Home and never falls back to a Session", () => {
   const bundle = {
     detail: project,
     summary: {
@@ -329,10 +329,13 @@ test("Screen 82 opens the created Project Home when the roster includes the new 
     kind: "project-home",
     groupID: project.id,
   })
-  expect(resolveCreatedProjectTarget([], "ses_new_master")).toEqual({
-    kind: "session",
-    sessionID: "ses_new_master",
+  expect(resolveCreatedProjectTarget([], project.master.sessionID, project)).toEqual({
+    kind: "project-home",
+    groupID: project.id,
   })
+  expect(resolveCreatedProjectTarget([bundle], "ses_member")).toBeUndefined()
+  expect(resolveCreatedProjectTarget([], "ses_new_master")).toBeUndefined()
+  expect(resolveCreatedProjectTarget([], "ses_other_master", project)).toBeUndefined()
 })
 
 test("Screen 83 ProjectHomeView exposes Members, Settings, and Open board shortcuts when wired", () => {
@@ -362,14 +365,8 @@ test("Screen 07 ProjectsPage renders full-width v3 project-grid cards with sessi
         detail: project,
         summary: { id: project.id, name: project.name, revision: project.revision, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: project.members.length, settings: project.settings },
       }])}
-      team={() => ({
+      work={() => () => ({ families: [{
         rootID: project.master.sessionID,
-        status: "ready",
-        pageLoading: false,
-        shellStatus: "ready",
-        sideChats: [],
-        sideChatStatus: "ready",
-        sideChatLoading: false,
         tasks: [{
           sessionID: "ses_sub_1",
           parentID: project.master.sessionID,
@@ -380,7 +377,7 @@ test("Screen 07 ProjectsPage renders full-width v3 project-grid cards with sessi
           revision: 1,
           updatedAt: 2_000,
           startedAt: 1_000,
-          projectID: project.id,
+          projectID: "global",
           machineID: "mac_a",
           machineName: "MacBook Pro",
           directory: "/workspace/master",
@@ -394,11 +391,11 @@ test("Screen 07 ProjectsPage renders full-width v3 project-grid cards with sessi
           startedAt: 1_500,
           cwd: "/workspace/master",
           pid: 7777,
-          projectID: project.id,
+          projectID: "global",
           machineID: "mac_a",
           machineName: "MacBook Pro",
         }],
-      })}
+      }], machineName: "Parity Mac" })}
       onOpenTeam={() => {}}
       onStopProjectTasks={async () => ({ status: "ok" })}
       onRestartProjectTasks={async () => ({ status: "ok" })}
@@ -413,7 +410,11 @@ test("Screen 07 ProjectsPage renders full-width v3 project-grid cards with sessi
   expect(html).toContain("Project Home")
   expect(html).toContain("View team")
   expect(html).toContain("Stop tasks")
-  expect(html).toContain("Restart tasks")
+  expect(html).not.toContain("Restart tasks")
+  expect(html).toContain("2 running")
+  expect(html).toContain("Sample / MacBook Pro")
+  expect(html).not.toContain("global /")
+  expect(html).toContain(">Lead<")
 })
 
 test("ProjectsPage opens the two-pane ProjectDetails view when projectID is selected and offers Back to Projects", () => {
@@ -527,4 +528,254 @@ test("projects.css references only defined --yc-* tokens and styles the Outcome 
   const missing = used.filter((token) => !defined.has(token))
   expect(missing).toEqual([])
   expect(css).toMatch(/\.project-home__section\[data-section="outcome"\][^}]*border-radius:var\(--yc-radius-sheet\)/)
+})
+
+test("Screen 07 project card keeps session count beside machine name, includes branch in path tooltip, and prefers matching master directory branch", () => {
+  const html = renderToString(() => (
+    <ProjectsPage
+      data={projectData([{
+        detail: project,
+        summary: { id: project.id, name: project.name, revision: project.revision, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: project.members.length, settings: project.settings },
+      }])}
+      work={() => () => ({
+        families: [{
+          rootID: "ses_master",
+          tasks: [
+            {
+              sessionID: "ses_foreign",
+              parentID: "ses_master",
+              description: "Foreign worktree",
+              agent: "worker",
+              state: "completed",
+              revision: 1,
+              updatedAt: 1_000,
+              startedAt: 500,
+              directory: "/other/repo",
+              branch: "other-branch",
+            },
+            {
+              sessionID: "ses_blank",
+              parentID: "ses_master",
+              description: "Blank branch",
+              agent: "worker",
+              state: "running",
+              revision: 1,
+              updatedAt: 1_500,
+              startedAt: 700,
+              directory: "/workspace/master",
+              branch: "   ",
+            },
+            {
+              sessionID: "ses_match",
+              parentID: "ses_master",
+              description: "Master dir task",
+              agent: "explorer",
+              state: "running",
+              revision: 1,
+              updatedAt: 2_000,
+              startedAt: 1_000,
+              directory: "/workspace/master",
+              branch: " release/v3 ",
+            },
+          ],
+          shells: [],
+        }],
+        machineName: "MacBook Pro",
+      })}
+      onOpenTeam={() => {}}
+      onStopProjectTasks={async () => ({ status: "ok" })}
+      onRestartProjectTasks={async () => ({ status: "ok" })}
+    />
+  ))
+  expect(html).toContain("title=\"/workspace/master · release/v3\"")
+  expect(html).toContain("release/v3")
+  expect(html).not.toContain("other-branch")
+  expect(html).toContain("MacBook Pro · 2 sessions")
+})
+
+test("ProjectDetails hides Restart tasks until a confirmed stop is reported in work", () => {
+  const client = new QueryClient()
+  const remoteStub = {
+    scope: () => undefined,
+    state: () => ({ notificationFilter: { scope: "all" as const } }),
+    store: { queryClient: client, setNotificationFilter: () => true },
+    queries: {
+      swarmBoard: () => ({
+        queryKey: ["swarm-board-ssr"],
+        enabled: false,
+        queryFn: async () => { throw new Error("SSR test does not fetch swarm board") },
+      }),
+    },
+  } as unknown as ProjectsData["remote"]
+  const html = renderToString(() => (
+    <ProjectsPage
+      data={projectData([{
+        detail: project,
+        summary: { id: project.id, name: project.name, revision: project.revision, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: project.members.length, settings: project.settings },
+      }], true, undefined, remoteStub)}
+      projectID={project.id}
+      initialTab="execution"
+      work={() => () => ({ families: [], restartable: false })}
+      onStopProjectTasks={async () => ({ status: "ok" })}
+      onRestartProjectTasks={async () => ({ status: "ok" })}
+    />
+  ))
+  expect(html).toContain("Stop tasks")
+  expect(html).not.toContain("Restart tasks")
+})
+
+test("ProjectHomeView does not render empty worker responsibilities alongside watching outcomes", () => {
+  const publication = readProjectContinuity({ data: {
+    groupID: project.id,
+    groupRevision: project.revision,
+    masterSessionID: project.master.sessionID,
+    revision: "publication-watch-1",
+    active: true,
+    changed: true,
+    truncated: false,
+    outcomes: [{
+      workID: "work_watch",
+      revision: 1,
+      occurrence: 1,
+      kind: "responsibility",
+      objective: "Watch release checks",
+      acceptance: "Checks stay green",
+      state: "watching",
+      priority: 1,
+      dependsOnTaskIDs: [],
+    }],
+    workers: [],
+    decisions: [],
+  } }, project)
+  expect(publication).toBeDefined()
+  const html = renderToString(() => (
+    <ProjectHomeView
+      data={projectData()}
+      project={project}
+      publication={publication}
+      enabled
+      onRefresh={() => {}}
+    />
+  ))
+  expect(html).toContain("Watch release checks")
+  expect(html).not.toContain("No worker responsibilities reported.")
+})
+
+test("ProjectBoard shows disconnected guidance instead of Reading Swarm Board while offline", () => {
+  const client = new QueryClient()
+  const remoteStub = {
+    scope: () => undefined,
+    state: () => ({ notificationFilter: { scope: "all" as const } }),
+    store: { queryClient: client, setNotificationFilter: () => true },
+    queries: {
+      swarmBoard: () => ({
+        queryKey: ["swarm-board-offline"],
+        enabled: false,
+        queryFn: async () => { throw new Error("offline") },
+      }),
+    },
+  } as unknown as ProjectsData["remote"]
+  const html = renderToString(() => (
+    <ProjectsPage
+      data={projectData([{
+        detail: project,
+        summary: { id: project.id, name: project.name, revision: project.revision, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: project.members.length, settings: project.settings },
+      }], false, undefined, remoteStub)}
+      projectID={project.id}
+      initialTab="execution"
+    />
+  ))
+  expect(html).not.toContain("Reading Swarm Board…")
+  expect(html).toContain("Reconnect the machine to read Swarm Board.")
+})
+
+test("projects.css spans Recorded decisions full width at 1280px, wraps project-box header, and collapses projects-metrics at narrow widths", async () => {
+  const css = await Bun.file(new URL("projects.css", import.meta.url)).text()
+  expect(css).toContain('[data-section="decisions"]')
+  expect(css).toMatch(/\.project-box__head\s*\{[^}]*flex-wrap:wrap/)
+  expect(css).toMatch(/\.project-box__path > span \+ span\s*\{[^}]*white-space:nowrap/)
+  expect(css).toMatch(/@media \(max-width:767px\)[^@]*\.projects-metrics\s*\{[^}]*repeat\(2/)
+})
+
+test("Screen 82 CreateProject renders Name, Workspace, Master, and an optional inert Outcome textarea", () => {
+  const client = new QueryClient()
+  const remoteStub = {
+    scope: () => undefined,
+    state: () => ({ notificationFilter: { scope: "all" as const }, selectedWorkspaceID: undefined }),
+    store: { queryClient: client, setNotificationFilter: () => true },
+    queries: {
+      workspaces: () => ({ queryKey: ["workspaces-create"], enabled: false, queryFn: async () => [] }),
+      sessions: () => ({ queryKey: ["sessions-create"], enabled: false, queryFn: async () => ({ items: [] }) }),
+      projectCandidates: () => ({ queryKey: ["project-candidates-create"], enabled: false, queryFn: async () => [] }),
+    },
+  } as unknown as ProjectsData["remote"]
+  const base = projectData([], false, undefined, remoteStub)
+  const html = renderToString(() => (
+    <ProjectsPage
+      data={{ ...base, creating: () => true }}
+      projectID={undefined}
+    />
+  ))
+  expect(html).toContain("<span>1</span>Name")
+  expect(html).toContain("<span>2</span>Workspace")
+  expect(html).toContain("<span>3</span>Master")
+  expect(html).toContain("<span>4</span>Outcome")
+  expect(html).toContain('maxlength="2000"')
+  expect(html).toContain("Does not create a task, Goal, permission, or prompt")
+  expect(html).not.toContain("Not supported on project creation")
+  expect(html).toContain("Create project")
+})
+
+test("ProjectHomeView shows persisted project.outcome without replacing continuity outcome", () => {
+  const data = projectData([{
+    detail: { ...project, outcome: "User outcome metadata" },
+    summary: { id: project.id, name: project.name, revision: project.revision, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: project.members.length, settings: project.settings },
+  }], true)
+  const withOnlyMetadata = renderToString(() => (
+    <ProjectHomeView
+      data={data}
+      project={{ ...project, outcome: "User outcome metadata" }}
+      enabled
+      onRefresh={() => {}}
+    />
+  ))
+  expect(withOnlyMetadata).toContain("User outcome metadata")
+  expect(withOnlyMetadata).toContain("data-project-outcome")
+
+  const continuity = {
+    projectID: project.id,
+    groupID: project.id,
+    groupRevision: project.revision,
+    active: project.active,
+    changed: false,
+    revision: String(project.revision),
+    masterSessionID: project.master.sessionID,
+    generatedAt: 1,
+    truncated: false,
+    outcomes: [{
+      workID: "wrk_1",
+      kind: "goal",
+      objective: "Continuity objective",
+      acceptance: "All checks green",
+      priority: 1,
+      revision: 1,
+      state: "active",
+      occurrence: 1,
+      dependsOnTaskIDs: [],
+    }],
+    workers: [],
+    decisions: [],
+  }
+  const withBoth = renderToString(() => (
+    <ProjectHomeView
+      data={data}
+      project={{ ...project, outcome: "User outcome metadata" }}
+      publication={continuity}
+      enabled
+      onRefresh={() => {}}
+    />
+  ))
+  expect(withBoth).toContain("User outcome metadata")
+  expect(withBoth).toContain("Continuity objective")
+  expect(withBoth).toContain("All checks green")
 })

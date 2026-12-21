@@ -911,7 +911,7 @@ fn render_result_lane(
         }
     }
 
-    if ordered.is_empty() {
+    if ordered.is_empty() && (unit.answer.is_some() || unit.failure().is_none()) {
         let prose = unit
             .answer
             .as_deref()
@@ -932,6 +932,15 @@ fn render_result_lane(
                     Status::Interrupted => "Interrupted before a final answer.".to_owned(),
                     _ => "No answer reported".to_owned(),
                 })),
+        );
+    }
+
+    if let Some(reason) = unit.failure() {
+        lane = lane.child(
+            div()
+                .min_w_0()
+                .text_color(rgb(palette.danger_ink))
+                .child(reason.to_owned()),
         );
     }
 

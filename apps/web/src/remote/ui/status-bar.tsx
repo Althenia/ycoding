@@ -41,7 +41,7 @@ export function ComposerStatus(props: { readonly onCycleApproval: () => void }) 
   const [phone, setPhone] = createSignal(false)
   const [goalSheet, setGoalSheet] = createSignal(false)
   const [leaving, setLeaving] = createSignal(false)
-  const [draft, setDraft] = createSignal("")
+  const [draft, setDraft] = createSignal<string>()
   const [navNotice, setNavNotice] = createSignal<string>()
   const [position, setPosition] = createSignal({ left: 8, top: 8, width: 320 })
   let goalTrigger: HTMLButtonElement | undefined
@@ -51,6 +51,8 @@ export function ComposerStatus(props: { readonly onCycleApproval: () => void }) 
   const autonomy = () => view()?.autonomy
   const goal = () => autonomy()?.goal
   const goalActive = () => goal()?.status === "active"
+  const objective = () => goalActive() ? goal()?.text ?? "" : ""
+  const proposed = () => draft() ?? objective()
   const requestStatus = () => autonomy()?.goalRequest?.status
   const generating = () => requestStatus() === "accepted" || requestStatus() === "generating"
   const goalSetting = () => remote.state().mutations.some((mutation) => mutation.sessionID === view()?.id && mutation.kind === "goal" && typeof mutation.input.goal === "string" && mutation.state === "sending")
@@ -80,14 +82,15 @@ export function ComposerStatus(props: { readonly onCycleApproval: () => void }) 
     setOpen(undefined)
     setLeaving(false)
   }
-  let sessionID = view()?.id
+  const goalSource = remote.select(state => JSON.stringify([state.activeDeviceID, state.view?.id, state.view?.sourceEpoch]))
+  let sessionID = goalSource()
   createEffect(() => {
     const next = view()
-    if (sessionID === next?.id && next?.autonomy) return
-    sessionID = next?.id
+    if (sessionID === goalSource() && next?.autonomy) return
+    sessionID = goalSource()
     close()
     setGoalSheet(false)
-    setDraft("")
+    setDraft(undefined)
   })
   const reposition = () => {
     const trigger = goalTrigger
@@ -153,31 +156,34 @@ export function ComposerStatus(props: { readonly onCycleApproval: () => void }) 
     ? `Goal failed · ${autonomy()?.goalRequest?.failure ?? "unknown"}` : generating() ? `Goal ${requestStatus()}` : undefined
   const acceptedLabel = () => goalAcceptedLabel(goal()?.accepted, goalSetting() || generating())
   const terminalLabel = () => sessionGoalTerminalLabel(goal())
+  const canSubmitGoal = () => !!proposed().trim() && proposed().trim() !== objective().trim() && reachable() && !goalSetting() && !generating() && !!view()?.id && view()?.id === remote.state().activeSessionID
   const goalPanel = () => <>
     <Show when={requestLabel()}>{(label) =>
       <p role="status">{label()} · {autonomy()?.goalRequest?.text}</p>
     }</Show>
     <Show when={acceptedLabel()}>{(accepted) => <span class="session-status__goal-accepted" role="status">{accepted()}</span>}</Show>
     <Show when={terminalLabel()}>{(terminal) => <p class="session-status__goal-terminal" role="status">{terminal()}</p>}</Show>
-    <Show when={goalActive()} fallback={
-      <form onSubmit={(event) => {
-        event.preventDefault()
-        const text = draft().trim()
-        if (!text) return
-        void remote.store.setGoal(text).then((accepted) => {
-          if (accepted) { setDraft(""); dismissGoal() }
-        })
-      }}>
-        <label for="session-status-goal">Goal</label>
-        <input id="session-status-goal" type="text" aria-label="Goal" placeholder="Describe the objective"
-          autofocus value={draft()} onInput={(event) => setDraft(event.currentTarget.value)} />
-        <button type="submit" disabled={!draft().trim() || goalSetting()}>Set goal</button>
-      </form>
-    }>
+    <Show when={goalActive()}>
       <p>{goal()?.text}</p>
       <Show when={goal()}>{(current) => <span>{goalProgressLabel(current())}</span>}</Show>
       <button type="button" onClick={() => { dismissGoal(); void remote.store.stopGoal() }}>Stop goal</button>
     </Show>
+    <form onSubmit={(event) => {
+      event.preventDefault()
+      const text = proposed().trim()
+      const owner = goalSource()
+      if (!canSubmitGoal()) return
+      void remote.store.setGoal(text).then(accepted => {
+        if (!accepted || goalSource() !== owner || proposed().trim() !== text) return
+        setDraft(undefined)
+        dismissGoal()
+      })
+    }}>
+      <label for="session-status-goal">Goal</label>
+      <input id="session-status-goal" type="text" aria-label="Goal" placeholder="Describe the objective"
+        autofocus value={proposed()} onInput={(event) => setDraft(event.currentTarget.value)} />
+      <button type="submit" disabled={!canSubmitGoal()}>{goalActive() ? "Update goal" : "Set goal"}</button>
+    </form>
     <Show when={generating() && !goalActive()}>
       <button type="button" onClick={() => void remote.store.stopGoal()}>Cancel goal request</button>
     </Show>

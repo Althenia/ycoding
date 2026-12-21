@@ -1372,3 +1372,26 @@ Compatibility:
 Compatibility:
 
 - Additive only. New events and operations do not change existing payloads; `source` is optional so previously stored guardrail provenance events still decode. Generated clients are regenerated. No data migration runs; review state folds from the new durable events.
+
+## 2026-12-21: Skill Source/Scope Metadata And Plugin Tool Catalog
+
+- Move `ConfigurationScope` (`global = 1`, `project = 2`) into `protocol/ycoding/v5/shared.proto` (preserving qualified type `ycoding.v5.ConfigurationScope`) and add shared enums `Skill_Source` (`builtin`, `project`, `global`, `directory`, `url`) and `Plugin_Kind` (`builtin`, `extension`).
+- Add optional `source: Skill_Source` to `Skill_Info` (`skill.list`, local-only) and optional `source: Skill_Source`, `scope: ConfigurationScope`, and `autoinvoke: bool` to `Connector_Catalog_skillsItem` (`catalog.get`, path-free). Per-Session skill activation remains on `session.skills`.
+- Add optional `kind: Plugin_Kind` and `tools: Plugin_Info_tools` (`repeated LosslessString items`) to `Plugin_Info` (`plugin.list`, local-only) and optional bounded `plugins: Connector_Catalog_plugins` (`items` of `{ id, kind?, tools?: { items } }`) to `Connector_Catalog` (`catalog.get`, omitted on `commandsOnly: true`), emitting sanitized logical names only (`<= 200` plugins, `<= 256` tools per plugin), preserving absent metadata rather than fabricating zero tools, and reflecting live dynamically registered extension tool updates once reported.
+- Add optional `source` to `ycoding_schema::skill::Info` and optional `kind` and `tools` to `ycoding_schema::plugin::Info`, omitted in JSON when absent.
+
+Compatibility:
+
+- Additive only. No new RPCs or role widening (`skill.list` and `plugin.list` remain `LOCAL_CLIENT`-only). Legacy `Skill.Info` and `Plugin.Info` JSON payloads round-trip unchanged. Regenerate Rust (`apps/protocol`), TypeScript (`apps/shared/src/protocol/generated/v5` and `apps/shared/src/client/generated/domain.ts`), and handshake testdata during the combined release pass.
+
+## 2026-12-21: Reversible Workspace Removal Subtype On `session.archive`
+
+- Add optional `payload` (field `2`, matching `session.rename` at `protocol/ycoding/v5/session.proto:5530`, no `input` alias) with `optional bool removed = 1` to `session_archive_Request` so `session.archive` can record reversible workspace removal (`{ removed: true }`) distinctly from regular archive. High-level JS `request.input` remains unchanged.
+- Add optional `removed: true` to durable `session.archived.2`.
+- Project `time_removed: Option<i64>` alongside `time_archived` via the versioned `SessionTable` codec.
+- Add optional `double removed = 6` to `Session_Info_time` (`Session.Info.time.removed`).
+- `session.unarchive` clears both `time_archived` and `time_removed`; normal `session.archive` leaves `removed` unset/false. Irreversible `session.remove` and its `session-deleted:` tombstone remain separate and always win.
+
+Compatibility:
+
+- Additive only. No new RPCs or authority widening; existing Session scope and auth checks apply. Old peers and records without `removed` treat archive state as a regular archive. Regenerate Rust and TypeScript bindings and handshake testdata during the combined release pass.

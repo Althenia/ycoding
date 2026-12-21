@@ -188,6 +188,14 @@ pub(crate) fn withdrawable(app: &App, id: &str) -> bool {
             .is_some_and(|item| item["type"] == "user")
 }
 
+pub(crate) fn editable(app: &App, id: &str) -> bool {
+    withdrawable(app, id)
+        && app
+            .transcript
+            .pending(id)
+            .is_some_and(crate::transcript::pending_editable)
+}
+
 pub(crate) fn items(app: &App, id: &str, context: &Context) -> Vec<Item> {
     let mut items = Vec::new();
     if content(app, id).is_some() {
@@ -199,7 +207,10 @@ pub(crate) fn items(app: &App, id: &str, context: &Context) -> Vec<Item> {
     items.extend((0..context.tables.len()).map(Item::CopyTable));
     items.extend((0..context.pictures.len()).map(Item::Preview));
     if withdrawable(app, id) {
-        items.extend([Item::Undo, Item::Edit]);
+        items.push(Item::Undo);
+        if editable(app, id) {
+            items.push(Item::Edit);
+        }
     }
     items
 }
@@ -326,6 +337,58 @@ mod tests {
                 "https://example.test/a%E2%80%AEb",
                 "mailto:team@example.test"
             ]
+        );
+    }
+
+    #[test]
+    fn editable_requires_explicit_top_level_revision_including_zero() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/tmp/ycoding/message-menu".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        app.online = true;
+        app.fresh = true;
+        app.switch("ses_pending".into());
+        app.transcript.record_pending(serde_json::json!({
+            "id": "msg_direct_q",
+            "sessionID": "ses_pending",
+            "type": "user",
+            "delivery": "queue",
+            "editRevision": 0,
+            "data": {"text": "queued"}
+        }));
+        app.transcript.record_pending(serde_json::json!({
+            "id": "msg_missing_rev",
+            "sessionID": "ses_pending",
+            "type": "user",
+            "delivery": "queue",
+            "data": {"text": "no-revision", "metadata": {"origin": "direct"}}
+        }));
+        app.transcript.record_pending(serde_json::json!({
+            "id": "msg_steer",
+            "sessionID": "ses_pending",
+            "type": "user",
+            "delivery": "steer",
+            "editRevision": 0,
+            "data": {"text": "steer", "metadata": {"origin": "direct"}}
+        }));
+        assert!(editable(&app, "msg_direct_q"));
+        assert!(!editable(&app, "msg_missing_rev"));
+        assert!(!editable(&app, "msg_steer"));
+        assert_eq!(
+            items(&app, "msg_direct_q", &Context::default()),
+            [Item::Copy, Item::Undo, Item::Edit]
+        );
+        assert_eq!(
+            items(&app, "msg_missing_rev", &Context::default()),
+            [Item::Copy, Item::Undo]
+        );
+        assert_eq!(
+            items(&app, "msg_steer", &Context::default()),
+            [Item::Copy, Item::Undo]
         );
     }
 }

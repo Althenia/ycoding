@@ -12,6 +12,7 @@ use ycoding_store::{
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
     Archive,
+    RemoveFromWorkspace,
     Unarchive,
     Pin,
     Unpin,
@@ -106,7 +107,12 @@ impl Service {
                 }
                 let (type_, data) = match &change {
                     Change::Archive if row.time_archived.is_none() => ("session.archived.2", None),
-                    Change::Unarchive if row.time_archived.is_some() => {
+                    Change::RemoveFromWorkspace if row.time_removed.is_none() => {
+                        ("session.archived.2", None)
+                    }
+                    Change::Unarchive
+                        if row.time_archived.is_some() || row.time_removed.is_some() =>
+                    {
                         ("session.unarchived.2", None)
                     }
                     Change::Pin if row.time_pinned.is_some() => {
@@ -129,6 +135,9 @@ impl Service {
                         data: match data {
                             Some(title) => encoder.field("title", title).finish(),
                             None => match &change {
+                                Change::RemoveFromWorkspace => {
+                                    encoder.field("removed", &true).finish()
+                                }
                                 Change::Daybreak(daybreak) => {
                                     encoder.optional("daybreak", daybreak).finish()
                                 }

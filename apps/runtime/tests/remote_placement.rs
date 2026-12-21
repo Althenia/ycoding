@@ -129,7 +129,10 @@ async fn remote_meeting_accepts_only_an_advertised_workspace_without_location_in
     let fixture = Fixture::new().await;
     let scope = workspace(&advertised(&fixture).await);
     let name = "meeting.capabilities";
-    let query = v5::MeetingCapabilitiesRequest::default();
+    let query = v5::MeetingCapabilitiesRequest {
+        include_voice_routes: Some(true),
+        ..Default::default()
+    };
     let state: v5::MeetingCapabilities = success(
         request(
             fixture.environment(true),
@@ -141,6 +144,7 @@ async fn remote_meeting_accepts_only_an_advertised_workspace_without_location_in
         .await,
     );
     assert!(!state.enabled);
+    assert!(state.voice_routes.unwrap().choices.is_empty());
     for wrong in [
         machine(),
         session_scope(&fixture.root),
@@ -169,6 +173,7 @@ async fn remote_meeting_accepts_only_an_advertised_workspace_without_location_in
                     query: v5::LocationQuery {
                         location: Some(location),
                     },
+                    include_voice_routes: Some(true),
                 },
                 true,
             )

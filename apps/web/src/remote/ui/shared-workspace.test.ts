@@ -213,6 +213,13 @@ test("companion exposes Running separately from Activity when supplied", () => {
   expect(html).toContain("Activity history")
 })
 
+test("companion uses explicit Context heading while keeping Session companion landmark identity (W192)", () => {
+  const html = renderToString(() => createComponent(SharedCompanionSurface, { active: "context", heading: "Context", onSelect: () => {}, activityContent: "Activity", changesContent: "Changes", contextContent: "Context body" }))
+  expect(html).toContain('aria-label="Session companion"')
+  expect(html).toContain('<span class="rl-pane-kicker">Context</span>')
+  expect(html).not.toContain('<span class="rl-pane-kicker">Session companion</span>')
+})
+
 test("shared conversation and composer compositions render their semantic containers", () => {
   let receipts = 0
   const user = renderToString(() => createComponent(SharedMessageTurn, { kind: "user", markdownText: "Hello", get receipt() { receipts += 1; return "Sent" } }))

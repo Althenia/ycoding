@@ -3,7 +3,8 @@ import { useRemote } from "../context"
 import { createRemoteQuery } from "../query"
 import type { AssistantPart, RemoteMessageView } from "../projection"
 import { userMessageDisplay } from "../view-model"
-import type { TeamSubagent } from "./team-model"
+import { isActiveSubagent, type TeamSubagent } from "./team-model"
+import { createDocumentVisibility } from "./visibility"
 import { Markdown } from "./markdown"
 import { LoadingPlaceholder } from "./loading"
 import { attachmentKey, SentContext } from "./conversation"
@@ -56,14 +57,20 @@ function ChildMessage(props: { readonly message: () => RemoteMessageView; readon
   </article>
 }
 
-export function TeamConversation(props: { readonly task: () => TeamSubagent; readonly onOpen: () => void }): JSX.Element {
+export function TeamConversation(props: { readonly live?: boolean; readonly task: () => TeamSubagent; readonly onOpen: () => void }): JSX.Element {
   const remote = useRemote()
   const connected = () => remote.state().transport.kind === "open" && remote.state().connection.kind === "connected"
-  const snapshot = createRemoteQuery(remote.store.queryClient, () => remote.queries.childSnapshot(remote.scope(), connected(), props.task().sessionID, props.task().revision))
+  const visible = createDocumentVisibility()
+  const snapshot = createRemoteQuery(remote.store.queryClient, () => ({
+    ...remote.queries.childSnapshot(remote.scope(), connected(), props.task().sessionID, props.task().revision),
+    refetchInterval: props.live && connected() && visible() && isActiveSubagent(props.task().state)
+      ? query => query.state.status === "error" ? false : 2_000
+      : false,
+  }))
   const messages = () => snapshot().data?.messages ?? []
   const byID = createMemo(() => new Map(messages().map((message) => [message.id, message])))
   return <section class="team-conversation" aria-label="Child conversation" aria-busy={snapshot().isFetching}>
-    <div class="team-conversation__heading"><h3>Latest conversation</h3><button type="button" class="team-view__button" disabled={!connected() || snapshot().isFetching} onClick={() => void snapshot().refetch()}>Refresh</button></div>
+    <div class="team-conversation__heading"><h3>{props.live ? "Output" : "Latest conversation"}</h3><button type="button" class="team-view__button" disabled={!connected() || snapshot().isFetching} onClick={() => void snapshot().refetch()}>Refresh</button></div>
     <Show when={!connected()}><p role="status">Reconnect the machine to refresh this conversation.</p></Show>
     <Show when={snapshot().isError}><p role="alert">{snapshot().error?.message}</p></Show>
     <Show when={snapshot().isPending}><LoadingPlaceholder kind="history" label="Loading child conversation…" /></Show>

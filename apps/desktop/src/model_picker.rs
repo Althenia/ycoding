@@ -27,7 +27,7 @@ mod rows {
     };
 
     #[derive(Debug, PartialEq, Eq)]
-    pub struct Key(ModelIdentity, Option<String>);
+    pub struct Key(ModelIdentity, Option<ModelChoice>);
 
     pub struct Row<'a> {
         pub item: &'a ModelItem,
@@ -38,10 +38,14 @@ mod rows {
 
     impl Row<'_> {
         pub fn key(&self) -> Key {
-            Key(
-                self.item.identity.clone(),
-                self.recent.and_then(|choice| choice.profile.clone()),
-            )
+            Key(self.item.identity.clone(), self.recent.cloned())
+        }
+    }
+
+    pub fn activation<'a, 'b>(rows: &'a [Row<'b>], cursor: Option<&Key>) -> Option<&'a Row<'b>> {
+        match cursor {
+            Some(key) => rows.iter().find(|row| row.key() == *key),
+            None => rows.first(),
         }
     }
 
@@ -137,9 +141,11 @@ mod rows {
             [
                 name.as_str(),
                 family(item),
+                item.identity.id.as_str(),
                 item.identity.provider_id.as_str(),
             ]
             .into_iter()
+            .chain(item.profiles.iter().map(|profile| profile.name.as_str()))
             .any(|value| value.to_lowercase().contains(&query))
         };
         let key = |item: &'a ModelItem| (item.identity.provider_id.as_str(), family(item));
@@ -271,7 +277,9 @@ mod rows {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use rows::{Key, choose, context, display_name, family, needs_profile, rows, speeds};
+pub(crate) use rows::{
+    Key, activation, choose, context, display_name, family, needs_profile, rows, speeds,
+};
 
 #[cfg(test)]
 mod tests {
@@ -358,6 +366,39 @@ mod tests {
         assert_eq!(speeds[0].2.identity, items[0].identity);
         assert_eq!(speeds[0].2.profile.as_deref(), Some("Home"));
         assert_eq!(speeds[0].2.variant, None);
+    }
+
+    #[test]
+    fn model_search_finds_profile_and_route_without_crossing_providers() {
+        let mut first = item("one", "custom");
+        first.profiles[0].name = "Research".into();
+        let items = [first, item("two", "custom")];
+        let matches = rows(&items, &[], "research");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].item.identity, items[0].identity);
+        assert!(matches[0].recent.is_none());
+        let recent = [(1, choice(&items[0], None))];
+        assert_ne!(
+            rows(&items, &recent, "")[0].key(),
+            rows(&items, &[], "")[0].key()
+        );
+    }
+
+    #[test]
+    fn model_enter_after_removal_never_activates_a_replacement() {
+        let items = [item("a", "same"), item("b", "same")];
+        let original = rows(&items, &[], "");
+        let cursor = original[1].key();
+        let refreshed = rows(&items[..1], &[], "");
+        assert!(activation(&refreshed, Some(&cursor)).is_none());
+        assert_eq!(
+            activation(&refreshed, None).unwrap().item.identity,
+            items[0].identity
+        );
+        assert_eq!(
+            activation(&original, Some(&cursor)).unwrap().item.identity,
+            items[1].identity
+        );
     }
 
     #[test]

@@ -344,6 +344,7 @@ impl Member {
 pub(crate) struct Project {
     pub id: String,
     pub name: String,
+    pub outcome: Option<String>,
     pub active: bool,
     pub concurrency: Option<u64>,
     pub master: Member,
@@ -380,9 +381,21 @@ impl Project {
     }
 
     pub fn parse(value: &Value) -> Option<Self> {
+        let outcome = match value.get("outcome") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text))
+                if ycoding_schema::coordination::is_valid_outcome(
+                    &ycoding_schema::LosslessString::from(text.as_str()),
+                ) =>
+            {
+                Some(text.clone())
+            }
+            Some(_) => return None,
+        };
         Some(Self {
             id: wire::field(value, "id")?.to_owned(),
             name: value["name"].as_str().unwrap_or_default().to_owned(),
+            outcome,
             active: value["active"] == true,
             concurrency: value["settings"]["concurrency"].as_u64(),
             master: Member::parse(&value["master"])?,
@@ -1075,11 +1088,63 @@ pub(crate) enum Master {
     Unconfirmed,
 }
 
+pub(crate) const OUTCOME_MAX_UTF16: usize = ycoding_schema::coordination::MAX_OUTCOME_LENGTH;
+
+fn is_js_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0009}'..='\u{000d}'
+            | '\u{0020}'
+            | '\u{00a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+            | '\u{feff}'
+    )
+}
+
+pub(crate) fn parse_outcome(text: &str) -> Result<Option<String>, String> {
+    if text.encode_utf16().count() > OUTCOME_MAX_UTF16 {
+        return Err(format!(
+            "Outcome must be {OUTCOME_MAX_UTF16} UTF-16 code units or fewer"
+        ));
+    }
+    let trimmed = text.trim_matches(is_js_whitespace);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !ycoding_schema::coordination::is_valid_outcome(&ycoding_schema::LosslessString::from(
+        trimmed,
+    )) {
+        return Err(format!(
+            "Outcome must be {OUTCOME_MAX_UTF16} UTF-16 code units or fewer"
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+pub(crate) fn create_payload(name: &str, session: &str, outcome: Option<&str>) -> Value {
+    let mut payload = json!({
+        "name": name,
+        "masterSessionID": session,
+        "memberSessionIDs": [],
+    });
+    if let Some(outcome) = outcome.and_then(|value| parse_outcome(value).ok().flatten()) {
+        payload["outcome"] = json!(outcome);
+    }
+    json!({"payload": payload})
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum Write {
     Create {
         name: String,
         master: Master,
+        outcome: Option<String>,
     },
     Update {
         project: String,
@@ -1556,7 +1621,12 @@ fn parse_choice(session: &Value) -> Option<Choice> {
 
 pub(crate) async fn execute(client: &Client, write: &mut Write) -> Result<Option<String>, String> {
     match write {
-        Write::Create { name, master } => {
+        Write::Create {
+            name,
+            master,
+            outcome,
+        } => {
+            let outcome = outcome.as_deref().map(parse_outcome).transpose()?.flatten();
             let session = match master {
                 Master::Session(id) | Master::Created(id) => id.clone(),
                 Master::Unconfirmed => return Err(UNCONFIRMED.into()),
@@ -1595,7 +1665,7 @@ pub(crate) async fn execute(client: &Client, write: &mut Write) -> Result<Option
                 client,
                 "coordination.create",
                 Scope::Machine,
-                json!({"payload":{"name":name,"masterSessionID":session,"memberSessionIDs":[]}}),
+                create_payload(name, &session, outcome.as_deref()),
             )
             .await?;
             Ok(Some(
@@ -2268,7 +2338,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(&write, Write::Create { name, master: Master::Session(id) } if name == "Alpha" && id == "ses_planning00001")
+            matches!(&write, Write::Create { name, master: Master::Session(id), outcome: None } if name == "Alpha" && id == "ses_planning00001")
         );
         assert_eq!(
             projects.settle(&write, Ok(Some("ses_planning00001".into()))),
@@ -2514,7 +2584,7 @@ mod tests {
         assert_eq!(retry.draft.directory, "/srv/alpha");
         let write = written(&mut retry, "c").unwrap();
         assert!(
-            matches!(&write, Write::Create { name, master: Master::Created(id) } if name == "Alpha" && id == "ses_new00000001")
+            matches!(&write, Write::Create { name, master: Master::Created(id), outcome: None } if name == "Alpha" && id == "ses_new00000001")
         );
         assert_eq!(
             retry.settle(&write, Ok(Some("ses_new00000001".into()))),
@@ -2600,5 +2670,241 @@ mod tests {
             Some("Dots · in Alpha")
         );
         assert_eq!(row("ses_plain_titled").badge, None);
+    }
+
+    #[test]
+    fn new_project_outcome_validates_utf16_single_creation_and_restores_on_failure() {
+        let mut projects = state(
+            Some(Ok(ready())),
+            "n type:Alpha enter down enter type:plan enter down enter",
+        );
+        let rows = projects.rows();
+        assert!(
+            rows.iter().any(|row| row.key == "outcome"),
+            "New project form must expose an optional outcome field"
+        );
+        projects.form.focus(&rows, "outcome");
+        assert!(matches!(projects.key(&Key::Enter), Outcome::None));
+        for ch in "Check v3 parity".chars() {
+            assert!(matches!(projects.key(&Key::Char(ch)), Outcome::None));
+        }
+        assert!(matches!(projects.key(&Key::Enter), Outcome::None));
+        assert!(projects.busy.is_none());
+        assert_eq!(projects.view, crate::project_views::View::New);
+        assert_eq!(
+            projects
+                .rows()
+                .iter()
+                .find(|row| row.key == "outcome")
+                .and_then(|row| row.value.as_deref()),
+            Some("Check v3 parity")
+        );
+
+        let too_long_utf16 = "🚀".repeat(1001);
+        assert_eq!(too_long_utf16.chars().count(), 1001);
+        assert_eq!(too_long_utf16.encode_utf16().count(), 2002);
+        assert!(matches!(projects.key(&Key::Enter), Outcome::None));
+        assert!(matches!(projects.key(&Key::Ctrl('u')), Outcome::None));
+        for ch in too_long_utf16.chars() {
+            assert!(matches!(projects.key(&Key::Char(ch)), Outcome::None));
+        }
+        assert!(matches!(projects.key(&Key::Enter), Outcome::None));
+        assert!(
+            projects
+                .failure
+                .as_deref()
+                .is_some_and(|message| message.contains("2000")),
+            "Expected UTF-16 length failure, got {:?}",
+            projects.failure
+        );
+        assert!(written(&mut projects, "c").is_none());
+        assert!(projects.busy.is_none());
+
+        let exact_utf16 = "🚀".repeat(1000);
+        assert_eq!(exact_utf16.encode_utf16().count(), 2000);
+        assert!(matches!(projects.key(&Key::Enter), Outcome::None));
+        assert!(matches!(projects.key(&Key::Ctrl('u')), Outcome::None));
+        for ch in exact_utf16.chars() {
+            assert!(matches!(projects.key(&Key::Char(ch)), Outcome::None));
+        }
+        assert!(matches!(projects.key(&Key::Enter), Outcome::None));
+        assert!(projects.failure.is_none());
+
+        let write = written(&mut projects, "c").unwrap();
+        assert!(matches!(
+            &write,
+            Write::Create {
+                name,
+                master: Master::Session(id),
+                outcome,
+            } if name == "Alpha" && id == "ses_planning00001" && outcome.as_deref() == Some(exact_utf16.as_str())
+        ));
+        assert!(projects.busy.is_some());
+        assert!(written(&mut projects, "c").is_none());
+
+        assert_eq!(
+            projects.settle(&write, Err("Backend rejected".into())),
+            None
+        );
+        assert!(projects.busy.is_none());
+        assert_eq!(projects.view, crate::project_views::View::New);
+        assert_eq!(
+            projects.failure.as_deref(),
+            Some("Failed to create project: Backend rejected")
+        );
+        assert_eq!(
+            projects
+                .rows()
+                .iter()
+                .find(|row| row.key == "outcome")
+                .and_then(|row| row.value.as_deref()),
+            Some(exact_utf16.as_str())
+        );
+
+        let mut fresh = state(
+            Some(Ok(ready())),
+            "n type:Gamma enter right down enter type:/srv/gamma enter",
+        );
+        let fresh_rows = fresh.rows();
+        fresh.form.focus(&fresh_rows, "outcome");
+        assert!(matches!(fresh.key(&Key::Enter), Outcome::None));
+        for ch in "   ".chars() {
+            assert!(matches!(fresh.key(&Key::Char(ch)), Outcome::None));
+        }
+        assert!(matches!(fresh.key(&Key::Enter), Outcome::None));
+        assert!(fresh.failure.is_none());
+        let mut fresh_write = written(&mut fresh, "c").unwrap();
+        assert!(matches!(
+            &fresh_write,
+            Write::Create {
+                name,
+                master: Master::Directory(directory, None),
+                ..
+            } if name == "Gamma" && directory == "/srv/gamma"
+        ));
+        if let Write::Create { master, .. } = &mut fresh_write {
+            *master = Master::Created("ses_new00000002".into());
+        }
+        assert_eq!(
+            fresh.settle(&fresh_write, Err("Coordination unavailable".into())),
+            None
+        );
+        assert!(fresh.recovery.is_some());
+        let retry = written(&mut fresh, "c").unwrap();
+        assert!(matches!(
+            &retry,
+            Write::Create {
+                name,
+                master: Master::Created(id),
+                outcome: None,
+            } if name == "Gamma" && id == "ses_new00000002"
+        ));
+    }
+
+    #[test]
+    fn create_payload_omits_blank_outcome_and_bounds_utf16() {
+        assert_eq!(parse_outcome(""), Ok(None));
+        assert_eq!(parse_outcome("   \t  "), Ok(None));
+        assert_eq!(parse_outcome("  Ship v3  "), Ok(Some("Ship v3".into())));
+        let exact_ascii = "a".repeat(OUTCOME_MAX_UTF16);
+        assert_eq!(parse_outcome(&exact_ascii), Ok(Some(exact_ascii)));
+        assert!(parse_outcome(&"a".repeat(OUTCOME_MAX_UTF16 + 1)).is_err());
+        let exact_surrogate = "🚀".repeat(OUTCOME_MAX_UTF16 / 2);
+        assert_eq!(exact_surrogate.encode_utf16().count(), OUTCOME_MAX_UTF16);
+        assert_eq!(parse_outcome(&exact_surrogate), Ok(Some(exact_surrogate)));
+        let over_surrogate = "🚀".repeat(OUTCOME_MAX_UTF16 / 2 + 1);
+        assert_eq!(over_surrogate.encode_utf16().count(), OUTCOME_MAX_UTF16 + 2);
+        assert!(parse_outcome(&over_surrogate).is_err());
+
+        let omitted = create_payload("Alpha", "ses_1", None);
+        assert!(omitted["payload"].get("outcome").is_none());
+        let blank = create_payload("Alpha", "ses_1", Some("   "));
+        assert!(blank["payload"].get("outcome").is_none());
+        let bom_only = create_payload("Alpha", "ses_1", Some(" \u{feff} "));
+        assert!(bom_only["payload"].get("outcome").is_none());
+        let nel_only = create_payload("Alpha", "ses_1", Some("\u{0085}"));
+        assert_eq!(nel_only["payload"]["outcome"], json!("\u{0085}"));
+        let present = create_payload("Alpha", "ses_1", Some("  \u{feff}Ship v3 parity\u{feff}  "));
+        assert_eq!(present["payload"]["outcome"], json!("Ship v3 parity"));
+        assert_eq!(present["payload"]["name"], json!("Alpha"));
+        assert_eq!(present["payload"]["masterSessionID"], json!("ses_1"));
+        assert_eq!(present["payload"]["memberSessionIDs"], json!([]));
+
+        assert_eq!(parse_outcome("\u{feff}"), Ok(None));
+        assert_eq!(parse_outcome(" \u{feff} "), Ok(None));
+        assert_eq!(
+            parse_outcome(" \u{feff}Ship v3\u{feff} "),
+            Ok(Some("Ship v3".into()))
+        );
+        assert_eq!(parse_outcome("\u{0085}"), Ok(Some("\u{0085}".into())));
+        assert_eq!(
+            parse_outcome("\u{0085}Ship v3\u{0085}"),
+            Ok(Some("\u{0085}Ship v3\u{0085}".into()))
+        );
+        assert!(parse_outcome(&format!(" {}", "a".repeat(OUTCOME_MAX_UTF16))).is_err());
+        assert!(parse_outcome(&" ".repeat(OUTCOME_MAX_UTF16 + 1)).is_err());
+    }
+
+    #[test]
+    fn project_parse_preserves_valid_outcomes_verbatim_and_rejects_invalid() {
+        let with_outcome = |outcome: Option<Value>| {
+            let mut value = json!({
+                "id": "cgrp_outcome",
+                "name": "Outcome read",
+                "revision": 2,
+                "active": true,
+                "master": {"sessionID": "ses_lead", "title": "Lead", "pending": []},
+                "members": [],
+            });
+            if let Some(outcome) = outcome {
+                value["outcome"] = outcome;
+            }
+            value
+        };
+
+        assert_eq!(Project::parse(&with_outcome(None)).unwrap().outcome, None);
+        assert_eq!(
+            Project::parse(&with_outcome(Some(Value::Null)))
+                .unwrap()
+                .outcome,
+            None
+        );
+        assert_eq!(
+            Project::parse(&with_outcome(Some(json!("  Keep spaces  "))))
+                .unwrap()
+                .outcome
+                .as_deref(),
+            Some("  Keep spaces  ")
+        );
+        assert_eq!(
+            Project::parse(&with_outcome(Some(json!("\u{0085}"))))
+                .unwrap()
+                .outcome
+                .as_deref(),
+            Some("\u{0085}")
+        );
+        let exact_utf16 = "🚀".repeat(OUTCOME_MAX_UTF16 / 2);
+        assert_eq!(
+            Project::parse(&with_outcome(Some(json!(exact_utf16))))
+                .unwrap()
+                .outcome
+                .as_deref(),
+            Some(exact_utf16.as_str())
+        );
+
+        for invalid in [
+            json!(""),
+            json!("   "),
+            json!("\u{feff}"),
+            json!(" \u{feff} "),
+            json!(format!(" {}", "a".repeat(OUTCOME_MAX_UTF16))),
+            json!(format!("{}a", "🚀".repeat(OUTCOME_MAX_UTF16 / 2))),
+            json!(123),
+        ] {
+            assert!(
+                Project::parse(&with_outcome(Some(invalid.clone()))).is_none(),
+                "expected invalid persisted outcome to be rejected: {invalid:?}"
+            );
+        }
     }
 }

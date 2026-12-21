@@ -18,8 +18,7 @@ const BUSY_NOTICE: &str =
 
 struct PendingDisclosure {
     revision: u64,
-    cloud: Cloud,
-    profile: Option<String>,
+    route: model::VoiceRoute,
     audition: Audition,
 }
 
@@ -47,7 +46,9 @@ fn cloud_source_issue(
 
 fn refuse_while_busy(lab: &mut Lab, disclosure: &mut Option<PendingDisclosure>, generation: u64) {
     *disclosure = None;
-    lab.finished(generation, Some(BUSY_NOTICE.into()));
+    if lab.finished(generation, Some(BUSY_NOTICE.into())) {
+        lab.error_kind = Some(model::ErrorKind::Busy);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -107,6 +108,9 @@ impl VoiceScreen {
     }
 
     fn apply_to_lab(self, lab: &mut Lab) {
+        if lab.playing().is_some() {
+            lab.interrupt();
+        }
         lab.tab = self.initial_tab();
     }
 }
@@ -249,6 +253,7 @@ pub(super) enum Action {
     UseText,
     Tab(Tab),
     Source(Source),
+    Account(crate::meeting::VoiceRouteChoice),
     Locale(Locale),
     Voice(String),
     PreviewVoice(String),
@@ -269,6 +274,7 @@ pub(super) enum Action {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Menu {
+    Account,
     Source,
     Locale,
 }
@@ -310,6 +316,7 @@ enum Job {
     Cloud {
         audition: CloudAudition,
         levels: Vec<f32>,
+        ended: bool,
     },
     #[cfg(feature = "visual-fixture")]
     Synthetic,
@@ -376,8 +383,16 @@ impl Job {
                     level: bars.get(index).copied().unwrap_or(0.),
                 }
             }
-            Self::Cloud { audition, levels } => {
+            Self::Cloud {
+                audition,
+                levels,
+                ended,
+            } => {
+                if *ended {
+                    return Step::Ended;
+                }
                 let mut latest = None;
+                let mut saw_end = false;
                 loop {
                     match audition.events().try_recv() {
                         Ok(AuditionEvent::Connecting) => {}
@@ -391,19 +406,28 @@ impl Job {
                             }
                             latest = Some((played_samples, received_samples, level));
                         }
-                        Ok(AuditionEvent::Ended) => return Step::Ended,
+                        Ok(AuditionEvent::Ended) => {
+                            saw_end = true;
+                            break;
+                        }
                         Ok(AuditionEvent::Failed(error)) => return Step::Failed(error),
                         Err(async_channel::TryRecvError::Empty) => break,
-                        Err(async_channel::TryRecvError::Closed) => return Step::Ended,
+                        Err(async_channel::TryRecvError::Closed) => {
+                            return Step::Failed("Voice preview disconnected. Try again.".into());
+                        }
                     }
                 }
                 match latest {
-                    Some((played, received, level)) => Step::Progress {
-                        bars: model::resample(levels),
-                        duration: received as f64 / CLOUD_RATE,
-                        position: played as f64 / CLOUD_RATE,
-                        level,
-                    },
+                    Some((played, received, level)) => {
+                        *ended = saw_end;
+                        Step::Progress {
+                            bars: model::resample(levels),
+                            duration: received as f64 / CLOUD_RATE,
+                            position: played as f64 / CLOUD_RATE,
+                            level,
+                        }
+                    }
+                    None if saw_end => Step::Ended,
                     None => Step::Pending,
                 }
             }
@@ -420,7 +444,7 @@ pub(super) struct LabHost {
     job: Option<(u64, Job)>,
     pump: Option<gpui::Task<()>>,
     disclosure: Option<PendingDisclosure>,
-    allowed: Vec<(u64, Cloud, Option<String>)>,
+    allowed: Vec<(u64, model::VoiceRoute)>,
     menu: Option<Menu>,
     heard: Vec<((String, Persona, Locale), Vec<f32>)>,
     voices: gpui::ScrollHandle,
@@ -671,6 +695,7 @@ impl Desktop {
         if let Some(host) = &mut self.voice.lab {
             host.lab.interrupt();
             host.stop();
+            host.heard.clear();
             host.allowed.clear();
             host.disclosure = None;
         }
@@ -720,7 +745,18 @@ impl Desktop {
         let Some(screen) = VoiceScreen::from_id(id) else {
             return;
         };
+        let target = screen
+            .provider_focus()
+            .map(Source::for_cloud)
+            .filter(|source| Source::offered(self.voice_capabilities()).contains(source));
         if let Some(host) = self.voice.lab.as_mut() {
+            host.stop();
+            host.disclosure = None;
+            if let Some(source) = target
+                && host.lab.draft.source != source
+            {
+                host.lab.choose_source(source);
+            }
             host.screen = Some(screen);
             host.menu = None;
             host.reveal.set(true);
@@ -729,7 +765,20 @@ impl Desktop {
             cx.notify();
             return;
         }
+        self.stop_auditions();
         let mut lab = Lab::new(self.voice.prefs.clone());
+        if lab.draft.source.cloud().is_some()
+            && let Some(route) = self
+                .voice_capabilities()
+                .and_then(|caps| lab.draft.resolve_route(caps))
+        {
+            lab.draft.bind_route(&route);
+        }
+        if let Some(source) = target
+            && lab.draft.source != source
+        {
+            lab.choose_source(source);
+        }
         screen.apply_to_lab(&mut lab);
         let host = LabHost {
             lab,
@@ -748,6 +797,7 @@ impl Desktop {
         };
         window.focus(&host.focus, cx);
         self.voice.lab = Some(host);
+        self.load_voice_integrations();
         cx.notify();
     }
 
@@ -761,6 +811,16 @@ impl Desktop {
             self.load_voice_integrations();
             return;
         }
+        if matches!(action, Action::UseText | Action::Screen(None))
+            && self
+                .voice
+                .lab
+                .as_ref()
+                .is_some_and(|host| host.screen == Some(VoiceScreen::VoiceConversation))
+        {
+            self.voice.gate = None;
+            self.voice.close();
+        }
         if let Action::UseText = action {
             self.close_voice_lab(window, cx);
             window.focus(&self.composer.focus_handle(cx), cx);
@@ -772,26 +832,10 @@ impl Desktop {
                 self.stop_auditions();
                 let mut lab = Lab::new(self.voice.prefs.clone());
                 let caps = self.voice_capabilities();
-                let configured_cloud = caps.and_then(crate::meeting::Capabilities::voice_cloud);
-                if let Some(cloud) = configured_cloud {
-                    let profile = caps.and_then(|c| c.voice_profile.clone());
-                    let _ = lab.choose_profile(profile);
-                    if lab.draft.chat != cloud {
-                        lab.draft.chat = cloud;
-                        lab.saved.chat = cloud;
-                    }
-                    if lab.draft.source.cloud().is_some() && lab.draft.source.cloud() != Some(cloud)
-                    {
-                        lab.draft.source = match cloud {
-                            Cloud::GeminiLive => Source::GeminiLive,
-                            Cloud::OpenaiRealtime => Source::OpenaiRealtime,
-                        };
-                    }
-                } else if lab.draft.source.cloud().is_some() {
-                    lab.draft.source = Source::Device;
-                }
-                if lab.draft.source == Source::Device {
-                    lab.tab = Tab::Voice;
+                if lab.draft.source.cloud().is_some()
+                    && let Some(route) = caps.and_then(|caps| lab.draft.resolve_route(caps))
+                {
+                    lab.draft.bind_route(&route);
                 }
                 let host = LabHost {
                     lab,
@@ -814,25 +858,34 @@ impl Desktop {
             }
             return;
         }
-        let voice_ready = self.voice_ready();
-        let voice_issue = self.voice_setup_issue().to_owned();
-        let configured_cloud = self
-            .voice_capabilities()
-            .and_then(crate::meeting::Capabilities::voice_cloud);
+        let caps = self.voice_capabilities().cloned();
         let allow_revision = self.state.connection.revision();
         let allow_caps = self
-            .voice_capabilities()
-            .filter(|c| c.voice_ready())
-            .and_then(|c| {
-                c.voice_cloud()
-                    .map(|cloud| (cloud, c.voice_profile.clone()))
-            });
+            .voice
+            .lab
+            .as_ref()
+            .and_then(|host| host.lab.draft.resolve_route(caps.as_ref()?));
+        let configured_cloud = allow_caps.as_ref().map(|route| route.cloud);
+        let voice_ready = allow_caps.is_some();
+        let voice_issue = if !voice_ready && self.voice_ready() {
+            "Choose an available account in Voice & audio.".to_owned()
+        } else {
+            self.voice_setup_issue().to_owned()
+        };
         let Some(host) = self.voice.lab.as_mut() else {
             return;
         };
+        if !matches!(
+            action,
+            Action::Menu(_) | Action::AllowCloud | Action::Cancel
+        ) {
+            host.disclosure = None;
+        }
         let effect = match action {
             Action::Open | Action::Integrations | Action::UseText => Effect::None,
             Action::Screen(screen) => {
+                host.stop();
+                host.lab.interrupt();
                 host.screen = screen;
                 host.menu = None;
                 host.reveal.set(true);
@@ -852,11 +905,52 @@ impl Desktop {
                 host.reveal.set(true);
                 host.lab.choose_tab(tab)
             }
+            Action::Account(choice) => {
+                host.menu = None;
+                let valid = caps
+                    .as_ref()
+                    .and_then(|caps| caps.voice_routes.as_ref())
+                    .is_some_and(|routes| routes.choices.contains(&choice));
+                if !valid
+                    || !host
+                        .lab
+                        .draft
+                        .source
+                        .cloud()
+                        .is_some_and(|cloud| cloud.integration() == choice.provider)
+                {
+                    return;
+                }
+                host.lab.draft.set_route_token(Some(choice.token));
+                host.heard.clear();
+                host.lab.interrupt()
+            }
             Action::Source(source) => {
+                if !Source::offered(caps.as_ref()).contains(&source) {
+                    return;
+                }
                 host.disclosure = None;
                 host.menu = None;
                 host.reveal.set(true);
-                host.lab.choose_source(source)
+                if matches!(
+                    host.screen,
+                    Some(VoiceScreen::GeminiLive | VoiceScreen::OpenaiRealtime)
+                ) {
+                    host.screen = match source {
+                        Source::GeminiLive => Some(VoiceScreen::GeminiLive),
+                        Source::OpenaiRealtime => Some(VoiceScreen::OpenaiRealtime),
+                        Source::Device => None,
+                    };
+                }
+                let effect = host.lab.choose_source(source);
+                if source.cloud().is_some()
+                    && let Some(route) = caps
+                        .as_ref()
+                        .and_then(|caps| host.lab.draft.resolve_route(caps))
+                {
+                    host.lab.draft.bind_route(&route);
+                }
+                effect
             }
             Action::Locale(locale) => {
                 host.menu = None;
@@ -867,7 +961,11 @@ impl Desktop {
                 host.menu = menu.filter(|menu| host.menu != Some(*menu));
                 Effect::None
             }
-            Action::Voice(voice) => host.lab.select_voice(&voice),
+            Action::Voice(voice) => {
+                host.lab.interrupt();
+                host.stop();
+                host.lab.select_voice(&voice)
+            }
             Action::PreviewVoice(voice) => {
                 if let Some(issue) = cloud_source_issue(
                     host.lab.draft.source,
@@ -909,7 +1007,9 @@ impl Desktop {
                 }
             }
             Action::Preview => {
-                if host.lab.tab != Tab::Sounds
+                if host.lab.playing().is_some() {
+                    host.lab.toggle_preview()
+                } else if host.lab.tab != Tab::Sounds
                     && let Some(issue) = cloud_source_issue(
                         host.lab.draft.source,
                         voice_ready,
@@ -925,13 +1025,12 @@ impl Desktop {
             }
             Action::AllowCloud => {
                 if let Some(disclosed) = host.disclosure.take()
-                    && let Some((ready_cloud, profile)) = allow_caps
+                    && let Some(route) = allow_caps
                     && let Some(revision) = allow_revision
                     && disclosed.revision == revision
-                    && disclosed.cloud == ready_cloud
-                    && disclosed.profile == profile
+                    && disclosed.route == route
                 {
-                    let key = (revision, ready_cloud, profile);
+                    let key = (revision, route);
                     if !host.allowed.contains(&key) {
                         host.allowed.push(key);
                     }
@@ -949,11 +1048,39 @@ impl Desktop {
                 Effect::None
             }
             Action::Cancel => {
+                if host.screen == Some(VoiceScreen::VoiceConversation) {
+                    self.voice.gate = None;
+                }
                 host.lab.cancel();
                 self.close_voice_lab(window, cx);
                 return;
             }
-            Action::Save => host.lab.save(),
+            Action::Save => {
+                if host.lab.draft.source.cloud().is_some() {
+                    if let Some(route) = allow_caps {
+                        if host.lab.draft.source.cloud() != Some(route.cloud) {
+                            host.lab.error =
+                                Some("Choose the configured provider before saving.".into());
+                            host.lab.error_kind = Some(model::ErrorKind::Profile);
+                            cx.notify();
+                            return;
+                        }
+                        host.lab.draft.bind_route(&route);
+                    } else if caps
+                        .as_ref()
+                        .is_some_and(|caps| caps.voice_routes.is_some())
+                        || host.lab.draft.route_token.is_some()
+                    {
+                        host.lab.interrupt();
+                        host.stop();
+                        host.lab.error = Some(voice_issue);
+                        host.lab.error_kind = Some(model::ErrorKind::Profile);
+                        cx.notify();
+                        return;
+                    }
+                }
+                host.lab.save()
+            }
         };
         self.run_lab_effect(effect, window, cx);
         cx.notify();
@@ -979,22 +1106,16 @@ impl Desktop {
                 audition,
             } => self.start_audition(generation, audition, window, cx),
             Effect::Saved { prefs, example } => {
-                let consent_key = self
-                    .state
-                    .connection
-                    .revision()
-                    .zip(prefs.source.cloud())
-                    .and_then(|(revision, cloud)| {
-                        self.voice_capabilities()
-                            .filter(|c| c.voice_ready() && c.voice_cloud() == Some(cloud))
-                            .map(|c| (revision, cloud, c.voice_profile.clone()))
-                    });
+                let consent_key = self.state.connection.revision().zip(
+                    self.voice_capabilities()
+                        .and_then(|caps| prefs.resolve_route(caps)),
+                );
                 let allowed = self.voice.lab.as_ref().is_some_and(|host| {
                     consent_key
                         .as_ref()
                         .is_some_and(|key| host.allowed.contains(key))
                 });
-                let saved = prefs.save(&self.layout_path.with_file_name("voice.json"));
+                let saved = prefs.save(&self.voice_preference_path());
                 self.voice.prefs = prefs;
                 self.close_voice_lab(window, cx);
                 if saved.is_err() {
@@ -1168,9 +1289,17 @@ impl Desktop {
             let Some(caps) = self.voice_capabilities().filter(|c| c.voice_ready()) else {
                 return Err(Some(self.voice_setup_issue().to_owned()));
             };
-            if caps.voice_cloud() != Some(cloud) {
-                return Err(Some(self.voice_setup_issue().to_owned()));
-            }
+            let Some(route) = self
+                .voice
+                .prefs
+                .resolve_route(caps)
+                .filter(|route| route.cloud == cloud)
+            else {
+                return Err(Some(
+                    "The voice account changed. Choose an available account in Voice & audio."
+                        .into(),
+                ));
+            };
             if !allowed {
                 return Err(Some(format!(
                     "Allow the {} preview in Voice & audio to hear it.",
@@ -1185,24 +1314,26 @@ impl Desktop {
                     )));
                 };
                 let mut selection = audition.selection().ok_or(None)?;
-                selection.profile = caps.voice_profile.clone();
+                selection.bind(&route);
                 return self
                     .application
                     .preview_voice_sessionless(revision, &selection)
                     .map(|audition| Job::Cloud {
                         audition,
                         levels: Vec::new(),
+                        ended: false,
                     })
                     .map_err(Some);
             };
             let mut selection = audition.selection().ok_or(None)?;
-            selection.profile = caps.voice_profile.clone();
+            selection.bind(&route);
             return self
                 .application
                 .preview_voice(&scope, &selection)
                 .map(|audition| Job::Cloud {
                     audition,
                     levels: Vec::new(),
+                    ended: false,
                 })
                 .map_err(Some);
         }
@@ -1231,13 +1362,15 @@ impl Desktop {
         let scope = self.voice_scope();
         let revision = self.state.connection.revision();
         let ready_caps = self
-            .voice_capabilities()
-            .filter(|c| c.voice_ready())
-            .and_then(|c| {
-                c.voice_cloud()
-                    .map(|cloud| (cloud, c.voice_profile.clone()))
-            });
-        let setup_issue = self.voice_setup_issue().to_owned();
+            .voice
+            .lab
+            .as_ref()
+            .and_then(|host| host.lab.draft.resolve_route(self.voice_capabilities()?));
+        let setup_issue = if self.voice_ready() {
+            "Choose an available account in Voice & audio.".to_owned()
+        } else {
+            self.voice_setup_issue().to_owned()
+        };
         let Some(host) = self.voice.lab.as_mut() else {
             return;
         };
@@ -1309,10 +1442,7 @@ impl Desktop {
                 let Some(cloud) = source.cloud() else {
                     return;
                 };
-                let Some((_, profile)) = ready_caps
-                    .as_ref()
-                    .filter(|(ready_cloud, _)| *ready_cloud == cloud)
-                else {
+                let Some(route) = ready_caps.as_ref().filter(|route| route.cloud == cloud) else {
                     host.lab.finished(generation, Some(setup_issue));
                     return;
                 };
@@ -1326,12 +1456,11 @@ impl Desktop {
                     );
                     return;
                 };
-                let consent_key = (revision, cloud, profile.clone());
+                let consent_key = (revision, route.clone());
                 if !host.allowed.contains(&consent_key) {
                     host.disclosure = Some(PendingDisclosure {
                         revision,
-                        cloud,
-                        profile: profile.clone(),
+                        route: route.clone(),
                         audition: audition.clone(),
                     });
                     host.lab.finished(generation, None);
@@ -1340,7 +1469,7 @@ impl Desktop {
                 let Some(mut selection) = audition.selection() else {
                     return;
                 };
-                selection.profile = profile.clone();
+                selection.bind(route);
                 let started = match scope {
                     Some(scope) => self.application.preview_voice(&scope, &selection),
                     None => self
@@ -1351,6 +1480,7 @@ impl Desktop {
                     Ok(audition) => Job::Cloud {
                         audition,
                         levels: Vec::new(),
+                        ended: false,
                     },
                     Err(error) => {
                         if let Some(host) = self.voice.lab.as_mut() {
@@ -1513,15 +1643,19 @@ impl Desktop {
 
         let playing = lab.playing().is_some();
         let current = lab.current();
-        let voice_ready = self.voice_ready();
-        let voice_issue = self.voice_setup_issue().to_owned();
-        let configured_cloud = self
-            .voice_capabilities()
-            .and_then(crate::meeting::Capabilities::voice_cloud);
-        let configured_profile = self
-            .voice_capabilities()
-            .and_then(|c| c.voice_profile.as_deref())
-            .map(str::to_owned);
+        let caps = self.voice_capabilities();
+        let offered = Source::offered(caps);
+        let selected_route = caps.and_then(|caps| lab.draft.resolve_route(caps));
+        let voice_ready = selected_route.is_some();
+        let voice_issue = if !voice_ready && self.voice_ready() {
+            "Choose an available account in Voice & audio.".to_owned()
+        } else {
+            self.voice_setup_issue().to_owned()
+        };
+        let configured_cloud = selected_route.as_ref().map(|route| route.cloud);
+        let configured_profile = selected_route
+            .as_ref()
+            .and_then(|route| route.label.clone());
         let cloud_blocked_issue = (lab.tab != Tab::Sounds)
             .then(|| {
                 cloud_source_issue(
@@ -1534,16 +1668,10 @@ impl Desktop {
             .flatten();
         let cloud_blocked = cloud_blocked_issue.is_some();
         let cloud_block_text = cloud_blocked_issue.as_deref().unwrap_or(&voice_issue);
-        let disabled = current.is_none() || cloud_blocked;
+        let disabled = !playing && (current.is_none() || cloud_blocked);
         let (name, state) = self.hero_labels(host);
         let played = lab.played_bars();
-        let (elapsed_secs, total_secs) = match &lab.playback {
-            Playback::Playing {
-                position, duration, ..
-            } if duration.is_finite() && *duration > 0. => (*position, *duration),
-            _ => (0., 3.),
-        };
-        let progress_ratio = (elapsed_secs / total_secs.max(0.001)).clamp(0., 1.) as f32;
+        let (elapsed_secs, total_secs, progress_ratio) = lab.playback_progress();
         let fmt_time = |seconds: f64| {
             let safe = seconds.max(0.).floor() as u64;
             format!("{}:{:02}", safe / 60, safe % 60)
@@ -1632,8 +1760,8 @@ impl Desktop {
                     .child(fmt_time(elapsed_secs))
                     .child(fmt_time(total_secs)),
             );
-        let caption = match lab.current() {
-            Some(Audition::Voice { text, .. }) => text.to_owned(),
+        let caption = match lab.playing().or(current.as_ref()) {
+            Some(Audition::Voice { text, .. }) => (*text).to_owned(),
             Some(Audition::Cue(cue, _)) => format!(
                 "{} cues play only when Live control confirms a change.",
                 cue.label()
@@ -1817,7 +1945,7 @@ impl Desktop {
                     Cloud::GeminiLive => &lab.draft.gemini_voice,
                     Cloud::OpenaiRealtime => &lab.draft.openai_voice,
                 };
-                let model_name = ycoding_schema::voice::route(target_cloud.provider()).model;
+                let model_name = caps.and_then(|caps| caps.voice_routes.as_ref()).and_then(|routes| routes.choices.iter().find(|row| row.provider == target_cloud.integration() && selected_route.as_ref().is_some_and(|route| route.matches(row)))).map_or(ycoding_schema::voice::route(target_cloud.provider()).model, |row| row.model.as_str());
                 let voice_count = target_cloud.voices().len();
                 let runtime_match = configured_cloud == Some(target_cloud);
                 let runtime_status = if runtime_match && voice_ready {
@@ -1825,6 +1953,8 @@ impl Desktop {
                         .as_deref()
                         .unwrap_or("configured profile");
                     format!("Ready on this runtime · {profile} · {model_name} · {voice_count} voices")
+                } else if caps.is_some_and(|caps| caps.voice_routes.is_some()) && offered.contains(&target_source) {
+                    format!("Choose a {} account · {voice_count} voices", target_cloud.label())
                 } else if runtime_match {
                     voice_issue.clone()
                 } else if let Some(other) = configured_cloud {
@@ -1840,7 +1970,7 @@ impl Desktop {
                         target_cloud.label()
                     )
                 };
-                let can_switch = runtime_match && voice_ready && lab.draft.source != target_source;
+                let can_switch = offered.contains(&target_source) && lab.draft.source != target_source;
                 div()
                     .id("voice-lab-provider-focus")
                     .scene_probe("voice-lab-provider-focus")
@@ -2101,17 +2231,16 @@ impl Desktop {
             .as_ref()
             .filter(|pending| {
                 Some(pending.revision) == current_revision
-                    && configured_cloud == Some(pending.cloud)
-                    && pending.profile == configured_profile
+                    && selected_route.as_ref() == Some(&pending.route)
             })
             .map(|pending| {
-            let cloud = pending.cloud;
+            let cloud = pending.route.cloud;
             let company = match cloud {
                 Cloud::GeminiLive => "Google",
                 Cloud::OpenaiRealtime => "OpenAI",
             };
-            let account = pending
-                .profile
+            let account = pending.route
+                .label
                 .as_deref()
                 .map_or_else(String::new, |name| format!(" (API key profile “{name}”)"));
             div()
@@ -2217,6 +2346,7 @@ impl Desktop {
                    title: String,
                    note: String,
                    selected: bool,
+                   row_playing: bool,
                    action: Action,
                    preview: Option<Action>,
                    sign: Option<Vec<f32>>| {
@@ -2224,27 +2354,36 @@ impl Desktop {
                 "{title}, {note}{}",
                 if selected { ", selected" } else { "" }
             );
-            let disc_glyph = if selected && playing {
-                stop_glyph(9., look.disc_selected_ink).into_any_element()
+            let disc_glyph = if row_playing {
+                stop_glyph(
+                    9.,
+                    if selected {
+                        look.disc_selected_ink
+                    } else {
+                        look.ink
+                    },
+                )
+                .into_any_element()
             } else {
                 div().child("▶").into_any_element()
             };
-            let disc = match preview {
-                Some(preview_action) => control(
-                    &format!("{id}-preview"),
-                    disc_glyph,
-                    format!("Preview {title}"),
-                    None,
-                    preview_action,
-                ),
-                None => control(
-                    &format!("{id}-preview"),
-                    disc_glyph,
-                    format!("Preview {title}"),
-                    None,
-                    action.clone(),
-                ),
-            }
+            let disc_label = if row_playing {
+                format!("Stop {title} preview")
+            } else {
+                format!("Preview {title}")
+            };
+            let disc_action = if row_playing {
+                Action::Preview
+            } else {
+                preview.unwrap_or_else(|| action.clone())
+            };
+            let disc = control(
+                &format!("{id}-preview"),
+                disc_glyph,
+                disc_label,
+                Some(row_playing),
+                disc_action,
+            )
             .size(px(31.))
             .p_0()
             .flex_none()
@@ -2366,10 +2505,16 @@ impl Desktop {
         let dropdown =
             |id: &str, label: &str, kind: Menu, options: Vec<(String, String, bool, Action)>| {
                 let open = host.menu == Some(kind);
-                let current = options
-                    .iter()
-                    .find(|option| option.2)
-                    .map_or(String::new(), |option| option.1.clone());
+                let current = options.iter().find(|option| option.2).map_or_else(
+                    || {
+                        if kind == Menu::Account {
+                            "Choose an account".to_owned()
+                        } else {
+                            String::new()
+                        }
+                    },
+                    |option| option.1.clone(),
+                );
                 let button = control(
                     id,
                     div()
@@ -2406,6 +2551,8 @@ impl Desktop {
                         .top(px(32.))
                         .right_0()
                         .min_w(px(180.))
+                        .max_h(px(170.))
+                        .overflow_y_scroll()
                         .flex()
                         .flex_col()
                         .gap(px(2.))
@@ -2465,6 +2612,7 @@ impl Desktop {
                 div().relative().child(button).children(menu)
             };
 
+        let mut provider_shortcuts = None;
         let mut body = div().flex().flex_col();
         match lab.tab {
             Tab::Voice => {
@@ -2504,8 +2652,9 @@ impl Desktop {
                                     "voice-lab-source",
                                     "Voice source",
                                     Menu::Source,
-                                    Source::available(configured_cloud)
-                                        .into_iter()
+                                    offered
+                                        .iter()
+                                        .copied()
                                         .map(|source| {
                                             (
                                                 format!("{source:?}").to_lowercase(),
@@ -2518,6 +2667,77 @@ impl Desktop {
                                 )),
                         ),
                 );
+                let mut provider_strip = div()
+                    .id("voice-lab-provider-strip")
+                    .scene_probe("voice-lab-provider-strip")
+                    .role(Role::Group)
+                    .aria_label("Voice provider")
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .mb(px(10.));
+                for source in Source::ALL {
+                    let active = lab.draft.source == source;
+                    let key = format!("{source:?}").to_lowercase();
+                    let pill_id = format!("voice-lab-provider-{key}");
+                    let available = offered.contains(&source);
+                    if available {
+                        provider_strip = provider_strip.child(
+                            control(
+                                &pill_id,
+                                div().child(source.label()).into_any_element(),
+                                source.label().into(),
+                                Some(active),
+                                Action::Source(source),
+                            )
+                            .h(px(28.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(if active {
+                                look.selected_border
+                            } else {
+                                look.row_border
+                            })
+                            .bg(if active {
+                                look.selected
+                            } else {
+                                look.quiet.into()
+                            })
+                            .shadow(Vec::new())
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_size(px(12.))
+                            .text_color(if active {
+                                look.ink
+                            } else {
+                                look.soft
+                            }),
+                        );
+                    } else {
+                        let reason =
+                            cloud_source_issue(source, voice_ready, configured_cloud, &voice_issue)
+                                .unwrap_or_else(|| voice_issue.clone());
+                        provider_strip = provider_strip.child(
+                            gpui_view::disabled_button(
+                                pill_id,
+                                source.label(),
+                                format!("{}: {reason}", source.label()),
+                            )
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .opacity(0.45)
+                            .tooltip(super::icons::hint(&reason, palette)),
+                        );
+                    }
+                }
                 let mut list = div()
                     .id("voice-lab-voices")
                     .role(Role::List)
@@ -2534,7 +2754,8 @@ impl Desktop {
                 host.reveal_selected();
                 for (index, (id, title, note)) in rows.into_iter().enumerate() {
                     let selected = selected_voice == Some(id.as_str());
-                    let live = selected && playing && !bars.is_empty();
+                    let row_playing = lab.is_playing_voice(&id);
+                    let live = row_playing && !bars.is_empty();
                     let sign = if live {
                         Some(&bars)
                     } else {
@@ -2550,15 +2771,17 @@ impl Desktop {
                         title,
                         note,
                         selected,
+                        row_playing,
                         Action::Voice(id.clone()),
                         Some(Action::PreviewVoice(id)),
                         sign,
                     ));
                 }
+                provider_shortcuts = Some(provider_strip.mt(px(10.)));
                 body = body.child(div().scene_probe("voice-lab-voices").child(list));
                 let note = match lab.draft.source {
                     Source::Device if empty => format!("No {} voice is installed on this Mac. Add one in System Settings › Accessibility › Spoken Content, then reopen Voice & audio.", lab.draft.locale.label()),
-                    Source::Device => "Mac voices play samples and speak Live control replies on this device without opening a cloud route. Session voice chat keeps its configured cloud provider.".into(),
+                    Source::Device => "Mac voices play samples and speak Live control replies on this device without opening a cloud route. Session voice chat stays off until you choose a cloud provider.".into(),
                     Source::GeminiLive | Source::OpenaiRealtime if !voice_ready => {
                         voice_issue.clone()
                     }
@@ -2591,7 +2814,10 @@ impl Desktop {
                         .as_deref()
                         .unwrap_or("Not set")
                         .to_owned();
-                    let directory_note = if voice_ready {
+                    let routes = caps.and_then(|caps| caps.voice_routes.as_ref());
+                    let directory_note = if routes.is_some() {
+                        "Choose the account for previews and the next conversation.".to_owned()
+                    } else if voice_ready {
                         format!("{} API key from ycoding.json · read-only", cloud.label())
                     } else {
                         voice_issue.clone()
@@ -2697,7 +2923,31 @@ impl Desktop {
                                                 .scene_probe("voice-lab-key-note"),
                                         ),
                                 )
-                                .child(
+                                .child(if let Some(routes) = routes {
+                                    dropdown(
+                                        "voice-lab-profile",
+                                        "Voice account",
+                                        Menu::Account,
+                                        routes
+                                            .choices
+                                            .iter()
+                                            .filter(|row| row.provider == cloud.integration())
+                                            .enumerate()
+                                            .map(|(index, row)| {
+                                                let selected = selected_route
+                                                    .as_ref()
+                                                    .is_some_and(|route| route.matches(row));
+                                                (
+                                                    index.to_string(),
+                                                    format!("{} · {}", row.label, row.model),
+                                                    selected,
+                                                    Action::Account(row.clone()),
+                                                )
+                                            })
+                                            .collect(),
+                                    )
+                                    .into_any_element()
+                                } else {
                                     div()
                                         .id("voice-lab-profile")
                                         .scene_probe("voice-lab-profile")
@@ -2716,8 +2966,9 @@ impl Desktop {
                                                 .opacity(0.7)
                                                 .tooltip(super::icons::hint(&voice_issue, palette))
                                         })
-                                        .child(profile_label),
-                                ),
+                                        .child(profile_label)
+                                        .into_any_element()
+                                }),
                         )
                         .child(
                             live_switch
@@ -2757,6 +3008,7 @@ impl Desktop {
                             persona.label().into(),
                             persona.summary().into(),
                             lab.draft.persona == persona,
+                            lab.is_playing_persona(persona),
                             Action::Persona(persona),
                             None,
                             None,
@@ -2833,6 +3085,7 @@ impl Desktop {
                         cue.label().into(),
                         cue.summary().into(),
                         lab.draft.cue == cue,
+                        lab.is_playing_cue(cue),
                         Action::Cue(cue),
                         None,
                         None,
@@ -2979,7 +3232,8 @@ impl Desktop {
             .children(disclosure)
             .child(tabs)
             .child(body)
-            .children(speed);
+            .children(speed)
+            .children(provider_shortcuts);
         let footer = div()
             .scene_probe("voice-lab-footer")
             .flex()
@@ -3107,22 +3361,29 @@ impl Desktop {
         };
 
         let scope = self.voice_scope();
-        let voice_ready = self.voice_ready();
-        let voice_issue = self.voice_setup_issue().to_owned();
-        let configured_cloud = self
-            .voice_capabilities()
-            .and_then(crate::meeting::Capabilities::voice_cloud);
-        let provider_label =
-            configured_cloud.map_or_else(|| host.lab.draft.source.label(), Cloud::label);
-        let voice_label = configured_cloud.map_or_else(
-            || {
-                host.lab
-                    .draft
-                    .voice()
-                    .unwrap_or("Choose a voice")
+        let route = self.voice_route();
+        let voice_ready = route.is_some() && self.voice.prefs.source.cloud().is_some();
+        let voice_issue = if !voice_ready && self.voice_ready() {
+            "Choose an available cloud account in Voice & audio.".to_owned()
+        } else {
+            self.voice_setup_issue().to_owned()
+        };
+        let provider_label = route.as_ref().map_or_else(
+            || "Voice unavailable".to_owned(),
+            |route| match &route.label {
+                Some(label) => format!("{} · {label}", route.cloud.label()),
+                None => route.cloud.label().to_owned(),
+            },
+        );
+        let voice_label = route.as_ref().map_or_else(
+            || "Choose a voice".to_owned(),
+            |route| {
+                self.voice
+                    .prefs
+                    .server_prefs(route.cloud)
+                    .chat_voice()
                     .to_owned()
             },
-            |cloud| host.lab.draft.server_prefs(cloud).chat_voice().to_owned(),
         );
         let view = conversation_status(self.voice.state(), self.voice.stopping(), scope.is_some());
         let active = self.voice.active();
@@ -3279,7 +3540,7 @@ impl Desktop {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(look.primary_ink),
             );
-        } else if !active {
+        } else if !active && self.voice.gate.is_none() {
             let start_button = if let Some(start_scope) = scope.clone().filter(|_| voice_ready) {
                 control(
                     "voice-conversation-start",
@@ -3315,10 +3576,11 @@ impl Desktop {
                     .text_size(px(13.)),
             );
         }
-        if active
-            && !stopping
-            && let Some(end_scope) = scope
-        {
+        if active && !stopping {
+            let end_action = match scope {
+                Some(ref end_scope) => HostAction::Voice(voice::Action::Toggle(end_scope.clone())),
+                None => HostAction::Voice(voice::Action::Close),
+            };
             actions = actions.child(
                 control(
                     "voice-conversation-end",
@@ -3331,7 +3593,7 @@ impl Desktop {
                         .into_any_element(),
                     "End voice conversation".into(),
                     None,
-                    HostAction::Voice(voice::Action::Toggle(end_scope)),
+                    end_action,
                 )
                 .h(px(34.))
                 .px(px(14.))
@@ -3397,13 +3659,22 @@ impl Desktop {
             .justify_center()
             .gap(px(12.))
             .child(card)
+            .when_some(self.voice.gate.as_ref(), |body, (_, gate)| {
+                body.child(self.gate_strip(gate, palette))
+            })
             .child(
                 div()
                     .id("voice-conversation-note")
                     .scene_probe("voice-conversation-note")
                     .text_size(px(12.))
                     .text_color(if view.is_error { look.warn } else { look.soft })
-                    .child(view.note),
+                    .child(
+                        if !voice_ready && !active && !view.is_error && scope.is_some() {
+                            voice_issue.clone()
+                        } else {
+                            view.note.to_owned()
+                        },
+                    ),
             );
 
         let footer = div()
@@ -3487,22 +3758,31 @@ impl Desktop {
 
     fn hero_labels(&self, host: &LabHost) -> (String, String) {
         let lab = &host.lab;
-        let name = match lab.tab {
-            Tab::Sounds => format!("{} · {}", lab.draft.cue.label(), CueKind::Listen.label()),
-            Tab::Voice | Tab::Persona => {
-                let voice = match lab.draft.source {
-                    Source::Device => lab
-                        .draft
-                        .device_voice
-                        .as_ref()
-                        .and_then(|id| host.devices.iter().find(|voice| &voice.id == id))
-                        .map_or("Choose a voice".into(), |voice| voice.name.clone()),
-                    Source::GeminiLive | Source::OpenaiRealtime => {
-                        lab.draft.voice().unwrap_or("Choose a voice").to_owned()
-                    }
-                };
-                format!("{voice} · {}", lab.draft.persona.label())
+        let resolve_voice = |source: Source, id: Option<&str>| match source {
+            Source::Device => id
+                .and_then(|id| host.devices.iter().find(|voice| voice.id == id))
+                .map_or("Choose a voice".into(), |voice| voice.name.clone()),
+            Source::GeminiLive | Source::OpenaiRealtime => {
+                id.unwrap_or("Choose a voice").to_owned()
             }
+        };
+        let name = match lab.playing() {
+            Some(Audition::Cue(cue, kind)) => format!("{} · {}", cue.label(), kind.label()),
+            Some(Audition::Voice {
+                source, persona, ..
+            }) => format!(
+                "{} · {}",
+                resolve_voice(*source, lab.playing_voice()),
+                persona.label()
+            ),
+            None => match lab.tab {
+                Tab::Sounds => format!("{} · {}", lab.draft.cue.label(), CueKind::Listen.label()),
+                Tab::Voice | Tab::Persona => format!(
+                    "{} · {}",
+                    resolve_voice(lab.draft.source, lab.draft.voice()),
+                    lab.draft.persona.label()
+                ),
+            },
         };
         let state = match &lab.playback {
             Playback::Preparing { .. } => "Preparing…".into(),

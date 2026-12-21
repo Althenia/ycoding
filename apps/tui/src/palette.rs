@@ -44,6 +44,7 @@ pub(crate) enum Command {
     FavoriteCycleReverse,
     VariantCycle,
     Help,
+    Commands,
     Exit,
     Update,
     Projects,
@@ -60,6 +61,7 @@ pub(crate) enum Command {
     Connect,
     Settings,
     Status,
+    Plugins,
     Pair,
     Debug,
     Scrap,
@@ -455,9 +457,20 @@ const ENTRIES: &[Entry] = &[
         Command::Status,
         "View status",
         "System",
-        &["status"],
+        &["status", "monitor"],
         "⌃x s",
         Scope::Always,
+    ),
+    described(
+        entry(
+            Command::Plugins,
+            "Plugins",
+            "System",
+            &["plugins"],
+            "",
+            Scope::Always,
+        ),
+        "Inspect installed plugins and supplied tools (read-only)",
     ),
     entry(
         Command::Pair,
@@ -511,6 +524,14 @@ const ENTRIES: &[Entry] = &[
         "System",
         &["help"],
         "⌃x ?",
+        Scope::Always,
+    ),
+    entry(
+        Command::Commands,
+        "Commands",
+        "System",
+        &["commands"],
+        "",
         Scope::Always,
     ),
     described(
@@ -883,7 +904,7 @@ const ENTRIES: &[Entry] = &[
         Command::Swarm,
         "Swarm",
         "Session",
-        &["swarm"],
+        &["swarm", "team"],
         "⌃x w",
         Scope::Session,
     ),
@@ -966,7 +987,7 @@ const ENTRIES: &[Entry] = &[
         Command::Shells,
         "Shell output",
         "Session",
-        &[],
+        &["shells"],
         "",
         Scope::Session,
     ),
@@ -990,7 +1011,7 @@ const ENTRIES: &[Entry] = &[
         Command::Pending,
         "Pending prompts",
         "Session",
-        &[],
+        &["pending", "queue"],
         "⌃x q",
         Scope::Session,
     ),
@@ -1129,7 +1150,7 @@ const ENTRIES: &[Entry] = &[
         Command::Context,
         "Open context breakdown",
         "Session",
-        &[],
+        &["context"],
         "",
         Scope::SessionPalette,
     ),
@@ -1161,7 +1182,7 @@ const ENTRIES: &[Entry] = &[
         Command::Scrap,
         "Open scrap screen",
         "Debug",
-        &[],
+        &["scrap"],
         "",
         Scope::Always,
     ),
@@ -1266,7 +1287,6 @@ pub(crate) fn route_enabled(app: &App, command: Command) -> bool {
         Command::Update => !matches!(app.updates, crate::updates::Updates::Unavailable),
         Command::Scrap => app.settings.builtin_enabled("ycoding.scrap"),
         Command::Diff => app.settings.builtin_enabled("diff-viewer"),
-        Command::Voice => app.id.is_some() && app.dot_thread.is_none(),
         Command::Interaction => app.id.is_some(),
         Command::InteractionStop => crate::interaction::can_stop(app),
         Command::InteractionResume => crate::interaction::can_resume(app),
@@ -1289,7 +1309,8 @@ fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
     let recover = session && app.has_send_recovery();
     let project = session && crate::browse::owned(app);
     ENTRIES.iter().filter(move |entry| match entry.scope {
-        Scope::Always | Scope::Voice | Scope::Interaction => route_enabled(app, entry.command),
+        Scope::Always | Scope::Interaction => route_enabled(app, entry.command),
+        Scope::Voice => app.dot_thread.is_none(),
         Scope::Older => older,
         Scope::HistoryError => failed,
         Scope::SendRetry => retry,
@@ -1319,7 +1340,8 @@ fn slashable(app: &App) -> impl Iterator<Item = &'static Entry> {
     let side = session && crate::drafting::side_chat(app);
     let project = session && crate::browse::owned(app);
     ENTRIES.iter().filter(move |entry| match entry.scope {
-        Scope::Always | Scope::SessionPalette | Scope::Voice => route_enabled(app, entry.command),
+        Scope::Always | Scope::SessionPalette => route_enabled(app, entry.command),
+        Scope::Voice => app.dot_thread.is_none(),
         Scope::Interaction => {
             entry.command == Command::Interaction && route_enabled(app, entry.command)
         }
@@ -1422,7 +1444,12 @@ fn footer(app: &App, entry: &Entry) -> String {
         Command::KeepAwake => crate::services::palette_status(app),
         Command::RemoteToggle => crate::services::remote_palette_status(app),
         Command::Projects if app.id.is_none() => String::new(),
-        Command::Help if shown == app.keymap.led("⌃x ?") => String::new(),
+        Command::Help
+            if shown == app.keymap.led("⌃x ?")
+                || shown == format!("{}, f1", app.keymap.led("⌃x ?")) =>
+        {
+            String::new()
+        }
         Command::GateAllowOnce | Command::GateAllowSession | Command::GateDeny => {
             crate::sheet::GATE_BINDINGS
                 .iter()
@@ -1596,7 +1623,23 @@ mod tests {
                     .join("\n")
             };
             let mut app = home();
+            assert_eq!(slash(&app, "voice"), Some(Command::Voice));
+            assert!(route_enabled(&app, Command::Voice));
+            assert!(options(&app).1.contains(&Command::Voice));
+            app.dot_thread = Some(crate::dot_thread::State::new(
+                crate::switcher::DotThreadSummary {
+                    thread_id: "dot_palette_voice".into(),
+                    kind: "task".into(),
+                    name: None,
+                    preview: None,
+                    status: Some("active".into()),
+                    updated_at: None,
+                },
+                1,
+            ));
             assert!(slash(&app, "voice").is_none());
+            assert!(!options(&app).1.contains(&Command::Voice));
+            app.dot_thread = None;
             app.switch("ses_palette_voice".into());
             app.fresh = true;
             assert!(slash(&app, "voice").is_some(), "missing Session /voice");
@@ -1714,5 +1757,166 @@ mod tests {
         assert_eq!(slash(&app, "live"), Some(Command::Interaction));
         assert_eq!(slash(&app, "meeting"), Some(Command::Meetings));
         assert!(options(&app).1.contains(&Command::Interaction));
+    }
+
+    #[test]
+    fn pending_prompts_are_reachable_via_pending_and_queue_slashes() {
+        let mut app = home();
+        app.switch("ses_v3_slash".into());
+        app.fresh = true;
+        assert_eq!(slash(&app, "pending"), Some(Command::Pending));
+        assert_eq!(slash(&app, "queue"), Some(Command::Pending));
+    }
+
+    #[test]
+    fn v3_named_slash_commands_resolve_from_canonical_entries() {
+        let mut app = home();
+        assert_eq!(slash(&app, "commands"), Some(Command::Commands));
+        assert_eq!(slash(&app, "voice"), Some(Command::Voice));
+        assert_eq!(slash(&app, "projects"), Some(Command::Projects));
+        assert_eq!(slash(&app, "usage"), Some(Command::Usage));
+        assert_eq!(slash(&app, "meeting"), Some(Command::Meetings));
+        assert_eq!(slash(&app, "settings"), Some(Command::Settings));
+        assert_eq!(slash(&app, "dot-threads"), Some(Command::DotThreads));
+        assert_eq!(slash(&app, "monitor"), Some(Command::Status));
+        assert_eq!(slash(&app, "status"), Some(Command::Status));
+        assert_eq!(slash(&app, "debug"), Some(Command::Debug));
+        assert_eq!(slash(&app, "scrap"), Some(Command::Scrap));
+        assert!(slash(&app, "team").is_none());
+        assert!(slash(&app, "shells").is_none());
+
+        app.dot_thread = Some(crate::dot_thread::State::new(
+            crate::switcher::DotThreadSummary {
+                thread_id: "dot_excluded".into(),
+                kind: "task".into(),
+                name: None,
+                preview: None,
+                status: Some("active".into()),
+                updated_at: None,
+            },
+            1,
+        ));
+        assert!(slash(&app, "voice").is_none());
+        assert!(!options(&app).1.contains(&Command::Voice));
+        app.dot_thread = None;
+
+        app.apply_settings(crate::settings::Settings::with(json!({
+            "plugins": ["*", "-ycoding.scrap"]
+        })));
+        assert!(slash(&app, "scrap").is_none());
+
+        let mut app = home();
+        app.switch("ses_v3_commands".into());
+        app.fresh = true;
+        app.draft.insert("keep draft");
+        for (name, expected) in [
+            ("commands", Command::Commands),
+            ("team", Command::Swarm),
+            ("swarm", Command::Swarm),
+            ("projects", Command::Projects),
+            ("shells", Command::Shells),
+            ("context", Command::Context),
+            ("usage", Command::Usage),
+            ("voice", Command::Voice),
+            ("meeting", Command::Meetings),
+            ("settings", Command::Settings),
+            ("dot-threads", Command::DotThreads),
+            ("monitor", Command::Status),
+            ("status", Command::Status),
+            ("debug", Command::Debug),
+            ("scrap", Command::Scrap),
+            ("pending", Command::Pending),
+            ("queue", Command::Pending),
+        ] {
+            assert_eq!(slash(&app, name), Some(expected), "/{name}");
+        }
+        assert_eq!(app.draft.text(), "keep draft");
+
+        let entries = slash_entries(&app);
+        let names = |command: Command| {
+            entries
+                .iter()
+                .find(|(entry, ..)| *entry == command)
+                .map(|(_, _, names)| *names)
+        };
+        assert_eq!(names(Command::Commands), Some(&["commands"][..]));
+        assert_eq!(names(Command::Voice), Some(&["voice"][..]));
+        assert_eq!(names(Command::Swarm), Some(&["swarm", "team"][..]));
+        assert_eq!(names(Command::Shells), Some(&["shells"][..]));
+        assert_eq!(names(Command::Context), Some(&["context"][..]));
+        assert_eq!(names(Command::Status), Some(&["status", "monitor"][..]));
+        assert_eq!(names(Command::Debug), Some(&["debug"][..]));
+        assert_eq!(names(Command::Scrap), Some(&["scrap"][..]));
+        assert_eq!(names(Command::Pending), Some(&["pending", "queue"][..]));
+
+        let (options, commands) = options(&app);
+        let keyword = |command: Command| {
+            commands
+                .iter()
+                .position(|entry| *entry == command)
+                .map(|index| options[index].keywords.as_str())
+        };
+        assert_eq!(keyword(Command::Commands), Some("/commands"));
+        assert_eq!(keyword(Command::Voice), Some("/voice"));
+        assert_eq!(keyword(Command::Swarm), Some("/swarm /team"));
+        assert_eq!(keyword(Command::Shells), Some("/shells"));
+        assert_eq!(keyword(Command::Context), Some("/context"));
+        assert_eq!(keyword(Command::Status), Some("/status /monitor"));
+        assert_eq!(keyword(Command::Debug), Some("/debug"));
+        assert_eq!(keyword(Command::Scrap), Some("/scrap"));
+        assert_eq!(keyword(Command::Pending), Some("/pending /queue"));
+    }
+
+    #[test]
+    fn plugins_slash_and_palette_entry_is_discoverable() {
+        let mut app = home();
+        assert!(slash(&app, "plugins").is_some());
+        let (items, _) = options(&app);
+        assert!(items.iter().any(|item| item.keywords.contains("/plugins")));
+
+        app.switch("ses_plugins_slash".into());
+        app.fresh = true;
+        assert!(slash(&app, "plugins").is_some());
+        let (items, _) = options(&app);
+        let entry = items
+            .iter()
+            .find(|item| item.keywords.contains("/plugins"))
+            .expect("Plugins command in palette");
+        assert_eq!(entry.title, "Plugins");
+    }
+
+    #[test]
+    fn command_list_remapping_updates_palette_footer() {
+        let footer_for = |app: &App| {
+            let (options, commands) = options(app);
+            commands
+                .iter()
+                .position(|entry| *entry == Command::Commands)
+                .map(|index| options[index].footer.clone())
+        };
+
+        let mut app = home();
+        assert_eq!(footer_for(&app).as_deref(), Some("⌃p"));
+
+        app.keymap = crate::keymap::Keymap::new(&json!({"command_list": "ctrl+k"}));
+        assert_eq!(footer_for(&app).as_deref(), Some("⌃k"));
+        assert!(
+            app.keymap
+                .commands(false, &Key::Ctrl('k'))
+                .contains(&"command_list")
+        );
+        assert!(
+            !app.keymap
+                .commands(false, &Key::Ctrl('p'))
+                .contains(&"command_list")
+        );
+
+        app.keymap = crate::keymap::Keymap::new(&json!({"command_list": "none"}));
+        assert_eq!(footer_for(&app).as_deref(), Some(""));
+        assert!(
+            !app.keymap
+                .commands(false, &Key::Ctrl('p'))
+                .contains(&"command_list")
+        );
     }
 }

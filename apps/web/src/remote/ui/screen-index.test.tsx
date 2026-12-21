@@ -22,11 +22,12 @@ import {
   readReviewedScreens,
   screenByNumber,
   screenReviewKey,
+  shouldShowOpsNav,
   stepScreen,
   toggleReviewed,
   writeReviewedScreens,
 } from "./screen-index-model"
-import { ScreenIndexDialog, ScreenReviewBar, WorkspaceOpsNav } from "./screen-index"
+import { AudioAccessPages, ScreenIndexDialog, ScreenReviewBar, SuitePages, WorkspaceOpsNav } from "./screen-index"
 
 const EXPECTED_GROUPS = [
   ["Workspace", ["Focus & composer", "Board", "Timeline", "Sessions", "Activity", "Settings"]],
@@ -212,6 +213,22 @@ describe("screen index model", () => {
     expect(isUsageReportScreenNumber(116)).toBe(false)
     expect(isUsageReportScreenNumber(130)).toBe(false)
   })
+
+  test("hides #opsNav for Files/results (#96-100), Usage reports (#117-129), active /remote/usage, Settings, audio, and floor desks", () => {
+    const base = { audioActive: false, settingsVisible: false, floorDesks: false, usageActive: false, reviewAt: undefined as number | undefined }
+    expect(shouldShowOpsNav(base)).toBe(true)
+    expect(shouldShowOpsNav({ ...base, reviewAt: 1 })).toBe(true)
+    expect(shouldShowOpsNav({ ...base, reviewAt: 16 })).toBe(true)
+    expect(shouldShowOpsNav({ ...base, reviewAt: 17 })).toBe(true)
+    expect(shouldShowOpsNav({ ...base, reviewAt: 21 })).toBe(true)
+    expect(shouldShowOpsNav({ ...base, audioActive: true })).toBe(false)
+    expect(shouldShowOpsNav({ ...base, settingsVisible: true })).toBe(false)
+    expect(shouldShowOpsNav({ ...base, floorDesks: true })).toBe(false)
+    expect(shouldShowOpsNav({ ...base, usageActive: true })).toBe(false)
+    for (const screen of [96, 97, 98, 99, 100, 117, 118, 123, 128, 129]) {
+      expect(shouldShowOpsNav({ ...base, reviewAt: screen })).toBe(false)
+    }
+  })
 })
 
 describe("screen index components", () => {
@@ -331,5 +348,63 @@ describe("screen index components", () => {
       />
     ))
     expect(hidden).not.toContain("checkBar")
+  })
+
+  test("SuitePages renders the shared searchable suite rail for #71 and #117-129 and preserves AudioAccessPages", () => {
+    const library = renderToString(() => (
+      <SuitePages
+        screen={71}
+        group="Session tools"
+        wide
+        hideHeading
+        onNavigate={() => {}}
+        onIndex={() => {}}
+        onCommands={() => {}}
+      >
+        <div>Session library body</div>
+      </SuitePages>
+    ))
+    expect(library).toContain('class="preferences suite-page suite-page--wide"')
+    expect(library).toContain('aria-label="Session tools"')
+    expect(library).toContain('placeholder="Find a page"')
+    expect(library).toContain('aria-current="page"')
+    expect(library).toContain("Session library")
+    expect(library).toContain("Usage overview")
+    expect(library).toContain("Screen index")
+    expect(library).toContain("All pages")
+    expect(library).toContain("Session library body")
+    expect(library).not.toContain("<h1")
+
+    const usage = renderToString(() => (
+      <SuitePages
+        screen={117}
+        group="Usage reports"
+        wide
+        hideHeading
+        onNavigate={() => {}}
+        onIndex={() => {}}
+        onCommands={() => {}}
+      >
+        <div>Usage overview body</div>
+      </SuitePages>
+    ))
+    expect(usage).toContain('aria-label="Usage reports"')
+    expect(usage).toContain('aria-current="page"')
+    expect(usage).toContain("Usage overview body")
+
+    const audio = renderToString(() => (
+      <AudioAccessPages
+        screen={115}
+        onNavigate={() => {}}
+        onIndex={() => {}}
+        onCommands={() => {}}
+      >
+        <div>Mac setup body</div>
+      </AudioAccessPages>
+    ))
+    expect(audio).toContain('class="preferences audio-access"')
+    expect(audio).toContain("Audio &amp; access")
+    expect(audio).toContain("Mac setup")
+    expect(audio).toContain("Mac setup body")
   })
 })

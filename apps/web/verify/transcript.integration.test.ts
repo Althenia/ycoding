@@ -489,20 +489,20 @@ describe("transcript rendering", () => {
     } finally { await page.close() }
   }, 45_000)
 
-  test("places active Sessions at full page width above the workspace heading", async () => {
+  test("places the Sessions library content cleanly inside the suite shell across phone and desktop widths", async () => {
     const page = await browser!.openPage()
     try {
       for (const width of [390, 1440]) {
         await page.setViewport(width, 900)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&theme=light`)
-        for (let i = 0; i < 80 && !await page.evaluate(`document.querySelector('.sessions-page__toolbar')`); i++) await Bun.sleep(50)
-        const result = await page.evaluate(`(() => { const section = document.querySelector('.running-sessions'); const card = section?.querySelector('.running-sessions__item'); const page = document.querySelector('.sessions-page').getBoundingClientRect(); return { cards: section?.querySelectorAll('.running-sessions__item').length ?? 0, left: section?.getBoundingClientRect().left ?? 0, right: section?.getBoundingClientRect().right ?? 0, pageLeft: page.left, pageRight: page.right, top: card?.getBoundingClientRect().top ?? 0, headingTop: document.querySelector('.sessions-page__title').getBoundingClientRect().top, toolbarTop: document.querySelector('.sessions-page__content .sessions-page__toolbar').getBoundingClientRect().top, filterTop: document.querySelector('.filter-bar').getBoundingClientRect().top } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, cards: (decodeNumber)(record["cards"]), left: (decodeNumber)(record["left"]), right: (decodeNumber)(record["right"]), pageLeft: (decodeNumber)(record["pageLeft"]), pageRight: (decodeNumber)(record["pageRight"]), top: (decodeNumber)(record["top"]), headingTop: (decodeNumber)(record["headingTop"]), toolbarTop: (decodeNumber)(record["toolbarTop"]), filterTop: (decodeNumber)(record["filterTop"]) } })
-        expect(result.cards).toBeGreaterThan(0)
+        for (let i = 0; i < 80 && !await page.evaluate(`document.querySelector('.sessions-page__toolbar') && document.querySelector('.sessions-table__row')`); i++) await Bun.sleep(50)
+        const result = await page.evaluate(`(() => { const content = document.querySelector('.sessions-page__content').getBoundingClientRect(); const page = document.querySelector('.sessions-page').getBoundingClientRect(); return { rows: document.querySelectorAll('.sessions-table__row').length, left: content.left, right: content.right, pageLeft: page.left, pageRight: page.right, headTop: document.querySelector('.sessions-page .page-head').getBoundingClientRect().top, headingTop: document.querySelector('.sessions-page__title').getBoundingClientRect().top, toolbarTop: document.querySelector('.sessions-page__content .sessions-page__toolbar').getBoundingClientRect().top, filterTop: document.querySelector('.filter-bar').getBoundingClientRect().top } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rows: (decodeNumber)(record["rows"]), left: (decodeNumber)(record["left"]), right: (decodeNumber)(record["right"]), pageLeft: (decodeNumber)(record["pageLeft"]), pageRight: (decodeNumber)(record["pageRight"]), headTop: (decodeNumber)(record["headTop"]), headingTop: (decodeNumber)(record["headingTop"]), toolbarTop: (decodeNumber)(record["toolbarTop"]), filterTop: (decodeNumber)(record["filterTop"]) } })
+        expect(result.rows).toBeGreaterThan(0)
         expect(Math.abs(result.left - result.pageLeft)).toBeLessThanOrEqual(1)
         expect(Math.abs(result.right - result.pageRight)).toBeLessThanOrEqual(1)
-        expect(result.top).toBeLessThan(result.headingTop)
-        expect(result.top).toBeLessThan(result.toolbarTop)
-        expect(result.top).toBeLessThan(result.filterTop)
+        expect(result.headTop).toBeLessThan(result.headingTop)
+        expect(result.headTop).toBeLessThan(result.toolbarTop)
+        expect(result.toolbarTop).toBeLessThan(result.filterTop)
       }
     } finally { await page.close() }
   })

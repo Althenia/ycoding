@@ -4,11 +4,13 @@ package ycoding.v5;
 import "ycoding/v5/foundation.proto";
 import "ycoding/v5/operations.proto";
 import "ycoding/v5/shared.proto";
+import "ycoding/v5/voice.proto";
 
 option (ycoding.v5.operation_range) = { first: 7000 last: 7010 };
 
 message MeetingCapabilitiesRequest {
   required LocationQuery query = 1;
+  optional bool include_voice_routes = 2;
 }
 
 message MeetingStartRequest {
@@ -37,6 +39,7 @@ message MeetingJoinRequest {
 message MeetingSnapshotRequest {
   required LocationQuery query = 1;
   optional LosslessString meeting_id = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional bool include_transcript_channels = 3;
 }
 
 message MeetingControlRequest {
@@ -72,6 +75,7 @@ message MeetingLeaveRequest {
 message MeetingIntelligenceRequest {
   required LocationQuery query = 1;
   required LosslessString meeting_id = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional bool include_transcript_channels = 3;
 }
 
 message MeetingListRequest {
@@ -115,6 +119,7 @@ message MeetingCapabilities {
   optional LosslessString voice_provider = 11 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
   optional LosslessString voice_profile = 12 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
   optional LosslessString voice_setup_issue = 13 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 512 }];
+  optional VoiceRoutes voice_routes = 14;
 }
 
 message MeetingSnapshot {
@@ -139,6 +144,8 @@ message MeetingSnapshot {
   reserved 19, 20;
   optional LosslessString source = 21 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
   optional bool include_mic = 22;
+  optional LosslessString partial_segment_id = 23 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional uint64 partial_start_ms = 24 [(ycoding.v5.constraints) = { integer_max: "9007199254740991" }];
 }
 
 message MeetingSegment {
@@ -147,6 +154,11 @@ message MeetingSegment {
   optional LosslessString source = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
   optional uint64 start_ms = 4 [(ycoding.v5.constraints) = { integer_max: "9007199254740991" }];
   optional uint64 end_ms = 5 [(ycoding.v5.constraints) = { integer_max: "9007199254740991" }];
+  optional LosslessString original_text = 6 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 16384 }];
+  optional LosslessString translated_text = 7 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 16384 }];
+  optional LosslessString target_language = 8 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 64 }];
+  optional LosslessString provider = 9 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 32 }];
+  optional LosslessString model = 10 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 256 }];
 }
 
 message MeetingFinding {

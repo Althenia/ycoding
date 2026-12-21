@@ -3,7 +3,7 @@ import { createEffect, createMemo, createSignal, on, onCleanup, onMount, Show } 
 import { Icon } from "../../ui/icon"
 import { openVoiceAudio } from "../voice-audio"
 import { playCue } from "../voice-audition"
-import { createVoiceDisclosureGate, setVoiceBusy, setVoicePreviewRoute, setVoiceSettingsOpen, voiceChatPlan, voiceConnection, voiceGate, voicePreferences, voiceReadiness, voiceSelection, type VoiceReadiness } from "../voice-preference"
+import { conversationBusy, createVoiceDisclosureGate, setVoiceBusy, setVoicePreviewRoute, setVoiceSettingsOpen, voiceChatPlan, voiceConnection, voiceGate, voicePreferences, voiceReadiness, voiceSelection, type VoiceReadiness } from "../voice-preference"
 import { createVoiceSession, type VoiceSessionState } from "../voice-session"
 import { checkRemoteVoice, openRemoteVoice, remoteVoiceError } from "../voice-remote"
 import "./voice-control.css"
@@ -36,12 +36,16 @@ export function VoiceControl(props: { readonly sessionID?: string; readonly owne
   const gate = createVoiceDisclosureGate()
   const serverReadiness = () => props.readiness ?? voiceReadiness()
   const plan = () => voiceChatPlan(voicePreferences(), voiceConnection()?.machine, serverReadiness())
+  const matchesPlan = (provider: string, profile?: string, routeToken?: string) => {
+    const current = plan()
+    return current.kind === "cloud" && current.provider === provider && current.profile === profile && current.routeToken === routeToken
+  }
   const voice = createVoiceSession({
     onState: setState,
     openAudio: (events, signal) => openVoiceAudio(events.frame, events.lost, events.playback, signal),
     openStream: (input, receive, signal) => {
       const connection = voiceConnection()
-      if (!connection || serverReadiness()?.profile !== input.profile)
+      if (!connection || !matchesPlan(input.provider, input.profile, input.routeToken))
         return Promise.reject(new Error("The active voice profile or connection changed before voice started. Press the microphone again to confirm the new account."))
       return openRemoteVoice(props.start, input, receive, signal)
     },
@@ -51,17 +55,20 @@ export function VoiceControl(props: { readonly sessionID?: string; readonly owne
       if (gateIssue) return gateIssue
       const connection = voiceConnection()
       if (!connection) return "This browser is not connected to a machine. Reconnect, then press the microphone again."
-      const expectedProfile = selection.profile
-      if (serverReadiness()?.profile !== expectedProfile) return "The active voice profile changed before the microphone opened. Press the microphone again to confirm the new account."
+      if (!matchesPlan(provider, selection.profile, selection.routeToken)) return "The active voice profile changed before the microphone opened. Press the microphone again to confirm the new account."
       const verdict = await checkRemoteVoice(props.start, { sessionID, provider, clientEpoch: crypto.randomUUID(), ...selection, signal })
       if (voiceConnection()?.key !== connection.key) return "The connection changed while the voice route was being checked. Press the microphone to try again."
-      if (serverReadiness()?.profile !== expectedProfile) return "The active voice profile changed while the voice route was being checked. Press the microphone again to confirm the new account."
+      if (!matchesPlan(provider, selection.profile, selection.routeToken)) return "The active voice profile changed while the voice route was being checked. Press the microphone again to confirm the new account."
       return verdict
     },
   })
   const busy = () => { const kind = state().kind; return kind === "live" || kind === "connecting" || kind === "permission" }
   const connected = () => props.owner !== undefined && props.sessionID !== undefined && !props.suspended
-  const disabledIssue = () => voiceGate(serverReadiness())
+  const disabledIssue = () => {
+    if (conversationBusy()) return "End the active voice conversation before starting another."
+    const current = plan()
+    return current.kind === "disabled" ? current.message : undefined
+  }
   const routeDescription = () => {
     const issue = disabledIssue()
     if (issue) return issue
@@ -74,6 +81,7 @@ export function VoiceControl(props: { readonly sessionID?: string; readonly owne
       voice.stop()
       return undefined
     }
+    if (conversationBusy()) return { text: "End the active voice conversation before starting another.", error: true }
     if (!connected() || !props.sessionID) {
       const next: VoiceStatus = { text: disconnectedReason, error: true }
       setNotice(next)
@@ -97,7 +105,7 @@ export function VoiceControl(props: { readonly sessionID?: string; readonly owne
       return next
     }
     setNotice(undefined)
-    const selection = voiceSelection(voicePreferences(), current.provider)
+    const selection = voiceSelection(voicePreferences(), current.provider, current.routeToken)
     void voice.start(props.sessionID, current.provider, current.profile ? { ...selection, profile: current.profile } : selection)
     return undefined
   }
@@ -127,8 +135,14 @@ export function VoiceControl(props: { readonly sessionID?: string; readonly owne
     if (muted === true && previous === false) playCue(voicePreferences().cue, "pause")
   }, { defer: true }))
   createEffect(on(identity, () => voice.stop(), { defer: true }))
-  const selected = createMemo(() => { const current = plan(); return current.kind === "cloud" ? JSON.stringify([current.key, voiceSelection(voicePreferences(), current.provider)]) : "local" })
-  createEffect(on(selected, () => { const kind = state().kind; if (kind === "permission" || kind === "connecting") voice.stop() }, { defer: true }))
+  const selected = createMemo(() => { const current = plan(); return current.kind === "cloud" ? JSON.stringify([current.key, voiceSelection(voicePreferences(), current.provider, current.routeToken)]) : "local" })
+  createEffect(on(selected, () => {
+    const kind = state().kind
+    if (kind === "permission" || kind === "connecting" || (kind === "live" && plan().kind === "disabled")) {
+      voice.stop()
+      setNotice({ text: "The active voice route changed. Check Voice & audio and start again.", error: true })
+    }
+  }, { defer: true }))
   onMount(() => {
     window.addEventListener("pagehide", voice.stop)
     onCleanup(() => {

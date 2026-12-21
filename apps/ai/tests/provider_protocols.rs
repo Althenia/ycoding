@@ -53,6 +53,66 @@ fn anthropic_local_calls_require_tool_use_stop() {
 }
 
 #[test]
+fn anthropic_requires_closed_tool_blocks_and_consistent_stop_before_dispatch() {
+    let request = Request::new(Route::anthropic().model("fixture"));
+    let first = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"one","name":"lookup"}}"#;
+    let first_end = r#"{"type":"content_block_stop","index":0}"#;
+    let second = r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"two","name":"lookup"}}"#;
+    let second_end = r#"{"type":"content_block_stop","index":1}"#;
+    let stop = r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}}"#;
+    let end = r#"{"type":"message_stop"}"#;
+    let partial = parse_response(&request, &[first, first_end, second, stop, end]).unwrap();
+    assert_eq!(partial.finish_reason, FinishReason::Incomplete);
+    assert_eq!(partial.usage.unwrap().output_tokens, Some(4.0));
+    assert!(
+        !partial
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::ToolCall(_)))
+    );
+    let refused = r#"{"type":"message_delta","delta":{"stop_reason":"refusal"}}"#;
+    assert_eq!(
+        parse_response(&request, &[first, first_end, refused, stop, end])
+            .unwrap_err()
+            .reason,
+        Reason::InvalidProviderOutput
+    );
+    let complete = parse_response(
+        &request,
+        &[first, first_end, second, second_end, stop, stop, end],
+    )
+    .unwrap();
+    assert_eq!(complete.finish_reason, FinishReason::ToolCalls);
+    assert_eq!(
+        complete
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ToolCall(call) => call.id.as_str(),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+}
+
+#[test]
+fn anthropic_empty_end_turn_is_distinct_from_context_exhaustion_and_pause() {
+    let request = Request::new(Route::anthropic().model("fixture"));
+    for (stop, reason) in [
+        ("end_turn", FinishReason::Stop),
+        ("model_context_window_exceeded", FinishReason::Length),
+        ("pause_turn", FinishReason::Incomplete),
+    ] {
+        let frame = format!(r#"{{"type":"message_delta","delta":{{"stop_reason":"{stop}"}}}}"#);
+        let result = parse_response(&request, &[&frame, r#"{"type":"message_stop"}"#]).unwrap();
+        assert_eq!(result.finish_reason, reason, "{stop}");
+        assert!(result.text().is_empty());
+        assert!(result.usage.is_none());
+    }
+}
+
+#[test]
 fn provider_recovery_anthropic_stop_confirms_the_output_limit() {
     let request = Request::new(Route::anthropic().model("fixture"));
     let frames = [
@@ -337,7 +397,7 @@ fn server_tool_roundtrip_and_unknown_name() {
         r#"{"type":"message_delta","delta":{"stop_reason":"pause_turn"}}"#,
         r#"{"type":"message_stop"}"#,
     ]).unwrap();
-    assert_eq!(response.finish_reason, ycoding_ai::llm::FinishReason::Stop);
+    assert_eq!(response.finish_reason, FinishReason::Incomplete);
     request.messages.push(response.message);
     let body = stringify_json(&route.prepare(&request).unwrap().body);
     assert!(body.contains(r#""type":"server_tool_use""#));

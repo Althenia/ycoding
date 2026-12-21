@@ -160,6 +160,7 @@ export type RemoteTransportRequest = {
   readonly workspaceID?: string
   readonly input?: Readonly<Record<string, unknown>>
   readonly timeoutMs?: number
+  readonly waitForSlot?: true
   readonly signal?: AbortSignal
   readonly hydrateLive?: false
   readonly httpBulk?: { readonly deviceID: string; readonly fetch?: BulkFetch }
@@ -171,6 +172,7 @@ export type RemoteTransport = VoiceClient & {
   readonly request: (operation: string, request?: RemoteTransportRequest) => Promise<RemoteRequestOutcome>
   readonly status: () => RemoteTransportStatus
   readonly setPriority: (mode: "interactive" | "background") => void
+  readonly hasMatchingContract: () => boolean
 }
 export type RemoteResendRequest = {
   readonly operation: string
@@ -203,9 +205,11 @@ export type RemoteTransportOptions = {
 
 export type RemoteAsset = NonNullable<ReturnType<typeof takeAsset>> & { readonly mime: string }
 
+const normalFrameBudget = WireLimit.CLIENT_RATE - 3
+
 export function clientFrameDelay(sentAt: number[], now: number): number {
   while (sentAt[0] !== undefined && now - sentAt[0] >= WireLimit.RATE_WINDOW_MS) sentAt.shift()
-  return sentAt.length < WireLimit.CLIENT_RATE - 3
+  return sentAt.length < normalFrameBudget
     ? 0
     : Math.max(1, Math.ceil(WireLimit.RATE_WINDOW_MS - (now - sentAt[0]!)))
 }
@@ -233,6 +237,7 @@ type Pending = {
 }
 type QueuedRequest = {
   readonly operation: string
+  readonly rosterSessionID?: string
   readonly lane?: string
   readonly subscriptionID?: string
   readonly bytes: number
@@ -1002,6 +1007,17 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         return pending.admission
     return undefined
   }
+  const rosterAdmission = (value: Owner, sessionID: string | undefined, at: number) => {
+    if (!sessionID || value.subscriptions.has(sessionID) || pendingAdmission(value, sessionID)) return undefined
+    const delay = clientFrameDelay(value.sentAt, at)
+    if (delay > 0) return at + delay
+    const available = normalFrameBudget - value.sentAt.length
+    if (available > maxInFlight - 2 * reserve) return undefined
+    const last = value.sentAt.at(-1)!
+    const remaining = value.sentAt[0]! + WireLimit.RATE_WINDOW_MS - last
+    const next = last + Math.ceil(remaining / (available + 1))
+    return next > at ? next : undefined
+  }
   const completeHydration = (value: Owner, subscription: EventSubscription, canonicalSourceEpoch: string) => {
     subscription.admission.sourceEpoch = canonicalSourceEpoch
     const invalidated = subscription.hydration === "invalidated"
@@ -1054,6 +1070,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     return undefined
   }
   const drainAdmissions = (value: Owner) => {
+    let resume: number | undefined
     while (
       (value.queuedWithdrawals.size || value.queuedOrdinary.size || value.supervisedCleanups.size) &&
       value.connection.requestSlots > 0 &&
@@ -1064,7 +1081,13 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       const lanes = new Set<string>()
       let ordinary: QueuedRequest | undefined
       let rank = Infinity
+      const at = now()
       for (const item of value.queuedOrdinary) {
+        const next = rosterAdmission(value, item.rosterSessionID, at)
+        if (next !== undefined) {
+          resume = next
+          continue
+        }
         const queueLane = !item.lane
           ? undefined
           : item.operation === "session.interrupt" || item.operation === "session.turn.interrupt"
@@ -1092,6 +1115,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       if (ordinary && (value.ordinaryNext || (!cleanup && !withdrawal))) {
         value.ordinaryNext = false
         ordinary.start()
+        if (ordinary.rosterSessionID) break
         continue
       }
       if (cleanup) {
@@ -1106,16 +1130,17 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       value.ordinaryNext = true
       withdrawal.start()
     }
+    return resume
   }
   const drain = (value: Owner) => {
     if (value.socket.readyState !== 1 || !value.carrier || !value.started) return undefined
     const carrier = value.carrier
     for (;;) {
-      drainAdmissions(value)
+      const resume = drainAdmissions(value)
       if (!currentOwner(value)) return undefined
       const prepared = value.connection.prepareHandoff(now())
       process(value, value.connection.takeDecisions())
-      if (!prepared || !currentOwner(value)) return undefined
+      if (!prepared || !currentOwner(value)) return resume
       if (prepared.frame.body.case === "request") {
         const entry = value.pending.get(prepared.frame.body.value.requestId)
         if (entry?.deadline !== undefined && now() >= entry.deadline) {
@@ -1703,6 +1728,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     deadline: number | undefined,
     started: number,
     prepared: ReturnType<typeof prepareRemoteRequest>,
+    rosterSessionID?: string,
   ): Promise<RemoteRequestOutcome> => {
     const withdrawing = operation === "event.unsubscribe"
     const subscriptionID = withdrawing && typeof input.input?.subscription_id === "string" ? input.input.subscription_id : undefined
@@ -1742,16 +1768,17 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         finish({ status: "unavailable", reason: "cancelled" })
         if (subscriptionID) scheduleSupervisedCleanup(value, input.sessionID, subscriptionID, false,
           Math.min(now(), deadline ?? Infinity) + supervisedCleanupCapMs)
-        if (queued.lane && currentOwner(value)) pump(value)
+        if ((queued.lane || rosterSessionID) && currentOwner(value)) pump(value)
       }
       const onTimeout = () => {
         if (queued.settled) return
         finish(readTimedOut)
         if (subscriptionID) scheduleSupervisedCleanup(value, input.sessionID, subscriptionID, false, (deadline ?? now()) + supervisedCleanupCapMs)
-        if (queued.lane && currentOwner(value)) pump(value)
+        if ((queued.lane || rosterSessionID) && currentOwner(value)) pump(value)
       }
       const queued: QueuedRequest = {
         operation,
+        rosterSessionID,
         lane: prepared.codec.operation.mutation === MutationClass.MUTATION ? mutationLane(prepared.scope) ?? undefined : undefined,
         subscriptionID,
         bytes,
@@ -2172,13 +2199,33 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     }
     const track = trackWithdrawal || (value.moqMode === "tracks" && operation === "event.subscribe")
     const started = now()
-    const prepared = prepareRemoteRequest(operation, input)
+    const compatibleInput =
+      !value.connection.hasMatchingContract && input.input !== undefined && operation.startsWith("meeting.")
+        ? {
+            ...input,
+            input: Object.fromEntries(
+              Object.entries(input.input).filter(
+                ([key]) =>
+                  !(
+                    (operation === "meeting.capabilities" &&
+                      (key === "include_voice_routes" || key === "includeVoiceRoutes")) ||
+                    ((operation === "meeting.snapshot" || operation === "meeting.intelligence") &&
+                      (key === "include_transcript_channels" || key === "includeTranscriptChannels"))
+                  ),
+              ),
+            ),
+          }
+        : input
+    const prepared = prepareRemoteRequest(operation, compatibleInput)
     const bytes = prepared.payload.byteLength + 512
     if (!track && bytes > value.connection.normalFrameLimit) return unavailable("request-limit")
     const withdrawing = operation === "event.unsubscribe" && typeof subscriptionID === "string" && pendingWithdrawal(value, subscriptionID)
     const blocked = waitingForSwitch(value, operation, input.sessionID)
-    if (!track && (withdrawing || blocked || !hasRoom(value, operation, bytes) || value.queuedWithdrawals.size || value.queuedOrdinary.size)) {
-      if (!blocked && operation !== "event.unsubscribe" && !hasRoom(value, operation, bytes) && !value.queuedWithdrawals.size &&
+    const rosterSessionID = input.signal && (operation === "session.subagent.list" || operation === "session.team.shell.list") ? input.sessionID : undefined
+    if (!track && (withdrawing || blocked || rosterAdmission(value, rosterSessionID, started) !== undefined || !hasRoom(value, operation, bytes) ||
+      value.queuedWithdrawals.size || Array.from(value.queuedOrdinary).some(item => rosterAdmission(value, item.rosterSessionID, started) === undefined))) {
+      const waitForSlot = input.waitForSlot && prepared.codec.operation.mutation === MutationClass.READ
+      if (!waitForSlot && !blocked && operation !== "event.unsubscribe" && !hasRoom(value, operation, bytes) && !value.queuedWithdrawals.size &&
         ![...value.pending.values()].some((entry) => entry.withdrawalID))
         return unavailable("in-flight-limit")
       const queued = enqueueRequest(value, requestedOperation, operation, {
@@ -2186,7 +2233,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         httpBulk: input.httpBulk, moqAttachment: input.moqAttachment,
         input: { subscription_id: subscriptionID, before: input.input?.before === undefined ? undefined : true,
           messageID: input.input?.messageID, digest: input.input?.digest },
-      }, deadline, started, prepared)
+      }, deadline, started, prepared, rosterSessionID)
       pump(value)
       return queued
     }
@@ -2239,6 +2286,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     },
     status: () => current,
     setPriority,
+    hasMatchingContract: () => owner !== undefined && owner.connection.hasMatchingContract,
     close: (code = 1000, reason = "client closed") => {
       closedByUs = true
       cancelReconnect?.()

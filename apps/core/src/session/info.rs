@@ -90,6 +90,7 @@ pub fn from_row(row: &Session) -> Result<session::Info, Error> {
                 .optional("active", &row.time_active.map(|value| value as f64))
                 .optional("archived", &row.time_archived.map(|value| value as f64))
                 .optional("pinned", &row.time_pinned.map(|value| value as f64))
+                .optional("removed", &row.time_removed.map(|value| value as f64))
                 .finish(),
         )
         .finish();

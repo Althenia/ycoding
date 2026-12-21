@@ -74,6 +74,11 @@ pub(crate) fn artifact_drawer_view(
     palette: ShellPalette,
 ) -> Option<AnyElement> {
     let drawer = state.chat.artifact.as_ref()?;
+    if state.connection.revision() != Some(drawer.revision)
+        || state.chat.selected_session.as_ref() != Some(&drawer.session_id)
+    {
+        return None;
+    }
     Some(render_drawer(drawer, submit, palette))
 }
 
@@ -914,6 +919,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn artifact_drawer_shows_only_the_selected_session_on_the_live_connection() {
+        let mut state = ui::State::default();
+        state.chat.artifact = Some(task_file("ses_reader", "ses_child", "v1").0);
+        let palette = crate::presentation::shell_palette("dark", true);
+        let visible = |state: &ui::State| {
+            artifact_drawer_view(
+                state,
+                Rc::new(|_| panic!("inspection dispatched a command")),
+                palette,
+            )
+            .is_some()
+        };
+        state.chat.selected_session = Some("ses_reader".into());
+        assert!(!visible(&state));
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 3,
+            version: "v5".into(),
+            pid: 1,
+        };
+        assert!(visible(&state));
+        state.chat.selected_session = Some("ses_child".into());
+        assert!(!visible(&state));
+        state.chat.selected_session = Some("ses_reader".into());
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 4,
+            version: "v5".into(),
+            pid: 1,
+        };
+        assert!(!visible(&state));
+    }
+
+    fn drawer_state(revision: u64) -> ui::State {
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision,
+            version: "v5".into(),
+            pid: 1,
+        };
+        state.chat.selected_session = Some("ses_owner".into());
+        state
+    }
+
     #[gpui::test]
     fn artifact_drawer_renders_folder_and_dispatches_step_back_on_escape(
         cx: &mut gpui::TestAppContext,
@@ -925,8 +973,7 @@ mod tests {
             submit_actions.borrow_mut().push(intent);
         });
 
-        let mut state = ui::State::default();
-        state.chat.selected_session = Some("ses_owner".into());
+        let mut state = drawer_state(7);
         state.chat.artifact = Some(ViewerState {
             revision: 7,
             session_id: "ses_owner".into(),
@@ -1018,7 +1065,7 @@ mod tests {
                 "Artifact revision changed. Refresh the preview.",
             ),
         ] {
-            let mut state = ui::State::default();
+            let mut state = drawer_state(3);
             state.chat.artifact = Some(ViewerState {
                 revision: 3,
                 session_id: "ses_owner".into(),
@@ -1054,8 +1101,7 @@ mod tests {
             submit_actions.borrow_mut().push(intent);
         });
 
-        let mut state = ui::State::default();
-        state.chat.selected_session = Some("ses_owner".into());
+        let mut state = drawer_state(9);
         state.chat.artifact = Some(ViewerState {
             revision: 9,
             session_id: "ses_owner".into(),
@@ -1170,8 +1216,7 @@ mod tests {
         let palette = crate::presentation::shell_palette("dark", true);
         let submit: Rc<dyn Fn(Intent)> = Rc::new(|_| {});
 
-        let mut state = ui::State::default();
-        state.chat.selected_session = Some("ses_owner".into());
+        let mut state = drawer_state(3);
         let (viewer, _) = task_file("ses_owner", "ses_owner", "v1:16:1");
         state.chat.artifact = Some(viewer);
 

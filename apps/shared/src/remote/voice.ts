@@ -22,6 +22,7 @@ export type VoiceOptions = {
   readonly speedPercent?: number
   readonly preview?: boolean
   readonly profile?: string
+  readonly routeToken?: string
   readonly check?: boolean
   readonly signal?: AbortSignal
 }
@@ -35,7 +36,7 @@ export type VoiceRoute = {
 }
 export const voiceCatalog: { readonly geminiLive: VoiceRoute; readonly openAiRealtime: VoiceRoute } = catalog
 
-export function voiceSelectionValid(options: Pick<VoiceOptions, "voice" | "locale" | "speedPercent" | "persona" | "profile">) {
+export function voiceSelectionValid(options: Pick<VoiceOptions, "voice" | "locale" | "speedPercent" | "persona" | "profile" | "routeToken">) {
   const voice = options.voice === undefined || /^[A-Za-z0-9_.-]{1,64}$/.test(options.voice)
   const locale = options.locale === undefined ||
     (options.locale.length >= 2 && options.locale.length <= 35 && /^[A-Za-z0-9]{1,8}(-[A-Za-z0-9]{1,8})*$/.test(options.locale))
@@ -43,7 +44,8 @@ export function voiceSelectionValid(options: Pick<VoiceOptions, "voice" | "local
     (Number.isInteger(options.speedPercent) && options.speedPercent >= 75 && options.speedPercent <= 130 && options.speedPercent % 5 === 0)
   const persona = options.persona === undefined || ["direct", "guide", "coach"].includes(options.persona)
   const profile = options.profile === undefined || (options.profile.length > 0 && new TextEncoder().encode(options.profile).length <= 128)
-  return voice && locale && speed && persona && profile
+  const route = options.routeToken === undefined || (options.profile === undefined && typeof options.routeToken === "string" && /^[0-9a-f]{64}$/.test(options.routeToken))
+  return voice && locale && speed && persona && profile && route
 }
 export type VoiceEvent =
   | { readonly type: "audio"; readonly pcm: Uint8Array; readonly outputID: string }

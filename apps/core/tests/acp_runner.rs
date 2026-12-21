@@ -183,6 +183,7 @@ async fn launch(policy: LaunchPolicy, parent_mode: Option<ExecutionMode>) {
                             delegated_decisions: None,
                             time_created: 1,
                             time_updated: 1,
+                            outcome: None,
                         },
                     )?;
                     tables::SessionTable::put(tx, &row)?;

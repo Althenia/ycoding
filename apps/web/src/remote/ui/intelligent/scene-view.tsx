@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js"
 import { Icon } from "../../../ui/icon"
 import { blockState, updateBlock, type BlockState } from "./block-state"
 import { entries, framing, member, partBounds, partRows, sceneBoxes, scaled, shown, spreadRows, type Camera, type RenderScene, type Viewport, type Visibility } from "./geometry"
@@ -45,7 +45,7 @@ function EyeIcon(props: { readonly hidden: boolean }) {
 
 export type ScenePreview = Pick<BlockState, "selected" | "hidden" | "isolated" | "explode" | "camera">
 
-export function SceneView(props: { readonly scene: RenderScene; readonly title: string; readonly scope: string; readonly yaw?: number; readonly pitch?: number; readonly preview?: ScenePreview; readonly compact?: boolean; readonly registerReset?: (fn: (() => void) | undefined) => void; readonly ask?: (part: string) => void }) {
+export function SceneView(props: { readonly scene: RenderScene; readonly title: string; readonly scope: string; readonly yaw?: number; readonly pitch?: number; readonly preview?: ScenePreview; readonly compact?: boolean; readonly initialPart?: string; readonly expanded?: boolean; readonly recovery?: JSX.Element; readonly registerReset?: (fn: (() => void) | undefined) => void; readonly ask?: (part: string) => void }) {
   const state = () => blockState(props.scope)
   const viewState = (): BlockState => props.preview ? { ...state(), ...props.preview } : state()
   const patch = (next: Parameters<typeof updateBlock>[1], durable = false) => updateBlock(props.scope, state().viewing ? { ...next, viewing: undefined } : next, durable)
@@ -136,10 +136,14 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
   createEffect(() => {
     const register = props.registerReset
     if (!register) return
-    register(reset)
+    register(() => {
+      patch({ selected: props.initialPart, hidden: [], isolated: false }, true)
+      move(0)
+      reset()
+    })
     onCleanup(() => register(undefined))
   })
-  const select = (id: string | undefined) => patch({ selected: id, isolated: id ? state().isolated : false }, true)
+  const select = (id: string | undefined) => patch({ selected: id, hidden: state().hidden.filter(part => part !== id), isolated: id ? state().isolated : false }, true)
   const toggleHidden = (id: string) => patch({ hidden: state().hidden.includes(id) ? state().hidden.filter(entry => entry !== id) : [...state().hidden, id], selected: state().selected === id ? undefined : state().selected, isolated: false }, true)
   let glide: number | undefined
   const stopGlide = () => {
@@ -230,7 +234,7 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
     select(all[((at < 0 ? (delta > 0 ? -1 : 0) : at) + delta + all.length) % all.length]!.id)
   }
   const key = (event: KeyboardEvent) => {
-    if (event.altKey || event.ctrlKey || event.metaKey) return
+    if (event.altKey || event.ctrlKey || event.metaKey || (event.key === "Escape" && props.expanded)) return
     const digit = /^[1-9]$/.test(event.key) ? parts()[Number(event.key) - 1] : undefined
     if (digit) {
       event.preventDefault()
@@ -363,7 +367,11 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
     renderer?.setScene(scene)
     refresh()
   }, { defer: true }))
-  const selectedLabel = () => labels().find(label => label.visible && member(props.scene.parts.find(part => part.id === label.id)!, viewState().selected))
+  const selectedLabel = () => labels().find(label => {
+    if (!label.visible) return false
+    const part = props.scene.parts.find(entry => entry.id === label.id)
+    return part !== undefined && member(part, viewState().selected)
+  })
   const valueLabels = () => labels().flatMap(label => {
     const part = props.scene.parts.find(entry => entry.id === label.id)
     return part?.value && label.visible ? [{ ...label, text: part.value }] : []
@@ -467,6 +475,7 @@ export function SceneView(props: { readonly scene: RenderScene; readonly title: 
         </div>
       </aside>
     </div>
+    {props.recovery}
     {fallbackBlock()}
     <For each={missing()}>{part => <p class="scene-view__notice" role="status">{part.label}: {part.missing}</p>}</For>
     <div class="scene-view__detail" id={`${props.scope}-detail`} aria-live="polite">

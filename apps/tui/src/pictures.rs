@@ -68,7 +68,16 @@ impl Preview {
     }
 }
 
-type Sizes = BTreeMap<Key, Option<(u32, u32)>>;
+type Sizes = BTreeMap<Key, Option<(decode::Format, u32, u32)>>;
+
+pub(crate) fn format_label(format: decode::Format) -> &'static str {
+    match format {
+        decode::Format::Png => "PNG",
+        decode::Format::Jpeg => "JPEG",
+        decode::Format::WebP => "WebP",
+        decode::Format::Gif => "GIF",
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Pictures {
@@ -231,16 +240,18 @@ impl Pictures {
         self.wanted.borrow_mut().clear();
     }
 
-    pub(crate) fn size(&self, image: &Image) -> Option<(u32, u32)> {
+    pub(crate) fn info(&self, image: &Image) -> Option<(decode::Format, u32, u32)> {
         let mut sizes = self.sizes.borrow_mut();
         if sizes.len() >= SIZES && !sizes.contains_key(&image.key()) {
             sizes.clear();
         }
-        *sizes.entry(image.key()).or_insert_with(|| {
-            decode::probe(image.bytes(), &Limits::DEFAULT)
-                .ok()
-                .map(|(_, width, height)| (width, height))
-        })
+        *sizes
+            .entry(image.key())
+            .or_insert_with(|| decode::probe(image.bytes(), &Limits::DEFAULT).ok())
+    }
+
+    pub(crate) fn size(&self, image: &Image) -> Option<(u32, u32)> {
+        self.info(image).map(|(_, width, height)| (width, height))
     }
 
     pub(crate) fn cell(&self) -> (u32, u32) {
@@ -492,5 +503,16 @@ mod tests {
         assert_eq!(thumbnail_at(3, 2, 13), None);
         assert_eq!(thumbnail_at(3, 2, 15), Some(1));
         assert_eq!(thumbnail_at(3, 2, 27), None);
+    }
+
+    #[test]
+    fn info_reports_detected_format_and_dimensions() {
+        let pictures = Pictures::default();
+        let png = Image::new(Arc::from(png_bytes(&solid(16, 8, [10, 20, 30, 255]))));
+        assert_eq!(pictures.info(&png), Some((decode::Format::Png, 16, 8)));
+        assert_eq!(format_label(decode::Format::Png), "PNG");
+        assert_eq!(format_label(decode::Format::Gif), "GIF");
+        assert_eq!(format_label(decode::Format::Jpeg), "JPEG");
+        assert_eq!(format_label(decode::Format::WebP), "WebP");
     }
 }

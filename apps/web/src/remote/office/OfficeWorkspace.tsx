@@ -23,6 +23,7 @@ export function OfficeWorkspace(props: {
   readonly onSelectSession: (sessionID: string) => void
   readonly onNormalView: () => void
   readonly onShowRequests: () => void
+  readonly onOpenFloor?: () => void
   readonly onLoadMoreTeam: () => void
 }): JSX.Element {
   const [locations, setLocations] = createSignal<Readonly<Record<string, OfficeRoomID | undefined>>>({})
@@ -67,6 +68,7 @@ export function OfficeWorkspace(props: {
           <div class="office-workspace__toolbar">
             <div class="office-workspace__station"><span>Office</span><span>Remote studio</span></div>
             <nav class="office-rooms" aria-label="Office rooms">
+              <Show when={props.onOpenFloor}>{open => <button type="button" class="office-rooms__chip" onClick={() => open()()}>Office floor</button>}</Show>
               <For each={officeRooms}>{(room) => {
                 const count = () => actorsInRoom(room).length
                 const active = () => selectedRoom() === room

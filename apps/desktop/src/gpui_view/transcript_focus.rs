@@ -69,6 +69,11 @@ enum Entry<'a> {
         text: String,
         lead: bool,
     },
+    Failure {
+        message: &'a ui::Message,
+        reason: String,
+        lead: bool,
+    },
     Captured(&'a ui::Message),
     Notice(&'a ui::TranscriptNotice),
     Gate {
@@ -182,6 +187,11 @@ fn entries<'a>(
         let mut lead = true;
         for block in crate::view::transcript_blocks(message, separate) {
             match block {
+                TranscriptBlock::Failure(reason) => out.push(Entry::Failure {
+                    message,
+                    reason,
+                    lead,
+                }),
                 TranscriptBlock::Text { index, text } => out.push(Entry::Reply {
                     message,
                     index,
@@ -1374,6 +1384,7 @@ pub fn focus_sheet(
         list.iter().position(|entry| match entry {
             Entry::Prompt(message)
             | Entry::Thought { message, .. }
+            | Entry::Failure { message, .. }
             | Entry::Reply { message, .. } => message.id == id,
             Entry::Tool { message, tool, .. } => {
                 message.id == id || crate::atelier::attempt_key(&message.id, &tool.item.id) == id
@@ -1385,7 +1396,9 @@ pub fn focus_sheet(
         .iter()
         .enumerate()
         .filter_map(|(position, entry)| match entry {
-            Entry::Reply { message, .. } => Some((message.id.as_str(), position)),
+            Entry::Reply { message, .. } | Entry::Failure { message, .. } => {
+                Some((message.id.as_str(), position))
+            }
             _ => None,
         })
         .collect::<std::collections::HashMap<_, _>>()
@@ -1419,8 +1432,10 @@ pub fn focus_sheet(
                     .flex_col()
                     .gap_2()
                     .min_w_0()
-                    .text_size(px(presentation.text_size.points()))
-                    .line_height(px(presentation.text_size.points() * 1.45))
+                    .when(
+                        presentation.text_size == crate::presentation::TextSize::Default,
+                        |quote| quote.text_size(px(14.)).line_height(px(22.)),
+                    )
                     .text_color(rgb(palette.ink))
                     .children(prompt_images(
                         state,
@@ -1718,6 +1733,35 @@ pub fn focus_sheet(
                                     &submit,
                                 ))
                             }),
+                    ),
+                );
+            }
+            Entry::Failure {
+                message,
+                reason,
+                lead,
+            } => {
+                rows.push(
+                    row(0.).child(
+                        div()
+                            .min_w_0()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .when(*lead, |column| {
+                                column.child(agent_sigil(&message.author, palette))
+                            })
+                            .child(super::response_failure(&message.id, reason, palette))
+                            .children(reply_actions(
+                                state,
+                                values,
+                                message,
+                                actionable,
+                                interaction,
+                                palette,
+                                &submit,
+                            )),
                     ),
                 );
             }

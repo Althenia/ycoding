@@ -1,7 +1,12 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from "solid-js"
+import { formatElapsedClock } from "../meeting"
 import { Icon, type IconName } from "../../ui/icon"
 import {
-  formatElapsed,
+  activityCounts,
+  canCancelSubagent,
+  shellExecution,
+  taskExecution,
+  taskStateLabel,
   isActiveSubagent,
   shellOwnerLabel,
   type TeamActionOutcome,
@@ -13,13 +18,14 @@ import {
   buildTeamTree,
   filterShells,
   filterSubagents,
+  groupShellsByOwner,
+  hasActiveOpsFilters,
   isShellRunning,
   isTaskRunning,
   machineNameOf,
   opsActivityCounts,
   projectNameOf,
   shellOutputNotice,
-  shellPidMatches,
   type OpsArchiveState,
   type OpsFilters,
   type OpsMachineRef,
@@ -28,6 +34,25 @@ import {
   type TeamTreeNode,
 } from "./team-ops"
 import "./team-ops.css"
+
+const elapsed = (start: number | undefined, end: number | undefined) => start === undefined || end === undefined ? "—" : formatElapsedClock(end - start)
+
+function ExecutionRows<T>(props: {
+  readonly rows: readonly T[]
+  readonly identity: (row: T) => string
+  readonly children: (row: () => T) => JSX.Element
+}) {
+  const index = createMemo(() => new Map(props.rows.map(item => [props.identity(item), item])))
+  return <For each={[...index().keys()]}>{key => props.children(() => index().get(key)!)}</For>
+}
+
+function AgentGlyph() {
+  return <svg class="team-ops__agent" width="23" height="23" viewBox="0 0 12 12" shape-rendering="crispEdges" fill="currentColor" fill-rule="evenodd" aria-hidden="true">
+    <path d="M5 1h2v2h3v2h1v5H9v1H3v-1H1V5h1V3h3zM5 8h2v1H5zM3 5h2v2H3zM7 5h2v2H7z" />
+    <path d="M3 1h2v2h2V1h2v2h1v1h1v5H9v2H7V9H5v2H3V9H1V4h1V3h1zM3 5h2v2H3zM7 5h2v2H7z" />
+    <path d="M1 1h2v2h6V1h2v4h1v4h-2v1H8v1H4v-1H2V9H0V5h1zM3 5h2v2H3zM7 5h2v2H7z" />
+  </svg>
+}
 
 function avatarTone(state: string): "danger" | "warning" | undefined {
   if (state === "failed" || state === "lost" || state === "timeout" || state === "memory-limit") return "danger"
@@ -41,25 +66,6 @@ function stateOptionLabel(state: OpsStateFilter): string {
   return "All states"
 }
 
-function useMenuDismiss(open: () => boolean, container: () => HTMLElement | undefined, onClose: () => void) {
-  createEffect(() => {
-    if (!open() || typeof document === "undefined") return
-    const onPointerDown = (event: PointerEvent) => {
-      const node = container()
-      if (node && event.target instanceof Node && !node.contains(event.target)) onClose()
-    }
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") { event.stopPropagation(); onClose() }
-    }
-    document.addEventListener("pointerdown", onPointerDown, true)
-    document.addEventListener("keydown", onKeyDown, true)
-    onCleanup(() => {
-      document.removeEventListener("pointerdown", onPointerDown, true)
-      document.removeEventListener("keydown", onKeyDown, true)
-    })
-  })
-}
-
 function FilterMenuButton(props: {
   readonly control: string
   readonly icon: IconName
@@ -71,15 +77,71 @@ function FilterMenuButton(props: {
   readonly children: JSX.Element
 }): JSX.Element {
   let root: HTMLDivElement | undefined
-  useMenuDismiss(() => props.open, () => root, props.onClose)
-  return <div ref={root} class="team-ops__filter-group" data-control={props.control}>
+  const toggle = () => root?.querySelector<HTMLButtonElement>(".team-ops__filter-btn")
+  const close = () => {
+    props.onClose()
+    toggle()?.focus({ preventScroll: true })
+  }
+  const keys = (event: KeyboardEvent) => {
+    if (event.key === "Escape" && props.open) {
+      event.preventDefault()
+      event.stopPropagation()
+      close()
+      return
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return
+    event.preventDefault()
+    if (!props.open) {
+      props.onToggle()
+      return
+    }
+    const items = Array.from(root?.querySelectorAll<HTMLButtonElement>("[role=menuitemradio]") ?? [])
+    const index = items.findIndex(item => item === document.activeElement)
+    const next = event.key === "Home"
+      ? 0
+      : event.key === "End"
+        ? items.length - 1
+        : index === -1
+          ? (event.key === "ArrowDown" ? 0 : items.length - 1)
+          : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length
+    items[next]?.focus()
+  }
+  createEffect(() => {
+    if (!props.open || !root) return
+    const group = root
+    const menu = group.querySelector<HTMLElement>("[role=menu]")
+    const position = () => {
+      if (!menu || !group.parentElement) return
+      const bounds = group.parentElement.getBoundingClientRect()
+      const offset = group.getBoundingClientRect().left - bounds.left
+      menu.style.insetInlineStart = `${Math.min(0, bounds.width - offset - menu.offsetWidth)}px`
+    }
+    position()
+    const observer = new ResizeObserver(position)
+    if (group.parentElement) observer.observe(group.parentElement)
+    if (menu) observer.observe(menu)
+    menu?.querySelector<HTMLButtonElement>("[aria-checked=true]")?.focus({ preventScroll: true })
+    const outside = (event: Event) => { if (event.target instanceof Node && !group.contains(event.target)) props.onClose() }
+    document.addEventListener("pointerdown", outside, true)
+    document.addEventListener("focusin", outside, true)
+    onCleanup(() => {
+      observer.disconnect()
+      document.removeEventListener("pointerdown", outside, true)
+      document.removeEventListener("focusin", outside, true)
+    })
+  })
+  return <div ref={root} class="team-ops__filter-group" data-control={props.control} onKeyDown={keys}>
     <button type="button" class="team-ops__filter-btn" aria-haspopup="menu" aria-expanded={props.open} onClick={props.onToggle}>
-      <Icon name={props.icon} size={14} />
+      <Show when={props.control !== "state-filter"}><Icon name={props.icon} size={17} /></Show>
       <span>{props.label}</span>
       <Icon name="chevron-down" size={14} />
     </button>
     <Show when={props.open}>
-      <div class="team-ops__menu" role="menu" aria-label={props.menuLabel}>{props.children}</div>
+      <div class="team-ops__menu" role="menu" aria-label={props.menuLabel} onClick={event => {
+        if (event.target instanceof Element && event.target.closest("[role=menuitemradio]")) {
+          toggle()?.focus({ preventScroll: true })
+        }
+      }}>{props.children}</div>
     </Show>
   </div>
 }
@@ -103,10 +165,10 @@ export function MachineFilterMenu(props: {
     onToggle={props.onToggle}
     onClose={() => { if (props.open) props.onToggle() }}
   >
-    <button type="button" role="menuitemradio" class="team-ops__menu-item" aria-checked={props.selectedMachineID === undefined} onClick={() => props.onSelect(undefined)}>
+    <button type="button" role="menuitemradio" tabindex="-1" class="team-ops__menu-item" aria-checked={props.selectedMachineID === undefined} onClick={() => props.onSelect(undefined)}>
       <span>All machines</span>
     </button>
-    <For each={props.machines}>{(machine) => <button type="button" role="menuitemradio" class="team-ops__menu-item" aria-checked={props.selectedMachineID === machine.id} onClick={() => props.onSelect(machine.id)}>
+    <For each={props.machines}>{(machine) => <button type="button" role="menuitemradio" tabindex="-1" class="team-ops__menu-item" aria-checked={props.selectedMachineID === machine.id} onClick={() => props.onSelect(machine.id)}>
       <span>{machine.name}</span>
       <Show when={machine.location}>{(loc) => <span class="team-ops__menu-meta">{loc()}</span>}</Show>
     </button>}</For>
@@ -137,10 +199,10 @@ export function OpsFilterBar(props: {
       onToggle={() => { setProjectOpen((value) => !value); setStateOpen(false); props.onMachineMenuOpenChange(false) }}
       onClose={() => setProjectOpen(false)}
     >
-      <button type="button" role="menuitemradio" class="team-ops__menu-item" aria-checked={props.filters.projectID === undefined} onClick={() => { props.onFilterChange({ ...props.filters, projectID: undefined }); setProjectOpen(false) }}>
+      <button type="button" role="menuitemradio" tabindex="-1" class="team-ops__menu-item" aria-checked={props.filters.projectID === undefined} onClick={() => { props.onFilterChange({ ...props.filters, projectID: undefined }); setProjectOpen(false) }}>
         <span>All projects</span>
       </button>
-      <For each={props.projects}>{(project) => <button type="button" role="menuitemradio" class="team-ops__menu-item" aria-checked={props.filters.projectID === project.id} onClick={() => { props.onFilterChange({ ...props.filters, projectID: project.id }); setProjectOpen(false) }}>
+      <For each={props.projects}>{(project) => <button type="button" role="menuitemradio" tabindex="-1" class="team-ops__menu-item" aria-checked={props.filters.projectID === project.id} onClick={() => { props.onFilterChange({ ...props.filters, projectID: project.id }); setProjectOpen(false) }}>
         <span>{project.name}</span>
         <Show when={project.branch}>{(branch) => <span class="team-ops__menu-meta">{branch()}</span>}</Show>
       </button>}</For>
@@ -165,7 +227,7 @@ export function OpsFilterBar(props: {
         onToggle={() => { setStateOpen((value) => !value); setProjectOpen(false); props.onMachineMenuOpenChange(false) }}
         onClose={() => setStateOpen(false)}
       >
-        <For each={["all", "running", "stopped"] as const}>{(state) => <button type="button" role="menuitemradio" class="team-ops__menu-item" aria-checked={props.filters.state === state} onClick={() => { props.onFilterChange({ ...props.filters, state }); setStateOpen(false) }}>
+        <For each={["all", "running", "stopped"] as const}>{(state) => <button type="button" role="menuitemradio" tabindex="-1" class="team-ops__menu-item" aria-checked={props.filters.state === state} onClick={() => { props.onFilterChange({ ...props.filters, state }); setStateOpen(false) }}>
           <span>{stateOptionLabel(state)}</span>
         </button>}</For>
       </FilterMenuButton>
@@ -173,9 +235,9 @@ export function OpsFilterBar(props: {
   </div>
 }
 
-export function OpsUndoBar(props: { readonly label: string; readonly onUndo: () => void }): JSX.Element {
+export function OpsUndoBar(props: { readonly label: string; readonly disabled?: boolean; readonly onUndo: () => void }): JSX.Element {
   return <div class="team-ops__undo" role="status">
-    <button type="button" class="team-view__button" data-action="undo-remove" onClick={props.onUndo}>
+    <button type="button" class="team-view__button" data-action="undo-remove" disabled={props.disabled} onClick={props.onUndo}>
       <Icon name="undo" size={14} />
       <span>Restore {props.label}</span>
     </button>
@@ -184,13 +246,22 @@ export function OpsUndoBar(props: { readonly label: string; readonly onUndo: () 
 
 export function OpsTaskRow(props: {
   readonly task: TeamSubagent
+  readonly action?: "Open" | "Inspect"
   readonly contextOnly?: boolean
   readonly selected?: boolean
   readonly compact?: boolean
   readonly projects: readonly OpsProjectRef[]
   readonly now: () => number
   readonly onSelect: (id: string) => void
+  readonly disabled?: boolean
   readonly onToggle?: (id: string, running: boolean) => void
+  readonly childToggle?: {
+    readonly expanded: boolean
+    readonly count: number
+    readonly controls: string
+    readonly forcedOpen: boolean
+    readonly onToggle: () => void
+  }
 }): JSX.Element {
   const state = () => props.task.state
   const running = () => isTaskRunning(props.task)
@@ -206,9 +277,9 @@ export function OpsTaskRow(props: {
       : undefined,
   ].filter((part): part is string => Boolean(part)).join(" · ")
   return <div class="team-ops__row" data-task-id={props.task.sessionID} data-context={props.contextOnly ? "true" : undefined} data-selected={props.selected ? "true" : undefined}>
-    <button type="button" class="team-ops__hit" aria-label={`Inspect ${props.task.description}`} onClick={() => props.onSelect(props.task.sessionID)}>
+    <button type="button" class="team-ops__hit" aria-label={`${props.action ?? "Inspect"} ${props.task.description}`} aria-description={`${props.task.parentID} · ${taskStateLabel(props.task)} · ${meta()}`} onClick={() => props.onSelect(props.task.sessionID)}>
       <span class="team-ops__avatar" data-kind="agent" data-tone={avatarTone(state())} aria-hidden="true">
-        <Icon name="team" size={18} />
+        <AgentGlyph />
         <i class="team-ops__avatar-dot" data-state={state()} data-running={running() ? "true" : undefined} />
       </span>
       <span class="team-ops__title">
@@ -222,12 +293,27 @@ export function OpsTaskRow(props: {
         </Show>
       </span>
       <span class="team-ops__age">
-        {running() ? formatElapsed(props.task.startedAt, props.now()) : state()}
+        <Show when={state() !== "running"}><span>{taskStateLabel(props.task)}</span></Show>
+        <Show when={props.task.startedAt !== undefined}>{elapsed(props.task.startedAt, running() ? props.now() : props.task.updatedAt)}</Show>
         <Show when={props.compact}><Icon name="chevron-right" size={14} /></Show>
       </span>
     </button>
+    <Show when={!props.compact ? props.childToggle : undefined}>{toggle =>
+      <button
+        type="button"
+        class="team-ops__expand"
+        data-control="toggle-children"
+        aria-expanded={toggle().expanded}
+        aria-controls={toggle().controls}
+        aria-label={`${toggle().expanded ? "Collapse" : "Expand"} ${toggle().count} ${toggle().count === 1 ? "child" : "children"} of ${props.task.description}`}
+        disabled={toggle().forcedOpen}
+        onClick={() => toggle().onToggle()}
+      >
+        <Icon name={toggle().expanded ? "chevron-down" : "chevron-right"} size={14} />
+      </button>
+    }</Show>
     <Show when={props.onToggle && !props.contextOnly && !props.compact}>
-      <button type="button" class="team-view__icon" classList={{ "team-view__icon--danger": running() }} aria-label={`${running() ? "Stop" : "Restart"} ${props.task.description}`}
+      <button type="button" class="team-view__icon" classList={{ "team-view__icon--danger": running() }} disabled={props.disabled || (running() && !canCancelSubagent(state()))} aria-label={`${running() ? "Stop" : "Restart"} ${props.task.description}`}
         onClick={() => props.onToggle?.(props.task.sessionID, running())}>
         <Icon name={running() ? "stop" : "play"} size={14} />
       </button>
@@ -243,6 +329,7 @@ export function OpsShellRow(props: {
   readonly projects: readonly OpsProjectRef[]
   readonly now: () => number
   readonly onSelect: (id: string) => void
+  readonly disabled?: boolean
   readonly onToggle?: (id: string, running: boolean) => void
 }): JSX.Element {
   const status = () => props.shell.status
@@ -253,12 +340,12 @@ export function OpsShellRow(props: {
     props.ownerLabel,
   ].filter((part): part is string => Boolean(part)).join(" / ")
   const codeLine = () => [
-    props.shell.cwd,
     props.shell.pid !== undefined ? `PID ${props.shell.pid}` : undefined,
     props.shell.exit !== undefined ? `Exit ${props.shell.exit}` : undefined,
+    props.shell.cwd,
   ].filter((part): part is string => Boolean(part)).join(" · ")
   return <div class="team-ops__row" data-shell-id={props.shell.id} data-selected={props.selected ? "true" : undefined}>
-    <button type="button" class="team-ops__hit" aria-label={`Inspect ${props.shell.command}`} onClick={() => props.onSelect(props.shell.id)}>
+    <button type="button" class="team-ops__hit" aria-label={`Inspect ${props.shell.command}`} aria-description={`${props.shell.ownerID} · ${status()} · ${details()}`} onClick={() => props.onSelect(props.shell.id)}>
       <span class="team-ops__avatar" data-kind="shell" data-tone={avatarTone(status())} aria-hidden="true">
         <Icon name="terminal" size={18} />
         <i class="team-ops__avatar-dot" data-state={status()} data-running={running() ? "true" : undefined} />
@@ -268,21 +355,24 @@ export function OpsShellRow(props: {
           <strong>{props.shell.command}</strong>
         </span>
         <small>{details()}</small>
-        <Show when={!props.compact && codeLine()}><code>{codeLine()}</code></Show>
+        <Show when={!props.compact && codeLine()}><code title={codeLine()}>{codeLine()}</code></Show>
       </span>
       <span class="team-ops__age">
-        {running() ? formatElapsed(props.shell.startedAt, props.now()) : status()}
+        <Show when={!running()}><span>{status()}</span></Show>
+        <Show when={running() || props.shell.completedAt !== undefined}>{elapsed(props.shell.startedAt, running() ? props.now() : props.shell.completedAt)}</Show>
         <Show when={props.compact}><Icon name="chevron-right" size={14} /></Show>
       </span>
     </button>
     <Show when={props.onToggle && !props.compact}>
-      <button type="button" class="team-view__icon" classList={{ "team-view__icon--danger": running() }} aria-label={`${running() ? "Stop" : "Restart"} ${props.shell.command}`}
+      <button type="button" class="team-view__icon" classList={{ "team-view__icon--danger": running() }} disabled={props.disabled} aria-label={`${running() ? "Stop" : "Restart"} ${props.shell.command}`}
         onClick={() => props.onToggle?.(props.shell.id, running())}>
         <Icon name={running() ? "stop" : "play"} size={14} />
       </button>
     </Show>
   </div>
 }
+
+const nodeExecution = (node: TeamTreeNode) => taskExecution(node.task)
 
 function TreeNodeView(props: {
   readonly node: TeamTreeNode
@@ -292,21 +382,50 @@ function TreeNodeView(props: {
   readonly now: () => number
   readonly onSelectTask: (id: string) => void
   readonly onSelectShell: (id: string) => void
+  readonly disabled?: boolean
   readonly onToggleTask: (id: string, running: boolean) => void
   readonly onToggleShell: (id: string, running: boolean) => void
+  readonly isCollapsed: (key: string) => boolean
+  readonly onToggleCollapse: (key: string) => void
   readonly nested?: boolean
 }): JSX.Element {
+  const key = () => taskExecution(props.node.task)
+  const childCount = () => props.node.shells.length + props.node.children.length
+  const expanded = () => props.node.contextOnly || !props.isCollapsed(key())
+  const childrenID = () => `team-children-${props.node.task.sessionID}`
   return <div class={props.nested ? "team-ops__child-node" : "team-ops__tree-node"}>
-    <OpsTaskRow task={props.node.task} contextOnly={props.node.contextOnly} selected={props.selectedID === props.node.task.sessionID} projects={props.projects} now={props.now} onSelect={props.onSelectTask} onToggle={props.onToggleTask} />
-    <For each={props.node.shells}>{(shell) => <div class="team-ops__child-node">
-      <OpsShellRow shell={shell} ownerLabel={shellOwnerLabel(shell, props.data())} selected={props.selectedID === shell.id} projects={props.projects} now={props.now} onSelect={props.onSelectShell} onToggle={props.onToggleShell} />
-    </div>}</For>
-    <For each={props.node.children}>{(child) => <TreeNodeView node={child} data={props.data} projects={props.projects} selectedID={props.selectedID} now={props.now} onSelectTask={props.onSelectTask} onSelectShell={props.onSelectShell} onToggleTask={props.onToggleTask} onToggleShell={props.onToggleShell} nested />}</For>
+    <OpsTaskRow
+      task={props.node.task}
+      contextOnly={props.node.contextOnly}
+      selected={props.selectedID === props.node.task.sessionID}
+      projects={props.projects}
+      now={props.now}
+      onSelect={props.onSelectTask}
+      disabled={props.disabled}
+      onToggle={props.onToggleTask}
+      childToggle={childCount() > 0 ? {
+        expanded: expanded(),
+        count: childCount(),
+        controls: childrenID(),
+        forcedOpen: props.node.contextOnly,
+        onToggle: () => { if (!props.node.contextOnly) props.onToggleCollapse(key()) },
+      } : undefined}
+    />
+    <Show when={childCount() > 0 && expanded()}>
+      <div id={childrenID()} class="team-ops__children">
+        <ExecutionRows rows={props.node.shells} identity={shellExecution}>{shell => <div class="team-ops__child-node">
+          <OpsShellRow shell={shell()} ownerLabel={shellOwnerLabel(shell(), props.data())} selected={props.selectedID === shell().id} projects={props.projects} now={props.now} onSelect={props.onSelectShell} disabled={props.disabled} onToggle={props.onToggleShell} />
+        </div>}</ExecutionRows>
+        <ExecutionRows rows={props.node.children} identity={nodeExecution}>{child => <TreeNodeView node={child()} data={props.data} projects={props.projects} selectedID={props.selectedID} now={props.now} onSelectTask={props.onSelectTask} onSelectShell={props.onSelectShell} disabled={props.disabled} onToggleTask={props.onToggleTask} onToggleShell={props.onToggleShell} isCollapsed={props.isCollapsed} onToggleCollapse={props.onToggleCollapse} nested />}</ExecutionRows>
+      </div>
+    </Show>
   </div>
 }
 
 export function TeamTreeOpsView(props: {
   readonly data: () => TeamPanelData
+  readonly leadName?: string
+  readonly onOpenLead?: (id: string) => void
   readonly projects: readonly OpsProjectRef[]
   readonly machines: readonly OpsMachineRef[]
   readonly filters: OpsFilters
@@ -319,6 +438,7 @@ export function TeamTreeOpsView(props: {
   readonly onClearFilters: () => void
   readonly onSelectTask: (id: string) => void
   readonly onSelectShell: (id: string) => void
+  readonly disabled?: boolean
   readonly onToggleTask: (id: string, running: boolean) => void
   readonly onToggleShell: (id: string, running: boolean) => void
 }): JSX.Element {
@@ -329,37 +449,71 @@ export function TeamTreeOpsView(props: {
     filters: props.filters,
     archive: props.archive,
   }))
+  const [collapsed, setCollapsed] = createSignal<ReadonlySet<string>>(new Set())
+  const isCollapsed = (key: string) => collapsed().has(key)
+  const onToggleCollapse = (key: string) => setCollapsed(current => {
+    const next = new Set(current)
+    if (next.has(key)) next.delete(key)
+    else next.add(key)
+    return next
+  })
+  const otherGroups = createMemo(() => groupShellsByOwner(tree().otherShells))
   const counts = createMemo(() => opsActivityCounts(props.data().tasks, props.data().shells, props.filters, props.archive))
-  const empty = () => tree().nodes.length === 0 && tree().rootShells.length === 0
+  const totals = createMemo(() => {
+    const data = props.data()
+    const all = activityCounts(data)
+    const unfiltered = !props.filters.projectID && !props.filters.machineID && !props.archive.archivedProjectIDs.size && counts().totalTasks === data.tasks.length
+    const active = unfiltered ? all.subagents : counts().activeTasks
+    const more = unfiltered ? all.partialTasks : !!data.next || (data.total ?? 0) > data.tasks.length
+    const agents = data.status === "ready" ? `${active}${more ? "+" : ""} active subagent${active === 1 && !more ? "" : "s"}` : "Subagent count unknown"
+    const processes = counts().runningShells
+    const shells = data.shellStatus === "ready" ? `${processes}${all.partialShells ? "+" : ""} shell${processes === 1 && !all.partialShells ? "" : "s"}` : "Shell count unknown"
+    return `${agents} · ${shells}`
+  })
+  const filtered = () => hasActiveOpsFilters(props.filters)
+  const empty = () => tree().nodes.length === 0 && tree().rootShells.length === 0 && tree().otherShells.length === 0
   return <div class="team-ops" data-ops-view="team">
     <OpsFilterBar projects={props.projects} machines={props.machines} filters={props.filters} machineMenuOpen={props.machineMenuOpen} onFilterChange={props.onFilterChange} onMachineMenuOpenChange={props.onMachineMenuOpenChange} />
     <section class="team-ops__card" aria-label="Team hierarchy">
       <div class="team-ops__lead">
         <div class="team-ops__lead-id">
-          <span class="team-ops__lead-mark" aria-hidden="true"><Icon name="team" size={20} /></span>
+          <span class="team-ops__lead-mark" aria-hidden="true"><img src="/brand/ycoding-mark.svg" alt="" width="40" height="40" /></span>
           <div>
-            <h2>Team lead</h2>
-            <small>{counts().activeTasks} active subagent{counts().activeTasks === 1 ? "" : "s"} · {counts().runningShells} shell{counts().runningShells === 1 ? "" : "s"}</small>
+            <h2><Show when={props.onOpenLead} fallback={props.leadName ?? "Team lead"}>{open =>
+              <button class="team-ops__lead-link" type="button" onClick={() => open()(props.data().rootID)}>{props.leadName ?? "Team lead"}</button>
+            }</Show></h2>
+            <small>{props.leadName ? "Team lead · " : ""}{totals()}</small>
           </div>
         </div>
-        <small>{props.data().rootID}</small>
+        <small class="visually-hidden">{props.data().rootID}</small>
       </div>
-      <Show when={!empty()} fallback={<div class="team-ops__empty" role="status">
-        <span>No tasks match these filters.</span>
-        <button type="button" class="team-view__button" onClick={props.onClearFilters}>Clear filters</button>
-      </div>}>
+      <Show when={!empty()} fallback={<Show when={props.data().status === "ready" && props.data().shellStatus === "ready"}><div class="team-ops__empty" role="status">
+        <span>{filtered() ? "No tasks match these filters." : "No tasks reported."}</span>
+        <Show when={filtered()}><button type="button" class="team-view__button" onClick={props.onClearFilters}>Clear filters</button></Show>
+      </div></Show>}>
         <div class="team-ops__tree">
-          <For each={tree().nodes}>{(node) => <TreeNodeView node={node} data={props.data} projects={props.projects} selectedID={props.selectedID} now={props.now} onSelectTask={props.onSelectTask} onSelectShell={props.onSelectShell} onToggleTask={props.onToggleTask} onToggleShell={props.onToggleShell} />}</For>
-          <For each={tree().rootShells}>{(shell) => <div class="team-ops__tree-node">
-            <OpsShellRow shell={shell} ownerLabel={shellOwnerLabel(shell, props.data())} selected={props.selectedID === shell.id} projects={props.projects} now={props.now} onSelect={props.onSelectShell} onToggle={props.onToggleShell} />
-          </div>}</For>
+          <ExecutionRows rows={tree().nodes} identity={nodeExecution}>{node => <TreeNodeView node={node()} data={props.data} projects={props.projects} selectedID={props.selectedID} now={props.now} onSelectTask={props.onSelectTask} onSelectShell={props.onSelectShell} disabled={props.disabled} onToggleTask={props.onToggleTask} onToggleShell={props.onToggleShell} isCollapsed={isCollapsed} onToggleCollapse={onToggleCollapse} />}</ExecutionRows>
+          <ExecutionRows rows={tree().rootShells} identity={shellExecution}>{shell => <div class="team-ops__tree-node">
+            <OpsShellRow shell={shell()} ownerLabel={shellOwnerLabel(shell(), props.data())} selected={props.selectedID === shell().id} projects={props.projects} now={props.now} onSelect={props.onSelectShell} disabled={props.disabled} onToggle={props.onToggleShell} />
+          </div>}</ExecutionRows>
         </div>
+        <Show when={otherGroups().length > 0}>
+          <section class="team-ops__other-owners" aria-label="Other shell owners">
+            <For each={otherGroups()}>{group => <div class="team-ops__owner" data-owner-id={group.ownerID}>
+              <span class="team-ops__owner-head">{shellOwnerLabel(group.shells[0]!, props.data())} · {group.ownerID}</span>
+              <ExecutionRows rows={group.shells} identity={shellExecution}>{shell =>
+                <OpsShellRow shell={shell()} ownerLabel={shellOwnerLabel(shell(), props.data())} selected={props.selectedID === shell().id} projects={props.projects} now={props.now} onSelect={props.onSelectShell} disabled={props.disabled} onToggle={props.onToggleShell} />
+              }</ExecutionRows>
+            </div>}</For>
+          </section>
+        </Show>
       </Show>
     </section>
   </div>
 }
 
 export function SubagentsOpsView(props: {
+  readonly status?: TeamPanelData["status"]
   readonly tasks: readonly TeamSubagent[]
   readonly shells: readonly TeamShell[]
   readonly projects: readonly OpsProjectRef[]
@@ -368,16 +522,18 @@ export function SubagentsOpsView(props: {
   readonly selectedID?: string
   readonly now: () => number
   readonly onSelectTask: (id: string) => void
+  readonly disabled?: boolean
   readonly onToggleTask: (id: string, running: boolean) => void
   readonly onClearFilters: () => void
 }): JSX.Element {
   const rows = createMemo(() => filterSubagents(props.tasks, props.filters, props.archive))
+  const filtered = () => hasActiveOpsFilters(props.filters)
   return <section class="team-ops__card" data-ops-view="subagents" aria-label="Filtered subagents">
-    <Show when={rows().length > 0} fallback={<div class="team-ops__empty" role="status">
-      <span>No tasks match these filters.</span>
-      <button type="button" class="team-view__button" onClick={props.onClearFilters}>Clear filters</button>
-    </div>}>
-      <For each={rows()}>{(task) => <OpsTaskRow task={task} selected={props.selectedID === task.sessionID} projects={props.projects} now={props.now} onSelect={props.onSelectTask} onToggle={props.onToggleTask} />}</For>
+    <Show when={rows().length > 0} fallback={<Show when={(props.status ?? "ready") === "ready"}><div class="team-ops__empty" role="status">
+      <span>{filtered() ? "No tasks match these filters." : "No subagents reported."}</span>
+      <Show when={filtered()}><button type="button" class="team-view__button" onClick={props.onClearFilters}>Clear filters</button></Show>
+    </div></Show>}>
+      <ExecutionRows rows={rows()} identity={taskExecution}>{task => <OpsTaskRow task={task()} selected={props.selectedID === task().sessionID} projects={props.projects} now={props.now} onSelect={props.onSelectTask} disabled={props.disabled} onToggle={props.onToggleTask} />}</ExecutionRows>
     </Show>
   </section>
 }
@@ -390,16 +546,18 @@ export function ShellsOpsView(props: {
   readonly selectedID?: string
   readonly now: () => number
   readonly onSelectShell: (id: string) => void
+  readonly disabled?: boolean
   readonly onToggleShell: (id: string, running: boolean) => void
   readonly onClearFilters: () => void
 }): JSX.Element {
   const rows = createMemo(() => filterShells(props.data().shells, props.filters, props.archive))
+  const filtered = () => hasActiveOpsFilters(props.filters)
   return <section class="team-ops__card" data-ops-view="shells" aria-label="Filtered shells">
-    <Show when={rows().length > 0} fallback={<div class="team-ops__empty" role="status">
-      <span>No tasks match these filters.</span>
-      <button type="button" class="team-view__button" onClick={props.onClearFilters}>Clear filters</button>
-    </div>}>
-      <For each={rows()}>{(shell) => <OpsShellRow shell={shell} ownerLabel={shellOwnerLabel(shell, props.data())} selected={props.selectedID === shell.id} projects={props.projects} now={props.now} onSelect={props.onSelectShell} onToggle={props.onToggleShell} />}</For>
+    <Show when={rows().length > 0} fallback={<Show when={props.data().shellStatus === "ready"}><div class="team-ops__empty" role="status">
+      <span>{filtered() ? "No tasks match these filters." : "No shells reported."}</span>
+      <Show when={filtered()}><button type="button" class="team-view__button" onClick={props.onClearFilters}>Clear filters</button></Show>
+    </div></Show>}>
+      <ExecutionRows rows={rows()} identity={shellExecution}>{shell => <OpsShellRow shell={shell()} ownerLabel={shellOwnerLabel(shell(), props.data())} selected={props.selectedID === shell().id} projects={props.projects} now={props.now} onSelect={props.onSelectShell} disabled={props.disabled} onToggle={props.onToggleShell} />}</ExecutionRows>
     </Show>
   </section>
 }
@@ -415,6 +573,10 @@ export function AgentDetailView(props: {
   readonly canResume: boolean
   readonly failureMessage?: string
   readonly outputText?: string
+  readonly disabled?: boolean
+  readonly children?: JSX.Element
+  readonly parentName?: string
+  readonly onOpenParent?: (sessionID: string) => void
   readonly onBack: () => void
   readonly onOpenSession: (sessionID: string) => void
   readonly onOpenProject?: (projectID: string) => void
@@ -427,31 +589,63 @@ export function AgentDetailView(props: {
   const [draft, setDraft] = createSignal("")
   const [status, setStatus] = createSignal<string>()
   const [busy, setBusy] = createSignal(false)
+  let disposed = false
+  onCleanup(() => { disposed = true })
+  const executionKey = () => taskExecution(props.task)
+  createEffect(on(executionKey, () => {
+    setDraft("")
+    setStatus(undefined)
+    setBusy(false)
+  }, { defer: true }))
   const running = () => isActiveSubagent(props.task.state)
+  const ownedProcessRunning = () => !running() && props.linkedShells.some(isShellRunning)
+  const canSteer = () => !props.disabled && canCancelSubagent(props.task.state) && !busy()
   const machineLocation = () => props.machines.find((machine) => machine.id === props.task.machineID)?.location
+  const runAction = (action: () => Promise<TeamActionOutcome>, success?: string) => {
+    const key = executionKey()
+    setBusy(true)
+    setStatus(undefined)
+    void action().then(
+      (outcome) => {
+        if (disposed || executionKey() !== key) return
+        if (outcome.status === "ok") {
+          if (success) {
+            setDraft("")
+            setStatus(success)
+          }
+        } else {
+          setStatus(outcome.message)
+        }
+      },
+      (cause: unknown) => {
+        if (disposed || executionKey() !== key) return
+        setStatus(cause instanceof Error ? cause.message : "Action failed.")
+      },
+    ).finally(() => {
+      if (!disposed && executionKey() === key) setBusy(false)
+    })
+  }
   const submitSteer = (event: SubmitEvent) => {
     event.preventDefault()
     const text = draft().trim()
-    if (!text || !running() || !props.onSteer || busy()) return
-    setBusy(true)
-    setStatus(undefined)
-    void props.onSteer(text).then((outcome) => {
-      if (outcome.status === "ok") { setDraft(""); setStatus("Message sent.") }
-      else setStatus(outcome.message)
-    }).finally(() => setBusy(false))
+    if (!text || !canSteer() || !props.onSteer) return
+    const steer = props.onSteer
+    runAction(() => steer(text), "Message sent.")
   }
   return <section class="team-ops__detail" data-detail="agent" aria-label="Agent detail">
     <div class="team-ops__detail-head">
       <div class="team-ops__detail-identity">
         <span class="team-ops__avatar" data-kind="agent" data-tone={avatarTone(props.task.state)} aria-hidden="true">
-          <Icon name="team" size={18} />
+          <AgentGlyph />
           <i class="team-ops__avatar-dot" data-state={props.task.state} data-running={running() ? "true" : undefined} />
         </span>
-        <div>
-          <span class="team-ops__eyebrow">Subagent</span>
-          <h3>{props.task.agent ?? "Subagent"}</h3>
+        <div class="team-ops__detail-copy">
+          <div class="team-ops__detail-title-row">
+            <h3>{props.task.agent ?? "Subagent"}</h3>
+            <span class="team-ops__eyebrow">Subagent</span>
+          </div>
           <span class="team-ops__detail-meta" data-running={running() ? "true" : undefined}>
-            {running() ? "Running" : props.task.state} · {formatElapsed(props.task.startedAt, running() ? props.now() : props.task.updatedAt)}
+            {props.task.state === "running" ? "Running" : taskStateLabel(props.task)} · {elapsed(props.task.startedAt, running() ? props.now() : props.task.updatedAt)}
           </span>
         </div>
       </div>
@@ -461,33 +655,35 @@ export function AgentDetailView(props: {
     <Show when={props.failureMessage}>{(message) => <p class="team-view__error" role="alert">{message()}</p>}</Show>
     <Show when={status()}>{(message) => <p role="status">{message()}</p>}</Show>
     <div class="team-ops__ctrl">
-      <Show when={running()} fallback={<Show when={props.canResume && props.onRestart}><button type="button" class="team-view__button team-view__button--primary" disabled={busy()} onClick={() => { setBusy(true); void props.onRestart?.().then((outcome) => { if (outcome.status !== "ok") setStatus(outcome.message) }).finally(() => setBusy(false)) }}><Icon name="play" size={14} />Restart</button></Show>}>
-        <button type="button" class="team-view__button team-view__button--danger" disabled={busy()} onClick={() => { setBusy(true); void props.onStop().then((outcome) => { if (outcome.status !== "ok") setStatus(outcome.message) }).finally(() => setBusy(false)) }}><Icon name="stop" size={14} />Stop</button>
+      <Show when={running()} fallback={<Show when={props.canResume && props.onRestart}><button type="button" class="team-view__button team-view__button--primary" disabled={props.disabled || busy()} onClick={() => { if (props.onRestart) runAction(props.onRestart) }}><Icon name="play" size={14} />Restart</button></Show>}>
+        <button type="button" class="team-view__button team-view__button--danger" disabled={props.disabled || busy() || !canCancelSubagent(props.task.state)} onClick={() => runAction(props.onStop)}><Icon name="stop" size={14} />Stop</button>
       </Show>
-      <button type="button" class="team-view__button" onClick={() => props.onOpenSession(props.task.sessionID)}>Open session</button>
-      <button type="button" class="team-view__button" onClick={props.onRemove}><Icon name="trash" size={14} />Remove</button>
+      <button type="button" class="team-view__button" disabled={props.disabled || busy() || ownedProcessRunning()} onClick={props.onRemove}><Icon name="trash" size={14} />Remove</button>
     </div>
+    <Show when={ownedProcessRunning()}><p class="team-view__note" role="status">Stop the linked shells before removing this subagent.</p></Show>
     <dl class="team-ops__info">
-      <Show when={props.task.projectID}>{(pid) => <div class="team-ops__info-row"><dt>Project</dt><dd><button type="button" class="team-ops__inline-link" onClick={() => props.onOpenProject?.(pid())}>{projectNameOf(props.projects, pid())}</button></dd></div>}</Show>
-      <div class="team-ops__info-row"><dt>Parent</dt><dd>{props.task.parentID === props.rootID ? "Team lead" : props.task.parentID}</dd></div>
-      <div class="team-ops__info-row"><dt>Session</dt><dd>{props.task.sessionID}</dd></div>
+      <Show when={props.task.projectID}>{(pid) => <div class="team-ops__info-row"><dt>Project</dt><dd><Show when={props.onOpenProject} fallback={projectNameOf(props.projects, pid())}>{open => <button type="button" class="team-ops__inline-link" onClick={() => open()(pid())}>{projectNameOf(props.projects, pid())}</button>}</Show></dd></div>}</Show>
+      <div class="team-ops__info-row"><dt>Owner</dt><dd><button type="button" class="team-ops__inline-link" onClick={() => (props.onOpenParent ?? props.onOpenSession)(props.task.parentID)}>{props.parentName ?? (props.task.parentID === props.rootID ? "Team lead" : props.task.parentID)}<Icon name="arrow-up-right" size={14} /></button></dd></div>
+      <div class="team-ops__info-row"><dt>Session</dt><dd><button type="button" class="team-ops__inline-link" aria-label={`Open session ${props.task.sessionID}`} onClick={() => props.onOpenSession(props.task.sessionID)}>{props.task.sessionID}<Icon name="arrow-up-right" size={14} /></button></dd></div>
       <Show when={props.task.machineID ?? props.task.machineName}><div class="team-ops__info-row"><dt>Machine</dt><dd>{machineNameOf(props.machines, props.task.machineID, props.task.machineName)}</dd></div></Show>
       <Show when={machineLocation()}>{(location) => <div class="team-ops__info-row"><dt>Location</dt><dd>{location()}</dd></div>}</Show>
       <Show when={props.task.directory}>{(dir) => <div class="team-ops__info-row"><dt>Directory</dt><dd>{dir()}</dd></div>}</Show>
       <Show when={props.task.branch}>{(branch) => <div class="team-ops__info-row"><dt>Branch</dt><dd>{branch()}</dd></div>}</Show>
       <Show when={props.task.modelLabel}>{(model) => <div class="team-ops__info-row"><dt>Model</dt><dd>{model()}</dd></div>}</Show>
+      <For each={props.linkedShells.filter(shell => shell.pid !== undefined)}>{shell => <div class="team-ops__info-row"><dt>Process</dt><dd><button type="button" class="team-ops__inline-link" onClick={() => props.onSelectShell(shell.id)}>PID {shell.pid}</button></dd></div>}</For>
     </dl>
     <Show when={props.linkedShells.length > 0}>
       <div>
         <span class="team-ops__eyebrow">Linked shell</span>
-        <For each={props.linkedShells}>{(shell) => <OpsShellRow shell={shell} ownerLabel={props.task.agent ?? "Subagent"} compact projects={props.projects} now={props.now} onSelect={props.onSelectShell} />}</For>
+        <ExecutionRows rows={props.linkedShells} identity={shellExecution}>{shell => <OpsShellRow shell={shell()} ownerLabel={props.task.agent ?? "Subagent"} compact projects={props.projects} now={props.now} onSelect={props.onSelectShell} />}</ExecutionRows>
       </div>
     </Show>
     <Show when={props.outputText}>{(text) => <div><span class="team-ops__eyebrow">Output</span><pre class="team-ops__logs" tabindex="0">{text()}</pre></div>}</Show>
+    {props.children}
     <Show when={props.canMessage && props.onSteer}>
       <form class="team-ops__steer" onSubmit={submitSteer}>
-        <input type="text" aria-label={`Message ${props.task.description}`} placeholder={`Message ${props.task.description}…`} value={draft()} disabled={!running() || busy()} onInput={(event) => setDraft(event.currentTarget.value)} />
-        <button type="submit" class="team-view__button team-view__button--primary" disabled={!running() || busy() || !draft().trim()}>Send</button>
+        <input type="text" aria-label={`Message ${props.task.description}`} placeholder={`Message ${props.task.description}…`} value={draft()} disabled={!canSteer()} onInput={(event) => setDraft(event.currentTarget.value)} />
+        <button type="submit" class="team-view__button team-view__button--primary" aria-label="Send" disabled={!canSteer() || !draft().trim()}><Icon name="arrow-up" size={16} /></button>
       </form>
     </Show>
   </section>
@@ -499,7 +695,13 @@ export function ShellOutputView(props: {
   readonly projectName?: string
   readonly machineName?: string
   readonly machineLocation?: string
-  readonly output: { readonly loading: boolean; readonly hasLoaded: boolean; readonly text: string; readonly error?: string; readonly truncated: boolean; readonly hasMore?: boolean }
+  readonly branch?: string
+  readonly assignment?: string
+  readonly disabled?: boolean
+  readonly missing?: boolean
+  readonly outputDisabled?: boolean
+  readonly onOpenSession?: (sessionID: string) => void
+  readonly output: { readonly evictedLines?: number; readonly status?: string; readonly command?: string; readonly loading: boolean; readonly hasLoaded: boolean; readonly text: string; readonly error?: string; readonly truncated: boolean; readonly hasMore?: boolean }
   readonly now: () => number
   readonly onBack: () => void
   readonly onOpenOwner: () => void
@@ -512,53 +714,84 @@ export function ShellOutputView(props: {
 }): JSX.Element {
   let preRef: HTMLPreElement | undefined
   const notice = () => shellOutputNotice(props.output)
-  const running = () => props.shell.status === "running"
-  const pidGuardOK = (observedPid: number | undefined) => shellPidMatches(props.shell.pid, observedPid)
-  const jumpToLatest = () => { if (preRef) preRef.scrollTop = preRef.scrollHeight }
+  const original = shellExecution(props.shell)
+  const status = () => props.shell.status !== "running" ? props.shell.status : props.output.status && props.output.status !== "running" ? props.output.status : props.missing ? "Exit unconfirmed" : "running"
+  const running = () => status() === "running"
+  const disabled = () => props.disabled || props.missing || shellExecution(props.shell) !== original || status() !== props.shell.status
+  const command = () => props.output.command ?? props.shell.command
+  let following = true
+  createEffect(on(() => shellExecution(props.shell), () => { following = true }, { defer: true }))
+  const jumpToLatest = () => {
+    following = true
+    if (preRef) preRef.scrollTop = preRef.scrollHeight
+  }
+  const text = createMemo(() => props.output.text)
+  createEffect((previous: number) => {
+    text()
+    const evicted = props.output.evictedLines ?? 0
+    if (following) queueMicrotask(() => { if (following) jumpToLatest() })
+    if (!following && preRef && evicted > previous) {
+      const lineHeight = Number.parseFloat(getComputedStyle(preRef).lineHeight)
+      if (Number.isFinite(lineHeight) && lineHeight > 0) {
+        preRef.scrollTop = Math.max(0, preRef.scrollTop - (evicted - previous) * lineHeight)
+      }
+    }
+    return evicted
+  }, 0)
   return <section class="team-ops__detail" data-detail="shell" aria-label="Shell output">
     <div class="team-ops__detail-head">
       <div class="team-ops__detail-identity">
-        <span class="team-ops__avatar" data-kind="shell" data-tone={avatarTone(props.shell.status)} aria-hidden="true">
+        <span class="team-ops__avatar" data-kind="shell" data-tone={avatarTone(status())} aria-hidden="true">
           <Icon name="terminal" size={18} />
-          <i class="team-ops__avatar-dot" data-state={props.shell.status} data-running={running() ? "true" : undefined} />
+          <i class="team-ops__avatar-dot" data-state={status()} data-running={running() ? "true" : undefined} />
         </span>
-        <div>
-          <span class="team-ops__eyebrow">Shell</span>
-          <h3>{props.shell.command}</h3>
+        <div class="team-ops__detail-copy">
+          <div class="team-ops__detail-title-row">
+            <h3>{command()}</h3>
+            <span class="team-ops__eyebrow">Shell</span>
+          </div>
           <span class="team-ops__detail-meta" data-running={running() ? "true" : undefined}>
-            {running() ? "Running" : props.shell.status} · {formatElapsed(props.shell.startedAt, props.shell.completedAt ?? props.now())}
+            {running() ? "Running" : status()} · {elapsed(props.shell.startedAt, running() ? props.now() : props.shell.completedAt)}
           </span>
         </div>
       </div>
       <button type="button" class="team-view__button" onClick={props.onBack}><Icon name="arrow-left" size={14} />Back</button>
     </div>
+    <Show when={props.assignment}>{assignment => <p class="team-ops__detail-desc">{assignment()}</p>}</Show>
     <div class="team-ops__ctrl">
-      <Show when={running()} fallback={<Show when={props.onRestart}><button type="button" class="team-view__button team-view__button--primary" onClick={() => { if (pidGuardOK(props.shell.pid)) props.onRestart?.(props.shell.pid) }}><Icon name="play" size={14} />Restart</button></Show>}>
-        <button type="button" class="team-view__button team-view__button--danger" onClick={props.onStop}><Icon name="stop" size={14} />Stop</button>
+      <Show when={running()} fallback={<Show when={props.onRestart}><button type="button" class="team-view__button team-view__button--primary" disabled={disabled()} onClick={() => { if (!disabled()) props.onRestart?.(props.shell.pid) }}><Icon name="play" size={14} />Restart</button></Show>}>
+        <button type="button" class="team-view__button team-view__button--danger" disabled={disabled()} onClick={() => { if (!disabled()) props.onStop() }}><Icon name="stop" size={14} />Stop</button>
       </Show>
-      <button type="button" class="team-view__button" onClick={props.onRemove}><Icon name="trash" size={14} />Remove</button>
-      <button type="button" class="team-view__button" onClick={jumpToLatest}>Jump to latest</button>
+      <button type="button" class="team-view__button" disabled={disabled() || running()} onClick={() => { if (!disabled() && !running()) props.onRemove() }}><Icon name="trash" size={14} />Remove</button>
     </div>
     <dl class="team-ops__info">
-      <Show when={props.projectName}>{(name) => <div class="team-ops__info-row"><dt>Project</dt><dd><button type="button" class="team-ops__inline-link" onClick={props.onOpenProject}>{name()}</button></dd></div>}</Show>
-      <div class="team-ops__info-row"><dt>Owner</dt><dd><button type="button" class="team-ops__inline-link" onClick={props.onOpenOwner}>{props.ownerLabel}</button></dd></div>
+      <Show when={props.projectName}>{name => <div class="team-ops__info-row"><dt>Project</dt><dd><Show when={props.onOpenProject} fallback={name()}>{open => <button type="button" class="team-ops__inline-link" onClick={() => open()()}>{name()}<Icon name="arrow-up-right" size={14} /></button>}</Show></dd></div>}</Show>
+      <div class="team-ops__info-row"><dt>Owner</dt><dd><button type="button" class="team-ops__inline-link" onClick={props.onOpenOwner}>{props.ownerLabel}<Icon name="arrow-up-right" size={14} /></button></dd></div>
+      <div class="team-ops__info-row"><dt>Session</dt><dd><Show when={props.onOpenSession} fallback={props.shell.ownerID}>{open => <button type="button" class="team-ops__inline-link" onClick={() => open()(props.shell.ownerID)}>{props.shell.ownerID}<Icon name="arrow-up-right" size={14} /></button>}</Show></dd></div>
       <Show when={props.machineName}>{(name) => <div class="team-ops__info-row"><dt>Machine</dt><dd>{name()}</dd></div>}</Show>
       <Show when={props.machineLocation}>{(location) => <div class="team-ops__info-row"><dt>Location</dt><dd>{location()}</dd></div>}</Show>
       <Show when={props.shell.cwd}>{(cwd) => <div class="team-ops__info-row"><dt>Directory</dt><dd>{cwd()}</dd></div>}</Show>
+      <Show when={props.branch}>{branch => <div class="team-ops__info-row"><dt>Branch</dt><dd>{branch()}</dd></div>}</Show>
+      <div class="team-ops__info-row"><dt>Command</dt><dd>{command()}</dd></div>
+      <div class="team-ops__info-row"><dt>Execution</dt><dd>{props.shell.id}</dd></div>
       <Show when={props.shell.pid !== undefined}><div class="team-ops__info-row"><dt>Process</dt><dd>PID {props.shell.pid}</dd></div></Show>
       <Show when={props.shell.exit !== undefined}><div class="team-ops__info-row"><dt>Exit status</dt><dd>Exit {props.shell.exit}</dd></div></Show>
-      <div class="team-ops__info-row"><dt>Duration</dt><dd>{formatElapsed(props.shell.startedAt, props.shell.completedAt ?? props.now())}</dd></div>
+      <div class="team-ops__info-row"><dt>Duration</dt><dd>{elapsed(props.shell.startedAt, running() ? props.now() : props.shell.completedAt)}</dd></div>
     </dl>
-    <Show when={notice()} fallback={<pre ref={preRef} class="team-ops__logs" tabindex="0">{props.output.text}</pre>}>
-      {(item) => <Show when={item().kind === "unavailable"} fallback={
-        <Show when={item().kind === "idle"} fallback={<pre ref={preRef} class="team-ops__logs" role="status" tabindex="0">{item().message}</pre>}>
-          <div role="status"><p class="team-view__note">{item().message}</p><button type="button" class="team-view__button" data-action="load-output" onClick={props.onRetry}>Load output</button></div>
-        </Show>
-      }>
-        <div role="alert"><p class="team-view__error">{item().message}</p><button type="button" class="team-view__button" data-action="retry-output" onClick={props.onRetry}>Retry output</button></div>
-      </Show>}
+    <div class="team-ops__output-heading"><h3>Output</h3><button type="button" class="team-view__button" disabled={!props.output.text} onClick={jumpToLatest}>Jump to latest</button></div>
+    <Show when={props.output.hasLoaded && props.output.text.length > 0}>
+      <pre ref={preRef} class="team-ops__logs" tabindex="0" onScroll={event => {
+        const box = event.currentTarget
+        following = box.scrollHeight - box.clientHeight - box.scrollTop <= 2
+      }}>{text()}</pre>
     </Show>
-    <Show when={props.output.hasMore}><button type="button" class="team-view__button" disabled={props.output.loading} onClick={props.onLoadMore}>Load more output</button></Show>
-    <Show when={props.output.truncated}><p class="team-view__note">Output was truncated on the device.</p></Show>
+    <Show when={notice()}>{item => <div role={item().kind === "unavailable" ? "alert" : "status"}>
+      <p class={item().kind === "unavailable" ? "team-view__error" : "team-view__note"}>{item().message}</p>
+      <Show when={item().kind === "idle" || item().kind === "unavailable"}>
+        <button type="button" class="team-view__button" data-action={item().kind === "idle" ? "load-output" : "retry-output"} disabled={props.outputDisabled} onClick={props.onRetry}>{item().kind === "idle" ? "Load output" : "Retry output"}</button>
+      </Show>
+    </div>}</Show>
+    <Show when={props.output.hasMore}><button type="button" class="team-view__button" disabled={props.output.loading || props.outputDisabled} onClick={props.onLoadMore}>Load more output</button></Show>
+    <Show when={props.output.truncated}><p class="team-view__note">Only the retained output tail is shown.</p></Show>
   </section>
 }

@@ -413,6 +413,264 @@ fn an_ask_whose_answer_left_the_conversation_stays_removable_until_cleared(
 }
 
 #[gpui::test]
+fn stale_context_empty_revision_missing_part_and_valid_sibling_stay_removable_once_at_composer(
+    cx: &mut TestAppContext,
+) {
+    let gearbox_v1 = concat!(
+        "A two-part gearbox.\n\n```ycoding-ui\n",
+        r#"{"v":2,"op":"create","id":"gearbox","kind":"assembly","title":"Gearbox","fallback":"Gearbox","scene":{"units":"mm","parts":[{"id":"base","label":"Base","shape":{"type":"box","size":[80,20,60]}},{"id":"cap","label":"Top Cap","shape":{"type":"box","size":[80,12,60]},"position":[0,18,0]}]},"views":[{"id":"model","type":"scene","yaw":20,"pitch":15}]}"#,
+        "\n```"
+    );
+    let gearbox_v2 = format!(
+        "{gearbox_v1}\n```ycoding-ui\n{}\n```",
+        r#"{"v":2,"op":"patch","id":"gearbox","base":1,"title":"Gearbox v2"}"#
+    );
+    let gearbox_missing_cap = concat!(
+        "A two-part gearbox.\n\n```ycoding-ui\n",
+        r#"{"v":2,"op":"create","id":"gearbox","kind":"assembly","title":"Gearbox","fallback":"Gearbox","scene":{"units":"mm","parts":[{"id":"base","label":"Base","shape":{"type":"box","size":[80,20,60]}}]},"views":[{"id":"model","type":"scene","yaw":20,"pitch":15}]}"#,
+        "\n```"
+    );
+
+    let initial = vec![
+        message("msg_q1", true, "Show gearbox"),
+        message("msg_a", false, gearbox_v1),
+        message("msg_q2", true, "Show cooler"),
+        message("msg_b", false, COOLER),
+    ];
+    let (sheet, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state: state(initial.clone()),
+        session: initial,
+        ..Default::default()
+    });
+    cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(2400.)));
+    cx.run_until_parked();
+
+    click_visible(cx, "part-msg_a-gearbox-cap");
+    click_visible(cx, "ask-part-msg_a-gearbox");
+    click_visible(cx, "part-msg_b-cooler-plate");
+    click_visible(cx, "ask-part-msg_b-cooler");
+    assert!(shows(cx, "ask-preview-msg_a-gearbox"));
+    assert!(shows(cx, "ask-preview-msg_b-cooler"));
+    assert!(!shows(cx, "ask-detached"));
+
+    let edited = vec![
+        message("msg_q1", true, "Show gearbox"),
+        message("msg_a", false, &gearbox_v2),
+        message("msg_q2", true, "Show cooler"),
+        message("msg_b", false, COOLER),
+    ];
+    sheet.update(cx, |sheet, cx| {
+        sheet.state = state(edited.clone());
+        sheet.session = edited;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(shows(cx, "ask-detached"));
+    assert!(!shows(cx, "ask-preview-msg_a-gearbox"));
+    assert!(shows(cx, "ask-chip-msg_a-gearbox/part"));
+    assert!(shows(cx, "ask-stale-msg_a-gearbox/part"));
+    assert!(shows(cx, "ask-detached-changed"));
+    assert!(!shows(cx, "ask-detached-unavailable"));
+    assert!(shows(cx, "ask-preview-msg_b-cooler"));
+    assert!(shows(cx, "ask-chip-msg_b-cooler/part"));
+    assert!(!shows(cx, "ask-stale-msg_b-cooler/part"));
+    click(cx, "ask-remove-msg_a-gearbox/part");
+    assert!(!shows(cx, "ask-detached"));
+    assert!(!shows(cx, "ask-chip-msg_a-gearbox/part"));
+    assert!(shows(cx, "ask-preview-msg_b-cooler"));
+    assert!(shows(cx, "ask-chip-msg_b-cooler/part"));
+    assert!(!shows(cx, "ask-stale-msg_b-cooler/part"));
+
+    let reset = vec![
+        message("msg_q1", true, "Show gearbox"),
+        message("msg_a", false, gearbox_v1),
+        message("msg_q2", true, "Show cooler"),
+        message("msg_b", false, COOLER),
+    ];
+    sheet.update(cx, |sheet, cx| {
+        sheet.state = state(reset.clone());
+        sheet.session = reset;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(shows(cx, "part-detail-msg_a-gearbox-cap"));
+    click_visible(cx, "ask-part-msg_a-gearbox");
+    assert!(shows(cx, "ask-preview-msg_a-gearbox"));
+    assert!(!shows(cx, "ask-detached"));
+
+    let missing_part = vec![
+        message("msg_q1", true, "Show gearbox"),
+        message("msg_a", false, gearbox_missing_cap),
+        message("msg_q2", true, "Show cooler"),
+        message("msg_b", false, COOLER),
+    ];
+    sheet.update(cx, |sheet, cx| {
+        sheet.state = state(missing_part.clone());
+        sheet.session = missing_part;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(shows(cx, "ask-detached"));
+    assert!(!shows(cx, "ask-preview-msg_a-gearbox"));
+    assert!(shows(cx, "ask-chip-msg_a-gearbox/part"));
+    assert!(shows(cx, "ask-stale-msg_a-gearbox/part"));
+    assert!(shows(cx, "ask-detached-changed"));
+    assert!(!shows(cx, "ask-detached-unavailable"));
+    assert!(shows(cx, "ask-preview-msg_b-cooler"));
+    assert!(!shows(cx, "ask-stale-msg_b-cooler/part"));
+
+    let restored_part = vec![
+        message("msg_q1", true, "Show gearbox"),
+        message("msg_a", false, gearbox_v1),
+        message("msg_q2", true, "Show cooler"),
+        message("msg_b", false, COOLER),
+    ];
+    sheet.update(cx, |sheet, cx| {
+        sheet.state = state(restored_part.clone());
+        sheet.session = restored_part;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!shows(cx, "ask-detached"));
+    assert!(shows(cx, "ask-preview-msg_a-gearbox"));
+    assert!(shows(cx, "ask-chip-msg_a-gearbox/part"));
+    assert!(!shows(cx, "ask-stale-msg_a-gearbox/part"));
+
+    sheet.update(cx, |sheet, cx| {
+        sheet.state = state(Vec::new());
+        sheet.session = Vec::new();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(shows(cx, "ask-detached"));
+    assert!(shows(cx, "ask-detached-unavailable"));
+    assert!(!shows(cx, "ask-detached-changed"));
+    assert!(!shows(cx, "ask-preview-msg_a-gearbox"));
+    assert!(!shows(cx, "ask-preview-msg_b-cooler"));
+    assert!(shows(cx, "ask-chip-msg_a-gearbox/part"));
+    assert!(shows(cx, "ask-stale-msg_a-gearbox/part"));
+    assert!(shows(cx, "ask-chip-msg_b-cooler/part"));
+    assert!(shows(cx, "ask-stale-msg_b-cooler/part"));
+    click(cx, "ask-remove-msg_a-gearbox/part");
+    assert!(shows(cx, "ask-detached"));
+    assert!(!shows(cx, "ask-chip-msg_a-gearbox/part"));
+    assert!(shows(cx, "ask-chip-msg_b-cooler/part"));
+    click(cx, "ask-remove-msg_b-cooler/part");
+    assert!(!shows(cx, "ask-detached"));
+    assert!(!shows(cx, "ask-chip-msg_b-cooler/part"));
+    assert_eq!(sheet.read_with(cx, |sheet, _| sheet.outbound.get()), 0);
+}
+
+#[gpui::test]
+fn coalesced_release_rotates_without_selecting_and_preserves_the_next_pick(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{MouseButton, point, px};
+    let (_, cx) = open(cx, COOLER, false);
+    let center = cx.debug_bounds("scene-msg_a-cooler").unwrap().center();
+    let start = center - point(px(50.), px(0.));
+    cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(center, MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    assert!(!shows(cx, "part-detail-msg_a-cooler"));
+    cx.simulate_mouse_up(center, MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert!(!shows(cx, "part-detail-msg_a-cooler"));
+    cx.simulate_keystrokes("0");
+    cx.simulate_click(center, Default::default());
+    cx.run_until_parked();
+    assert!(shows(cx, "part-detail-msg_a-cooler"));
+}
+
+#[gpui::test]
+fn a_scrolled_assembly_keeps_its_opener_after_drag_pick_and_window_resize(cx: &mut TestAppContext) {
+    use gpui::{MouseButton, point, px, size};
+    let answer = format!(
+        "{}{}",
+        "Before handling the camera, disconnect the battery.\n\n".repeat(12),
+        concat!(
+            "```ycoding-ui\n",
+            r#"{"v":2,"op":"create","id":"camera","kind":"assembly","title":"Compact camera","fallback":"Camera body","scene":{"units":"mm","parts":[{"id":"body","label":"Body","shape":{"type":"box","size":[100,50,24]}}]},"views":[{"id":"model","type":"scene","yaw":0,"pitch":0}]}"#,
+            "\n```",
+        )
+    );
+    let (sheet, cx) = open(cx, &answer, false);
+    let viewport = size(px(1363.), px(630.));
+    cx.simulate_resize(viewport);
+    cx.run_until_parked();
+    cx.simulate_event(gpui::ScrollEvent {
+        position: point(px(680.), px(350.)),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-1400.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("focus-prompt-msg_q").unwrap().top() < px(0.));
+    let opener = cx.debug_bounds("expand-msg_a-camera").unwrap();
+    assert!(opener.top() >= px(0.) && opener.bottom() < viewport.height);
+    let stage = cx.debug_bounds("scene-msg_a-camera").unwrap();
+    click(cx, "expand-msg_a-camera");
+    let center = cx.debug_bounds("scene-msg_a-camera").unwrap().center();
+    let end = center + point(px(72.), px(36.));
+    let home = "camera-msg_a-camera=yaw:0.00,pitch:0.00";
+    assert!(shows(cx, home));
+    cx.simulate_mouse_down(center, MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert!(!shows(cx, home));
+    assert!(!shows(cx, "part-detail-msg_a-camera-body"));
+    cx.simulate_keystrokes("0");
+    assert!(shows(cx, home));
+    cx.simulate_mouse_down(center, MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(
+        center + point(px(1.), px(0.)),
+        MouseButton::Left,
+        Default::default(),
+    );
+    cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert!(!shows(cx, home));
+    assert!(!shows(cx, "part-detail-msg_a-camera-body"));
+    cx.simulate_keystrokes("0");
+    assert!(shows(cx, home));
+    cx.simulate_click(center, Default::default());
+    cx.run_until_parked();
+    assert!(shows(cx, "part-detail-msg_a-camera-body"));
+    cx.simulate_resize(size(px(1363.), px(1800.)));
+    cx.run_until_parked();
+    cx.simulate_resize(viewport);
+    cx.run_until_parked();
+    click(cx, "expand-msg_a-camera");
+    assert_eq!(cx.debug_bounds("expand-msg_a-camera").unwrap(), opener);
+    assert_eq!(cx.debug_bounds("scene-msg_a-camera").unwrap(), stage);
+    assert!(shows(cx, "part-detail-msg_a-camera-body"));
+    assert_eq!(sheet.read_with(cx, |sheet, _| sheet.outbound.get()), 0);
+}
+
+#[gpui::test]
+fn expanded_scene_is_window_relative_and_escape_preserves_part_and_transcript(
+    cx: &mut TestAppContext,
+) {
+    let (sheet, cx) = open(cx, BICYCLE, false);
+    cx.simulate_resize(gpui::size(gpui::px(950.), gpui::px(816.)));
+    cx.run_until_parked();
+    click_visible(cx, "expand-msg_a-bike");
+    let expanded = cx.debug_bounds("scene-msg_a-bike").unwrap();
+    assert!(
+        expanded.size.width > gpui::px(850.) && expanded.bottom() <= gpui::px(816.),
+        "{expanded:?}"
+    );
+    let prose = cx.debug_bounds("segment-msg_a-0").unwrap();
+    cx.simulate_keystrokes("1 right");
+    assert!(shows(cx, "part-detail-msg_a-bike"));
+    cx.simulate_keystrokes("escape");
+    assert!(shows(cx, "part-detail-msg_a-bike"));
+    assert!(cx.debug_bounds("scene-msg_a-bike").unwrap().size.width < expanded.size.width);
+    assert_eq!(cx.debug_bounds("segment-msg_a-0").unwrap(), prose);
+    assert_eq!(sheet.read_with(cx, |sheet, _| sheet.outbound.get()), 0);
+}
+
+#[gpui::test]
 fn expand_inline_and_ask_about_this_preview_context_without_sending(cx: &mut TestAppContext) {
     let (sheet, cx) = open(cx, BICYCLE, false);
     let inline = cx.debug_bounds("scene-msg_a-bike").unwrap();

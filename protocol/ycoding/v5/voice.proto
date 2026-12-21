@@ -29,6 +29,17 @@ enum VoicePersona {
   VOICE_PERSONA_GUIDE = 2;
   VOICE_PERSONA_COACH = 3;
 }
+message VoiceRouteChoice {
+  required string provider = 1 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 16 }];
+  required string label = 2 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 128 }];
+  required string model = 3 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 128 }];
+  required string token = 4 [(ycoding.v5.constraints) = { utf8_bytes_min: 64 utf8_bytes_max: 64 }];
+  required bool selected = 5;
+}
+message VoiceRoutes {
+  repeated VoiceRouteChoice choices = 1 [(ycoding.v5.constraints) = { count_max: 32 }];
+  optional string revision = 2 [(ycoding.v5.constraints) = { utf8_bytes_min: 64 utf8_bytes_max: 64 }];
+}
 message VoiceStart {
   required string session_id = 1 [(ycoding.v5.constraints) = { utf8_bytes_min: 1 utf8_bytes_max: 128 }];
   required VoiceProvider provider = 2;
@@ -41,6 +52,7 @@ message VoiceStart {
   optional string live_generation = 9 [(ycoding.v5.constraints) = { utf8_bytes_min: 36 utf8_bytes_max: 36 }];
   optional uint64 live_intent = 10 [(ycoding.v5.constraints) = { integer_min: "1" }];
   optional bool check = 11;
+  optional string route_token = 12 [(ycoding.v5.constraints) = { utf8_bytes_min: 64 utf8_bytes_max: 64 }];
 }
 message VoiceAudio {
   required bytes pcm = 1;

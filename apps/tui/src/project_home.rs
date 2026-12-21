@@ -121,19 +121,38 @@ impl Home {
         self.result.as_ref()?.as_ref().ok()
     }
 
-    fn entries<'a>(&'a self, project: &'a Project) -> impl Iterator<Item = &'a Entry> {
-        project.inbox.iter().chain(
-            self.brief()
-                .into_iter()
-                .flat_map(|brief| &brief.sections)
-                .flat_map(|section| &section.entries),
-        )
+    fn persisted_outcome(project: &Project) -> Option<Entry> {
+        project.outcome.as_deref().map(|outcome| Entry {
+            text: outcome.to_owned(),
+            session_id: None,
+            detail: Some("Persisted project outcome (read-only metadata)".to_owned()),
+        })
+    }
+
+    fn entries(&self, project: &Project) -> Vec<Entry> {
+        project
+            .inbox
+            .iter()
+            .cloned()
+            .chain(Self::persisted_outcome(project))
+            .chain(
+                self.brief()
+                    .into_iter()
+                    .flat_map(|brief| &brief.sections)
+                    .flat_map(|section| &section.entries)
+                    .cloned(),
+            )
+            .collect()
     }
 
     fn cursor(&self, project: &Project) -> usize {
         self.selected
             .as_ref()
-            .and_then(|selected| self.entries(project).position(|entry| entry == selected))
+            .and_then(|selected| {
+                self.entries(project)
+                    .iter()
+                    .position(|entry| entry == selected)
+            })
             .map_or(0, |index| index + 1)
     }
 
@@ -141,8 +160,9 @@ impl Home {
         if failed {
             return Outcome::None;
         }
+        let entries = self.entries(project);
         let cursor = self.cursor(project);
-        let count = self.entries(project).count();
+        let count = entries.len();
         let next = match key {
             Key::Enter => {
                 if cursor == 0 && self.selected.is_some() {
@@ -189,7 +209,7 @@ impl Home {
         };
         self.selected = next
             .checked_sub(1)
-            .and_then(|index| self.entries(project).nth(index).cloned());
+            .and_then(|index| entries.get(index).cloned());
         self.scroll.set(0);
         Outcome::None
     }
@@ -340,6 +360,10 @@ impl Home {
         ));
         for entry in &project.inbox {
             add(&mut lines, entry);
+        }
+        if let Some(outcome) = Self::persisted_outcome(project) {
+            lines.push((None, "Project outcome".to_owned(), INFO));
+            add(&mut lines, &outcome);
         }
         if let Some(brief) = self.brief() {
             for section in &brief.sections {
@@ -544,6 +568,107 @@ mod tests {
             assert!(matches!(
                 home.key(&Key::Enter, &group, false),
                 Outcome::None
+            ));
+        }
+    }
+
+    #[test]
+    fn persisted_outcome_renders_alongside_continuity_without_replacing_it_or_sending() {
+        let group = Project::parse(&json!({
+            "id": "cgrp_demo",
+            "name": "Client release",
+            "revision": 4,
+            "active": true,
+            "outcome": "Ship v3 parity\u{1b}[31m",
+            "master": {"sessionID": "ses_lead", "title": "Lead", "pending": []},
+            "members": []
+        }))
+        .unwrap();
+        let mut home = Home::default();
+        home.result = Some(Ok(brief()));
+        for (size, light) in [((80, 24), true), ((140, 40), false)] {
+            let mut frame = home.render(Canvas::new(size), size, &group, None);
+            if light {
+                theme::apply_light(&mut frame, theme::DEFAULT);
+            }
+            let grid = testing::grid(&frame);
+            assert_eq!((grid.width, grid.height), size);
+            assert!(
+                frame
+                    .lines
+                    .iter()
+                    .all(|line| !crate::terminal_text::needs_escape(&line.text))
+            );
+            let text = grid.rows().join("\n");
+            assert!(
+                text.contains("Project outcome") && text.contains(r"Ship v3 parity\u{1b}[31m"),
+                "{text}"
+            );
+            assert!(
+                text.contains("Outcome (partial) · Ship the reader")
+                    && text.contains("Next ·")
+                    && text.contains("Verified results · 1"),
+                "{text}"
+            );
+        }
+        home.key(&Key::Home, &group, false);
+        assert!(matches!(
+            home.key(&Key::Enter, &group, false),
+            Outcome::Open(id) if id == "ses_lead"
+        ));
+        assert!(matches!(home.key(&Key::Down, &group, false), Outcome::None));
+        assert!(matches!(
+            home.key(&Key::Enter, &group, false),
+            Outcome::None
+        ));
+        assert!(matches!(home.key(&Key::Down, &group, false), Outcome::None));
+        assert!(matches!(
+            home.key(&Key::Enter, &group, false),
+            Outcome::Open(id) if id == "ses_reader"
+        ));
+
+        assert!(
+            Project::parse(&json!({
+                "id": "cgrp_blank",
+                "name": "Blank outcome",
+                "revision": 4,
+                "active": false,
+                "outcome": "   ",
+                "master": {"sessionID": "ses_lead", "title": "Lead", "pending": []},
+                "members": []
+            }))
+            .is_none()
+        );
+
+        for raw in [
+            json!({
+                "id": "cgrp_null",
+                "name": "Null outcome",
+                "revision": 4,
+                "active": false,
+                "outcome": null,
+                "master": {"sessionID": "ses_lead", "title": "Lead", "pending": []},
+                "members": []
+            }),
+            json!({
+                "id": "cgrp_absent",
+                "name": "Absent outcome",
+                "revision": 4,
+                "active": false,
+                "master": {"sessionID": "ses_lead", "title": "Lead", "pending": []},
+                "members": []
+            }),
+        ] {
+            let group = Project::parse(&raw).unwrap();
+            let mut home = Home::default();
+            home.result = Some(Ok(brief()));
+            let frame = home.render(Canvas::new((140, 40)), (140, 40), &group, None);
+            let text = testing::grid(&frame).rows().join("\n");
+            assert!(!text.contains("Project outcome"), "{text}");
+            assert!(matches!(home.key(&Key::Down, &group, false), Outcome::None));
+            assert!(matches!(
+                home.key(&Key::Enter, &group, false),
+                Outcome::Open(id) if id == "ses_reader"
             ));
         }
     }

@@ -6,7 +6,7 @@ use ycoding_core::resources::{
 use ycoding_schema::{
     DomainDecode, parse_json,
     schema::AbsolutePath,
-    skill::{Info, Source},
+    skill::{Info, Source, SourceKind},
 };
 
 const YCODING: &str = include_str!("../src/resources/skill/bundled/ycoding/SKILL.md");
@@ -228,6 +228,7 @@ async fn bundled_skills_lead_the_catalog_with_reference_metadata_and_content() {
             conflicts: None,
             location: AbsolutePath::new("/builtin/ycoding/SKILL.md").unwrap(),
             content: body(YCODING).into(),
+            source: Some(SourceKind::Builtin),
         }
     );
     let ycoding = skills[0].content.to_utf8().unwrap();
@@ -259,6 +260,7 @@ async fn bundled_skills_lead_the_catalog_with_reference_metadata_and_content() {
             conflicts: None,
             location: AbsolutePath::new("/builtin/report/SKILL.md").unwrap(),
             content: "".into(),
+            source: Some(SourceKind::Builtin),
         }
     );
     let content = skills[4].content.to_utf8().unwrap();
@@ -293,6 +295,7 @@ async fn bundled_skills_lead_the_catalog_with_reference_metadata_and_content() {
             conflicts: None,
             location: AbsolutePath::new("/builtin/chatgpt-connectors/SKILL.md").unwrap(),
             content: body(CHATGPT_CONNECTORS).into(),
+            source: Some(SourceKind::Builtin),
         }
     );
     let connectors = skills[1].content.to_utf8().unwrap();
@@ -328,6 +331,7 @@ async fn bundled_skills_lead_the_catalog_with_reference_metadata_and_content() {
                 conflicts: None,
                 location: AbsolutePath::new(path).unwrap(),
                 content: body(source).into(),
+                source: Some(SourceKind::Builtin),
             }
         );
     }

@@ -301,7 +301,11 @@ impl Harness {
         scope: v5::Scope,
         payload: Vec<u8>,
     ) -> v5::TypedPayload {
-        remote_derived_support::settle_views().await;
+        static WORKSPACE_CONSUMER: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
+        {
+            let _consumer = WORKSPACE_CONSUMER.lock().await;
+            remote_derived_support::settle_views().await;
+        }
         let id = self
             .opening
             .request(operation(name).operation_id, scope, payload)
@@ -2843,10 +2847,10 @@ async fn workspace_order_preserves_collation_and_rechecks_directories() {
         fixture.child_directory.as_str(),
         extra.to_str().unwrap(),
     ];
-    for sessions_only in [false, true] {
+    for (sessions_only, after_removal) in [(false, &paths[..2]), (true, &paths[..])] {
         assert_eq!(list(sessions_only).await, paths);
         std::fs::remove_dir(&extra).unwrap();
-        assert_eq!(list(sessions_only).await, paths[..2]);
+        assert_eq!(list(sessions_only).await, after_removal);
         std::fs::create_dir(&extra).unwrap();
         assert_eq!(list(sessions_only).await, paths);
     }
@@ -3143,7 +3147,6 @@ async fn fs_browse_and_workspace_open_manage_arbitrary_directories() {
             },
         )
         .await;
-    remote_derived_support::settle_views().await;
     let listed: v5::WorkspaceListResult = harness
         .ask(
             "workspace.list",
@@ -3292,6 +3295,264 @@ async fn managing_a_root_over_the_connector_keeps_forks_idle_and_requires_an_adv
         Some(fixture.directory.as_str())
     );
     assert!(!world().core.execution.is_active(&id));
+    harness.close().await;
+    fixture.close().await;
+}
+
+#[compio::test]
+async fn catalog_get_projects_skill_metadata_and_sanitized_bounded_plugins_without_paths_or_secrets()
+ {
+    use ycoding_core::ycoding_schema::{plugin, skill};
+
+    for local_only in ["skill.list", "plugin.list"] {
+        assert_eq!(
+            operation(local_only).roles,
+            vec![v5::PeerRole::LocalClient as i32],
+            "{local_only} must remain local-only"
+        );
+    }
+
+    let mut fixture = Fixture::new().await;
+    fixture.catalogs.roots = ycoding_core::resources::config::Roots::development(
+        std::path::Path::new("/isolated-global-roots"),
+    )
+    .unwrap();
+    let global_skill_path = fixture
+        .catalogs
+        .roots
+        .config
+        .join("skills/global-one/SKILL.md");
+    let project_skill_path =
+        std::path::Path::new(&fixture.directory).join(".ycoding/skills/project-one/SKILL.md");
+    {
+        let mut skills = fixture.catalogs.skills.lock().await;
+        for (id, location, autoinvoke, explicit_source) in [
+            (
+                "builtin-one",
+                "/builtin/report/SKILL.md".to_owned(),
+                Some(false),
+                None,
+            ),
+            (
+                "project-one",
+                project_skill_path.to_string_lossy().into_owned(),
+                Some(true),
+                None,
+            ),
+            (
+                "global-one",
+                global_skill_path.to_string_lossy().into_owned(),
+                None,
+                None,
+            ),
+            (
+                "dir-one",
+                "/opt/private-dir/dir-one/SKILL.md".to_owned(),
+                Some(true),
+                None,
+            ),
+            (
+                "url-one",
+                fixture
+                    .catalogs
+                    .roots
+                    .cache
+                    .join("skills/url-one/SKILL.md")
+                    .to_string_lossy()
+                    .into_owned(),
+                Some(false),
+                Some(skill::SourceKind::Url),
+            ),
+        ] {
+            let mut info = skill::Info::decode(
+                &parse_json(&format!(
+                    r#"{{"id":"{id}","name":"{id}","description":"desc","slash":true,"location":"{location}","content":"PRIVATE_ENV_SECRET"}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            info.autoinvoke = autoinvoke;
+            info.source = explicit_source;
+            skills.source(skill::Source::Embedded(skill::EmbeddedSource {
+                skill: info,
+            }));
+        }
+    }
+    fixture.catalogs.plugins = vec![
+        plugin::Info {
+            id: "ycoding.tool.read".into(),
+            kind: Some(plugin::Kind::Builtin),
+            tools: Some(vec!["read".into()]),
+        },
+        plugin::Info {
+            id: "company.policy".into(),
+            kind: Some(plugin::Kind::Extension),
+            tools: Some(vec![
+                "company_lookup".into(),
+                "/private/tool/path".into(),
+                "company_lookup".into(),
+            ]),
+        },
+        plugin::Info {
+            id: "ext.pending".into(),
+            kind: Some(plugin::Kind::Extension),
+            tools: None,
+        },
+        plugin::Info {
+            id: "/Users/alice/bin/plugin".into(),
+            kind: Some(plugin::Kind::Extension),
+            tools: Some(vec!["leaked_tool".into()]),
+        },
+        plugin::Info {
+            id: "https://user:pass@host/p?token=synthetic-key-secret".into(),
+            kind: Some(plugin::Kind::Extension),
+            tools: Some(vec![]),
+        },
+    ];
+
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    let scope = session_scope(&fixture.root);
+    let raw = harness
+        .payload(
+            NAMES[7],
+            scope.clone(),
+            v5::CatalogGetRequest::default().encode_to_vec(),
+        )
+        .await;
+    no_private(&raw.payload);
+    for forbidden in [
+        "/opt/private-dir",
+        "/Users/alice",
+        "/private/tool/path",
+        "PRIVATE_ENV_SECRET",
+        "SKILL.md",
+        "https://user:pass",
+    ] {
+        assert!(
+            !raw.payload
+                .windows(forbidden.len())
+                .any(|window| window == forbidden.as_bytes()),
+            "catalog.get leaked {forbidden}"
+        );
+    }
+    let catalog: v5::CatalogGetResult = decode_strict(&raw.payload).unwrap();
+    let skills = catalog
+        .data
+        .skills
+        .items
+        .iter()
+        .map(|item| (units(&item.id), item.source, item.scope, item.autoinvoke))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        skills,
+        vec![
+            (
+                "builtin-one".into(),
+                Some(v5::SkillSource::Builtin as i32),
+                None,
+                Some(false),
+            ),
+            (
+                "project-one".into(),
+                Some(v5::SkillSource::Project as i32),
+                Some(v5::ConfigurationScope::ConfigurationscopeProject as i32),
+                Some(true),
+            ),
+            (
+                "global-one".into(),
+                Some(v5::SkillSource::Global as i32),
+                Some(v5::ConfigurationScope::ConfigurationscopeGlobal as i32),
+                None,
+            ),
+            (
+                "dir-one".into(),
+                Some(v5::SkillSource::Directory as i32),
+                None,
+                Some(true),
+            ),
+            (
+                "url-one".into(),
+                Some(v5::SkillSource::Url as i32),
+                None,
+                Some(false),
+            ),
+        ]
+    );
+    let plugins = catalog
+        .data
+        .plugins
+        .as_ref()
+        .expect("plugins present on full catalog.get")
+        .items
+        .iter()
+        .map(|item| {
+            (
+                units(&item.id),
+                item.kind,
+                item.tools
+                    .as_ref()
+                    .map(|list| list.items.iter().map(units).collect::<Vec<_>>()),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        plugins,
+        vec![
+            (
+                "ycoding.tool.read".into(),
+                Some(v5::PluginKind::Builtin as i32),
+                Some(vec!["read".into()]),
+            ),
+            (
+                "company.policy".into(),
+                Some(v5::PluginKind::Extension as i32),
+                Some(vec!["company_lookup".into()]),
+            ),
+            (
+                "ext.pending".into(),
+                Some(v5::PluginKind::Extension as i32),
+                None,
+            ),
+        ]
+    );
+    let commands_only: v5::CatalogGetResult = harness
+        .ask(
+            NAMES[7],
+            scope.clone(),
+            v5::CatalogGetRequest {
+                commands_only: Some(true),
+            },
+        )
+        .await;
+    assert!(commands_only.data.plugins.is_none());
+    harness.close().await;
+
+    fixture.catalogs.plugins = (0..201)
+        .map(|index| plugin::Info {
+            id: format!("ext.{index}").into(),
+            kind: Some(plugin::Kind::Extension),
+            tools: Some(vec![]),
+        })
+        .collect();
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    harness
+        .refuse(NAMES[7], scope.clone(), v5::CatalogGetRequest::default(), 2)
+        .await;
+    harness.close().await;
+
+    fixture.catalogs.plugins = vec![plugin::Info {
+        id: "ext.many".into(),
+        kind: Some(plugin::Kind::Extension),
+        tools: Some(
+            (0..257)
+                .map(|index| format!("tool_{index}").into())
+                .collect(),
+        ),
+    }];
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    harness
+        .refuse(NAMES[7], scope, v5::CatalogGetRequest::default(), 2)
+        .await;
     harness.close().await;
     fixture.close().await;
 }

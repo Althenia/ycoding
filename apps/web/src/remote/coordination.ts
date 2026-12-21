@@ -54,6 +54,7 @@ export type ProjectSummary = {
 export type ProjectDetail = {
   readonly id: string
   readonly name: string
+  readonly outcome?: string
   readonly revision: number
   readonly active: boolean
   readonly pausedReason?: "interrupted" | "restart"
@@ -147,12 +148,14 @@ export function readProjects(value: unknown): readonly ProjectSummary[] | undefi
 export function readProject(value: unknown): ProjectDetail | undefined {
   const data = payload(value)
   if (!record(data) || !groupID(data.id) || typeof data.name !== "string" || typeof data.active !== "boolean" || !count(data.revision) || !Array.isArray(data.members)) return undefined
+  const outcome = data.outcome
+  if (outcome !== undefined && (typeof outcome !== "string" || outcome.trim().length === 0 || outcome.length > 2000)) return undefined
   const settings = readSettings(data.settings)
   const time = readTime(data.time)
   const master = readParticipant(data.master)
   const members = data.members.map(readParticipant)
   if (settings === undefined || time === undefined || master === undefined || !members.every((entry) => entry !== undefined)) return undefined
-  return { id: data.id, name: data.name, revision: data.revision, active: data.active, master, members, settings, ...time, ...(data.pausedReason === "interrupted" || data.pausedReason === "restart" ? { pausedReason: data.pausedReason } : {}) }
+  return { id: data.id, name: data.name, ...(outcome === undefined ? {} : { outcome }), revision: data.revision, active: data.active, master, members, settings, ...time, ...(data.pausedReason === "interrupted" || data.pausedReason === "restart" ? { pausedReason: data.pausedReason } : {}) }
 }
 
 export function readCentralPolicy(value: unknown): CentralPolicy | undefined {
@@ -289,8 +292,15 @@ export function parseList(input: string, bound: { readonly limit: number; readon
   return { value: items }
 }
 
-export function createProjectInput(name: string, masterSessionID: string) {
-  return { name, masterSessionID, memberSessionIDs: [] as string[] }
+export function parseProjectOutcome(input: string): { readonly value: string | undefined } | { readonly error: string } {
+  const trimmed = input.trim()
+  if (trimmed.length === 0) return { value: undefined }
+  return trimmed.length <= 2000 ? { value: trimmed } : { error: "Project outcome is at most 2000 characters" }
+}
+
+export function createProjectInput(name: string, masterSessionID: string, outcome?: string) {
+  const trimmed = outcome?.trim()
+  return { name, masterSessionID, memberSessionIDs: [] as string[], ...(trimmed ? { outcome: trimmed } : {}) }
 }
 
 const update = (detail: ProjectDetail) => ({ groupID: detail.id, revision: detail.revision })

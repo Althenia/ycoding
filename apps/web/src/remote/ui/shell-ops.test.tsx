@@ -7,7 +7,6 @@ import {
   collectOwnedSubtree,
   createEmptyArchiveState,
   defaultOpsFilters,
-  projectScopedTargets,
   removeOpsGroup,
   resolveOpsScreenSelection,
   restoreLastRemovedGroup,
@@ -16,7 +15,7 @@ import {
   type RemovedOpsGroup,
 } from "./team-ops"
 import { AgentDetailView, OpsUndoBar, ShellOutputView } from "./team-ops-views"
-import { TeamView } from "./team-view"
+import { TeamOpsWorkspace, TeamView } from "./team-view"
 
 const now = 1_700_000_120_000
 
@@ -178,13 +177,8 @@ describe("ops targeting and screen selection safety", () => {
     expect(resolveOpsScreenSelection(1, tasks, shells)).toBeUndefined()
   })
 
-  test("projectScopedTargets and collectOwnedSubtree never sweep unrelated or foreign-project workloads", () => {
-    expect(projectScopedTargets("", ["ses_child_1"], tasks, shells)).toEqual({ taskIDs: [], shellIDs: [] })
+  test("collectOwnedSubtree never sweep unrelated or foreign-project workloads", () => {
     expect(collectOwnedSubtree("", tasks, shells)).toEqual({ taskIDs: [], shellIDs: [] })
-
-    const scoped = projectScopedTargets("proj_1", ["ses_child_1", "ses_foreign_child"], tasks, shells)
-    expect(scoped.taskIDs).toEqual(["ses_child_1"])
-    expect(scoped.shellIDs).toEqual(["sh_1"])
 
     const subtree = collectOwnedSubtree("ses_child_1", tasks, shells)
     expect(subtree.taskIDs).toEqual(["ses_child_1"])
@@ -193,6 +187,23 @@ describe("ops targeting and screen selection safety", () => {
 })
 
 describe("TeamView and team-ops views integration", () => {
+  test("opening a Member family from a Project names its group, keeps repository shells and avoids false empty states", () => {
+    const render = (data: TeamPanelData) => renderToString(() => <TeamOpsWorkspace
+      data={() => data} mode="team" currentSessionID="ses_root" now={() => now}
+      projects={[{ id: "cgrp_release", name: "Release", roots: ["ses_master", "ses_root"] }]}
+      initialProjectID="cgrp_release" onOpen={() => {}} onBackToWorkspace={() => {}}
+      onCancel={noopOutcome} onKillShell={noopOutcome}
+      onViewShell={async () => ({ text: "", cursor: 0, size: 0, truncated: false })}
+    />)
+    const ready = render(teamData({ tasks: tasks.slice(0, 1), shells: shells.slice(0, 1) }))
+    expect(ready).toContain("Release / MacBook Pro")
+    expect(ready).toContain('data-shell-id="sh_1"')
+    expect(ready).toContain("<span>Release</span>")
+    const pending = render(teamData({ tasks: [], shells: [], status: "loading", shellStatus: "error" }))
+    expect(pending).not.toContain("No tasks match these filters.")
+    expect(pending).toContain("Shells unavailable")
+  })
+
   test("renders team tree, machine filter menu, subagent detail, shell output, and undo bar via public components", () => {
     const treeHtml = renderToString(() => (
       <TeamView
@@ -269,5 +280,197 @@ describe("TeamView and team-ops views integration", () => {
     const undoHtml = renderToString(() => <OpsUndoBar label="bun test" onUndo={() => {}} />)
     expect(undoHtml).toContain("Restore bun test")
     expect(defaultOpsFilters).toEqual({ projectID: undefined, machineID: undefined, state: "all" })
+  })
+
+  test("restarting an inspected shell selects only a confirmed new execution ID and guards shell live polling", async () => {
+    const ops: Partial<typeof import("./team-ops")> = await import("./team-ops")
+    expect(typeof ops.nextShellDetailAfterRestart).toBe("function")
+    expect(typeof ops.shouldPollOpsShells).toBe("function")
+    expect(typeof ops.resolveOpsProjectID).toBe("function")
+    const nextShellDetailAfterRestart = ops.nextShellDetailAfterRestart!
+    const shouldPollOpsShells = ops.shouldPollOpsShells!
+    const resolveOpsProjectID = ops.resolveOpsProjectID!
+    expect(
+      nextShellDetailAfterRestart(
+        { kind: "shell", id: "sh_old" },
+        "sh_old",
+        { status: "ok", shellID: "sh_new" },
+      ),
+    ).toBe("sh_new")
+    expect(
+      nextShellDetailAfterRestart(
+        { kind: "shell", id: "sh_old" },
+        "sh_old",
+        { status: "ok", shellID: "sh_old" },
+      ),
+    ).toBeUndefined()
+    expect(
+      nextShellDetailAfterRestart(
+        { kind: "shell", id: "sh_other" },
+        "sh_old",
+        { status: "ok", shellID: "sh_new" },
+      ),
+    ).toBeUndefined()
+    expect(
+      nextShellDetailAfterRestart(
+        { kind: "agent", id: "sh_old" },
+        "sh_old",
+        { status: "ok", shellID: "sh_new" },
+      ),
+    ).toBeUndefined()
+    expect(
+      nextShellDetailAfterRestart(
+        { kind: "shell", id: "sh_old" },
+        "sh_old",
+        { status: "failed", message: "Refused" },
+      ),
+    ).toBeUndefined()
+
+    expect(
+      shouldPollOpsShells({
+        connected: true,
+        visible: true,
+        active: true,
+        hasRunningShells: true,
+      }),
+    ).toBe(true)
+    expect(
+      shouldPollOpsShells({
+        connected: true,
+        visible: true,
+        active: true,
+        hasRunningShells: false,
+        pollWhileIdle: true,
+      }),
+    ).toBe(true)
+    expect(
+      shouldPollOpsShells({
+        connected: true,
+        visible: false,
+        active: true,
+        hasRunningShells: true,
+        pollWhileIdle: true,
+      }),
+    ).toBe(false)
+    expect(
+      shouldPollOpsShells({
+        connected: false,
+        visible: true,
+        active: true,
+        hasRunningShells: true,
+        pollWhileIdle: true,
+      }),
+    ).toBe(false)
+
+    const projectRefs = [{ id: "cgrp_release", name: "Release", roots: ["ses_root"] }]
+    expect(resolveOpsProjectID(projectRefs, "ses_root", "global")).toBe("cgrp_release")
+    expect(resolveOpsProjectID(projectRefs, "ses_other", "global")).toBe("global")
+  })
+
+  test("startOpsShellRefreshLoop gates on visibility, avoids overlapping or duplicate fetches, and stops timers while hidden or unmounted", async () => {
+    const ops: Partial<typeof import("./team-ops")> = await import("./team-ops")
+    expect(typeof ops.startOpsShellRefreshLoop).toBe("function")
+    expect(typeof ops.isDocumentCurrentlyVisible).toBe("function")
+    expect(typeof ops.isElementCurrentlyVisible).toBe("function")
+    const startOpsShellRefreshLoop = ops.startOpsShellRefreshLoop!
+    const isDocumentCurrentlyVisible = ops.isDocumentCurrentlyVisible!
+    const isElementCurrentlyVisible = ops.isElementCurrentlyVisible!
+    const scheduled = new Map<number, () => void>()
+    let nextTimerID = 1
+    let cancelled = 0
+    const schedule = (callback: () => void) => {
+      const id = nextTimerID
+      nextTimerID += 1
+      scheduled.set(id, callback)
+      return () => {
+        cancelled += 1
+        scheduled.delete(id)
+      }
+    }
+
+    let hiddenFetches = 0
+    const stopHidden = startOpsShellRefreshLoop({
+      refresh: async () => {
+        hiddenFetches += 1
+      },
+      isVisible: () => false,
+      schedule,
+    })
+    expect(hiddenFetches).toBe(0)
+    expect(scheduled.size).toBe(0)
+    stopHidden()
+
+    let visible = true
+    let calls = 0
+    let resolvePending: (() => void) | undefined
+    const stop = startOpsShellRefreshLoop({
+      refresh: () => {
+        calls += 1
+        return new Promise<void>((resolve) => {
+          resolvePending = resolve
+        })
+      },
+      isVisible: () => visible,
+      intervalMs: 2000,
+      schedule,
+    })
+    expect(calls).toBe(1)
+    expect(scheduled.size).toBe(0)
+
+    resolvePending?.()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(scheduled.size).toBe(1)
+
+    const firstEntry = scheduled.entries().next().value
+    if (!firstEntry) throw new Error("expected a scheduled refresh timer entry")
+    const [firstTimerID, firstTick] = firstEntry
+    scheduled.delete(firstTimerID)
+    firstTick()
+    expect(calls).toBe(2)
+    expect(scheduled.size).toBe(0)
+
+    visible = false
+    resolvePending?.()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(scheduled.size).toBe(0)
+    stop()
+
+    let deferredCalls = 0
+    const stopDeferred = startOpsShellRefreshLoop({
+      refresh: async () => {
+        deferredCalls += 1
+      },
+      isVisible: () => true,
+      immediate: false,
+      schedule,
+    })
+    expect(deferredCalls).toBe(0)
+    expect(scheduled.size).toBe(1)
+    stopDeferred()
+    expect(scheduled.size).toBe(0)
+    expect(cancelled).toBeGreaterThanOrEqual(1)
+
+    expect(isDocumentCurrentlyVisible()).toBe(true)
+    expect(isElementCurrentlyVisible(undefined)).toBe(true)
+    expect(isElementCurrentlyVisible({ closest: () => ({}) })).toBe(false)
+    expect(isElementCurrentlyVisible({ closest: () => null })).toBe(true)
+
+    const wiredHtml = renderToString(() => (
+      <TeamOpsWorkspace
+        data={teamData}
+        mode="shells"
+        currentSessionID="ses_root"
+        now={() => now}
+        onOpen={() => {}}
+        onBackToWorkspace={() => {}}
+        onCancel={noopOutcome}
+        onKillShell={noopOutcome}
+        onViewShell={async () => ({ text: "", cursor: 0, size: 0, truncated: false })}
+        onRefreshShells={async () => {}}
+      />
+    ))
+    expect(wiredHtml).toContain('data-ops-view="shells"')
   })
 })

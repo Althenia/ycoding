@@ -16,6 +16,11 @@ pub(crate) enum Output {
     Shell(Result<ShellOutput>),
     Changes(Result<Changes>),
     Context(Result<Context>),
+    ChildContext(String, Result<ChildContext>),
+    DockProjects(
+        crate::usage::LedgerRange,
+        Result<Vec<crate::usage::ReportBar>>,
+    ),
     Accounting(
         Account,
         Result<Option<Section>>,
@@ -25,6 +30,11 @@ pub(crate) enum Output {
 }
 
 impl Query {
+    const ACCOUNT_START: usize = 5;
+    const CHILD_SLOT: usize = Self::ACCOUNT_START + Account::ALL.len();
+    const PROJECT_SLOT: usize = Self::CHILD_SLOT + 1;
+    pub(crate) const SLOTS: usize = Self::PROJECT_SLOT + 1;
+
     pub(crate) fn slot(&self) -> usize {
         match self {
             Self::Activity | Self::More(_) => 0,
@@ -32,12 +42,18 @@ impl Query {
             Self::Changes => 2,
             Self::Context => 3,
             Self::Bridges => 4,
-            Self::Accounting(account) => 5 + *account as usize,
+            Self::Accounting(account) => Self::ACCOUNT_START + *account as usize,
+            Self::ChildContext(_) => Self::CHILD_SLOT,
+            Self::DockProjects(_) => Self::PROJECT_SLOT,
         }
     }
 }
 
 impl Snapshot {
+    fn has_child(&self, id: &str) -> bool {
+        matches!(&self.activity, Read::Ready(activity) if activity.children.iter().any(|child| child.session_id == id))
+    }
+
     pub(crate) fn begin(&mut self, query: &Query) -> bool {
         match query {
             Query::Activity => {
@@ -70,6 +86,13 @@ impl Snapshot {
                     self.context = Read::Loading;
                 }
             }
+            Query::ChildContext(id) => {
+                if !self.has_child(id) {
+                    return false;
+                }
+                self.child_context = Some((id.clone(), Read::Loading));
+            }
+            Query::DockProjects(range) => self.projects = Some((*range, Read::Loading)),
             Query::Bridges => {
                 if !matches!(self.bridges, Read::Ready(_)) {
                     self.bridges = Read::Loading;
@@ -82,7 +105,41 @@ impl Snapshot {
 
     pub(crate) fn finish(&mut self, output: Output) {
         match output {
-            Output::Activity(result) => self.activity = into_read(result),
+            Output::Activity(result) => {
+                let old = std::mem::replace(&mut self.activity, into_read(result));
+                if let Some((id, _)) = &self.child_context {
+                    let current = |value: &Read<Activity>| match value {
+                        Read::Ready(activity) => activity
+                            .children
+                            .iter()
+                            .find(|child| child.session_id == *id)
+                            .map(|child| (child.updated, child.status.clone())),
+                        _ => None,
+                    };
+                    if !self.has_child(id) || current(&old) != current(&self.activity) {
+                        self.child_context = None;
+                    }
+                }
+            }
+            Output::ChildContext(id, result) => {
+                if self
+                    .child_context
+                    .as_ref()
+                    .is_some_and(|(active, _)| active == &id)
+                    && self.has_child(&id)
+                {
+                    self.child_context = Some((id, into_read(result)));
+                }
+            }
+            Output::DockProjects(range, result) => {
+                if self
+                    .projects
+                    .as_ref()
+                    .is_some_and(|(active, _)| *active == range)
+                {
+                    self.projects = Some((range, into_read(result)));
+                }
+            }
             Output::More(result) => {
                 self.more = into_read(result.map(|page| {
                     if let Read::Ready(activity) = &mut self.activity {
@@ -202,6 +259,62 @@ pub(crate) async fn read(
             .await,
         ),
         Query::Context => Output::Context(async { context(workspace, &lease?, id).await }.await),
+        Query::ChildContext(child) => Output::ChildContext(
+            child.clone(),
+            async {
+                if prior.owner != request.owner || !prior.has_child(child) {
+                    return Err(INVALID_DATA);
+                }
+                let (session, page) = workspace
+                    .transcript_head(&lease?, child, None, None)
+                    .await?;
+                if session.item.id != *child
+                    || session.item.parent_id.as_deref() != Some(id)
+                    || page.session != *child
+                {
+                    return Err(INVALID_DATA);
+                }
+                let report = context_report(page.messages.as_slice())?;
+                let cache = step_cache(page.messages.as_slice());
+                let cost =
+                    crate::usage::read_session_spend(workspace, request.owner.revision, child)
+                        .await
+                        .ok();
+                Ok(ChildContext {
+                    report,
+                    cache,
+                    cost,
+                })
+            }
+            .await,
+        ),
+        Query::DockProjects(range) => Output::DockProjects(
+            *range,
+            async {
+                let query = crate::usage::Query {
+                    view: crate::usage::View::Projects,
+                    days: Some(match range {
+                        crate::usage::LedgerRange::Days7 => 7,
+                        crate::usage::LedgerRange::Weeks4 => 28,
+                    }),
+                    ..Default::default()
+                };
+                let report =
+                    crate::usage::read(workspace, request.owner.revision, None, &query, false)
+                        .await?;
+                Ok(report
+                    .value
+                    .bars
+                    .into_iter()
+                    .filter(|row| {
+                        row.key
+                            .as_deref()
+                            .is_some_and(|key| !key.is_empty() && key != "global")
+                    })
+                    .collect())
+            }
+            .await,
+        ),
         Query::Accounting(account) => {
             let mut spend = None;
             let result = async {
@@ -548,13 +661,28 @@ fn context_history(items: &[Value]) -> Vec<ContextPoint> {
     let mut compacted = false;
     let mut previous: Option<(&Value, Option<u64>)> = None;
     for item in items {
-        if item["type"] == "compaction"
-            && matches!(
-                item.get("status").and_then(Value::as_str),
-                None | Some("completed")
-            )
-        {
-            compacted = true;
+        if item["type"] == "compaction" {
+            if item["status"] == "completed" {
+                let metrics = &item["metrics"];
+                let compaction_tokens = metrics["inputTokens"]
+                    .as_u64()
+                    .zip(metrics["retainedTokens"].as_u64());
+                points.push(ContextPoint {
+                    step: points.len() + 1,
+                    used: compaction_tokens.map(|(_, after)| after),
+                    limit: previous.and_then(|(_, limit)| limit),
+                    time: item["time"]["completed"].as_u64(),
+                    marker: Some("Compaction"),
+                    compaction_tokens,
+                    job_id: item["jobID"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned),
+                });
+                compacted = false;
+            } else if item.get("status").is_none() {
+                compacted = true;
+            }
             continue;
         }
         let completed = item["time"]["completed"].as_u64();
@@ -590,6 +718,8 @@ fn context_history(items: &[Value]) -> Vec<ContextPoint> {
             limit,
             time: completed,
             marker,
+            compaction_tokens: None,
+            job_id: None,
         });
     }
     let older = points.len().saturating_sub(CONTEXT_HISTORY_POINTS);

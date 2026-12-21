@@ -141,6 +141,7 @@ async fn pending(
                 "session.pending.list",
                 session,
                 v5::SessionPendingListRequest {
+                    include_edit_revision: None,
                     params: v5::SessionPendingListRequestParams {
                         session_id: text(session),
                     },
@@ -738,6 +739,7 @@ async fn native_client_stages_multiple_files_and_admits_large_text_once() {
             domain_json::decode(
                 "ycoding.v5.session_pending_list_Request",
                 &v5::SessionPendingListRequest {
+                    include_edit_revision: None,
                     params: v5::SessionPendingListRequestParams {
                         session_id: text(&fixture.root),
                     },

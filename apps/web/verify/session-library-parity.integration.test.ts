@@ -1,0 +1,612 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { decodeArray, decodeBoolean, decodeRecord, decodeString, launchBrowser, type Page } from "./cdp"
+import { freePort } from "./free-port"
+import { startRelayDouble } from "../test/relay-double"
+
+const browserPath = process.env.YCODING_WEB_CHROME
+if (!browserPath) throw new Error("Set YCODING_WEB_CHROME to an installed Chromium or Chrome executable.")
+
+const webRoot = import.meta.dir.replace(/\/verify$/, "")
+const deviceID = "dev_studio"
+const libraryWorkspaceID = "wsp_library"
+const libraryProjectID = "prj_library"
+const libraryDirectory = "/workspace/library"
+const emptyWorkspaceID = "wsp_empty"
+const emptyProjectID = "prj_empty"
+const emptyDirectory = "/workspace/empty"
+
+type FixtureSession = {
+  readonly id: string
+  readonly title: string
+  readonly projectID: string
+  readonly location: { readonly directory: string; readonly workspaceID: string }
+  readonly time: { readonly created: number; readonly updated: number; readonly archived?: number }
+}
+
+const now = Date.now()
+const inventory: readonly FixtureSession[] = [
+  {
+    id: "ses_waiting_01",
+    title: "Waiting root work",
+    projectID: libraryProjectID,
+    location: { directory: libraryDirectory, workspaceID: libraryWorkspaceID },
+    time: { created: now - 5_000, updated: now - 1_000 },
+  },
+  {
+    id: "ses_running_01",
+    title: "Running root work",
+    projectID: libraryProjectID,
+    location: { directory: libraryDirectory, workspaceID: libraryWorkspaceID },
+    time: { created: now - 6_000, updated: now - 2_000 },
+  },
+  {
+    id: "ses_idle_01",
+    title: "Active idle root work",
+    projectID: libraryProjectID,
+    location: { directory: libraryDirectory, workspaceID: libraryWorkspaceID },
+    time: { created: now - 7_000, updated: now - 3_000 },
+  },
+  {
+    id: "ses_archived_01",
+    title: "Archived root work",
+    projectID: libraryProjectID,
+    location: { directory: libraryDirectory, workspaceID: libraryWorkspaceID },
+    time: { created: now - 8_000, updated: now - 4_000, archived: now - 4_000 },
+  },
+]
+
+const runningIds = new Set(["ses_running_01"])
+const waitingIds = new Set(["ses_waiting_01"])
+
+let port = 0
+let server: ReturnType<typeof Bun.spawn> | undefined
+let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
+
+beforeAll(async () => {
+  port = await freePort()
+  server = Bun.spawn(
+    [`${webRoot}/node_modules/.bin/vite`, "--host", "127.0.0.1", "--port", `${port}`, "--strictPort"],
+    {
+      cwd: webRoot,
+      env: { ...process.env, YCODING_WEB_VERIFY: "1" },
+      stdout: "ignore",
+      stderr: "ignore",
+    },
+  )
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const ready = await fetch(`http://127.0.0.1:${port}/verify/remote.html`).then(
+      (response) => response.ok,
+      () => false,
+    )
+    if (ready) {
+      browser = await launchBrowser(browserPath, 1363, 936)
+      return
+    }
+    await Bun.sleep(100)
+  }
+  throw new Error("Session library parity fixture server did not start")
+}, 60_000)
+
+afterAll(async () => {
+  await browser?.close()
+  server?.kill()
+  if (server) await server.exited
+}, 30_000)
+
+async function libraryRelay() {
+  return startRelayDouble({
+    handler: (request) => {
+      if (request.operation === "workspace.list") {
+        return {
+          ok: true,
+          value: {
+            data: [
+              { id: libraryWorkspaceID, name: "Library", projectID: libraryProjectID, directory: libraryDirectory },
+              { id: emptyWorkspaceID, name: "Empty", projectID: emptyProjectID, directory: emptyDirectory },
+            ],
+          },
+        }
+      }
+      if (request.operation === "session.status") {
+        return {
+          ok: true,
+          value: { running: [...runningIds], attention: [...waitingIds] },
+        }
+      }
+      if (request.operation !== "session.list") return "default"
+      const workspace = request.input?.workspace
+      const status = request.input?.status
+      const search = typeof request.input?.search === "string" ? request.input.search.trim().toLowerCase() : ""
+      if (status !== undefined && status !== "waiting" && status !== "running" && status !== "idle") {
+        return { ok: false, code: "invalid_message", message: "invalid status" }
+      }
+      const data = inventory.filter((session) => {
+        if (workspace !== undefined && session.location.workspaceID !== workspace) return false
+        if (search !== "" && !session.title.toLowerCase().includes(search)) return false
+        if (status === undefined) return true
+        if (status === "waiting") return waitingIds.has(session.id)
+        if (status === "running") return runningIds.has(session.id) && !waitingIds.has(session.id)
+        return !runningIds.has(session.id) && !waitingIds.has(session.id) && session.time.archived === undefined
+      })
+      return {
+        ok: true,
+        value: {
+          data,
+          status: {
+            running: data.filter((item) => runningIds.has(item.id)).map((item) => item.id),
+            attention: data.filter((item) => waitingIds.has(item.id)).map((item) => item.id),
+          },
+          cursor: {},
+        },
+      }
+    },
+  })
+}
+
+async function waitForExpression(page: Page, expression: string, description: string) {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (await page.evaluate(expression)) return
+    await Bun.sleep(25)
+  }
+  throw new Error(`Timed out waiting for ${description}`)
+}
+
+const decodeRowMeta = decodeArray((value: unknown) => {
+  const row = decodeRecord(value)
+  return {
+    sessionID: decodeString(row["sessionID"]),
+    deviceID: decodeString(row["deviceID"]),
+    workspaceID: decodeString(row["workspaceID"]),
+    projectID: decodeString(row["projectID"]),
+    openLabel: decodeString(row["openLabel"]),
+    openCueVisible: decodeBoolean(row["openCueVisible"]),
+    manageVisible: decodeBoolean(row["manageVisible"]),
+  }
+})
+
+const decodeLibrarySnapshot = (value: unknown) => {
+  const row = decodeRecord(value)
+  return {
+    h1: decodeString(row["h1"]),
+    checkBar: decodeString(row["checkBar"]),
+    carouselCount: decodeString(row["carouselCount"]),
+    suiteRailVisible: decodeBoolean(row["suiteRailVisible"]),
+    suiteRailWidth: decodeString(row["suiteRailWidth"]),
+    suiteCurrent: decodeString(row["suiteCurrent"]),
+    duplicateInnerRail: decodeBoolean(row["duplicateInnerRail"]),
+    workspaceVisible: decodeBoolean(row["workspaceVisible"]),
+    fullSearchVisible: decodeBoolean(row["fullSearchVisible"]),
+    hasRemovedRestore: decodeBoolean(row["hasRemovedRestore"]),
+    rows: decodeRowMeta(row["rows"]),
+    emptyNote: decodeBoolean(row["emptyNote"]),
+    errorVisible: decodeBoolean(row["errorVisible"]),
+    statusAllPressed: decodeString(row["statusAllPressed"]),
+    statusRecentPressed: decodeString(row["statusRecentPressed"]),
+    statusArchivedPressed: decodeString(row["statusArchivedPressed"]),
+    statusRunningPressed: decodeString(row["statusRunningPressed"]),
+    statusWaitingPressed: decodeString(row["statusWaitingPressed"]),
+    statusIdlePressed: decodeString(row["statusIdlePressed"]),
+  }
+}
+
+const snapshotScript = `(() => {
+  const visible = (el) => Boolean(el && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0 && getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden')
+  const suiteRail = document.querySelector('.suite-page .preferences__rail')
+  const statusButtons = [...document.querySelectorAll('.session-filters[role="group"][aria-label="Session status"] button.session-filters__option')]
+  const findPressed = (list, re) => list.find((el) => re.test(el.textContent?.trim() ?? ''))?.getAttribute('aria-pressed') ?? ''
+  const rows = [...document.querySelectorAll('.sessions-table__row[data-session-id]')].map((el) => {
+    const openBtn = el.querySelector('button.sessions-table__select')
+    const openCue = el.querySelector('.sessions-table__open-cue')
+    const manageBtn = el.querySelector('button[data-tooltip="Manage session"]')
+    return {
+      sessionID: el.getAttribute('data-session-id') ?? '',
+      deviceID: el.getAttribute('data-device-id') ?? '',
+      workspaceID: el.getAttribute('data-workspace-id') ?? '',
+      projectID: el.getAttribute('data-project-id') ?? '',
+      openLabel: openBtn?.getAttribute('aria-label') ?? '',
+      openCueVisible: visible(openCue),
+      manageVisible: visible(manageBtn),
+    }
+  })
+  const pageText = document.querySelector('.sessions-page')?.textContent ?? ''
+  return {
+    h1: document.querySelector('h1.page-head__title')?.textContent?.trim() ?? '',
+    checkBar: document.querySelector('#checkBar')?.textContent?.trim() ?? '',
+    carouselCount: String(document.querySelectorAll('.running-sessions').length),
+    suiteRailVisible: visible(suiteRail),
+    suiteRailWidth: suiteRail ? String(Math.round(suiteRail.getBoundingClientRect().width)) : '0',
+    suiteCurrent: suiteRail?.querySelector('button[aria-current="page"]')?.textContent?.trim() ?? '',
+    duplicateInnerRail: document.querySelector('.sessions-page__rail') !== null,
+    workspaceVisible: visible(document.querySelector('.sessions-page__workspace-select')),
+    fullSearchVisible: visible(document.querySelector('.sessions-page__find input[type="search"]')),
+    hasRemovedRestore: /Restore removed|Removed\\s*\\(/i.test(pageText),
+    rows,
+    emptyNote: /No Sessions yet|Nothing matches that filter\\./i.test(pageText) || document.querySelector('.sessions-page__empty') !== null,
+    errorVisible: document.querySelector('[role="alert"]') !== null,
+    statusAllPressed: findPressed(statusButtons, /^All\\b/i),
+    statusRecentPressed: findPressed(statusButtons, /^Recent\\b/i),
+    statusArchivedPressed: findPressed(statusButtons, /^Archived\\b/i),
+    statusRunningPressed: findPressed(statusButtons, /^Running\\b/i),
+    statusWaitingPressed: findPressed(statusButtons, /^Waiting\\b/i),
+    statusIdlePressed: findPressed(statusButtons, /^Idle\\b/i),
+  }
+})()`
+
+const clickStatusButton = (patternSource: string) =>
+  `(() => {
+    const pattern = new RegExp(${JSON.stringify(patternSource)}, 'i')
+    const button = [...document.querySelectorAll('.session-filters[role="group"][aria-label="Session status"] button.session-filters__option')].find((el) => pattern.test(el.textContent?.trim() ?? ''))
+    if (!button) throw new Error('Status button missing: ' + pattern.source)
+    button.click()
+  })()`
+
+const setSearch = (value: string) =>
+  `(() => {
+    const input = document.querySelector('.sessions-page__find input[type="search"]')
+    if (!input) throw new Error('Search input missing')
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+    setter?.call(input, ${JSON.stringify(value)})
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })()`
+
+const selectWorkspaceOption = (label: string) =>
+  `(async () => {
+    const trigger = document.querySelector('.sessions-page__workspace-select button[aria-haspopup]')
+    if (!trigger) throw new Error('Workspace selector trigger missing')
+    trigger.click()
+    for (let i = 0; i < 40; i += 1) {
+      const option = [...document.querySelectorAll('[role="option"]')].find((el) => (el.textContent ?? '').trim() === ${JSON.stringify(label)})
+      if (option) {
+        option.click()
+        return true
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+    throw new Error('Workspace option missing: ' + ${JSON.stringify(label)})
+  })()`
+
+const decodeDockState = (value: unknown) => {
+  const row = decodeRecord(value)
+  return {
+    checkBar: decodeString(row["checkBar"]),
+    dockVisible: decodeBoolean(row["dockVisible"]),
+    libraryHeadingVisible: decodeBoolean(row["libraryHeadingVisible"]),
+  }
+}
+
+const dockStateScript = `(() => {
+  const visible = (el) => Boolean(el && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0 && getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden')
+  const h1 = document.querySelector('h1.page-head__title')
+  return {
+    checkBar: document.querySelector('#checkBar')?.textContent?.trim() ?? '',
+    dockVisible: visible(document.querySelector('#session-companion-panel')),
+    libraryHeadingVisible: Boolean(h1 && visible(h1) && h1.textContent?.trim() === 'Session library'),
+  }
+})()`
+
+describe("Session library (#71) rendered parity and #04 separation", () => {
+  test("keeps #04 dock distinct from #71 library and clears #checkBar when navigating away", async () => {
+    const page = await browser!.openPage()
+    try {
+      await page.navigate(
+        `http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&sessionView=focus&details=folded#screen/4`,
+      )
+      await waitForExpression(
+        page,
+        `document.querySelector('#session-companion-panel') !== null && /\\b4\\s*\\/\\s*135(?!\\d)/.test(document.querySelector('#checkBar')?.textContent ?? '')`,
+        "#04 companion dock and 4 / 135 review bar",
+      )
+      const dock = await page.evaluate(dockStateScript, decodeDockState)
+      expect(dock.dockVisible).toBe(true)
+      expect(dock.checkBar).toContain("4 / 135")
+      expect(dock.libraryHeadingVisible).toBe(false)
+
+      await page.navigate(
+        `http://127.0.0.1:${port}/verify/remote.html?view=sessions&noSelection=1#screen/71`,
+      )
+      await waitForExpression(
+        page,
+        `document.querySelector('h1.page-head__title')?.textContent?.trim() === 'Session library' && /\\b71\\s*\\/\\s*135(?!\\d)/.test(document.querySelector('#checkBar')?.textContent ?? '')`,
+        "#71 Session library and 71 / 135 review bar",
+      )
+
+      await page.navigate(
+        `http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&sessionView=focus&details=folded`,
+      )
+      await waitForExpression(
+        page,
+        `document.querySelector('.conversation-pane') !== null && document.querySelector('#checkBar') === null`,
+        "review bar cleared after navigating away",
+      )
+      const cleared = await page.evaluate(dockStateScript, decodeDockState)
+      expect(cleared.checkBar).toBe("")
+    } finally {
+      await page.close()
+    }
+  }, 30_000)
+
+  test("renders v3 rail, scoped identities, real lifecycle/status rows, search, empty workspace, and mobile actions without carousel", async () => {
+    const relay = await libraryRelay()
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(1363, 936)
+      await page.navigate(
+        `http://127.0.0.1:${port}/verify/remote.html?view=sessions&noSelection=1&relaySessions=1&relay=${encodeURIComponent(relay.wsURL(deviceID))}#screen/71`,
+      )
+      await waitForExpression(
+        page,
+        `window.providerAuthState?.().sessions.length === 4 && document.querySelectorAll('.sessions-table__row[data-session-id]').length === 4 && /\\b71\\s*\\/\\s*135(?!\\d)/.test(document.querySelector('#checkBar')?.textContent ?? '')`,
+        "initial 4 scoped rows and 71 / 135 review bar",
+      )
+
+      const initial = await page.evaluate(snapshotScript, decodeLibrarySnapshot)
+      expect(initial.h1).toBe("Session library")
+      expect(initial.checkBar).toContain("71 / 135")
+      expect(initial.carouselCount).toBe("0")
+      expect(initial.suiteRailVisible).toBe(true)
+      expect(initial.suiteCurrent).toBe("Session library")
+      expect(initial.duplicateInnerRail).toBe(false)
+      expect(initial.workspaceVisible).toBe(true)
+      expect(initial.fullSearchVisible).toBe(true)
+      expect(initial.hasRemovedRestore).toBe(false)
+      expect(initial.rows.map((row) => row.sessionID).sort()).toEqual([
+        "ses_archived_01",
+        "ses_idle_01",
+        "ses_running_01",
+        "ses_waiting_01",
+      ])
+      for (const row of initial.rows) {
+        expect(row.deviceID).toBe(deviceID)
+        expect(row.workspaceID).toBe(libraryWorkspaceID)
+        expect(row.projectID).toBe(libraryProjectID)
+        expect(row.openLabel).toMatch(/^Open\s+.+/)
+        expect(row.openCueVisible).toBe(true)
+        expect(row.manageVisible).toBe(true)
+      }
+
+      await page.setViewport(950, 800)
+      await waitForExpression(
+        page,
+        `Math.round(document.querySelector('.suite-page .preferences__rail')?.getBoundingClientRect().width ?? 0) === 240`,
+        "240px suite rail at 950px",
+      )
+      await page.setViewport(1363, 936)
+
+      await page.evaluate(clickStatusButton("^Recent\\b"))
+      await waitForExpression(
+        page,
+        `document.querySelectorAll('.sessions-table__row[data-session-id]').length === 3`,
+        "recent rows",
+      )
+      const recent = await page.evaluate(snapshotScript, decodeLibrarySnapshot)
+      expect(recent.statusRecentPressed).toBe("true")
+      expect(recent.rows.map((row) => row.sessionID).sort()).toEqual([
+        "ses_idle_01",
+        "ses_running_01",
+        "ses_waiting_01",
+      ])
+
+      await page.evaluate(clickStatusButton("^Archived\\b"))
+      await waitForExpression(
+        page,
+        `document.querySelectorAll('.sessions-table__row[data-session-id]').length === 1 && document.querySelector('.sessions-table__row[data-session-id="ses_archived_01"]') !== null`,
+        "archived row",
+      )
+      const archived = await page.evaluate(snapshotScript, decodeLibrarySnapshot)
+      expect(archived.statusArchivedPressed).toBe("true")
+      expect(archived.rows.map((row) => row.sessionID)).toEqual(["ses_archived_01"])
+
+      await page.evaluate(clickStatusButton("^All\\b"))
+      await waitForExpression(
+        page,
+        `document.querySelectorAll('.sessions-table__row[data-session-id]').length === 4`,
+        "all rows restored",
+      )
+      const railAll = await page.evaluate(snapshotScript, decodeLibrarySnapshot)
+      expect(railAll.statusAllPressed).toBe("true")
+
+      await page.evaluate(clickStatusButton("^Running\\b"))
+      await waitForExpression(
+        page,
+        `window.providerAuthState?.().sessionFilter === 'running' && window.providerAuthState?.().sessionListStatus === 'ready' && document.querySelectorAll('.sessions-table__row[data-session-id]').length === 1`,
+        "running row",
+      )
+      const running = await page.evaluate(snapshotScript, decodeLibrarySnapshot)
+      expect(running.statusRunningPressed).toBe("true")
+      expect(running.rows.map((row) => row.sessionID)).toEqual(["ses_running_01"])
+
+      await page.evaluate(clickStatusButton("^Waiting\\b"))
+      await waitForExpression(
+        page,
+        `window.providerAuthState?.().sessionFilter === 'waiting' && window.providerAuthState?.().sessionListStatus === 'ready' && document.querySelectorAll('.sessions-table__row[data-session-id]').length === 1`,
+        "waiting row",
+      )
+      const waiting = await page.evaluate(snapshotScript, decodeLibrarySnapshot)
+      expect(waiting.statusWaitingPressed).toBe("true")
+      expect(waiting.rows.map((row) => row.sessionID)).toEqual(["ses_waiting_01"])
+
+      await page.evaluate(clickStatusButton("^Idle\\b"))
+      await waitForExpression(
+        page,
+        `window.providerAuthState?.().sessionFilter === 'idle' && window.providerAuthState?.().sessionListStatus === 'ready' && document.querySelectorAll('.sessions-table__row[data-session-id]').length === 1`,
+        "idle row",
+      )
+      const idle = await page.evaluate(snapshotScript, decodeLibrarySnapshot)
+      expect(idle.statusIdlePressed).toBe("true")
+      expect(idle.rows.map((row) => row.sessionID)).toEqual(["ses_idle_01"])
+
+      await page.evaluate(clickStatusButton("^All\\b"))
+      await waitForExpression(
+        page,
+        `window.providerAuthState?.().sessionFilter === 'all' && document.querySelectorAll('.sessions-table__row[data-session-id]').length === 4`,
+        "all rows restored from status filter",
+      )
+
+      await page.evaluate(setSearch("Running root work"))
+      await waitForExpression(
+        page,
+        `window.providerAuthState?.().sessionQuery === 'Running root work' && window.providerAuthState?.().sessionListStatus === 'ready' && document.querySelectorAll('.sessions-table__row[data-session-id]').length === 1`,
+        "search matching running row",
+      )
+      const matched = await page.evaluate(snapshotScript, decodeLibrarySnapshot)
+      expect(matched.rows.map((row) => row.sessionID)).toEqual(["ses_running_01"])
+
+      await page.evaluate(setSearch("no-matching-session-query"))
+      await waitForExpression(
+        page,
+        `window.providerAuthState?.().sessionQuery === 'no-matching-session-query' && window.providerAuthState?.().sessionListStatus === 'ready' && document.querySelectorAll('.sessions-table__row[data-session-id]').length === 0`,
+        "unmatched search empty state",
+      )
+      const unmatched = await page.evaluate(snapshotScript, decodeLibrarySnapshot)
+      expect(unmatched.rows).toEqual([])
+      expect(unmatched.emptyNote).toBe(true)
+      expect(unmatched.errorVisible).toBe(false)
+
+      await page.evaluate(setSearch(""))
+      await waitForExpression(
+        page,
+        `window.providerAuthState?.().sessionQuery === '' && window.providerAuthState?.().sessionListStatus === 'ready' && document.querySelectorAll('.sessions-table__row[data-session-id]').length === 4`,
+        "search cleared restores 4 rows",
+      )
+
+      await page.evaluate(selectWorkspaceOption("Empty"))
+      await waitForExpression(
+        page,
+        `window.providerAuthState?.().selectedWorkspaceID === 'wsp_empty' && window.providerAuthState?.().sessionListStatus === 'ready' && document.querySelectorAll('.sessions-table__row[data-session-id]').length === 0`,
+        "empty workspace legitimate empty state",
+      )
+      const emptyWorkspace = await page.evaluate(snapshotScript, decodeLibrarySnapshot)
+      expect(emptyWorkspace.rows).toEqual([])
+      expect(emptyWorkspace.emptyNote).toBe(true)
+      expect(emptyWorkspace.errorVisible).toBe(false)
+
+      await page.evaluate(selectWorkspaceOption("Library"))
+      await waitForExpression(
+        page,
+        `window.providerAuthState?.().selectedWorkspaceID === 'wsp_library' && window.providerAuthState?.().sessionListStatus === 'ready' && document.querySelectorAll('.sessions-table__row[data-session-id]').length === 4`,
+        "library workspace restored",
+      )
+
+      await page.setViewport(375, 812)
+      await waitForExpression(
+        page,
+        `document.querySelectorAll('.sessions-table__row[data-session-id]').length === 4`,
+        "mobile viewport rows settled",
+      )
+      const mobile = await page.evaluate(snapshotScript, decodeLibrarySnapshot)
+      expect(mobile.carouselCount).toBe("0")
+      expect(mobile.suiteRailVisible).toBe(false)
+      expect(mobile.duplicateInnerRail).toBe(false)
+      expect(mobile.workspaceVisible).toBe(true)
+      expect(mobile.fullSearchVisible).toBe(true)
+      expect(await page.evaluate(`document.querySelector('.suite-page .preferences__back')?.textContent?.trim() ?? ''`, decodeString)).toBe("All pages")
+      for (const row of mobile.rows) {
+        expect(row.deviceID).toBe(deviceID)
+        expect(row.workspaceID).toBe(libraryWorkspaceID)
+        expect(row.projectID).toBe(libraryProjectID)
+        expect(row.openLabel).toMatch(/^Open\s+.+/)
+        expect(row.openCueVisible).toBe(true)
+        expect(row.manageVisible).toBe(true)
+      }
+    } finally {
+      await page.close()
+      await relay.stop()
+    }
+  }, 45_000)
+
+  test("surfaces cross-workspace active roots and offers archive Undo removal without resurrecting permanent session.remove tombstones", async () => {
+    const otherWorkspaceID = "wsp_other"
+    const otherProjectID = "prj_other"
+    const otherDirectory = "/workspace/other"
+    const mutable = inventory.map((item) => ({ ...item, time: { ...item.time } }))
+    const crossRoot: FixtureSession = {
+      id: "ses_other_running",
+      title: "Other workspace active root",
+      projectID: otherProjectID,
+      location: { directory: otherDirectory, workspaceID: otherWorkspaceID },
+      time: { created: now - 4_000, updated: now - 500 },
+    }
+    const allRows = [...mutable, crossRoot]
+    const activeRunning = new Set([...runningIds, crossRoot.id])
+    const ops: string[] = []
+    const relay = await startRelayDouble({
+      handler: (request) => {
+        if (request.operation === "workspace.list") {
+          return {
+            ok: true,
+            value: {
+              data: [
+                { id: libraryWorkspaceID, name: "Library", projectID: libraryProjectID, directory: libraryDirectory },
+                { id: otherWorkspaceID, name: "Other", projectID: otherProjectID, directory: otherDirectory },
+              ],
+            },
+          }
+        }
+        if (request.operation === "session.status") {
+          return { ok: true, value: { running: [...activeRunning], attention: [...waitingIds] } }
+        }
+        if (request.operation === "session.archive") {
+          ops.push("session.archive")
+          const target = allRows.find((entry) => entry.id === request.sessionID)
+          if (target) target.time = { ...target.time, archived: Date.now() }
+          return { ok: true, value: {} }
+        }
+        if (request.operation === "session.unarchive") {
+          ops.push("session.unarchive")
+          const target = allRows.find((entry) => entry.id === request.sessionID)
+          if (target) target.time = { created: target.time.created, updated: Date.now() }
+          return { ok: true, value: {} }
+        }
+        if (request.operation !== "session.list") return "default"
+        const workspace = request.input?.workspace
+        const status = request.input?.status
+        const data = allRows.filter((session) => {
+          if (workspace !== undefined && session.location.workspaceID !== workspace) return false
+          if (status === undefined) return true
+          if (status === "waiting") return waitingIds.has(session.id)
+          if (status === "running") return activeRunning.has(session.id) && !waitingIds.has(session.id)
+          return !activeRunning.has(session.id) && !waitingIds.has(session.id) && session.time.archived === undefined
+        })
+        return {
+          ok: true,
+          value: {
+            data,
+            status: {
+              running: data.filter((item) => activeRunning.has(item.id)).map((item) => item.id),
+              attention: data.filter((item) => waitingIds.has(item.id)).map((item) => item.id),
+            },
+            cursor: {},
+          },
+        }
+      },
+    })
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(1363, 936)
+      await page.navigate(
+        `http://127.0.0.1:${port}/verify/remote.html?view=sessions&noSelection=1&relaySessions=1&relay=${encodeURIComponent(relay.wsURL(deviceID))}#screen/71`,
+      )
+      await waitForExpression(
+        page,
+        `document.querySelectorAll('.sessions-table__row[data-session-id]').length === 4 && document.querySelector('.sessions-page__cross-workspace [data-session-id="ses_other_running"]') !== null`,
+        "library rows and cross-workspace active root",
+      )
+      expect(await page.evaluate(`document.querySelector('.sessions-page__cross-workspace')?.textContent ?? ''`, decodeString)).toContain("Other workspace active root")
+      expect(await page.evaluate(`document.querySelector('.sessions-page__cross-workspace')?.textContent ?? ''`, decodeString)).toContain("Other")
+
+      await page.evaluate(`document.querySelector('.sessions-table__row[data-session-id="ses_idle_01"] button[data-tooltip="Manage session"]').click()`)
+      await waitForExpression(page, `document.querySelector('dialog[open] .session-actions__panel') !== null`, "manage dialog open")
+      await page.evaluate(`[...document.querySelectorAll('dialog[open] button')].find((el) => el.textContent?.trim() === 'Archive').click()`)
+      await waitForExpression(page, `document.querySelector('.sessions-page__undo button') !== null`, "Undo removal button visible after archive")
+      expect(ops).toContain("session.archive")
+      expect(await page.evaluate(`document.querySelector('.sessions-page__undo button')?.textContent?.trim() ?? ''`, decodeString)).toContain("Undo removal")
+      await page.evaluate(`document.querySelector('dialog[open]')?.querySelector('button[aria-label="Close"]')?.click()`)
+      await page.evaluate(`document.querySelector('.sessions-page__undo button').click()`)
+      await waitForExpression(page, `document.querySelector('.sessions-page__undo') === null`, "Undo removal clears after session.unarchive")
+      expect(ops).toContain("session.unarchive")
+    } finally {
+      await page.close()
+      await relay.stop()
+    }
+  }, 45_000)
+})

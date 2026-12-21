@@ -223,6 +223,7 @@ test("MCP Apps support interactive SEP-1865 apps with tools/call, resources/read
           send({ method: "ui/notifications/initialized" });
           send({ method: "ui/notifications/size-changed", params: { height: 340 } });
           send({ id: 2, method: "tools/call", params: { name: "refresh", arguments: { n: 1 } } });
+          send({ id: 2, method: "tools/call", params: { name: "refresh", arguments: { n: 1 } } });
           send({ id: 3, method: "resources/read", params: { uri: "data://item/1" } });
         } else if (msg.id === 2 && msg.result) {
           parent.postMessage({ interactiveTool: msg.result }, "*");

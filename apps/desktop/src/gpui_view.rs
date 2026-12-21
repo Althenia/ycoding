@@ -179,6 +179,7 @@ fn action_button_with_context(
     activate: Rc<dyn Fn(&mut App)>,
 ) -> Stateful<Div> {
     let keyboard = activate.clone();
+    let a11y = activate.clone();
     let palette = frame_palette();
     div()
         .scene_probe(&id)
@@ -209,6 +210,9 @@ fn action_button_with_context(
         .active(move |style| style.bg(rgb(palette.selected)).shadow(Vec::new()))
         .focus_visible(move |style| style.shadow(crate::gpui_host::shell::glow(palette)))
         .child(body)
+        .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
+            a11y(cx);
+        })
         .on_key_down(move |event, _, cx| {
             if event.keystroke.key == "enter" || event.keystroke.key == "space" {
                 keyboard(cx);
@@ -1261,7 +1265,7 @@ pub fn pending_inputs(
                                             revision,
                                             session_id: session_id.clone(),
                                             message_id: message_id.clone(),
-                                            action,
+                                            action: action.clone(),
                                         })
                                     }),
                                 )
@@ -1313,6 +1317,22 @@ pub(crate) fn transcript_loading(
                 palette,
             )
         }))
+}
+
+fn response_failure(
+    id: &str,
+    reason: &str,
+    palette: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
+    let selector = format!("response-failure-{id}");
+    div()
+        .id(selector.clone())
+        .debug_selector(move || selector)
+        .role(Role::Status)
+        .min_w_0()
+        .w_full()
+        .text_color(rgb(palette.danger_ink))
+        .child(reason.to_owned())
 }
 
 pub(crate) fn transcript_failure(
@@ -1575,6 +1595,9 @@ fn transcript_rows(
                 for block in crate::view::transcript_blocks(message, presentation) {
                     use crate::view::TranscriptBlock;
                     match block {
+                        TranscriptBlock::Failure(reason) => {
+                            row = row.child(response_failure(&message.id, &reason, palette));
+                        }
                         TranscriptBlock::Text { index, text } => {
                             let id =
                                 format!("transcript-{}-{}-{index}", messages.revision, message.id);
@@ -3005,5 +3028,62 @@ mod conversation_layout_tests {
             assert_eq!(reading.left(), composer.left());
             assert_eq!(reading.right(), composer.right());
         }
+    }
+
+    #[gpui::test]
+    fn action_button_preserves_pointer_keyboard_and_disabled_behavior(cx: &mut TestAppContext) {
+        struct Fixture {
+            count: Rc<std::cell::Cell<usize>>,
+            disabled_count: Rc<std::cell::Cell<usize>>,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let count = self.count.clone();
+                let disabled_count = self.disabled_count.clone();
+                let palette = crate::presentation::shell_palette("dark", true);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(action_button(
+                        "shared-action-button".into(),
+                        "Run".into(),
+                        "Run action".into(),
+                        None,
+                        Rc::new(move || count.set(count.get() + 1)),
+                    ))
+                    .child(composer_button(
+                        "disabled-composer-button",
+                        ComposerButton::Send,
+                        false,
+                        palette,
+                        Rc::new(move || disabled_count.set(disabled_count.get() + 1)),
+                    ))
+            }
+        }
+
+        let count = Rc::new(std::cell::Cell::new(0));
+        let disabled_count = Rc::new(std::cell::Cell::new(0));
+        let count_view = count.clone();
+        let disabled_view = disabled_count.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Fixture {
+            count: count_view,
+            disabled_count: disabled_view,
+        });
+
+        let enabled_bounds = cx.debug_bounds("shared-action-button").unwrap();
+        cx.simulate_click(enabled_bounds.center(), Default::default());
+        assert_eq!(count.get(), 1);
+
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(count.get(), 2);
+        cx.simulate_keystrokes("space");
+        assert_eq!(count.get(), 3);
+
+        let disabled_bounds = cx.debug_bounds("disabled-composer-button").unwrap();
+        cx.simulate_click(disabled_bounds.center(), Default::default());
+        assert_eq!(disabled_count.get(), 0);
     }
 }

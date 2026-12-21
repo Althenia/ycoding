@@ -9,11 +9,15 @@ const BUILD: &str = "companion-child-ses_child_build";
 const DOCS: &str = "companion-child-ses_child_docs";
 const RUNNING: &str = "companion-shell-sh_check";
 const FINISHED: &str = "companion-shell-finished-check";
+const SUITE: &str = "activity-event-shell:msg_atelier_reply_2:part_suite";
+const DELEGATION: &str = "activity-event-shell:msg_atelier_reply_2:part_build";
+const AUDIT: &str = "activity-event-shell:msg_atelier_reply_1:part_audit";
 const MORE: &str = "more-companion-children";
 
 struct Source {
     state: RefCell<Arc<State>>,
     unexpected: Cell<bool>,
+    selected: RefCell<Vec<String>>,
 }
 
 impl Application for Source {
@@ -22,10 +26,29 @@ impl Application for Source {
             Intent::ProjectPanel(false) if self.snapshot().project_panel => {
                 Arc::make_mut(&mut self.state.borrow_mut()).project_panel = false;
             }
-            Intent::LoadMeetingCapabilities(_) => {}
+            Intent::LoadMeetingCapabilities(directory)
+                if directory.as_deref() == Some(DIRECTORY) => {}
+            Intent::ReadComposer {
+                revision: 2,
+                source: ui::ModelSource::Session(session),
+            }
+            | Intent::ReadModels {
+                revision: 2,
+                source: ui::ModelSource::Session(session),
+            } if session == SESSION_ID => {}
+            Intent::SelectSession {
+                revision: 2,
+                session_id,
+            } if session_id == "ses_child_build" => {
+                self.selected.borrow_mut().push(session_id);
+            }
             Intent::ReadCompanion(request)
                 if Some(&request.owner) == model::Owner::current(&self.snapshot()).as_ref() => {}
-            _ => {
+            unexpected => {
+                eprintln!(
+                    "Unexpected Activity request: {:?}",
+                    std::mem::discriminant(&unexpected)
+                );
                 self.unexpected.set(true);
                 return Err("Activity attempted navigation or an unexpected command");
             }
@@ -100,11 +123,13 @@ pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
     let source = Rc::new(Source {
         state: RefCell::new(Arc::new(state.clone())),
         unexpected: Cell::new(false),
+        selected: RefCell::default(),
     });
     if let Some(dir) = &output {
         fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     }
     let mut phase = 0;
+    let mut event_bounds = None;
     run_click_journey(
         viewport.or(Some("2000x1256")),
         state,
@@ -134,7 +159,13 @@ pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                 )));
             }
             let mut tick = || -> Result<bool, String> {
-                let opened = matches!(phase, 1 | 2 | 5 | 6 | 8..=13);
+                if phase == 20 {
+                    if source.selected.borrow().as_slice() != ["ses_child_build"] {
+                        return Err("Expected one navigation to the child owner".into());
+                    }
+                    return Ok(true);
+                }
+                let opened = matches!(phase, 1 | 2 | 5 | 6 | 8..=16 | 18..=19);
                 if state.project_panel != (phase == 0)
                     || probe("reading-project").is_some() != (phase == 0)
                     || opened != desktop.companion.state.open
@@ -151,6 +182,50 @@ pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                         return Err("Expected Activity, not another companion tab".into());
                     }
                     center("companion-activity-heading", window)?;
+                }
+                if phase == 1 || (13..=15).contains(&phase) {
+                    let header = probe("workbench-inspector-bar").ok_or("Missing title bar")?;
+                    let tabs = probe("companion-tabs").ok_or("Missing panel navigation")?;
+                    let chats = probe("activity-side-chats").ok_or("Missing Side chats")?;
+                    let body = probe("companion-tab-content").ok_or("Missing Activity list")?;
+                    let heights = [
+                        tabs[1] - header[1],
+                        body[1] - tabs[1],
+                        chats[1] - body[1],
+                        chats[3],
+                    ];
+                    if heights != [64., 41., 17., 42.] {
+                        return Err(format!("Activity title, tabs, inset, row: {heights:?}"));
+                    }
+                    let mut bottom = 0.;
+                    for id in [
+                        "activity-side-chats",
+                        "activity-recent",
+                        SUITE,
+                        DELEGATION,
+                        "activity-background",
+                    ] {
+                        center(id, window)?;
+                        let [_, top, _, height] = probe(id).unwrap();
+                        if top < bottom - 1. {
+                            return Err(format!("{id} overlapped or reordered in Activity"));
+                        }
+                        bottom = top + height;
+                    }
+                    let bounds = [probe(SUITE), probe(DELEGATION)];
+                    if phase == 13 {
+                        event_bounds = Some(bounds);
+                    } else if phase > 13 && event_bounds != Some(bounds) {
+                        return Err(format!(
+                            "Activity rows moved during reconnect: {event_bounds:?} → {bounds:?}"
+                        ));
+                    }
+                    if probe("activity-event-shell:msg_atelier_reply_2:part_bundle").is_some()
+                        || probe("activity-event-msg_atelier_reply_2").is_some()
+                        || probe("companion-reconnecting").is_some() != (phase == 14)
+                    {
+                        return Err("Unsettled output or wrong reconnect state in Activity".into());
+                    }
                 }
                 let (visible, absent): (&[&str], &[&str]) = match phase {
                     0 => (
@@ -198,6 +273,10 @@ pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                         5 => Some("activity-truncated"),
                         11 => Some("activity-empty"),
                         13 => Some("activity-loading"),
+                        14 => Some("activity-reconnecting"),
+                        15 => Some("activity-reconnected"),
+                        16 => Some("activity-expanded"),
+                        17 => Some("activity-turn"),
                         _ => None,
                     }
                 {
@@ -230,7 +309,71 @@ pub fn activity_journey(viewport: Option<&str>, output: Option<PathBuf>) -> Resu
                         "companion-tab-Context"
                     }
                     12 => "footer-activity",
-                    13 => return Ok(true),
+                    13 => {
+                        let mut next = source.state.borrow_mut();
+                        Arc::make_mut(&mut next).connection.phase =
+                            ui::ConnectionPhase::Reconnecting;
+                        return Ok(false);
+                    }
+                    14 => {
+                        let mut next = source.state.borrow_mut();
+                        let next = Arc::make_mut(&mut next);
+                        next.connection.generation += 1;
+                        next.connection.phase = ui::ConnectionPhase::Ready {
+                            revision: 2,
+                            version: "synthetic fixture".into(),
+                            pid: 101,
+                        };
+                        let Read::Ready(rows) = &mut next.chat.transcript else {
+                            return Err("Missing transcript".into());
+                        };
+                        rows.revision = 2;
+                        for preview in &mut next.chat.image_previews {
+                            preview.revision = 2;
+                        }
+                        let owner = model::Owner::current(next).ok_or("Missing owner")?;
+                        let panel = next.companion.as_mut().ok_or("Missing companion")?;
+                        panel.rebind_owner(owner);
+                        panel.activity = evidence::project().companion.unwrap().activity;
+                        return Ok(false);
+                    }
+                    15 => "activity-more-events",
+                    16 => {
+                        let mut bottom = 0.;
+                        for id in [
+                            SUITE,
+                            DELEGATION,
+                            "activity-event-shell:msg_atelier_reply_2:part_read",
+                            "activity-event-msg_atelier_prompt_2",
+                            "activity-event-msg_atelier_reply_1",
+                            AUDIT,
+                            "activity-event-msg_atelier_prompt_1",
+                        ] {
+                            let [_, top, _, height] =
+                                probe(id).ok_or_else(|| format!("Missing {id}"))?;
+                            if top < bottom || (bottom > 0. && top - bottom > 13.) {
+                                return Err(format!(
+                                    "Duplicate or out-of-order Activity row at {id}"
+                                ));
+                            }
+                            bottom = top + height;
+                        }
+                        AUDIT
+                    }
+                    17 => {
+                        if desktop.atelier_view != crate::atelier::View::Focus {
+                            return Err("The selected action did not open Focus".into());
+                        }
+                        let (_, y) = center("focus-prompt-msg_atelier_prompt_1", window)?;
+                        let [_, top, _, height] =
+                            probe("transcript-scroll").ok_or("Missing Focus transcript")?;
+                        if !(top..top + height).contains(&y) {
+                            return Err("Activity opened the wrong prompt".into());
+                        }
+                        "footer-subagents"
+                    }
+                    18 => BUILD,
+                    19 => "open-companion-child-ses_child_build",
                     2 | 8..=10 => {
                         let mut next = source.state.borrow_mut();
                         let snapshot = Arc::make_mut(&mut next)

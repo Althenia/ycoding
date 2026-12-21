@@ -23,7 +23,7 @@ const CHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 const SLOT: Color = crate::chrome::SUCCESS;
 const HINTS: [(&str, &str); 4] = [
     ("session_pin_toggle", "pin/unpin"),
-    ("session_archive", "archive/unarchive"),
+    ("session_archive", "archive/remove/restore"),
     ("session_delete", "delete"),
     ("session_rename", "rename"),
 ];
@@ -100,7 +100,7 @@ pub(crate) struct State {
     placed: bool,
     deleting: Option<String>,
     deleting_in_flight: BTreeSet<String>,
-    archiving: Option<(String, String, bool)>,
+    archiving: Option<(String, String, u8)>,
     renaming: Option<String>,
     search: Option<(String, Result<Vec<Value>, String>)>,
     search_serial: u64,
@@ -118,6 +118,7 @@ pub(crate) struct State {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Op {
     Archive(String),
+    RemoveWorkspace(String),
     Unarchive(String),
     Pin(String),
     Unpin(String),
@@ -482,16 +483,33 @@ pub(crate) fn sessions<'a>(app: &'a App, filter: &str) -> Vec<(&'a Value, &'stat
         .copied()
         .filter(|session| running(app, session))
         .collect::<Vec<_>>();
-    let recent = searched.map_or_else(
+    let pool = searched.map_or_else(
         || app.list.iter().filter(|session| matches(session)).collect(),
         |found| found.iter().collect::<Vec<_>>(),
     );
+    let recent = pool
+        .iter()
+        .copied()
+        .filter(|session| session["time"]["archived"].is_null() && !is_removed(session))
+        .collect::<Vec<_>>();
+    let archived = pool
+        .iter()
+        .copied()
+        .filter(|session| session["time"]["archived"].is_number() && !is_removed(session))
+        .collect::<Vec<_>>();
+    let removed = pool
+        .iter()
+        .copied()
+        .filter(|session| is_removed(session))
+        .collect::<Vec<_>>();
     let mut shown = BTreeSet::new();
     [
         (pinned, "Pinned", true),
         (waiting, "Waiting for action", true),
         (running, "Running", true),
         (recent, "Recent", false),
+        (archived, "Archived", false),
+        (removed, "Removed", false),
     ]
     .into_iter()
     .flat_map(|(list, category, filtered)| {
@@ -561,10 +579,10 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             Next::None
         }
         (Some("session_archive"), Some(session), Some(id)) => {
-            if session["time"]["archived"].is_number() {
+            if session["time"]["archived"].is_number() || is_removed(&session) {
                 return Next::Op(Op::Unarchive(id));
             }
-            app.switcher.archiving = Some((id, title(&session).to_owned(), true));
+            app.switcher.archiving = Some((id, title(&session).to_owned(), 1));
             Next::None
         }
         (Some("session_pin_toggle"), Some(session), Some(id)) => {
@@ -608,15 +626,19 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
 }
 
 fn confirm(app: &mut App, key: Key) -> Next {
-    let Some((id, _, archive)) = app.switcher.archiving.as_mut() else {
+    let Some((id, _, choice)) = app.switcher.archiving.as_mut() else {
         return Next::None;
     };
     match key {
-        Key::Left => *archive = false,
-        Key::Right => *archive = true,
+        Key::Left | Key::Up | Key::BackTab => *choice = choice.saturating_sub(1),
+        Key::Right | Key::Down | Key::Tab => *choice = (*choice + 1).min(2),
         Key::Escape => app.switcher.archiving = None,
         Key::Enter => {
-            let op = archive.then(|| Op::Archive(id.clone()));
+            let op = match *choice {
+                1 => Some(Op::Archive(id.clone())),
+                2 => Some(Op::RemoveWorkspace(id.clone())),
+                _ => None,
+            };
             app.switcher.archiving = None;
             return op.map_or(Next::None, Next::Op);
         }
@@ -630,16 +652,16 @@ pub(crate) fn click(
     size: (usize, usize),
     (row, col): (usize, usize),
 ) -> Option<Key> {
-    if let Some((_, title, archive)) = &app.switcher.archiving {
-        let panel = archive_panel(title, *archive, size);
+    if let Some((_, title, choice)) = &app.switcher.archiving {
+        let panel = archive_panel(title, *choice, size);
         if !(panel.x..panel.x + panel.width).contains(&col) {
             return None;
         }
-        let choice = row
-            .checked_sub(panel.y + panel.lines.len().checked_sub(2)?)
-            .filter(|at| *at < 2)?;
-        if let Some((_, _, archive)) = app.switcher.archiving.as_mut() {
-            *archive = choice == 1;
+        let picked = row
+            .checked_sub(panel.y + panel.lines.len().checked_sub(3)?)
+            .filter(|at| *at < 3)?;
+        if let Some((_, _, choice)) = app.switcher.archiving.as_mut() {
+            *choice = picked as u8;
         }
         return Some(Key::Enter);
     }
@@ -705,6 +727,9 @@ pub(crate) async fn perform(
     };
     let result = match &op {
         Op::Archive(id) => change("session.archive", id, None).await,
+        Op::RemoveWorkspace(id) => {
+            change("session.archive", id, Some(json!({"removed": true}))).await
+        }
         Op::Unarchive(id) => change("session.unarchive", id, None).await,
         Op::Pin(id) => change("session.pin", id, None).await,
         Op::Unpin(id) => change("session.unpin", id, None).await,
@@ -1010,7 +1035,8 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
         Outcome::Changed(op, Err(error)) => {
             let action = match op {
                 Op::Archive(_) => "archive session",
-                Op::Unarchive(_) => "unarchive session",
+                Op::RemoveWorkspace(_) => "remove session from workspace",
+                Op::Unarchive(_) => "restore session",
                 Op::Pin(_) | Op::Unpin(_) => "update pin",
                 Op::Delete(id) => {
                     app.switcher.deleting_in_flight.remove(&id);
@@ -1055,8 +1081,8 @@ pub(crate) fn apply_stale_activity(app: &mut App, mut activity: Activity) {
 }
 
 pub(crate) fn panel(app: &App, select: &Select, size: (usize, usize)) -> Panel {
-    if let Some((_, title, archive)) = &app.switcher.archiving {
-        return archive_panel(title, *archive, size);
+    if let Some((_, title, choice)) = &app.switcher.archiving {
+        return archive_panel(title, *choice, size);
     }
     let now = app
         .transcript
@@ -1255,7 +1281,7 @@ pub(crate) fn paint(
     line.spans = spans;
 }
 
-fn archive_panel(title: &str, archive: bool, size: (usize, usize)) -> Panel {
+fn archive_panel(title: &str, choice: u8, size: (usize, usize)) -> Panel {
     let (x, _, width, _) = dialog::palette_geometry(size);
     let y = 0;
     let blank = || dialog::row(width, Vec::new());
@@ -1264,14 +1290,18 @@ fn archive_panel(title: &str, archive: bool, size: (usize, usize)) -> Panel {
         blank(),
         dialog::row(
             width,
-            vec![(3, "Archive session".into(), style(TEXT, PANEL, false))],
+            vec![(
+                3,
+                "Archive or remove session".into(),
+                style(TEXT, PANEL, false),
+            )],
         ),
         blank(),
         blank(),
         blank(),
     ];
     let message = format!(
-        "Archive “{title}”? This is reversible: you can unarchive the session later. Archiving does not automatically delete its history."
+        "Archive “{title}” or remove it from the workspace? Both are reversible: you can restore it later. Neither deletes its history or project files."
     );
     lines.extend(
         crate::projects::wrap(&message, width.saturating_sub(7))
@@ -1280,8 +1310,12 @@ fn archive_panel(title: &str, archive: bool, size: (usize, usize)) -> Panel {
     );
     lines.extend([blank(), blank()]);
     let capacity = dialog::bounded_height(size.1, size.1);
-    lines.truncate(capacity.saturating_sub(2));
-    for (label, focused) in [("Cancel", !archive), ("Archive", archive)] {
+    lines.truncate(capacity.saturating_sub(3));
+    for (index, label) in ["Cancel", "Archive", "Remove from workspace"]
+        .into_iter()
+        .enumerate()
+    {
+        let focused = usize::from(choice) == index;
         let (fg, bg) = if focused {
             (dialog::INFO, SELECTED)
         } else {
@@ -1340,12 +1374,18 @@ pub(crate) fn title(session: &Value) -> &str {
     field(session, "title").unwrap_or("Untitled Session")
 }
 
+pub(crate) fn is_removed(session: &Value) -> bool {
+    session["time"]["removed"].is_number()
+}
+
 fn session_description(session: &Value, updated: &str) -> String {
     let mut parts = Vec::new();
     if session["origin"] == "dots-executor" {
         parts.push("Dots");
     }
-    if session["time"]["archived"].is_number() {
+    if is_removed(session) {
+        parts.push("Removed");
+    } else if session["time"]["archived"].is_number() {
         parts.push("Archived");
     }
     if !updated.is_empty() {
@@ -1702,6 +1742,13 @@ mod tests {
                 "time": {"updated": now - 3_600_000, "archived": now - 1_800_000},
             }),
             json!({
+                "id": "ses_dots_removed",
+                "title": "Removed dots thread",
+                "origin": "dots-executor",
+                "location": {"directory": "/srv/repo"},
+                "time": {"updated": now - 4_000_000, "archived": now - 2_000_000, "removed": now - 1_000_000},
+            }),
+            json!({
                 "id": "ses_unattributed_recent",
                 "title": "Normal looking title",
                 "origin": "dots-unattributed",
@@ -1775,8 +1822,9 @@ mod tests {
                 ("ses_dots_waiting", "Waiting for action"),
                 ("ses_dots_running", "Running"),
                 ("ses_dots_recent", "Recent"),
-                ("ses_dots_archived", "Recent"),
                 ("ses_plain_titled", "Recent"),
+                ("ses_dots_archived", "Archived"),
+                ("ses_dots_removed", "Removed"),
             ]
         );
 
@@ -1802,6 +1850,10 @@ mod tests {
         assert_eq!(
             option("Old dots thread").description.as_deref(),
             Some("Dots · Archived · 1 hr ago")
+        );
+        assert_eq!(
+            option("Removed dots thread").description.as_deref(),
+            Some("Dots · Removed · 1 hr ago")
         );
         assert_eq!(
             option("Dots · unattributed").description.as_deref(),
@@ -2111,6 +2163,199 @@ mod tests {
                 .iter()
                 .all(|item| field(item, "id") != Some("ses_drop")),
             "confirmed delete must remove the Session from the list immediately"
+        );
+    }
+
+    #[test]
+    fn session_description_distinguishes_removed_from_archived() {
+        let archived = json!({
+            "id": "ses_arch",
+            "title": "Archived chat",
+            "time": {"updated": 1, "archived": 2},
+        });
+        let removed = json!({
+            "id": "ses_rem",
+            "title": "Removed chat",
+            "origin": "dots-executor",
+            "time": {"updated": 1, "archived": 2, "removed": 3},
+        });
+        assert_eq!(
+            session_description(&archived, "1 hr ago"),
+            "Archived · 1 hr ago"
+        );
+        assert_eq!(
+            session_description(&removed, "1 hr ago"),
+            "Dots · Removed · 1 hr ago"
+        );
+        assert!(is_removed(&removed));
+        assert!(!is_removed(&archived));
+    }
+
+    #[test]
+    fn archive_dialog_supports_reversible_workspace_removal_distinct_from_archive_and_delete() {
+        let mut app = crate::browse::sample();
+        app.list = vec![
+            json!({"id": "ses_active", "title": "Active chat", "time": {"updated": 2}}),
+            json!({"id": "ses_removed", "title": "Removed chat", "time": {"updated": 1, "archived": 1, "removed": 1}}),
+        ];
+        app.modal = Modal::Sessions(Select {
+            selected: 0,
+            ..Select::default()
+        });
+        let size = (100, 30);
+        assert!(matches!(key(&mut app, Key::Ctrl('a'), size), Next::None));
+        let rendered = panel(&app, &Select::default(), size)
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Archive or remove session"), "{rendered}");
+        assert!(rendered.contains("Cancel"), "{rendered}");
+        assert!(rendered.contains("Archive"), "{rendered}");
+        assert!(rendered.contains("Remove from workspace"), "{rendered}");
+        assert!(matches!(key(&mut app, Key::Tab, size), Next::None));
+        assert!(matches!(
+            key(&mut app, Key::Enter, size),
+            Next::Op(Op::RemoveWorkspace(ref id)) if id == "ses_active"
+        ));
+        assert!(matches!(key(&mut app, Key::Ctrl('a'), size), Next::None));
+        assert!(matches!(key(&mut app, Key::BackTab, size), Next::None));
+        assert!(matches!(key(&mut app, Key::Enter, size), Next::None));
+        assert!(matches!(key(&mut app, Key::Ctrl('a'), size), Next::None));
+        assert!(matches!(key(&mut app, Key::Down, size), Next::None));
+        assert!(matches!(key(&mut app, Key::Up, size), Next::None));
+        assert!(matches!(
+            key(&mut app, Key::Enter, size),
+            Next::Op(Op::Archive(ref id)) if id == "ses_active"
+        ));
+
+        let shown = archive_panel("Active chat", 1, size);
+        let base_row = shown.y + shown.lines.len() - 3;
+        let col = shown.x + 6;
+        for (offset, expected) in [(0, 0_u8), (1, 1_u8), (2, 2_u8)] {
+            app.switcher.archiving = Some(("ses_active".into(), "Active chat".into(), 1));
+            assert_eq!(
+                click(&mut app, size, (base_row + offset, col)),
+                Some(Key::Enter)
+            );
+            assert_eq!(
+                app.switcher.archiving.as_ref().map(|(_, _, c)| *c),
+                Some(expected)
+            );
+        }
+
+        app.switcher.archiving = None;
+        app.modal = Modal::Sessions(Select {
+            selected: 1,
+            ..Select::default()
+        });
+        assert!(matches!(
+            key(&mut app, Key::Ctrl('a'), size),
+            Next::Op(Op::Unarchive(ref id)) if id == "ses_removed"
+        ));
+    }
+
+    #[compio::test]
+    async fn perform_sends_removed_true_only_for_workspace_removal() {
+        let (client, mut peer) = crate::testing::peer().await;
+        let location = Location {
+            directory: "/srv/repo".into(),
+            workspace_id: None,
+        };
+        let deadline = Duration::from_secs(2);
+
+        let (archived, archive_call) = timeout(
+            deadline,
+            futures_util::join!(
+                perform(
+                    &client,
+                    &location,
+                    Op::Archive("ses_arch".into()),
+                    Vec::new()
+                ),
+                peer.answer(json!({"data": {}}))
+            ),
+        )
+        .await
+        .expect("archive timed out");
+        assert!(matches!(archived, Outcome::Changed(Op::Archive(_), Ok(()))));
+        assert_eq!(
+            archive_call,
+            (
+                "session.archive".to_owned(),
+                json!({"params": {"sessionID": "ses_arch"}})
+            )
+        );
+
+        let (removed, remove_call) = timeout(
+            deadline,
+            futures_util::join!(
+                perform(
+                    &client,
+                    &location,
+                    Op::RemoveWorkspace("ses_rem".into()),
+                    Vec::new()
+                ),
+                peer.answer(json!({"data": {}}))
+            ),
+        )
+        .await
+        .expect("workspace removal timed out");
+        assert!(matches!(
+            removed,
+            Outcome::Changed(Op::RemoveWorkspace(_), Ok(()))
+        ));
+        assert_eq!(
+            remove_call,
+            (
+                "session.archive".to_owned(),
+                json!({"params": {"sessionID": "ses_rem"}, "payload": {"removed": true}})
+            )
+        );
+
+        let (restored, unarchive_call) = timeout(
+            deadline,
+            futures_util::join!(
+                perform(
+                    &client,
+                    &location,
+                    Op::Unarchive("ses_rem".into()),
+                    Vec::new()
+                ),
+                peer.answer(json!({"data": {}}))
+            ),
+        )
+        .await
+        .expect("unarchive timed out");
+        assert!(matches!(
+            restored,
+            Outcome::Changed(Op::Unarchive(_), Ok(()))
+        ));
+        assert_eq!(
+            unarchive_call,
+            (
+                "session.unarchive".to_owned(),
+                json!({"params": {"sessionID": "ses_rem"}})
+            )
+        );
+
+        let (deleted, delete_call) = timeout(
+            deadline,
+            futures_util::join!(
+                perform(&client, &location, Op::Delete("ses_del".into()), Vec::new()),
+                peer.answer(json!({"data": {}}))
+            ),
+        )
+        .await
+        .expect("delete timed out");
+        assert!(matches!(deleted, Outcome::Changed(Op::Delete(_), Ok(()))));
+        assert_eq!(
+            delete_call,
+            (
+                "session.remove".to_owned(),
+                json!({"params": {"sessionID": "ses_del"}})
+            )
         );
     }
 }

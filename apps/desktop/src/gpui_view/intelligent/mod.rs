@@ -14,6 +14,7 @@ mod raster;
 mod rollout;
 mod scene;
 mod state;
+mod viewer;
 mod viewport;
 
 use std::{
@@ -64,7 +65,9 @@ pub(crate) struct Blocks {
     disk: Option<persist::Disk>,
     runtime: Option<String>,
     dirty: HashSet<String>,
-    expanded: HashSet<String>,
+    transcript: Option<gpui::ScrollHandle>,
+    streaming: bool,
+    expanded: HashMap<String, Option<gpui::Point<gpui::Pixels>>>,
     asks: Vec<Ask>,
     sync: Option<Rc<dyn Fn(Outgoing)>>,
     retry_hook: Option<RetryHook>,
@@ -147,6 +150,11 @@ pub(crate) struct Incoming {
 
 #[derive(Default)]
 struct Parked {
+    runtime: Option<String>,
+    asks: Vec<Ask>,
+    carries: HashMap<String, Carry>,
+    bindings: HashMap<String, crate::scenario_sync::Key>,
+    claims: HashMap<(String, String), u64>,
     live: HashMap<String, Live>,
     specs: HashMap<String, Spec>,
     tables: HashSet<String>,
@@ -228,6 +236,7 @@ impl Blocks {
         self.surfaces.remove(&format!("{key}\u{1f}dial"));
         self.drags.remove(key);
         self.tables.remove(key);
+        self.expanded.remove(key);
     }
 
     fn resident(&self) -> usize {
@@ -254,32 +263,39 @@ impl Blocks {
         }
     }
 
-    fn enter(&mut self, session: &str) {
-        if self.session == session {
-            return;
-        }
+    fn switch(&mut self, session: &str, runtime: Option<String>) {
         self.flush();
         let leaving = Parked {
+            runtime: std::mem::replace(&mut self.runtime, runtime),
+            asks: std::mem::take(&mut self.asks),
+            carries: std::mem::take(&mut self.carries),
+            bindings: std::mem::take(&mut self.bindings),
+            claims: std::mem::take(&mut self.claims),
             live: std::mem::take(&mut self.live),
             specs: std::mem::take(&mut self.specs),
             tables: std::mem::take(&mut self.tables),
             order: std::mem::take(&mut self.order),
         };
         self.built.clear();
-        self.bindings.clear();
-        self.claims.clear();
+        self.notices.clear();
         self.surfaces.clear();
         self.drags.clear();
         self.entries.clear();
         self.expanded.clear();
-        self.asks.clear();
         let previous = std::mem::replace(&mut self.session, session.to_owned());
-        if !leaving.order.is_empty() {
+        if !leaving.order.is_empty() || !leaving.asks.is_empty() {
             self.parked.push_back((previous, leaving));
         }
-        if let Some(position) = self.parked.iter().position(|(id, _)| id == session)
+        if let Some(position) = self
+            .parked
+            .iter()
+            .position(|(id, parked)| id == session && parked.runtime == self.runtime)
             && let Some((_, parked)) = self.parked.remove(position)
         {
+            self.asks = parked.asks;
+            self.carries = parked.carries;
+            self.claims = parked.claims;
+            self.bindings = parked.bindings;
             self.live = parked.live;
             self.specs = parked.specs;
             self.tables = parked.tables;
@@ -300,7 +316,11 @@ impl Store {
     }
 
     pub(crate) fn enter(&self, session: &str) {
-        self.0.borrow_mut().enter(session);
+        let mut blocks = self.0.borrow_mut();
+        if blocks.session != session {
+            let runtime = blocks.runtime.clone();
+            blocks.switch(session, runtime);
+        }
     }
 
     pub(crate) fn attach(&self, path: std::path::PathBuf) {
@@ -314,9 +334,13 @@ impl Store {
 
     pub(crate) fn runtime(&self, runtime: &str) {
         let mut blocks = self.0.borrow_mut();
-        if blocks.runtime.as_deref() != Some(runtime) {
-            blocks.flush();
+        if blocks.runtime.is_none() {
             blocks.runtime = Some(runtime.to_owned());
+        } else if blocks.runtime.as_deref() != Some(runtime) {
+            let session = blocks.session.clone();
+            blocks.switch(&session, Some(runtime.to_owned()));
+            blocks.submitted.clear();
+            blocks.submissions.clear();
         }
     }
 
@@ -328,8 +352,14 @@ impl Store {
         let mut blocks = self.0.borrow_mut();
         blocks.submitted.retain(|(owner, _), _| owner != session);
         blocks.submissions.retain(|(owner, _)| owner != session);
+        let runtime = blocks.runtime.clone();
+        blocks
+            .parked
+            .retain(|(id, parked)| id != session || parked.runtime != runtime);
         if blocks.session == session {
             blocks.dirty.clear();
+            blocks.asks.clear();
+            blocks.carries.clear();
         }
         let Some(prefix) = blocks.record_key(session, "") else {
             return;
@@ -355,14 +385,24 @@ impl Store {
     }
 
     pub(crate) fn expanded(&self, key: &str) -> bool {
-        self.0.borrow().expanded.contains(key)
+        self.0.borrow().expanded.contains_key(key)
     }
 
     pub(crate) fn toggle_expanded(&self, key: &str) {
         let mut blocks = self.0.borrow_mut();
-        if !blocks.expanded.remove(key) {
-            blocks.expanded.insert(key.to_owned());
+        if let Some(origin) = blocks.expanded.remove(key) {
+            if let (Some(scroll), Some(offset)) = (&blocks.transcript, origin) {
+                scroll.set_offset(offset);
+            }
+            return;
         }
+        let origin = blocks
+            .specs
+            .get(key)
+            .and_then(|spec| spec.scene.as_ref())
+            .and(blocks.transcript.as_ref())
+            .map(gpui::ScrollHandle::offset);
+        blocks.expanded.insert(key.to_owned(), origin);
     }
 
     fn attach_ask(
@@ -576,17 +616,38 @@ impl Store {
         blocks.lineage_signature = Some(signature);
     }
 
-    pub(crate) fn detached_asks(&self, state: &crate::ui::State) -> Vec<Ask> {
+    fn ask_target_state(
+        blocks: &Blocks,
+        state: &crate::ui::State,
+        ask: &Ask,
+    ) -> (
+        crate::view::AnswerTargetState,
+        Option<crate::ui::AnswerTarget>,
+    ) {
+        let Some(key) = blocks.bindings.get(&ask.block) else {
+            return (crate::view::AnswerTargetState::Unavailable, None);
+        };
+        let target = crate::ui::AnswerTarget {
+            key: key.clone(),
+            revision: ask.revision,
+            part: ask.part.clone(),
+        };
+        let status = crate::view::answer_target_state(state, &blocks.session, &target);
+        (status, Some(target))
+    }
+
+    pub(crate) fn detached_asks(
+        &self,
+        state: &crate::ui::State,
+    ) -> Vec<(Ask, crate::view::AnswerTargetState)> {
         let blocks = self.0.borrow();
         blocks
             .asks
             .iter()
-            .filter(|ask| {
-                blocks.bindings.get(&ask.block).is_none_or(|key| {
-                    crate::view::answer_block(state, &blocks.session, key).is_none()
-                })
+            .filter_map(|ask| {
+                let (status, _) = Self::ask_target_state(&blocks, state, ask);
+                (status != crate::view::AnswerTargetState::Current).then(|| (ask.clone(), status))
             })
-            .cloned()
             .collect()
     }
 
@@ -595,24 +656,23 @@ impl Store {
         state: &crate::ui::State,
     ) -> Option<Vec<crate::ui::AnswerTarget>> {
         let mut blocks = self.0.borrow_mut();
-        let targets = blocks
+        let checked: Vec<_> = blocks
             .asks
             .iter()
-            .map(|ask| {
-                Some(crate::ui::AnswerTarget {
-                    key: blocks.bindings.get(&ask.block)?.clone(),
-                    revision: ask.revision,
-                    part: ask.part.clone(),
-                })
-            })
-            .collect::<Option<Vec<_>>>();
-        let current = targets.as_ref().is_some_and(|targets| {
-            crate::view::answer_targets_current(state, &blocks.session, targets)
-        });
-        for ask in &mut blocks.asks {
+            .map(|ask| Self::ask_target_state(&blocks, state, ask))
+            .collect();
+        let mut targets = Vec::with_capacity(checked.len());
+        let mut all_current = true;
+        for (ask, (status, target)) in blocks.asks.iter_mut().zip(checked) {
+            let current = status == crate::view::AnswerTargetState::Current;
             ask.stale = (!current).then(|| crate::view::STALE_ANSWER.to_owned());
+            if current && let Some(target) = target {
+                targets.push(target);
+            } else {
+                all_current = false;
+            }
         }
-        targets.filter(|_| current)
+        all_current.then_some(targets)
     }
 
     pub(crate) fn answer_context(&self) -> String {
@@ -708,36 +768,51 @@ impl Store {
 
     pub(crate) fn prepare(&self, key: &str, spec: &Spec, revision: u32) {
         let mut blocks = self.0.borrow_mut();
-        let old = blocks.specs.get(key).cloned();
-        match blocks.live.get_mut(key) {
-            Some(live) if live.revision == revision => {}
-            Some(live) => {
+        if let Some(live) = blocks.live.get(key) {
+            if live.revision == revision && blocks.specs.get(key) == Some(spec) {
+                return;
+            }
+            let revision_changed = live.revision != revision;
+            let old = revision_changed
+                .then(|| blocks.specs.get(key).cloned())
+                .flatten();
+            if revision_changed && let Some(live) = blocks.live.get_mut(key) {
                 live.rebase(old.as_ref().unwrap_or(spec), spec, revision);
-                blocks.specs.insert(key.to_owned(), spec.clone());
             }
-            None => {
-                while blocks.resident() >= RESIDENT_BLOCKS {
-                    blocks.evict_oldest();
+            blocks.specs.insert(key.to_owned(), spec.clone());
+            for ask in blocks.asks.iter_mut().filter(|ask| ask.block == key) {
+                if crate::view::answer_target_matches(
+                    revision,
+                    spec,
+                    ask.revision,
+                    ask.part.as_deref(),
+                ) {
+                    ask.stale = None;
+                } else if ask.stale.is_none() {
+                    ask.stale = Some(crate::view::STALE_ANSWER.to_owned());
                 }
-                blocks.order.push_back(key.to_owned());
-                let mut live = Live::new(spec, revision);
-                let session = blocks.session.clone();
-                if let (Some(record), Some(disk)) =
-                    (blocks.record_key(&session, key), blocks.disk.as_ref())
-                {
-                    disk.restore(&record, &mut live, spec);
-                }
-                if live.touched.is_empty()
-                    && live.inspection.selected == live.initial
-                    && live.saved.is_empty()
-                    && blocks.carry_submitted(key, &mut live, spec)
-                {
-                    blocks.dirty.insert(key.to_owned());
-                }
-                blocks.live.insert(key.to_owned(), live);
-                blocks.specs.insert(key.to_owned(), spec.clone());
             }
+            return;
         }
+        while blocks.resident() >= RESIDENT_BLOCKS {
+            blocks.evict_oldest();
+        }
+        blocks.order.push_back(key.to_owned());
+        let mut live = Live::new(spec, revision);
+        let session = blocks.session.clone();
+        if let (Some(record), Some(disk)) = (blocks.record_key(&session, key), blocks.disk.as_ref())
+        {
+            disk.restore(&record, &mut live, spec);
+        }
+        if live.touched.is_empty()
+            && live.inspection.selected == live.initial
+            && live.saved.is_empty()
+            && blocks.carry_submitted(key, &mut live, spec)
+        {
+            blocks.dirty.insert(key.to_owned());
+        }
+        blocks.live.insert(key.to_owned(), live);
+        blocks.specs.insert(key.to_owned(), spec.clone());
     }
 
     pub(crate) fn set(&self, key: &str, spec: &Spec, input: &str, value: Value) {
@@ -1198,6 +1273,9 @@ impl Store {
 
     pub(crate) fn reset(&self, key: &str, spec: &Spec) {
         self.with(key, |live, _| live.reset(spec));
+        for input in &spec.inputs {
+            self.cancel_entry(key, &input.id);
+        }
         self.touch(key);
     }
 
@@ -1440,9 +1518,103 @@ pub fn record_submission(ui: &super::TranscriptUi, message: &str) {
     store(ui).submit_asks(message);
 }
 
+pub(crate) fn snapshot_asks(
+    ui: &super::TranscriptUi,
+) -> (Vec<Ask>, Vec<(String, crate::scenario_sync::Key)>) {
+    let store = store(ui);
+    let blocks = store.0.borrow();
+    let asks = blocks.asks.clone();
+    let mut bindings = Vec::new();
+    for ask in &asks {
+        if let Some(key) = blocks.bindings.get(&ask.block)
+            && !bindings.iter().any(|(block, _)| block == &ask.block)
+        {
+            bindings.push((ask.block.clone(), key.clone()));
+        }
+    }
+    (asks, bindings)
+}
+
+pub(crate) fn has_asks_for_session(ui: &super::TranscriptUi, session: &str) -> bool {
+    let store = store(ui);
+    let blocks = store.0.borrow();
+    if blocks.session == session {
+        return !blocks.asks.is_empty();
+    }
+    blocks.parked.iter().any(|(id, parked)| {
+        id == session && parked.runtime == blocks.runtime && !parked.asks.is_empty()
+    })
+}
+
+pub(crate) fn restore_stale_asks(
+    ui: &super::TranscriptUi,
+    session: &str,
+    asks: Vec<Ask>,
+    bindings: Vec<(String, crate::scenario_sync::Key)>,
+) -> bool {
+    if asks.is_empty() {
+        return false;
+    }
+    let store = store(ui);
+    let mut blocks = store.0.borrow_mut();
+    let restored: Vec<Ask> = asks
+        .into_iter()
+        .map(|mut ask| {
+            ask.stale = Some(crate::view::STALE_ANSWER.to_owned());
+            ask
+        })
+        .collect();
+    if blocks.session == session {
+        if !blocks.asks.is_empty() {
+            return false;
+        }
+        for (block, key) in bindings {
+            blocks.bindings.entry(block).or_insert(key);
+        }
+        blocks.asks = restored;
+        return true;
+    }
+    let runtime = blocks.runtime.clone();
+    let position = blocks
+        .parked
+        .iter()
+        .position(|(id, parked)| id == session && parked.runtime == runtime);
+    let parked = if let Some(index) = position {
+        &mut blocks.parked[index].1
+    } else {
+        blocks.parked.push_back((
+            session.to_owned(),
+            Parked {
+                runtime,
+                ..Default::default()
+            },
+        ));
+        &mut blocks.parked.back_mut().expect("pushed parked session").1
+    };
+    if !parked.asks.is_empty() {
+        return false;
+    }
+    for (block, key) in bindings {
+        parked.bindings.entry(block).or_insert(key);
+    }
+    parked.asks = restored;
+    true
+}
+
 pub fn observe_runtime(ui: &super::TranscriptUi, state: &crate::ui::State) {
+    let store = store(ui);
+    {
+        let mut blocks = store.0.borrow_mut();
+        blocks.transcript = Some(ui.scroll().clone());
+        blocks.streaming = state
+            .chat
+            .session
+            .as_ref()
+            .is_some_and(|session| session.running)
+            || matches!(&state.chat.transcript, crate::ui::Read::Ready(messages) if messages.value.last().is_some_and(|message| message.streaming));
+    }
     if let crate::ui::Read::Ready(messages) = &state.chat.transcript {
-        store(ui).observe_transcript(state.chat.selected_session.as_deref(), &messages.value);
+        store.observe_transcript(state.chat.selected_session.as_deref(), &messages.value);
     }
     let runtime = match state.connection.mode {
         Some(crate::ui::Mode::Own) => "own".to_owned(),
@@ -1456,7 +1628,7 @@ pub fn observe_runtime(ui: &super::TranscriptUi, state: &crate::ui::State) {
         ),
         None => return,
     };
-    store(ui).runtime(&runtime);
+    store.runtime(&runtime);
 }
 
 pub(crate) fn forget_session(ui: &super::TranscriptUi, session: &str) {
@@ -1578,13 +1750,16 @@ impl gpui::RenderOnce for TimelineInspector {
             stale: false,
         };
         let stage = built.map(|built| {
-            div().w(px(260.)).flex_none().child(viewport::viewport(
-                &block_view,
-                built,
-                132.,
-                window,
-                cx,
-            ))
+            let focus = window
+                .use_keyed_state(format!("scene-focus-{}", self.key), cx, |_, cx| {
+                    cx.focus_handle().tab_stop(true)
+                })
+                .read(cx)
+                .clone();
+            div()
+                .w(px(260.))
+                .flex_none()
+                .child(viewport::viewport(&block_view, built, 132., focus))
         });
         let slider = spec.inputs.iter().find_map(|input| match &input.control {
             Control::Slider { min, max, step, .. } => Some((input, *min, *max, *step)),
@@ -2984,6 +3159,28 @@ mod tests {
         store.retry_update("msg_45-bike");
         assert_eq!(seen.borrow().as_slice(), &["msg_45-bike"]);
         assert!(store.notice("msg_45-bike").is_none());
+    }
+
+    #[test]
+    fn an_unsent_part_follows_its_session_but_not_another_runtime_or_a_purge() {
+        let lens = lens("ses_one");
+        let store = lens.store;
+        store.runtime("own");
+        store.ask_part(&lens.key, &lens.source, "front-element");
+        let draft = store.answer_context();
+        assert!(!draft.is_empty());
+        store.enter("ses_two");
+        assert!(store.answer_context().is_empty());
+        store.enter("ses_one");
+        assert_eq!(store.answer_context(), draft);
+        store.runtime("shared");
+        assert!(store.answer_context().is_empty());
+        store.runtime("own");
+        assert_eq!(store.answer_context(), draft);
+        store.enter("ses_two");
+        store.purge_session("ses_one");
+        store.enter("ses_one");
+        assert!(store.answer_context().is_empty());
     }
 
     #[test]

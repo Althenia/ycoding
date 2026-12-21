@@ -1,7 +1,27 @@
 import { describe, expect, test } from "bun:test"
 import type { SessionView } from "../projection"
 import type { SessionInfoView } from "../store"
-import { settingsSessionReturn, activeWorkspaceTool, companionEdgeForDisplay, groupRailSessions, isMeetingOpenOnDevice, missingCapabilityKeys, readCapabilityMap, routePanelExitMs, reconcilePresence, remoteActivityDestinations, sessionChips, sessionFilterCounts, sessionRowSignal, settlePresence, shouldAutoOpenCompanion, transcriptContextMessages, visibleCarouselSessions } from "./shell-model"
+import {
+  settingsSessionReturn,
+  activeWorkspaceTool,
+  companionEdgeForDisplay,
+  groupRailSessions,
+  isMeetingOpenOnDevice,
+  missingCapabilityKeys,
+  readCapabilityMap,
+  resolveSettingsCatalogTarget,
+  routePanelExitMs,
+  reconcilePresence,
+  remoteActivityDestinations,
+  screenRouteHash,
+  sessionChips,
+  sessionFilterCounts,
+  sessionRowSignal,
+  settlePresence,
+  shouldAutoOpenCompanion,
+  transcriptContextMessages,
+  visibleCarouselSessions,
+} from "./shell-model"
 
 test("closing restored Settings only reopens the original owner's Session on the same machine", () => {
   const origin = { owner: "owner-1", session_id: "ses_1", device_id: "dev_2", notice_id: "ntc_3" }
@@ -311,5 +331,98 @@ describe("visibleCarouselSessions", () => {
     const sessions = [session({ id: "ses_stale", archived: true })]
     expect(visibleCarouselSessions(carousel, sessions).map((row) => row.id)).toEqual(["ses_keep"])
     expect(visibleCarouselSessions(undefined, sessions)).toEqual([])
+  })
+})
+
+describe("screenRouteHash", () => {
+  test("preserves screen/<n> hash for review-index cross-route navigation and omits hash for normal workspace jumps", () => {
+    expect(screenRouteHash(7, true)).toBe("screen/7")
+    expect(screenRouteHash(54, true)).toBe("screen/54")
+    expect(screenRouteHash(82, true)).toBe("screen/82")
+    expect(screenRouteHash(7, false)).toBeUndefined()
+    expect(screenRouteHash(54, false)).toBeUndefined()
+    expect(screenRouteHash(0, true)).toBeUndefined()
+    expect(screenRouteHash(136, true)).toBeUndefined()
+    expect(screenRouteHash(7.5, true)).toBeUndefined()
+  })
+})
+
+describe("resolveSettingsCatalogTarget", () => {
+  const groups = [{ id: "ws_current" }, { id: "ws_other" }]
+
+  test("prefers activeSessionID and falls back to same-owner same-device restored session", () => {
+    expect(
+      resolveSettingsCatalogTarget({
+        activeDeviceID: "dev_1",
+        ownerID: "owner_1",
+        activeSessionID: "ses_active",
+        settingsSession: { owner: "owner_1", session_id: "ses_saved", device_id: "dev_1" },
+        newSessionWorkspace: { deviceID: "dev_1", workspaceID: "ws_current" },
+        selectedWorkspaceID: "ws_other",
+        sessionGroups: groups,
+      }),
+    ).toEqual({ sessionID: "ses_active" })
+
+    expect(
+      resolveSettingsCatalogTarget({
+        activeDeviceID: "dev_1",
+        ownerID: "owner_1",
+        settingsSession: { owner: "owner_1", session_id: "ses_saved", device_id: "dev_1" },
+        selectedWorkspaceID: "ws_current",
+        sessionGroups: groups,
+      }),
+    ).toEqual({ sessionID: "ses_saved" })
+  })
+
+  test("resolves current-device workspace on direct settings navigation and rejects stale wrong-device or wrong-owner scope", () => {
+    expect(
+      resolveSettingsCatalogTarget({
+        activeDeviceID: "dev_1",
+        ownerID: "owner_1",
+        selectedWorkspaceID: "ws_current",
+        sessionGroups: groups,
+      }),
+    ).toEqual({ workspaceID: "ws_current" })
+
+    expect(
+      resolveSettingsCatalogTarget({
+        activeDeviceID: "dev_1",
+        ownerID: "owner_1",
+        newSessionWorkspace: { deviceID: "dev_1", workspaceID: "ws_brand_new" },
+        selectedWorkspaceID: "ws_current",
+        sessionGroups: groups,
+      }),
+    ).toEqual({ workspaceID: "ws_brand_new" })
+
+    expect(
+      resolveSettingsCatalogTarget({
+        activeDeviceID: "dev_2",
+        ownerID: "owner_1",
+        settingsSession: { owner: "owner_1", session_id: "ses_dev1", device_id: "dev_1" },
+        newSessionWorkspace: { deviceID: "dev_1", workspaceID: "ws_dev1" },
+        selectedWorkspaceID: "ws_stale_not_in_groups",
+        sessionGroups: groups,
+      }),
+    ).toBeUndefined()
+
+    expect(
+      resolveSettingsCatalogTarget({
+        activeDeviceID: "dev_1",
+        ownerID: "owner_2",
+        settingsSession: { owner: "owner_1", session_id: "ses_owner1", device_id: "dev_1" },
+        selectedWorkspaceID: "ws_current",
+        sessionGroups: groups,
+      }),
+    ).toEqual({ workspaceID: "ws_current" })
+
+    expect(
+      resolveSettingsCatalogTarget({
+        activeDeviceID: undefined,
+        ownerID: "owner_1",
+        activeSessionID: "ses_orphan",
+        selectedWorkspaceID: "ws_current",
+        sessionGroups: groups,
+      }),
+    ).toBeUndefined()
   })
 })

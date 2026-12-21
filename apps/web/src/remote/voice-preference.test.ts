@@ -143,3 +143,42 @@ test("clampVoicePreferences restricts cloud selections to the server-configured 
   const alreadyAligned = { ...defaultVoicePreferences, source: "device" as const, chat: "device" as const, provider: "geminiLive" as const }
   expect(clampVoicePreferences(alreadyAligned, googleReadiness)).toBe(alreadyAligned)
 })
+
+test("saved voice routes use the exact advertised account for chat and reject a stale reference without legacy fallback", () => {
+  const google = { provider: "google", model: "Live", label: "Studio", token: "a".repeat(64), selected: true } as const
+  const work = { provider: "openai", model: "Realtime", label: "Work", token: "b".repeat(64), selected: false } as const
+  const readiness = { ...readyGoogle, voiceRoutes: { choices: [google, work] } }
+  const draft = { ...defaultVoicePreferences, source: "openaiRealtime", chat: "openaiRealtime", provider: "openaiRealtime", routeToken: work.token } as const
+  const plan = voiceChatPlan(draft, "Studio Mac", readiness)
+  if (plan.kind !== "cloud") throw new Error("expected a cloud plan")
+  expect(plan.provider).toBe("openaiRealtime")
+  expect(plan.disclosure).toContain("Work")
+  expect(plan.disclosure).not.toContain(work.token)
+  expect(plan.profile).toBeUndefined()
+  expect(voiceSelection(draft, plan.provider, plan.routeToken)).toMatchObject({ voice: "vesper", routeToken: work.token })
+  expect(voiceChatPlan(draft, "Studio Mac", { ...readiness, voiceRoutes: { choices: [google] } }).kind).toBe("disabled")
+  expect(voiceChatPlan(draft, "Studio Mac", readyGoogle).kind).toBe("disabled")
+  expect(voiceChatPlan(defaultVoicePreferences, "Studio Mac", { ...readiness, voiceRoutes: { choices: [] } }).kind).toBe("disabled")
+})
+
+test("runtime-specific choices restore after reconnect without leaking account references to another device or legacy settings", () => {
+  const storage = memory()
+  const first = { ...defaultVoicePreferences, routeToken: "b".repeat(64), persona: "guide" as const }
+  const second = { ...defaultVoicePreferences, routeToken: "a".repeat(64), persona: "coach" as const }
+  expect(saveVoicePreferences(storage, first, "owner:first")).toBe(true)
+  expect(saveVoicePreferences(storage, second, "owner:second")).toBe(true)
+  expect(readVoicePreferences(storage, "owner:first")).toEqual(first)
+  expect(readVoicePreferences(storage, "owner:second")).toEqual(second)
+  expect(readVoicePreferences(storage, "other:first")).toEqual(defaultVoicePreferences)
+  expect(readVoicePreferences(storage)).toEqual(defaultVoicePreferences)
+  expect(saveVoicePreferences(storage, first)).toBe(false)
+})
+
+test("a provider without an explicit account selection cannot silently fall back to a different paid provider", () => {
+  const selected = { provider: "google", model: "Live", label: "Studio", token: "a".repeat(64), selected: true } as const
+  const other = { provider: "openai", model: "Realtime", label: "Work", token: "b".repeat(64), selected: false } as const
+  const readiness = { ...readyGoogle, voiceRoutes: { choices: [selected, other] } }
+  const pending = { ...defaultVoicePreferences, source: "openaiRealtime", provider: "openaiRealtime", chat: "openaiRealtime" } as const
+  expect(voiceChatPlan(pending, "Studio Mac", readiness).kind).toBe("disabled")
+  expect(voiceChatPlan(defaultVoicePreferences, "Studio Mac", readiness)).toMatchObject({ kind: "cloud", routeToken: selected.token })
+})

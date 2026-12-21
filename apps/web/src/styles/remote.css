@@ -2382,3 +2382,122 @@ form .request__actions .button--secondary {
 }
 .companion [role="tabpanel"]:not([hidden]) { animation: yc-motion-fade var(--yc-motion-effect-dur) var(--yc-motion-ease) both, yc-motion-rise var(--yc-motion-spatial-dur) var(--yc-motion-ease) both; }
 @media (max-width: 767px), (pointer: coarse) { .session-search .input { font-size:var(--yc-size-md); } }
+
+.app.app--audio .workspace__main > .workspace__scroll:has(> .audio-page) {
+  padding: 0;
+  scrollbar-gutter: auto;
+  overflow-y: auto;
+}
+.app.app--audio .workspace__scroll > .audio-page { inline-size: 100%; max-inline-size: none; }
+.app.app--audio .workspace__main > :is(.conversation-jump-slot, .composer-resident, .subagent-resident) { display: none; }
+.audio-bar, .audio-bar__tools, .audio-bar button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--yc-ink-secondary);
+  font: 500 15px/1.4 var(--yc-font-sans);
+}
+.audio-bar {
+  padding-inline: clamp(14px, 2vw, 35px);
+  block-size: var(--yc-header-h);
+  border-block-end: var(--yc-border-width) solid var(--yc-line-divider);
+  background: var(--yc-plane-chrome);
+}
+.audio-bar__tools { margin-inline-start: auto; }
+.audio-bar button {
+  border: 0;
+  background: transparent;
+  border-radius: var(--yc-radius-control);
+  padding: 0 10px;
+  min-block-size: 38px;
+  justify-content: center;
+  transition: background-color var(--yc-dur-quick) var(--yc-ease-workbench), transform var(--yc-dur-quick) var(--yc-ease-workbench);
+}
+.audio-bar button.audio-bar__brand { padding-inline-start: 0; color: var(--yc-ink); font-size: 18px; }
+@media (hover: hover) { .audio-bar button:hover { background: var(--yc-plane-hover); color: var(--yc-ink); } }
+.audio-bar button:active { transform: scale(.966); }
+.audio-bar button:focus-visible { outline: 2px solid var(--yc-focus); outline-offset: 2px; }
+.audio-voices { inline-size: min(1044px, 89%); margin-inline: auto; padding-block: clamp(31px, 5.8vh, 69px) 35px; }
+.audio-voices h1 { margin: 0; color: var(--yc-ink); font: 540 33px/40px var(--yc-font-sans); letter-spacing: -.04em; }
+.audio-voices .voice-page { position: relative; gap: 0; }
+.audio-voices .voice-page__intro { padding-block: 11px 29px; }
+.audio-voices .voice-page__intro p { font: 450 16px/23px var(--yc-font-sans); }
+.audio-voices .voice-page__selected {
+  position: absolute;
+  inset: -29px 0 auto auto;
+  max-inline-size: 48%;
+  background: transparent;
+  padding: 0;
+  border: 0;
+  font: 500 15px/22px var(--yc-font-sans);
+  overflow-wrap: anywhere;
+}
+.audio-voices .voice-page__grid { padding-block-start: 32px; }
+.app--audio .audio-page .meeting-home { padding-block-start: 1px; }
+.app--audio .audio-page .meeting-home__hero h1 { margin-block-start: 1px; font-size: 35px; line-height: 42px; }
+.app--audio .meeting-home__hero .meeting-source-row .button { min-block-size: 40px; }
+.app--audio .meeting-head__title { flex: 1; flex-wrap: nowrap; }
+.app--audio .meeting-head__tools { flex: none; }
+.app--audio .meeting-head__title button { flex: none; }
+.app--audio .meeting-head__title h1 { min-inline-size: 0; }
+.app--audio .meeting-head__title .meeting-bookmark { margin-inline-start: auto; }
+.app--audio .meeting-head__tools:empty { display: none; }
+.app--audio .meeting-head .button--icon { min-block-size: 40px; block-size: 40px; }
+.app--audio .meeting-head__title .button--small { min-block-size: 40px; }
+.audio-access .preferences__body { padding: clamp(26px,4vw,55px) clamp(22px,5.1vw,100px) 72px; scrollbar-gutter: auto; }
+.audio-access .preferences__inner { max-inline-size: 945px; }
+.audio-access .preferences__heading { margin-block-end: 25px; }
+.audio-access .preferences__heading h1 { margin-block-start: 8px; }
+.audio-access__group { color: var(--yc-ink-tertiary); text-transform: uppercase; font: 12px/16px var(--yc-font-mono); letter-spacing: .015em; }
+.audio-access .preferences__rail h3 { font-size: 11px; letter-spacing: .065em; }
+.audio-access .preferences__rail nav button { font-size: 14.5px; }
+.audio-access .preferences__rail > button svg:last-child { margin-inline-start: auto; }
+.audio-access .meeting-page { inline-size: 100%; padding: 0; }
+.audio-access .meeting-translation__head > :is(h1, span) { display: none; }
+.audio-access .meeting-page-host, .audio-access .meeting-surface { background: transparent; min-block-size: 0; }
+.audio-access .mac-setup__band { min-block-size: 154px; justify-content: center; }
+@media (max-width: 1023px) {
+  .audio-bar__tools button span { display: none; }
+  .audio-bar__tools button { inline-size: 40px; }
+  .audio-voices, .app--audio .audio-page > .meeting-page-host .meeting-page { inline-size: 93%; }
+}
+@media (min-width: 768px) and (max-width: 1023px) {
+  .audio-voices { padding-block-start: 24px; }
+  .audio-voices .voice-page__grid { padding-block-start: 20px; }
+  .audio-voices .voice-page__intro { padding-block-end: 16px; }
+  .app--audio .audio-page > .meeting-page-host .meeting-page { padding-block-start: 20px; gap: 16px; }
+}
+@media (max-width: 767px) {
+  .audio-voices { inline-size: min(555px, 92%); padding-block-start: 47px; }
+  .audio-voices h1 { font-size: 26px; line-height: 30px; }
+  .audio-voices .voice-page__grid { padding-block-start: 21px; }
+  .app--audio .meeting-head__title { gap: 2px; }
+  .app--audio .meeting-head__title .button--small, .app--audio .meeting-head__tools .button--small { padding-inline: 8px; }
+  .app--audio .meeting-head .meeting-action-label { position: absolute; clip-path: inset(50%); inline-size: 1px; block-size: 1px; overflow: hidden; }
+  .app--audio .audio-page .meeting-home__hero h1 { font-size: 29px; line-height: 35px; }
+  .app--audio .audio-page .meeting-home__hero .meeting-source-row { gap: 4px; }
+  .app--audio .audio-page .meeting-home__hero .meeting-source-row button { font-size: 14px; padding-inline: 5px; gap: 6px; }
+  .audio-access .preferences__body { padding: 24px 18px 50px; }
+  .audio-access .preferences__heading { margin-block-end: 14px; }
+  .audio-access .preferences__back { min-block-size: 32px; }
+  .audio-access .preferences__inner h1 { font-size: 25px; }
+}
+@media (max-width: 639px) {
+  .audio-bar :is(.audio-bar__trail, .audio-bar__brand span) { display: none; }
+  .audio-bar__tools { gap: 4px; }
+  .audio-voices .voice-page__intro { flex-direction: column; align-items: flex-start; gap: 11px; padding-block: 4px 17px; }
+  .audio-voices .voice-page__intro p { font-size: 13px; line-height: 19px; }
+  .audio-voices .voice-page__selected { position: static; max-inline-size: 100%; margin-block-end: 30px; font-size: 13px; line-height: 18px; }
+  .app--audio .audio-page > .meeting-page-host .meeting-page { padding-block-start: 17px; gap: 14px; }
+  .app--audio .meeting-head { flex-wrap: nowrap; gap: 2px; }
+  .app--audio .meeting-head h1 { font-size: 23px; }
+  .app--audio .meeting-head .button { min-inline-size: 36px; padding-inline: 4px; }
+  .app--audio .meeting-head__tools { gap: 2px; }
+  .audio-bar__tools button { inline-size: 33px; padding: 0; }
+}
+@media (pointer: coarse) {
+  .audio-bar button { min-inline-size: 44px; min-block-size: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .audio-bar button, .audio-bar button:active { transform: none; }
+}

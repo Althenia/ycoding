@@ -161,6 +161,8 @@ pub enum Query {
     Changes,
     Context,
     Accounting(Account),
+    ChildContext(String),
+    DockProjects(crate::usage::LedgerRange),
     Bridges,
 }
 
@@ -197,6 +199,13 @@ impl Metric {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ChildContext {
+    pub report: Option<ContextReport>,
+    pub cache: Option<StepCache>,
+    pub cost: Option<crate::usage::Spend>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub owner: Owner,
     pub activity: Read<Activity>,
@@ -204,6 +213,11 @@ pub struct Snapshot {
     pub shell: Read<ShellOutput>,
     pub changes: Read<Changes>,
     pub context: Read<Context>,
+    pub(crate) child_context: Option<(String, Read<ChildContext>)>,
+    pub(crate) projects: Option<(
+        crate::usage::LedgerRange,
+        Read<Vec<crate::usage::ReportBar>>,
+    )>,
     pub(crate) accounting: [Metric; 3],
     pub(crate) cost_children: Vec<String>,
     latest_autonomy: Option<(u64, serde_json::Value)>,
@@ -246,6 +260,8 @@ impl Snapshot {
             shell: Read::Unavailable,
             changes: Read::Unavailable,
             context: Read::Unavailable,
+            child_context: None,
+            projects: None,
             accounting: Default::default(),
             cost_children: vec![],
             latest_autonomy: None,
@@ -260,6 +276,8 @@ impl Snapshot {
                 *self = Self::new(owner);
                 return;
             }
+            self.child_context = None;
+            self.projects = None;
             self.owner = owner;
             self.latest_autonomy = None;
             self.policy_pending = true;
@@ -735,6 +753,8 @@ pub struct ContextPoint {
     pub limit: Option<u64>,
     pub time: Option<u64>,
     pub marker: Option<&'static str>,
+    pub compaction_tokens: Option<(u64, u64)>,
+    pub job_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -791,8 +811,15 @@ pub(crate) fn retained_messages(items: &[serde_json::Value]) -> Vec<RetainedMess
 }
 
 impl ContextPoint {
+    pub(crate) fn is_compaction(&self) -> bool {
+        self.marker == Some("Compaction")
+    }
+
     pub(crate) fn detail(&self) -> String {
         let step = self.step;
+        if self.is_compaction() && self.used.is_none() {
+            return format!("Turn {step} · Compaction · No measurement");
+        }
         match (self.used, self.limit) {
             (Some(used), Some(limit)) => {
                 let mut detail = format!(
@@ -1165,6 +1192,100 @@ mod tests {
     use crate::ui;
 
     #[test]
+    fn child_context_stays_bound_to_the_current_activity_and_owner() {
+        let owner = Owner {
+            revision: 7,
+            generation: 2,
+            session: "parent".into(),
+        };
+        let mut snapshot = Snapshot::new(owner.clone());
+        let child = |id: &str| crate::workspace::Child {
+            session_id: id.into(),
+            title: "Same name".into(),
+            status: "running".into(),
+            agent: None,
+            model: None,
+            provider: None,
+            variant: None,
+            profile: None,
+            created: None,
+            updated: None,
+            progress: None,
+            question: None,
+            background: true,
+        };
+        let activity = |children| Activity {
+            children,
+            shells: Vec::new(),
+            total: 2,
+            active_total: 2,
+            subagent_next: None,
+            unattributed_shell_count: 0,
+        };
+        snapshot.finish(Output::Activity(Ok(activity(vec![child("a"), child("b")]))));
+        let a = Query::ChildContext("a".into());
+        let b = Query::ChildContext("b".into());
+        assert!(!snapshot.begin(&Query::ChildContext("stranger".into())));
+        assert!(snapshot.begin(&a));
+        assert!(snapshot.begin(&b));
+        snapshot.finish(Output::ChildContext(
+            "a".into(),
+            Err(crate::workspace::INVALID_DATA),
+        ));
+        assert!(matches!(snapshot.child_context.as_ref(), Some((id, Read::Loading)) if id == "b"));
+        snapshot.finish(Output::Activity(Ok(activity(vec![child("a")]))));
+        snapshot.finish(Output::ChildContext(
+            "b".into(),
+            Err(crate::workspace::INVALID_DATA),
+        ));
+        assert!(snapshot.child_context.is_none());
+        assert!(snapshot.begin(&a));
+        snapshot.rebind_owner(Owner {
+            revision: 8,
+            ..owner
+        });
+        assert!(snapshot.child_context.is_none());
+        assert_eq!(snapshot.projects, None);
+    }
+
+    #[test]
+    fn project_report_is_independent_of_child_and_accounting_read_slots() {
+        let projects = Query::DockProjects(crate::usage::LedgerRange::Days7);
+        let child = Query::ChildContext("a".into());
+        let mut slots = vec![
+            Query::Activity.slot(),
+            Query::Shell {
+                id: "s".into(),
+                cursor: None,
+            }
+            .slot(),
+            Query::Changes.slot(),
+            Query::Context.slot(),
+            Query::Bridges.slot(),
+            child.slot(),
+            projects.slot(),
+        ];
+        slots.extend(Account::ALL.map(|account| Query::Accounting(account).slot()));
+        slots.sort_unstable();
+        assert_eq!(slots, (0..Query::SLOTS).collect::<Vec<_>>());
+        let mut snapshot = Snapshot::new(Owner {
+            revision: 7,
+            generation: 2,
+            session: "owner".into(),
+        });
+        assert!(snapshot.begin(&projects));
+        assert!(snapshot.begin(&Query::DockProjects(crate::usage::LedgerRange::Weeks4)));
+        snapshot.finish(Output::DockProjects(
+            crate::usage::LedgerRange::Days7,
+            Ok(Vec::new()),
+        ));
+        assert_eq!(
+            snapshot.projects,
+            Some((crate::usage::LedgerRange::Weeks4, Read::Loading))
+        );
+    }
+
+    #[test]
     fn executor_navigation_uses_current_reported_parent_and_children() {
         fn row(id: &str, parent: Option<&str>) -> crate::ui::SessionRow {
             crate::ui::SessionRow {
@@ -1175,6 +1296,8 @@ mod tests {
                 origin: None,
                 activity: 0,
                 archived: false,
+                removed: false,
+                removed: false,
                 pinned: false,
                 ordinary: true,
                 status_known: true,
@@ -1935,6 +2058,7 @@ mod tests {
                     origin: None,
                     activity: 0,
                     archived: false,
+                    removed: false,
                     pinned: false,
                     ordinary: true,
                     status_known: true,
@@ -2347,6 +2471,7 @@ mod tests {
             origin: None,
             activity: 0,
             archived: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known: true,

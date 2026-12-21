@@ -22,6 +22,38 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.4.1-local.1",
+    date: "2026-12-20",
+    title: "Local candidate: workbench views, queued-input editing, route discovery and Session fixes",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Expanded Web and Desktop workbench surfaces for Board lanes, Files, Meeting, Office, Voice & audio, Projects, Teams, Activity, Usage, Pending inputs, Recall and Management views.",
+      },
+      {
+        tag: "Added",
+        text: "In the terminal, queued user inputs that carry an edit revision can be edited in place through the Edit queued message modal and Pending inputs dialog without withdrawing the input or replacing the composer draft.",
+      },
+      {
+        tag: "Changed",
+        text: "Meeting and Voice readiness are reported independently, so Settings → Voice & audio can offer both configured OpenAI and Google cloud API-key profiles when route discovery is enabled while keeping unavailable controls visible with their setup message.",
+      },
+      {
+        tag: "Fixed",
+        text: "Meeting history is listed in the Sessions panel on Web and Desktop.",
+      },
+      {
+        tag: "Fixed",
+        text: "The Sessions panel keeps its workspace scope while a Session loads, and new Sessions start in that workspace.",
+      },
+      {
+        tag: "Fixed",
+        text: "Drafts whose referenced answer left the conversation are held instead of being discarded on Web and Desktop.",
+      },
+    ],
+  },
+  {
     version: "0.4.0",
     date: "2026-12-19",
     title: "Interactive Desktop and Web workspace, Live Control, green Geist Pixel and safety fixes",

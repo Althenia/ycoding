@@ -56,7 +56,8 @@ export function replySource(view: SessionView | undefined, replyID: string, bloc
   const prompt = at < 0 ? undefined : messages.slice(0, at).findLast(message => message.kind === "user")
   if (prompt?.kind !== "user") return undefined
   return sources().findLast(entry => entry.promptID === prompt.id && entry.blockID === blockID && entry.messageID !== replyID && entry.owner.accountID === owner?.accountID
-    && entry.owner.deviceID === owner.deviceID && entry.owner.sessionID === owner.sessionID && messages.some(message => message.id === entry.messageID))
+    && entry.owner.deviceID === owner.deviceID && entry.owner.sessionID === owner.sessionID && entry.owner.sourceEpoch === view?.sourceEpoch
+    && messages.some(message => message.id === entry.messageID))
 }
 
 export function carried(source: ReplySource, reply: Spec): { readonly values: Values; readonly selected?: string } {

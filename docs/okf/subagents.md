@@ -23,7 +23,7 @@ sources:
   resource: repo:///docs/architecture.md
 generated:
   by: agent:ycoding
-  at: '2026-12-15T14:04:55Z'
+  at: '2026-12-20T06:45:40Z'
 verified: []
 ---
 
@@ -31,7 +31,7 @@ verified: []
 
 The YCoding `subagent` tool launches a managed child Session through orchestration, and a child always runs in the background.[^arch-doc] A YCoding managed child is a bound Session with a `parentID`.[^arch-doc] YCoding has no synchronous subagent result path.[^agents]
 
-`subagent_control list` includes the same optional `pinnedAt` value as the direct-child Session page. The tool lists tasks in creation order; the page ranks pinned children first.[^runtime-doc]
+`subagent_control list` includes the same optional `pinnedAt` value as the direct-child Session page. The tool lists tasks in creation order; the page ranks pinned children first. Both omit archived terminal children, but active work stays visible. Restoring a stopped child returns the same task without restarting it or changing ownership.[^runtime-doc]
 
 ## Ceilings and Nesting
 
@@ -43,11 +43,11 @@ The default selectable YCoding primary agent is `god`, and the selectable primar
 
 ## Lifecycle and Controls
 
-A YCoding parent receives durable notifications of eight kinds, `question`, `completed`, `failed`, `cancelled`, `lost`, `resumed`, `progress` and `handback`.[^arch-doc] Live outbox notifications, including `progress` and `handback`, and runtime notices such as finished shell jobs share the same wake gates when still pending and un-reverted: a root Session or a `running` task wakes, a `completed` or `supervising` task returns to `running` and wakes when no open review blocks resume, and waiting, held, terminal, reverted or review-blocked tasks are not resumed (`resume: false` wakes nothing); restart-loss notifications (`lost` after restart) are admitted without a wake when the parent next starts execution.[^runtime-doc] A parent can stop silently after observing only `handback`, `progress` or TeamView updates, while a `completed` notification or tool-result follow-up can stop silently only while an active child or an outstanding shell job of the Session or a wakeable descendant remains; the final completion and any co-promoted user input must answer.[^runtime-doc] A YCoding parent controls only its direct children: it can send with `steer` or `queue`, answer, cancel, resume and switch model.[^arch-doc] YCoding subagent task states are `starting`, `running`, `waiting`, `supervising`, `cancelling`, `cancelled`, `completed`, `failed` and `lost`.[^arch-doc] A YCoding owner with attached members settles to the non-terminal state `supervising`, which is neither model execution nor user waiting.[^runtime-doc] Running YCoding children receive a status, blocker and ETA request every ten minutes, and a child `timeout` defaults to 3,600,000 ms and accepts at most 86,400,000 ms.[^runtime-doc]
+A YCoding parent receives durable notifications of eight kinds, `question`, `completed`, `failed`, `cancelled`, `lost`, `resumed`, `progress` and `handback`.[^arch-doc] Live outbox notifications, including `progress` and `handback`, and runtime notices such as finished shell jobs share the same wake gates when still pending and un-reverted: a root Session or a `running` task wakes, a `completed` or `supervising` task returns to `running` and wakes when no open review blocks resume, and waiting, held, terminal, reverted or review-blocked tasks are not resumed (`resume: false` wakes nothing); restart-loss notifications (`lost` after restart) are admitted without a wake when the parent next starts execution.[^runtime-doc] A parent can stop silently after observing only `handback`, `progress` or TeamView updates, while a `completed` notification or internal tool-result follow-up can stop silently only while an active child or an outstanding shell job of that Session or a wakeable descendant remains; the last completion needs an answer. A direct user prompt still requires a reply after tools, even while a child or shell runs.[^runtime-doc] A YCoding parent controls only its direct children: it can send with `steer` or `queue`, answer, cancel, resume and switch model.[^arch-doc] YCoding subagent task states are `starting`, `running`, `waiting`, `supervising`, `cancelling`, `cancelled`, `completed`, `failed` and `lost`.[^arch-doc] A YCoding owner with attached members settles to the non-terminal state `supervising`, which is neither model execution nor user waiting.[^runtime-doc] Running YCoding children receive a status, blocker and ETA request every ten minutes, and a child `timeout` defaults to 3,600,000 ms and accepts at most 86,400,000 ms.[^runtime-doc]
 
 ## Projects
 
-Enrollment through `project create`, `coordination.create` or `coordination.update` copies only the Master’s effective permissions, guardrails and answers modes. Attachment preserves those modes. Project members never inherit execution from the Master: a new root starts `sandboxed` even under a Full Access Master, and existing roots keep their execution mode.[^runtime-doc]
+Enrollment through `project create`, `coordination.create` or `coordination.update` copies only the Master’s effective permissions, guardrails and answers modes. Attachment preserves those modes. Project members never inherit execution from the Master: a new root starts `sandboxed` even under a Full Access Master, and existing roots keep their execution mode. An optional initial `outcome` on `coordination.create` (non-whitespace, up to 2,000 UTF-16 code units; omitted when unset) persists atomically as inert Project metadata returned in Project detail and never creates tracked work, Goals, permissions, prompts or automatic dispatch.[^runtime-doc]
 
 In a YCoding Project, a managed subagent of the Master that is recorded as a member's owner acts as Supervisor for that member, and every other Session that owns no member is an Executor.[^arch-doc]
 The Master and live recorded supervisor can check a member’s effective settings, pending input, background work, open family reviews and Goal status with `project status`. Inactive Projects, archived or suspended members and staged reverts block recovery of admitted input.[^runtime-doc] This does not expose objective text or settle work.[^runtime-doc]

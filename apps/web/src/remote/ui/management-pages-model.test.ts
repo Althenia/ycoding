@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test"
+import { createRoot, createSignal } from "solid-js"
 import { remoteOperations, type ProviderAuthInfo, type RemoteDeviceInfo } from "@ycoding-ai/remote"
+import { applySessionEvent, createSessionView, readSessionSkills, type SessionSkillsState } from "../projection"
 import type { CatalogView } from "../catalog"
+import type { SkillScope } from "../store"
 import {
   browserTargetSummary,
+  createSkillsSessionController,
   deviceSummary,
   dotsSessions,
   filterMcpItems,
@@ -10,6 +14,7 @@ import {
   filterSkills,
   flattenProviderAccounts,
   groupProviders,
+  skillFilterLabel,
   summarizeLatencyStale,
 } from "./management-pages-model"
 
@@ -22,8 +27,14 @@ const sampleCatalog: CatalogView = {
   ],
   commands: [{ name: "review", description: "Review diff" }],
   skills: [
-    { id: "sk_review", name: "Code review", slash: true, description: "Review code changes" },
-    { id: "sk_notes", name: "Notes", slash: false, description: "Draft notes" },
+    { id: "sk_review", name: "Code review", slash: true, source: "project", scope: "project", autoinvoke: true, description: "Review code changes" },
+    { id: "sk_notes", name: "Notes", slash: false, source: "builtin", autoinvoke: false, description: "Draft notes" },
+  ],
+  plugins: [
+    { id: "core-git", kind: "builtin", tools: ["git_status", "git_diff"] },
+    { id: "custom-lint", kind: "extension", tools: ["lint_check"] },
+    { id: "minimal-plugin" },
+    { id: "empty-tools-plugin", tools: [] },
   ],
   references: [{ name: "api-spec", uri: "ycoding://templates/api", description: "API template" }],
   resources: [{ name: "workspace-doc", uri: "ycoding://docs/readme", description: "Workspace readme" }],
@@ -69,22 +80,38 @@ describe("management pages model", () => {
     })
   })
 
-  test("filters MCP resources/templates, skills with conflict detection, and read-only plugin items", () => {
+  test("filters MCP resources/templates, skills with activation/conflict state, and real plugins without substituting commands or agents", () => {
     expect(filterMcpItems(undefined, "")).toEqual([])
     expect(filterMcpItems(sampleCatalog, "").map((item) => item.kind)).toEqual(["resource", "template"])
     expect(filterMcpItems(sampleCatalog, "api").map((item) => item.name)).toEqual(["api-spec"])
 
-    expect(filterSkills(sampleCatalog, [], "", "all")).toHaveLength(2)
-    expect(filterSkills(sampleCatalog, [], "", "slash").map((item) => item.id)).toEqual(["sk_review"])
-    const conflicts = [[
-      { id: "sk_review", name: "Code review", content: "A", activationMessageID: "m1" },
-      { id: "sk_other", name: "Code review", content: "B", activationMessageID: "m2" },
-    ]] as const
-    expect(filterSkills(sampleCatalog, conflicts, "", "conflicts").map((item) => item.id)).toEqual(["sk_review"])
+    const sessionSkills = {
+      active: [{ id: "sk_review", name: "Code review", content: "A", activationMessageID: "m1" }],
+      conflicts: [[
+        { id: "sk_review", name: "Code review", content: "A", activationMessageID: "m1" },
+        { id: "sk_other", name: "Code review", content: "B", activationMessageID: "m2" },
+      ]],
+    } as const
+    expect(filterSkills(sampleCatalog, sessionSkills, "", "all")).toHaveLength(2)
+    expect(filterSkills(sampleCatalog, sessionSkills, "", "active").map((item) => item.id)).toEqual(["sk_review"])
+    expect(filterSkills(sampleCatalog, sessionSkills, "", "slash").map((item) => item.id)).toEqual(["sk_review"])
+    expect(filterSkills(sampleCatalog, sessionSkills, "builtin", "all").map((item) => item.id)).toEqual(["sk_notes"])
+    expect(filterSkills(sampleCatalog, sessionSkills, "", "conflicts").map((item) => [item.id, item.conflictingWith])).toEqual([
+      ["sk_review", ["sk_other"]],
+    ])
 
     expect(filterPluginCatalog(undefined, "")).toEqual([])
-    expect(filterPluginCatalog(sampleCatalog, "").map((item) => item.kind)).toEqual(["command", "agent", "resource"])
-    expect(filterPluginCatalog(sampleCatalog, "review").map((item) => item.name)).toEqual(["review"])
+    expect(filterPluginCatalog({ ...sampleCatalog, plugins: undefined }, "")).toEqual([])
+    expect(filterPluginCatalog(sampleCatalog, "").map((item) => [item.id, item.kind, item.tools])).toEqual([
+      ["core-git", "builtin", ["git_status", "git_diff"]],
+      ["custom-lint", "extension", ["lint_check"]],
+      ["minimal-plugin", undefined, undefined],
+      ["empty-tools-plugin", undefined, []],
+    ])
+    expect(filterPluginCatalog(sampleCatalog, "lint_check").map((item) => item.id)).toEqual(["custom-lint"])
+    expect(filterPluginCatalog(sampleCatalog, "minimal").map((item) => item.id)).toEqual(["minimal-plugin"])
+    expect(filterPluginCatalog(sampleCatalog, "builtin").map((item) => item.id)).toEqual(["core-git"])
+    expect(filterPluginCatalog(sampleCatalog, "review")).toEqual([])
   })
 
   test("distinguishes Dots-origin sessions, browser target states, device counts, and stale latency", () => {
@@ -118,6 +145,170 @@ describe("management pages model", () => {
     expect(summarizeLatencyStale(undefined, 100_000)).toEqual({ stale: false, ageSeconds: undefined })
     expect(summarizeLatencyStale(50_000, 100_000)).toEqual({ stale: false, ageSeconds: 50 })
     expect(summarizeLatencyStale(10_000, 100_000)).toEqual({ stale: true, ageSeconds: 90 })
+  })
+
+  test("readSessionSkills preserves active skills and conflict pairs from session.skills", () => {
+    const parsed = readSessionSkills({
+      data: [
+        { state: "active", id: "sk_review", name: "Code review", content: "A", activationMessageID: "m1", conflicts: [{ type: "skill", id: "sk_other" }] },
+        { state: "active", id: "sk_other", name: "Other review", content: "B", activationMessageID: "m2", conflicts: [{ type: "skill", id: "sk_review" }] },
+        { state: "inactive", id: "sk_off", name: "Off", content: "", activationMessageID: "m0", conflicts: [] },
+      ],
+    })
+    expect(parsed?.active.map((item) => item.id)).toEqual(["sk_review", "sk_other"])
+    expect(parsed?.conflicts.map(([a, b]) => [a.id, b.id])).toEqual([["sk_review", "sk_other"]])
+  })
+
+  test("SkillsPage controller clears pending activation, status, and old conflicts when owner changes during pending activation", async () => {
+    await createRoot(async (dispose) => {
+      const flush = () => Promise.resolve().then(() => Promise.resolve())
+      const [scope, setScope] = createSignal<SkillScope | undefined>({ sessionID: "ses_a", deviceID: "dev_a", generation: 1 })
+      const [revision, setRevision] = createSignal(0)
+      const reads: string[] = []
+      const conflictState: SessionSkillsState = {
+        active: [
+          { id: "sk_review", name: "Code review", content: "A", activationMessageID: "m1" },
+          { id: "sk_other", name: "Other", content: "B", activationMessageID: "m2" },
+        ],
+        conflicts: [[
+          { id: "sk_review", name: "Code review", content: "A", activationMessageID: "m1" },
+          { id: "sk_other", name: "Other", content: "B", activationMessageID: "m2" },
+        ]],
+      }
+      const cleanState: SessionSkillsState = { active: [], conflicts: [] }
+      let resolveActivation: ((ok: boolean) => void) | undefined
+      const controller = createSkillsSessionController({
+        scope,
+        skillRevision: revision,
+        canActivate: () => scope() !== undefined,
+        readSessionSkills: async (owner) => {
+          reads.push(`${owner.deviceID}:${owner.sessionID}:${owner.generation}`)
+          return owner.sessionID === "ses_a" && owner.generation === 1 ? conflictState : cleanState
+        },
+        activateSkill: () => new Promise<boolean>((resolve) => { resolveActivation = resolve }),
+      })
+      controller.sync()
+      await flush()
+      expect(controller.sessionSkills()?.conflicts).toHaveLength(1)
+      expect(skillFilterLabel("conflicts", controller.sessionSkills(), controller.sessionSkillsError())).toBe("Conflicts (1)")
+
+      const pending = controller.activate("sk_notes")
+      expect(controller.activating()).toBe(true)
+      expect(controller.activationStatus()).toBe("Activating sk_notes…")
+
+      setScope({ sessionID: "ses_b", deviceID: "dev_a", generation: 1 })
+      controller.sync()
+      expect(controller.activating()).toBe(false)
+      expect(controller.activationStatus()).toBeUndefined()
+      expect(controller.sessionSkills()).toBeUndefined()
+
+      resolveActivation?.(true)
+      await pending
+      await flush()
+      expect(controller.activating()).toBe(false)
+      expect(controller.activationStatus()).toBeUndefined()
+      expect(controller.sessionSkills()?.conflicts).toEqual([])
+      expect(reads).toEqual(["dev_a:ses_a:1", "dev_a:ses_b:1"])
+
+      setScope({ sessionID: "ses_b", deviceID: "dev_a", generation: 2 })
+      controller.sync()
+      await flush()
+      expect(reads).toEqual(["dev_a:ses_a:1", "dev_a:ses_b:1", "dev_a:ses_b:2"])
+
+      const initialView = createSessionView("ses_b")
+      const activatedView = applySessionEvent(initialView, { type: "session.skill.activated", data: { id: "sk_review", name: "Code review" } }, 10)
+      const deactivatedView = applySessionEvent(activatedView, { type: "session.skill.deactivated", data: { id: "sk_review" } }, 20)
+      expect(activatedView.skillRevision).toBe(1)
+      expect(deactivatedView.skillRevision).toBe(2)
+
+      setRevision(activatedView.skillRevision ?? 0)
+      controller.sync()
+      await flush()
+      expect(reads).toEqual(["dev_a:ses_a:1", "dev_a:ses_b:1", "dev_a:ses_b:2", "dev_a:ses_b:2"])
+      dispose()
+    })
+  })
+
+  test("SkillsPage controller omits fabricated 0 counts and clears old conflicts when session.skills is unavailable", async () => {
+    await createRoot(async (dispose) => {
+      const flush = () => Promise.resolve().then(() => Promise.resolve())
+      const [scope, setScope] = createSignal<SkillScope | undefined>(undefined)
+      let failRead = false
+      const controller = createSkillsSessionController({
+        scope,
+        skillRevision: () => 0,
+        canActivate: () => scope() !== undefined,
+        readSessionSkills: async () => {
+          if (failRead) throw new Error("session.skills unavailable")
+          return {
+            active: [{ id: "sk_review", name: "Code review", content: "A", activationMessageID: "m1" }],
+            conflicts: [[
+              { id: "sk_review", name: "Code review", content: "A", activationMessageID: "m1" },
+              { id: "sk_other", name: "Other", content: "B", activationMessageID: "m2" },
+            ]],
+          }
+        },
+        activateSkill: async () => false,
+      })
+
+      controller.sync()
+      expect(skillFilterLabel("active", controller.sessionSkills(), controller.sessionSkillsError())).toBe("Active")
+      expect(skillFilterLabel("conflicts", controller.sessionSkills(), controller.sessionSkillsError())).toBe("Conflicts")
+
+      setScope({ sessionID: "ses_a", deviceID: "dev_a", generation: 1 })
+      controller.sync()
+      await flush()
+      expect(skillFilterLabel("active", controller.sessionSkills(), controller.sessionSkillsError())).toBe("Active (1)")
+      expect(skillFilterLabel("conflicts", controller.sessionSkills(), controller.sessionSkillsError())).toBe("Conflicts (1)")
+
+      failRead = true
+      controller.refresh()
+      await flush()
+      expect(controller.sessionSkills()).toBeUndefined()
+      expect(controller.sessionSkillsError()).toBe("session.skills unavailable")
+      expect(skillFilterLabel("active", controller.sessionSkills(), controller.sessionSkillsError())).toBe("Active")
+      expect(skillFilterLabel("conflicts", controller.sessionSkills(), controller.sessionSkillsError())).toBe("Conflicts")
+      dispose()
+    })
+  })
+
+  test("SkillsPage controller guards disposed instance against late activation refreshes", async () => {
+    await createRoot(async (dispose) => {
+      const flush = () => Promise.resolve().then(() => Promise.resolve())
+      const [scope] = createSignal<SkillScope | undefined>({ sessionID: "ses_a", deviceID: "dev_a", generation: 1 })
+      const reads: string[] = []
+      let resolveActivation: ((ok: boolean) => void) | undefined
+      const controller = createSkillsSessionController({
+        scope,
+        skillRevision: () => 0,
+        canActivate: () => true,
+        readSessionSkills: async (owner) => {
+          reads.push(`${owner.deviceID}:${owner.sessionID}:${owner.generation}`)
+          return { active: [], conflicts: [] }
+        },
+        activateSkill: () => new Promise<boolean>((resolve) => { resolveActivation = resolve }),
+      })
+
+      controller.sync()
+      await flush()
+      expect(reads).toEqual(["dev_a:ses_a:1"])
+
+      const pending = controller.activate("sk_notes")
+      expect(controller.activating()).toBe(true)
+      expect(controller.activationStatus()).toBe("Activating sk_notes…")
+
+      controller.dispose()
+      resolveActivation?.(true)
+      await pending
+      await flush()
+      expect(reads).toEqual(["dev_a:ses_a:1"])
+      expect(controller.activationStatus()).toBe("Activating sk_notes…")
+
+      controller.refresh()
+      await flush()
+      expect(reads).toEqual(["dev_a:ses_a:1"])
+      dispose()
+    })
   })
 
   test("the remote catalog excludes local credential, MCP, skill and plugin administration", () => {

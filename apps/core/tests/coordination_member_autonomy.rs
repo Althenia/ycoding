@@ -145,6 +145,7 @@ async fn auto_reconciliation_rejects_an_existing_permission_after_its_session_be
             name: "Docs".into(),
             master_session_id: sid("ses_master"),
             member_session_ids: vec![sid("ses_member")],
+            outcome: None,
         })
         .await
         .unwrap();
@@ -198,6 +199,7 @@ async fn creating_a_project_with_members_gives_each_member_the_masters_modes() {
             name: "Docs".into(),
             master_session_id: sid("ses_master"),
             member_session_ids: vec![sid("ses_alpha"), sid("ses_beta")],
+            outcome: None,
         })
         .await
         .unwrap();
@@ -214,6 +216,7 @@ async fn updating_a_project_gives_only_newly_added_members_the_masters_modes() {
             name: "Docs".into(),
             master_session_id: sid("ses_master"),
             member_session_ids: vec![sid("ses_alpha")],
+            outcome: None,
         })
         .await
         .unwrap();
@@ -316,6 +319,7 @@ async fn replacing_the_master_leaves_existing_members_unchanged_and_goal_and_sle
             name: "Docs".into(),
             master_session_id: sid("ses_master"),
             member_session_ids: vec![sid("ses_alpha")],
+            outcome: None,
         })
         .await
         .unwrap();
@@ -369,6 +373,7 @@ async fn an_attached_session_keeps_its_own_modes_while_a_created_member_takes_th
             name: "Docs".into(),
             master_session_id: sid("ses_master"),
             member_session_ids: vec![sid("ses_alpha")],
+            outcome: None,
         })
         .await
         .unwrap();
@@ -416,6 +421,7 @@ async fn a_member_subagent_inherits_the_modes_the_member_took_from_the_master() 
             name: "Docs".into(),
             master_session_id: sid("ses_master"),
             member_session_ids: vec![sid("ses_alpha")],
+            outcome: None,
         })
         .await
         .unwrap();
@@ -495,6 +501,7 @@ async fn a_member_created_by_the_master_inherits_only_decision_modes_not_full_ac
             name: "Docs".into(),
             master_session_id: sid("ses_master"),
             member_session_ids: vec![],
+            outcome: None,
         })
         .await
         .unwrap();
@@ -665,6 +672,7 @@ async fn the_updated_event_is_published_only_after_a_joining_member_holds_the_ma
             name: "Docs".into(),
             master_session_id: sid("ses_master"),
             member_session_ids: vec![sid("ses_alpha")],
+            outcome: None,
         })
         .await
         .unwrap();

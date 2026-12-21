@@ -45,6 +45,7 @@ YCoding builds its skill sources in order: the five built-in skills, `~/.claude/
 A later skill source replaces an earlier skill with the same ID.[^repo-resources]
 A skill is a directory that contains `SKILL.md`, and discovery stops at the first `SKILL.md` in a directory.[^repo-resources]
 Root-level `*.md` files are not skills, and `.claude` and `.agents` are compatibility roots for skills only.[^repo-resources]
+Local `skill.list` and remote `catalog.get` include optional `source` (`builtin`, `project`, `global`, `directory`, or `url`), optional `scope` (`project` or `global` under the project directory or `~/.agents/skills`, `~/.claude/skills`, `<global config>/skills` without widening automatic selection or recall), and `autoinvoke` without exposing paths or content remotely, while per-Session activation state stays on `session.skills`.[^repo-resources] Web and Desktop Management views show this metadata read-only (`Active`, `Inactive`, `Available`, `Conflict`), report `Unavailable` without fabricating zero counts when `session.skills` fails, and Web offers **Activate in Session** for inactive skills on an open connected Session.[^repo-resources]
 
 ## Instructions and References
 
@@ -57,6 +58,7 @@ References are named local paths or Git repositories configured in JSON, and a G
 
 The YCoding runtime has no loader for JavaScript or TypeScript plugin files or npm plugin packages, and it reads no file under `plugin/` or `plugins/`.[^repo-resources]
 Plugins come in four kinds: built-in plugin IDs, process extensions declared under the `extensions` key, plugins attached by a parent process, and Rust plugins that run on Linux only.[^repo-resources] A Rust plugin is a self-contained executable that `ycoding-runtime harness plugin-init <identity> <binary>` runs once inside a sandbox, and it needs an enabled Harness² and an approval for the identity and binary hash.[^repo-resources]
+Local `plugin.list` and remote `catalog.get` (`plugins.items`) expose read-only bounded `{ id, kind?, tools? }` entries (`builtin` or `extension`, logical names only, keeping absent metadata unreported instead of fabricating zero tools, and reflecting live extension tool registration updates once reported) without exposing paths or secrets; in the TUI, `/plugins` and the Status dialog's `Plugins` row open that read-only inventory.[^repo-resources]
 YCoding does not auto-load `.ycoding/tool/*` or `.ycoding/tools/*`, and hooks come from a process extension rather than repository files.[^repo-resources]
 The native TUI ships built-in themes only, and neither the repository nor the global configuration directory supplies theme files.[^repo-resources]
 MCP servers are configured under `mcp.servers` rather than as `.ycoding` source files.[^repo-resources]

@@ -109,6 +109,7 @@ export function TimelineHistory(props: {
   </section>
 }
 
+const clock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
 const ROW = 64
 const COLUMN = 28
 const ORIGIN = 18
@@ -206,7 +207,10 @@ export function SwimlaneGraph(props: { readonly selectedKey?: string; readonly l
       next.focus()
     }}>
       <For each={props.lanes.nodes}>{(node) => <li class="swimlanes__row" classList={{ "swimlanes__row--gate": gate(node) !== undefined }} data-kind={node.kind}>
-        <span class="swimlanes__time">{node.at === undefined ? "" : relativeStamp(node.at)}</span>
+        <span class="swimlanes__time">
+          <Show when={node.timestamp !== undefined}><time datetime={new Date(node.timestamp!).toISOString()}>{clock.format(node.timestamp)}</time></Show>
+          <Show when={node.at !== undefined}><span>{relativeStamp(node.at!)}</span></Show>
+        </span>
         <Show when={gate(node)} fallback={
           <button type="button" class="swimlanes__card" data-kind={node.kind} data-state={node.state} data-sheet-id={`event:${node.id}`} data-event-key={historyKey(node)} aria-pressed={props.selectedKey === undefined ? undefined : props.selectedKey === historyKey(node)} onClick={() => props.onOpen(node)}>
             <span class="swimlanes__kind">{kindLabel[node.kind]}<Show when={node.column > 0}> · Lane {node.column}</Show></span>

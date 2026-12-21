@@ -1,6 +1,8 @@
 import { For, Show, createMemo, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
+import { responseReason } from "./prompt-units"
+import { answerProse } from "./intelligent/answer"
 import type { SheetHandlers } from "./board"
 import { CANVAS, boardRelations, shellCommand, shellFailed, shellOutcome, type Board, type CanvasSheet } from "./board-model"
 
@@ -49,7 +51,8 @@ export function BoardInspection(props: {
     if (sheet.kind === "prompt") return <For each={sheet.unit.attachments}>{file => <code>{file.name}</code>}</For>
     if (sheet.kind === "agent") return <>
       <p>{[sheet.unit.agent, sheet.unit.model, sheet.unit.status].filter(Boolean).join(" · ")}</p>
-      <p>{sheet.unit.error ?? sheet.unit.final?.text ?? sheet.unit.activity ?? "No answer reported"}</p>
+      <Show when={sheet.unit.partial ?? sheet.unit.final}>{answer => <p>{answerProse(answer().text)}</p>}</Show>
+      <Show when={responseReason(sheet.unit) ?? sheet.unit.activity}>{reason => <p>{reason()}</p>}</Show>
       <For each={sheet.unit.recent}>{tool => <code>{tool.summary}</code>}</For>
     </>
     if (sheet.kind === "subagent") return <>

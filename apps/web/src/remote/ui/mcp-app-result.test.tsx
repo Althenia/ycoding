@@ -22,3 +22,18 @@ describe("McpAppResult screen 100", () => {
     expect(html).toContain("Show MCP App")
   })
 })
+
+test("a completed MCP result loses authority on call replacement, not on an unrelated message update", async () => {
+  const { currentAppSource } = await import("./mcp-app-result")
+  const source = { deviceID: "d", sessionID: "s", generation: 5, messageID: "m", callID: "c", name: "forecast", sourceEpoch: "one" }
+  const part = { kind: "tool" as const, name: "forecast", status: "completed" as const, callID: "c", content: [] }
+  const message = { kind: "assistant" as const, id: "m", created: 1, parts: [part] }
+  const view = { id: "s", sourceEpoch: "one", messages: [message, { ...message, id: "sibling" }] }
+  const state = { activeDeviceID: "d", activeSessionID: "s", generation: 5, view }
+  expect(currentAppSource(source, state)).toBe(true)
+  expect(currentAppSource(source, { ...state, view: { ...view, messages: [{ ...message, parts: [{ ...part, status: "running" }] }] } })).toBe(false)
+  expect(currentAppSource(source, { ...state, view: { ...view, messages: [{ ...message, id: "sibling" }] } })).toBe(false)
+  expect(currentAppSource(source, { ...state, view: { ...view, sourceEpoch: "two" } })).toBe(false)
+  expect(currentAppSource(source, { ...state, generation: 6 })).toBe(false)
+  expect(currentAppSource(source, { ...state, activeDeviceID: "other" })).toBe(false)
+})

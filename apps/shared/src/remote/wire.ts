@@ -75,6 +75,7 @@ export function prepareRemoteRequest(
   const fields = Object.fromEntries(
     codec.request.schema.fields.map((field) => {
       if (field.name === "scope") return [field.name, scope]
+      if (operation === "session.pending.list" && field.name === "includeEditRevision") return [field.name, true]
       if (field.name === "params")
         return [
           field.name,
@@ -88,6 +89,7 @@ export function prepareRemoteRequest(
           ),
         ]
       if (meeting && field.name === "query") return [field.name, {}]
+      if (operation === "session.archive" && field.name === "payload") return [field.name, request.input === undefined ? undefined : input]
       if (field.name === "query" || field.name === "payload") return [field.name, input]
       return [field.name, input[field.name]]
     }),

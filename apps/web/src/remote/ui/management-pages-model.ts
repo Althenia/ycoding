@@ -1,8 +1,9 @@
+import { createEffect, createSignal, onCleanup } from "solid-js"
 import type { ProviderAuthInfo, RemoteDeviceInfo } from "@ycoding-ai/remote"
-import type { CatalogView } from "../catalog"
+import type { CatalogView, PluginKind, SkillScopeKind, SkillSource } from "../catalog"
 import type { InteractionView } from "../interaction-control"
-import type { SkillPair } from "../projection"
-import type { SessionInfoView } from "../store"
+import type { SessionSkillsState } from "../projection"
+import type { SessionInfoView, SkillScope } from "../store"
 import { providerProfileMethod, providerProfileView } from "../view-model"
 
 export type ProviderRegistryItem = {
@@ -123,49 +124,203 @@ export type SkillCatalogItem = {
   readonly name: string
   readonly slash: boolean
   readonly description?: string
+  readonly source?: SkillSource
+  readonly scope?: SkillScopeKind
+  readonly autoinvoke?: boolean
+  readonly active: boolean
   readonly conflict: boolean
+  readonly conflictingWith: readonly string[]
+}
+
+export type SkillFilterMode = "all" | "active" | "slash" | "conflicts"
+
+export function sameSkillScope(left: SkillScope | undefined, right: SkillScope | undefined): boolean {
+  return left?.sessionID === right?.sessionID && left?.deviceID === right?.deviceID && left?.generation === right?.generation
+}
+
+export function skillFilterLabel(
+  mode: SkillFilterMode,
+  sessionSkills: SessionSkillsState | undefined,
+  sessionSkillsError: string | undefined,
+): string {
+  if (mode === "all") return "All"
+  if (mode === "slash") return "Slash"
+  const available = sessionSkills !== undefined && sessionSkillsError === undefined
+  if (mode === "active") return available ? `Active (${sessionSkills.active.length})` : "Active"
+  return available ? `Conflicts (${sessionSkills.conflicts.length})` : "Conflicts"
+}
+
+export type SkillsSessionControllerInput = {
+  readonly scope: () => SkillScope | undefined
+  readonly skillRevision: () => number
+  readonly canActivate: () => boolean
+  readonly readSessionSkills: (scope: SkillScope, signal: AbortSignal) => Promise<SessionSkillsState>
+  readonly activateSkill: (skillID: string) => Promise<boolean>
+}
+
+export function createSkillsSessionController(input: SkillsSessionControllerInput) {
+  const scope = () => input.scope()
+  const [sessionSkills, setSessionSkills] = createSignal<SessionSkillsState>()
+  const [sessionSkillsError, setSessionSkillsError] = createSignal<string>()
+  const [refreshTick, setRefreshTick] = createSignal(0)
+  const [activationStatus, setActivationStatus] = createSignal<string>()
+  const [activating, setActivating] = createSignal(false)
+  let disposed = false
+  let activationEpoch = 0
+  let lastScope: SkillScope | undefined
+  let lastReadKey: string | undefined
+  let activeRead: AbortController | undefined
+
+  const abortRead = () => {
+    activeRead?.abort()
+    activeRead = undefined
+  }
+
+  const dispose = () => {
+    if (disposed) return
+    disposed = true
+    activationEpoch += 1
+    abortRead()
+  }
+
+  const sync = () => {
+    if (disposed) return
+    const owner = scope()
+    const revision = input.skillRevision()
+    const tick = refreshTick()
+    if (!sameSkillScope(owner, lastScope)) {
+      abortRead()
+      lastScope = owner
+      lastReadKey = undefined
+      activationEpoch += 1
+      setActivating(false)
+      setActivationStatus(undefined)
+      setSessionSkills(undefined)
+      setSessionSkillsError(undefined)
+    }
+    if (!owner) return
+    const nextReadKey = `${owner.deviceID}:${owner.sessionID}:${owner.generation}:${revision}:${tick}`
+    if (nextReadKey === lastReadKey) return
+    abortRead()
+    lastReadKey = nextReadKey
+    const controller = new AbortController()
+    activeRead = controller
+    void input.readSessionSkills(owner, controller.signal).then(
+      (result) => {
+        if (disposed || controller.signal.aborted || !sameSkillScope(scope(), owner)) return
+        setSessionSkillsError(undefined)
+        setSessionSkills(result)
+      },
+      (error: unknown) => {
+        if (disposed || controller.signal.aborted || !sameSkillScope(scope(), owner)) return
+        setSessionSkills(undefined)
+        setSessionSkillsError(error instanceof Error ? error.message : "Could not read Session skills.")
+      },
+    )
+  }
+
+  createEffect(() => {
+    sync()
+  })
+  onCleanup(dispose)
+
+  const refresh = () => {
+    if (disposed) return
+    setRefreshTick((count) => count + 1)
+    sync()
+  }
+
+  const activate = async (skillID: string) => {
+    if (disposed) return
+    sync()
+    const owner = scope()
+    if (disposed || !owner || activating() || !input.canActivate()) return
+    const epoch = activationEpoch
+    setActivating(true)
+    setActivationStatus(`Activating ${skillID}…`)
+    const ok = await input.activateSkill(skillID).then((result) => result, () => false)
+    if (disposed || epoch !== activationEpoch || !sameSkillScope(scope(), owner)) return
+    setActivating(false)
+    setActivationStatus(ok ? `Activated ${skillID} in the active Session.` : `Could not activate ${skillID}.`)
+    if (ok) refresh()
+  }
+
+  return {
+    scope,
+    sessionSkills,
+    sessionSkillsError,
+    activationStatus,
+    activating,
+    sync,
+    refresh,
+    activate,
+    dispose,
+  }
 }
 
 export function filterSkills(
   catalog: CatalogView | undefined,
-  conflicts: readonly SkillPair[] | undefined,
+  sessionSkills: SessionSkillsState | undefined,
   query: string,
-  mode: "all" | "slash" | "conflicts",
+  mode: SkillFilterMode,
 ): readonly SkillCatalogItem[] {
   if (!catalog || catalog.status !== "ready") return []
-  const conflictIDs = new Set<string>()
-  for (const pair of conflicts ?? []) {
-    conflictIDs.add(pair[0].id)
-    conflictIDs.add(pair[1].id)
+  const activeIDs = new Set<string>()
+  const conflictMap = new Map<string, Set<string>>()
+  const pairs = sessionSkills?.conflicts ?? []
+  if (sessionSkills) {
+    for (const item of sessionSkills.active) activeIDs.add(item.id)
+  }
+  const addConflict = (left: string, right: string) => {
+    const existing = conflictMap.get(left)
+    if (existing) {
+      existing.add(right)
+      return
+    }
+    conflictMap.set(left, new Set([right]))
+  }
+  for (const pair of pairs) {
+    addConflict(pair[0].id, pair[1].id)
+    addConflict(pair[1].id, pair[0].id)
   }
   const term = query.trim().toLowerCase()
   return catalog.skills
-    .map((skill) => ({ ...skill, conflict: conflictIDs.has(skill.id) }))
+    .map((skill) => {
+      const conflictingWith = [...(conflictMap.get(skill.id) ?? [])]
+      return {
+        ...skill,
+        active: activeIDs.has(skill.id),
+        conflict: conflictingWith.length > 0,
+        conflictingWith,
+      }
+    })
     .filter((skill) => {
+      if (mode === "active" && !skill.active) return false
       if (mode === "slash" && !skill.slash) return false
       if (mode === "conflicts" && !skill.conflict) return false
       if (!term) return true
-      return `${skill.id} ${skill.name} ${skill.description ?? ""}`.toLowerCase().includes(term)
+      return `${skill.id} ${skill.name} ${skill.description ?? ""} ${skill.source ?? ""} ${skill.scope ?? ""} ${skill.autoinvoke ? "autoinvoke auto-invoke" : ""}`.toLowerCase().includes(term)
     })
 }
 
 export type PluginCatalogItem = {
   readonly key: string
-  readonly kind: "command" | "agent" | "resource"
-  readonly name: string
-  readonly detail: string
+  readonly id: string
+  readonly kind?: PluginKind
+  readonly tools?: readonly string[]
 }
 
 export function filterPluginCatalog(catalog: CatalogView | undefined, query: string): readonly PluginCatalogItem[] {
-  if (!catalog || catalog.status !== "ready") return []
-  const items: PluginCatalogItem[] = [
-    ...catalog.commands.map((command) => ({ key: `command:${command.name}`, kind: "command" as const, name: command.name, detail: command.description ?? "Workspace command" })),
-    ...catalog.agents.filter((agent) => !agent.hidden).map((agent) => ({ key: `agent:${agent.id}`, kind: "agent" as const, name: agent.name, detail: agent.description ?? agent.mode })),
-    ...catalog.resources.map((resource) => ({ key: `resource:${resource.uri}`, kind: "resource" as const, name: resource.name, detail: resource.description ?? resource.uri })),
-  ]
+  if (!catalog || catalog.status !== "ready" || catalog.plugins === undefined) return []
+  const items: PluginCatalogItem[] = catalog.plugins.map((plugin) => ({
+    key: plugin.id,
+    id: plugin.id,
+    ...(plugin.kind === undefined ? {} : { kind: plugin.kind }),
+    ...(plugin.tools === undefined ? {} : { tools: plugin.tools }),
+  }))
   const term = query.trim().toLowerCase()
   if (!term) return items
-  return items.filter((item) => `${item.name} ${item.detail} ${item.kind}`.toLowerCase().includes(term))
+  return items.filter((item) => `${item.id} ${item.kind ?? ""} ${(item.tools ?? []).join(" ")}`.toLowerCase().includes(term))
 }
 
 export function dotsSessions(sessions: readonly Pick<SessionInfoView, "id" | "title" | "updatedAt" | "origin">[]) {

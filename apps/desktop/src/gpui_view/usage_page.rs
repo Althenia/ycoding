@@ -13,8 +13,9 @@ use crate::{
     ui::{Intent, Read, State},
     usage::{
         ActivityDay, Control, FILTER_LABELS, Freshness, IncidentDetail, Ledger, LedgerMetric,
-        LedgerRange, QuotaSeverity, QuotaWindow, Spend, View, build_ledger_bars, compact_tokens,
-        incident_bounds, utc_iso_timestamp,
+        LedgerRange, QuotaSeverity, QuotaWindow, ReportBar, ReportMetric, ReportSummary, Spend,
+        View, bar_value, bar_value_label, build_ledger_bars, compact_tokens, incident_bounds,
+        nice_report_axis, utc_iso_timestamp,
     },
     view::safe_text,
 };
@@ -460,15 +461,15 @@ fn quota_windows(
                                 .aria_max_numeric_value(100.)
                                 .aria_numeric_value(percent)
                                 .w_full()
-                                .h(px(6.))
-                                .rounded(px(2.))
+                                .h(px(7.))
+                                .rounded_full()
                                 .overflow_hidden()
                                 .bg(rgb(colors.hover))
                                 .child({
                                     let bar = div()
                                         .debug_selector(|| format!("usage-quota-fill-{index}"))
                                         .h_full()
-                                        .rounded(px(2.))
+                                        .rounded_full()
                                         .bg(rgb(fill));
                                     let fraction = percent as f32 / 100.;
                                     if animate {
@@ -497,8 +498,8 @@ fn quota_windows(
                             div()
                                 .debug_selector(|| format!("usage-quota-empty-track-{index}"))
                                 .w_full()
-                                .h(px(6.))
-                                .rounded(px(2.))
+                                .h(px(7.))
+                                .rounded_full()
                                 .bg(rgb(colors.subtle))
                                 .opacity(0.5),
                         )
@@ -546,7 +547,7 @@ fn quota_cards(
     let grid = div()
         .grid()
         .grid_cols(columns as u16)
-        .gap(px(20.))
+        .gap(px(14.))
         .children(cards.into_iter().enumerate().map(|(index, (row, quota))| {
             let account = quota.account.as_deref();
             let accessible_label = account.map_or_else(
@@ -559,18 +560,15 @@ fn quota_cards(
                 Some("unauthorized" | "error") => colors.danger_graphic,
                 _ => colors.secondary_ink,
             };
-            div()
+            desk::sheet_card(colors)
                 .id(format!("usage-quota-card-{index}"))
                 .debug_selector(|| format!("usage-quota-card-{index}"))
                 .role(Role::Group)
                 .aria_label(accessible_label)
                 .min_w_0()
-                .flex()
-                .flex_col()
                 .gap_3()
-                .pl_4()
-                .border_l_2()
-                .border_color(rgb(colors.subtle))
+                .px(px(20.))
+                .py(px(18.))
                 .child(
                     div()
                         .flex()
@@ -705,7 +703,7 @@ fn stat_grid(lines: &[String], width: f32, colors: crate::presentation::ShellPal
         )
 }
 
-const DAY_TRACK: f32 = 64.;
+const DAY_TRACK: f32 = 148.;
 
 fn ledger_figure(
     id: &'static str,
@@ -751,14 +749,14 @@ fn spend_text(spend: &Spend, colors: crate::presentation::ShellPalette) -> Div {
     }
 }
 
-type SelectLedgerBar = Rc<dyn Fn(Option<usize>, &mut App)>;
+type SelectBar = Rc<dyn Fn(Option<usize>, &mut App)>;
 
 struct LedgerCard<'a> {
     ledger: Option<&'a Ledger>,
     range: LedgerRange,
     metric: LedgerMetric,
     selected_bar: Option<usize>,
-    on_select_bar: Option<SelectLedgerBar>,
+    on_select_bar: Option<SelectBar>,
     quotas_open: bool,
     quotas: Option<Div>,
     submit: &'a Rc<dyn Fn(Intent)>,
@@ -1409,6 +1407,575 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
         ))
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64)
+}
+
+fn kpi_card(
+    id: &'static str,
+    caption: &str,
+    value: &str,
+    note: Option<&str>,
+    colors: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
+    desk::sheet_card(colors)
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Group)
+        .aria_label(format!("{}: {}", safe_text(caption), safe_text(value)))
+        .min_w_0()
+        .gap_2()
+        .px(px(20.))
+        .py(px(18.))
+        .child(section_head(caption, colors))
+        .child(
+            desk::tabular(
+                div()
+                    .font_family(MONO)
+                    .text_size(px(30.))
+                    .line_height(px(36.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(colors.ink)),
+            )
+            .truncate()
+            .child(safe_text(value)),
+        )
+        .when_some(note, |card, note| {
+            card.child(
+                div()
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .line_height(px(16.))
+                    .text_color(rgb(colors.secondary_ink))
+                    .truncate()
+                    .child(safe_text(note)),
+            )
+        })
+}
+
+fn kpi_grid(
+    summary: &ReportSummary,
+    width: gpui::Pixels,
+    colors: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
+    let cols = if f32::from(width) >= 560. {
+        2_u16
+    } else {
+        1_u16
+    };
+    div()
+        .id("usage-kpi-grid")
+        .debug_selector(|| "usage-kpi-grid".into())
+        .role(Role::Group)
+        .aria_label("Usage summary")
+        .grid()
+        .grid_cols(cols)
+        .gap(px(14.))
+        .child(kpi_card(
+            "usage-kpi-primary",
+            &summary.primary_caption,
+            &summary.primary_value,
+            summary.primary_note.as_deref(),
+            colors,
+        ))
+        .child(kpi_card(
+            "usage-kpi-secondary",
+            &summary.secondary_caption,
+            &summary.secondary_value,
+            summary.secondary_note.as_deref(),
+            colors,
+        ))
+}
+
+fn limits_actions(
+    submit: &Rc<dyn Fn(Intent)>,
+    colors: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
+    let refresh_submit = submit.clone();
+    let settings_submit = submit.clone();
+    div()
+        .id("usage-limits-actions")
+        .debug_selector(|| "usage-limits-actions".into())
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_3()
+        .child(desk::pill(
+            "usage-limits-refresh".into(),
+            "Refresh quotas",
+            Tone::Primary,
+            34.,
+            colors,
+            Rc::new(move || refresh_submit(Intent::Usage(Control::Refresh))),
+        ))
+        .child(desk::pill(
+            "usage-limits-interval".into(),
+            "Refresh interval",
+            Tone::Quiet,
+            34.,
+            colors,
+            Rc::new(move || settings_submit(Intent::Show(crate::ui::Page::Settings))),
+        ))
+}
+
+fn period_nav(
+    query: &crate::usage::Query,
+    submit: &Rc<dyn Fn(Intent)>,
+    colors: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
+    let prev_submit = submit.clone();
+    let next_submit = submit.clone();
+    let reset_submit = submit.clone();
+    let can_advance = query.period_offset > 0;
+    let label = query.period_label(now_ms());
+    div()
+        .id("usage-period-nav")
+        .debug_selector(|| "usage-period-nav".into())
+        .role(Role::Group)
+        .aria_label("Period navigation")
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            action_button(
+                "usage-period-prev".into(),
+                "Prev".into(),
+                "Previous period".into(),
+                None,
+                Rc::new(move || prev_submit(Intent::Usage(Control::ShiftPeriod(-1)))),
+            )
+            .h(px(30.))
+            .px_2()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(colors.divider))
+            .font_family(MONO)
+            .text_size(px(12.))
+            .text_color(rgb(colors.ink)),
+        )
+        .child(
+            div()
+                .id("usage-period-label")
+                .debug_selector(|| "usage-period-label".into())
+                .font_family(MONO)
+                .text_size(px(12.))
+                .text_color(rgb(colors.secondary_ink))
+                .px_1()
+                .child(safe_text(&label)),
+        )
+        .child(
+            action_button(
+                "usage-period-next".into(),
+                "Next".into(),
+                "Next period".into(),
+                None,
+                Rc::new(move || {
+                    if can_advance {
+                        next_submit(Intent::Usage(Control::ShiftPeriod(1)));
+                    }
+                }),
+            )
+            .h(px(30.))
+            .px_2()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(colors.divider))
+            .font_family(MONO)
+            .text_size(px(12.))
+            .text_color(rgb(if can_advance {
+                colors.ink
+            } else {
+                colors.tertiary_ink
+            })),
+        )
+        .when(can_advance, |bar| {
+            bar.child(
+                action_button(
+                    "usage-period-reset".into(),
+                    "Current".into(),
+                    "Jump to current period".into(),
+                    None,
+                    Rc::new(move || reset_submit(Intent::Usage(Control::ResetPeriod))),
+                )
+                .h(px(30.))
+                .px_2()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(colors.divider))
+                .font_family(MONO)
+                .text_size(px(12.))
+                .text_color(rgb(colors.current_ink)),
+            )
+        })
+}
+
+const REPORT_BAR_TRACK: f32 = 152.;
+
+type SelectMetric = Rc<dyn Fn(ReportMetric, &mut App)>;
+
+fn source_button(
+    prefix: &str,
+    group: Option<&str>,
+    key: &str,
+    revision: Option<u64>,
+    submit: &Rc<dyn Fn(Intent)>,
+) -> Option<Stateful<Div>> {
+    let revision = revision?;
+    let (suffix, label, intent) = match group? {
+        "session" | "prompt" | "task" if crate::workspace::validate_session(key).is_ok() => (
+            "session",
+            "Open session",
+            Intent::SelectSession {
+                revision,
+                session_id: key.to_owned(),
+            },
+        ),
+        "project" if !key.trim().is_empty() && key != "global" => (
+            "project",
+            "Open projects",
+            Intent::Show(crate::ui::Page::Projects),
+        ),
+        _ => return None,
+    };
+    let submit = submit.clone();
+    let open = Rc::new(move || submit(intent.clone()));
+    Some(action_button(
+        format!("{prefix}-open-{suffix}"),
+        label.into(),
+        format!("{label} {}", safe_text(key)),
+        None,
+        open,
+    ))
+}
+
+fn supports_report_chart(view: View) -> bool {
+    !matches!(view, View::Overview | View::Usage | View::Stats)
+}
+
+fn empty_report_chart(view: View, colors: crate::presentation::ShellPalette) -> Stateful<Div> {
+    div()
+        .id("usage-report-chart-empty")
+        .debug_selector(|| "usage-report-chart-empty".into())
+        .role(Role::Group)
+        .aria_label(format!("{} chart", view.label()))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .h(px(188.))
+        .p_4()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(colors.divider))
+        .bg(rgb(colors.sheet))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_size(px(13.))
+                        .text_color(rgb(colors.ink))
+                        .child(view.title()),
+                )
+                .child(
+                    div()
+                        .font_family(MONO)
+                        .text_size(px(11.))
+                        .text_color(rgb(colors.tertiary_ink))
+                        .child("0"),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_b_1()
+                .border_color(rgb(colors.divider))
+                .font_family(MONO)
+                .text_size(px(12.))
+                .text_color(rgb(colors.secondary_ink))
+                .child("No recorded usage in this period"),
+        )
+}
+
+#[derive(PartialEq)]
+enum BarSelection {
+    Key(String),
+    Unkeyed(usize),
+}
+
+struct ReportChart<'a> {
+    view: View,
+    bars: &'a [ReportBar],
+    metric: ReportMetric,
+    on_metric: SelectMetric,
+    selected_bar: gpui::Entity<Option<BarSelection>>,
+    group: Option<&'static str>,
+    revision: Option<u64>,
+    submit: &'a Rc<dyn Fn(Intent)>,
+    colors: crate::presentation::ShellPalette,
+}
+
+fn report_chart(chart: ReportChart<'_>, cx: &App) -> Stateful<Div> {
+    let ReportChart {
+        view,
+        bars,
+        metric,
+        on_metric,
+        selected_bar,
+        group,
+        revision,
+        submit,
+        colors,
+    } = chart;
+    let effective_metric = if view == View::Incidents {
+        ReportMetric::Requests
+    } else {
+        metric
+    };
+    let peak = bars
+        .iter()
+        .filter_map(|bar| bar_value(bar, effective_metric))
+        .fold(0.0_f64, f64::max);
+    let axis = nice_report_axis(peak, effective_metric);
+    let axis_label = match effective_metric {
+        ReportMetric::Tokens => format!("{} tokens", compact_tokens(axis.round() as u64)),
+        ReportMetric::Cost => Spend::Priced(axis).label(),
+        ReportMetric::Requests => format!("{} req", axis.round() as u64),
+    };
+    let metric_switcher = (view != View::Incidents).then(|| {
+        desk::segmented(
+            "usage-report-metric",
+            [
+                ("tokens", "Tokens", ReportMetric::Tokens),
+                ("cost", "Cost", ReportMetric::Cost),
+                ("requests", "Requests", ReportMetric::Requests),
+            ]
+            .into_iter()
+            .map(|(key, label, value)| {
+                let on_metric = on_metric.clone();
+                (
+                    key,
+                    label.to_owned(),
+                    effective_metric == value,
+                    Rc::new(move |cx: &mut App| on_metric(value, cx)) as Rc<dyn Fn(&mut App)>,
+                )
+            })
+            .collect(),
+            30.,
+            colors,
+        )
+        .debug_selector(|| "usage-report-metric".into())
+    });
+
+    let effective_selected = match selected_bar.read(cx) {
+        Some(BarSelection::Key(key)) => bars.iter().position(|bar| bar.key.as_ref() == Some(key)),
+        Some(BarSelection::Unkeyed(index)) => Some(*index),
+        None => bars.len().checked_sub(1),
+    };
+    let active_bar = effective_selected.and_then(|index| bars.get(index));
+    let columns = bars.iter().enumerate().map(|(index, bar)| {
+        let value = bar_value(bar, effective_metric);
+        let value_label = bar_value_label(bar, effective_metric);
+        let is_selected = effective_selected == Some(index);
+        let selection = selected_bar.clone();
+        let key = bar.key.clone();
+        let fill_height = value
+            .filter(|val| *val > 0.0 && axis > 0.0)
+            .map(|val| ((val / axis) as f32 * REPORT_BAR_TRACK).clamp(3., REPORT_BAR_TRACK));
+        let bar_element = match (effective_metric, fill_height) {
+            (ReportMetric::Tokens, Some(total_h)) if bar.total_tokens > 0 => {
+                let out_ratio = (bar.output_tokens as f32 / bar.total_tokens as f32).clamp(0., 1.);
+                let out_h = (total_h * out_ratio).round();
+                let in_h = (total_h - out_h).max(if bar.input_tokens > 0 { 2. } else { 0. });
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .when(out_h > 0., |stack| {
+                        stack.child(
+                            div()
+                                .w_full()
+                                .h(px(out_h))
+                                .rounded_t(px(6.))
+                                .bg(rgb(colors.note_graphic)),
+                        )
+                    })
+                    .when(in_h > 0., |stack| {
+                        stack.child(
+                            div()
+                                .w_full()
+                                .h(px(in_h))
+                                .when(out_h == 0., |bar| bar.rounded_t(px(6.)))
+                                .bg(rgb(colors.accent_graphic)),
+                        )
+                    })
+                    .into_any_element()
+            }
+            (_, Some(height)) => div()
+                .w_full()
+                .h(px(height))
+                .rounded_t(px(6.))
+                .bg(rgb(if is_selected {
+                    colors.accent_solid
+                } else {
+                    colors.accent_graphic
+                }))
+                .into_any_element(),
+            (_, None) => div()
+                .w_full()
+                .h(px(2.))
+                .rounded(px(1.))
+                .bg(rgb(colors.subtle))
+                .into_any_element(),
+        };
+        action_button_with_context(
+            format!("usage-report-bar-{index}"),
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(REPORT_BAR_TRACK))
+                        .flex()
+                        .items_end()
+                        .px_1()
+                        .rounded(px(4.))
+                        .bg(rgb(if is_selected {
+                            colors.selected
+                        } else {
+                            colors.hover
+                        }))
+                        .child(bar_element),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .font_family(MONO)
+                        .text_size(px(11.))
+                        .text_color(rgb(if is_selected {
+                            colors.ink
+                        } else {
+                            colors.secondary_ink
+                        }))
+                        .truncate()
+                        .child(safe_text(&bar.label)),
+                ),
+            format!("{}: {}", safe_text(&bar.label), safe_text(&value_label)),
+            Some(is_selected),
+            Rc::new(move |cx| {
+                selection.update(cx, |current, cx| {
+                    let next = key
+                        .clone()
+                        .map_or(BarSelection::Unkeyed(index), BarSelection::Key);
+                    *current = (current.as_ref() != Some(&next)).then_some(next);
+                    cx.notify();
+                });
+            }),
+        )
+        .flex_1()
+        .min_w(px(44.))
+        .p_0()
+        .border_0()
+        .bg(gpui::transparent_black())
+    });
+
+    let detail_row = active_bar.map(|bar| {
+        let mut parts = vec![safe_text(&bar.label)];
+        if bar.tokens_reported {
+            parts.push(format!(
+                "{} in · {} out",
+                compact_tokens(bar.input_tokens),
+                compact_tokens(bar.output_tokens)
+            ));
+        } else {
+            parts.push("No token counts".into());
+        }
+        parts.push(bar.cost.label());
+        parts.push(format!(
+            "{} {}",
+            bar.requests,
+            if bar.requests == 1 {
+                "request"
+            } else {
+                "requests"
+            }
+        ));
+        if let Some(workspace) = bar.workspace.as_deref() {
+            parts.push(format!("Workspace {}", safe_text(workspace)));
+        }
+        div()
+            .id("usage-report-chart-detail")
+            .debug_selector(|| "usage-report-chart-detail".into())
+            .role(Role::Status)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .pt_3()
+            .border_t_1()
+            .border_color(rgb(colors.divider))
+            .child(
+                div()
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .text_color(rgb(colors.ink))
+                    .child(parts.join(" · ")),
+            )
+    });
+    let source = active_bar.and_then(|bar| {
+        let key = match group? {
+            "project" => bar.key.as_deref()?,
+            "session" | "prompt" | "task" => bar.session_id.as_deref()?,
+            _ => return None,
+        };
+        source_button("usage-chart", group, key, revision, submit)
+    });
+
+    let chart_heading = match view {
+        View::Hourly => "Today · Local time",
+        View::Monthly => "Last six months",
+        _ => "Activity",
+    };
+
+    desk::sheet_card(colors)
+        .id("usage-report-chart")
+        .debug_selector(|| "usage-report-chart".into())
+        .role(Role::Group)
+        .aria_label(format!("{} chart", view.title()))
+        .gap_4()
+        .px(px(24.))
+        .py(px(20.))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(section_head(
+                    &format!("{chart_heading} · max {axis_label}"),
+                    colors,
+                ))
+                .children(source)
+                .children(metric_switcher),
+        )
+        .child(div().flex().items_end().gap_2().children(columns))
+        .children(detail_row)
+}
+
 fn render(
     state: &State,
     submit: Rc<dyn Fn(Intent)>,
@@ -1484,7 +2051,9 @@ fn render(
             cx.stop_propagation();
         });
 
-    let report = crate::view::displayable(&state.usage, &state.connection);
+    let sample = crate::view::displayable_at(&state.usage, &state.connection);
+    let report = sample.map(|(report, _)| report);
+    let revision = sample.and_then(|(_, revision)| revision);
     let selected_detail = window.use_keyed_state(
         SharedString::from(format!("usage-retained-detail-{query:?}")),
         cx,
@@ -1513,10 +2082,26 @@ fn render(
     if cx.has_global::<UsageControls>() {
         cx.global_mut::<UsageControls>().report = Some(scroll.clone());
     }
+    let has_kpi =
+        report.is_some_and(|report| query.view == View::Usage || report.summary.is_some());
+    let has_limits_actions = report.is_some() && query.view == View::Usage;
+    let has_overview_links = report.is_some() && query.view == View::Overview;
+    let has_report_chart = report.is_some() && supports_report_chart(query.view);
+    let has_non_quota_rows =
+        report.is_some_and(|report| report.rows.iter().any(|row| row.quota.is_none()));
     let row_offsets = report.map_or(0, |report| {
-        usize::from(report.status.is_some())
+        usize::from(matches!(query.view, View::Prompts | View::Tasks))
+            + usize::from(has_kpi)
+            + usize::from(has_limits_actions)
+            + usize::from(has_report_chart)
+            + usize::from(!report.activity.is_empty())
+            + usize::from(report.status.is_some())
             + usize::from(report.recorded_consumption.is_some())
-            + usize::from(report.rows.iter().any(|row| row.quota.is_some()))
+            + usize::from(
+                query.view == View::Overview || report.rows.iter().any(|row| row.quota.is_some()),
+            )
+            + usize::from(has_overview_links)
+            + usize::from(has_non_quota_rows)
     }) + usize::from(shown_detail.is_some());
     let row_focus = Rc::new(
         report
@@ -1702,8 +2287,8 @@ fn render(
         .min_h_0()
         .overflow_y_scroll()
         .track_scroll(&scroll)
-        .gap_6()
-        .pb_8();
+        .gap_4()
+        .pb_6();
     if let Some(report) = report {
         if matches!(query.view, View::Prompts | View::Tasks) {
             body = body.child(
@@ -1713,6 +2298,99 @@ fn render(
                     .text_color(rgb(colors.secondary_ink))
                     .child("Based on retained request records."),
             );
+        }
+        if query.view == View::Usage {
+            let (quota_note, quota_value) =
+                match crate::view::displayable(&state.backend_settings, &state.connection) {
+                    Some(settings) => match &settings.quota_refresh {
+                        Read::Ready(interval) => {
+                            (Some(interval.status_label().to_owned()), interval.label())
+                        }
+                        Read::Loading => (Some("Loading from runtime".into()), "Loading".into()),
+                        Read::Failed(_) => (
+                            Some("Could not read from runtime".into()),
+                            "Read failed".into(),
+                        ),
+                        Read::Unavailable => {
+                            (Some("Not loaded from runtime".into()), "Not loaded".into())
+                        }
+                    },
+                    None => match &state.backend_settings {
+                        Read::Loading => (Some("Loading from runtime".into()), "Loading".into()),
+                        Read::Failed(_) => (
+                            Some("Could not read from runtime".into()),
+                            "Read failed".into(),
+                        ),
+                        Read::Unavailable | Read::Ready(_) => {
+                            (Some("Not loaded from runtime".into()), "Not loaded".into())
+                        }
+                    },
+                };
+            let providers = report
+                .summary
+                .as_ref()
+                .map(|summary| summary.secondary_value.clone())
+                .unwrap_or_else(|| {
+                    report
+                        .rows
+                        .iter()
+                        .filter(|row| row.quota.is_some())
+                        .count()
+                        .to_string()
+                });
+            let limits_summary = ReportSummary {
+                primary_caption: "Quota checks".into(),
+                primary_value: quota_value,
+                primary_note: quota_note,
+                secondary_caption: "Providers".into(),
+                secondary_value: providers,
+                secondary_note: report
+                    .summary
+                    .as_ref()
+                    .and_then(|summary| summary.secondary_note.clone()),
+            };
+            body = body
+                .child(kpi_grid(&limits_summary, width, colors))
+                .child(limits_actions(&submit, colors));
+        } else if let Some(summary) = &report.summary {
+            body = body.child(kpi_grid(summary, width, colors));
+        }
+        if supports_report_chart(query.view) {
+            if !report.bars.is_empty() {
+                let metric_state = window.use_keyed_state(
+                    SharedString::from(format!("usage-report-metric-{:?}", query.view)),
+                    cx,
+                    |_, _| ReportMetric::Tokens,
+                );
+                let current_metric = *metric_state.read(cx);
+                let on_metric: SelectMetric = Rc::new(move |next, cx| {
+                    metric_state.update(cx, |current, cx| {
+                        *current = next;
+                        cx.notify();
+                    });
+                });
+                let selected_bar = window.use_keyed_state(
+                    SharedString::from(format!("usage-report-selected-bar-{query:?}")),
+                    cx,
+                    |_, _| None,
+                );
+                body = body.child(report_chart(
+                    ReportChart {
+                        view: query.view,
+                        bars: &report.bars,
+                        metric: current_metric,
+                        on_metric,
+                        selected_bar,
+                        group: query.group_key(),
+                        revision,
+                        submit: &submit,
+                        colors,
+                    },
+                    cx,
+                ));
+            } else {
+                body = body.child(empty_report_chart(query.view, colors));
+            }
         }
         if !report.activity.is_empty() {
             body = body.child(activity_grid(&report.activity, colors));
@@ -1730,6 +2408,8 @@ fn render(
         }
         if let Some((label, detail)) = shown_detail {
             let selection = selected_detail.clone();
+            let drilldown_button =
+                source_button("usage", query.group_key(), &detail.key, revision, &submit);
             body = body.child(
                 div()
                     .id("usage-retained-details")
@@ -1750,18 +2430,26 @@ fn render(
                     )
                     .child(safe_text(label))
                     .children(detail.lines.iter().map(|line| div().child(safe_text(line))))
-                    .child(action_button_with_context(
-                        "usage-close-retained-details".into(),
-                        "Close Usage details",
-                        "Close Usage details".into(),
-                        None,
-                        Rc::new(move |cx| {
-                            selection.update(cx, |selection, cx| {
-                                *selection = None;
-                                cx.notify();
-                            })
-                        }),
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .children(drilldown_button)
+                            .child(action_button_with_context(
+                                "usage-close-retained-details".into(),
+                                "Close Usage details",
+                                "Close Usage details".into(),
+                                None,
+                                Rc::new(move |cx| {
+                                    selection.update(cx, |selection, cx| {
+                                        *selection = None;
+                                        cx.notify();
+                                    })
+                                }),
+                            )),
+                    ),
             );
         }
         if let Some(detail) = &report.accounting {
@@ -1881,7 +2569,7 @@ fn render(
                 |_, _| None::<usize>,
             );
             let selected_bar = *selected_bar_state.read(cx);
-            let on_select_bar: SelectLedgerBar = Rc::new(move |next, cx| {
+            let on_select_bar: SelectBar = Rc::new(move |next, cx| {
                 selected_bar_state.update(cx, |current, cx| {
                     *current = if *current == next { None } else { next };
                     cx.notify();
@@ -1899,6 +2587,35 @@ fn render(
                 animate,
                 colors,
             }));
+            let limits_submit = submit.clone();
+            let incidents_submit = submit.clone();
+            body = body.child(
+                div()
+                    .id("usage-overview-links")
+                    .debug_selector(|| "usage-overview-links".into())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(desk::pill(
+                        "usage-overview-view-limits".into(),
+                        "View limits",
+                        Tone::Quiet,
+                        34.,
+                        colors,
+                        Rc::new(move || limits_submit(Intent::Usage(Control::Select(View::Usage)))),
+                    ))
+                    .child(desk::pill(
+                        "usage-overview-view-incidents".into(),
+                        "Model incidents",
+                        Tone::Quiet,
+                        34.,
+                        colors,
+                        Rc::new(move || {
+                            incidents_submit(Intent::Usage(Control::Select(View::Incidents)))
+                        }),
+                    )),
+            );
         } else if let Some(cards) = quotas {
             body = body.child(cards);
         }
@@ -1927,6 +2644,18 @@ fn render(
                             .iter()
                             .map(|line| div().child(safe_text(line))),
                     ),
+            );
+        }
+        if has_non_quota_rows {
+            let breakdown_title = if query.view == View::Incidents {
+                "Incident details"
+            } else {
+                "Breakdown"
+            };
+            body = body.child(
+                section_head(breakdown_title, colors)
+                    .id("usage-breakdown-head")
+                    .debug_selector(|| "usage-breakdown-head".into()),
             );
         }
         body = body.children(
@@ -2023,8 +2752,8 @@ fn render(
                         .id(format!("usage-row-{index}"))
                         .role(Role::Group)
                         .aria_label(safe_text(&row.label))
-                        .gap_4()
-                        .p_5()
+                        .gap_3()
+                        .p_4()
                         .hover(move |style| style.shadow(desk::lifted(colors)))
                         .child(heading)
                         .when(!lines.is_empty(), |element| {
@@ -2079,57 +2808,81 @@ fn render(
             Freshness::Unknown | Freshness::Empty | Freshness::Snapshot(_) => colors.secondary_ink,
         },
     );
+    let has_period_bar = range.is_some() || query.supports_period_nav() || custom_range.is_some();
     let head = div()
         .flex()
-        .flex_wrap()
-        .items_end()
-        .justify_between()
-        .gap_4()
-        .pb_4()
+        .flex_col()
+        .gap_2()
+        .pb_3()
         .border_b_1()
         .border_color(rgb(colors.divider))
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(desk::page_title(query.view.label(), "Usage", colors))
-                .child(
-                    div()
-                        .id("usage-view-description")
-                        .font_family(MONO)
-                        .text_size(px(12.))
-                        .text_color(rgb(colors.secondary_ink))
-                        .child(query.view.description()),
-                ),
-        )
-        .child(
-            div()
                 .flex()
                 .flex_wrap()
-                .flex_none()
-                .items_center()
-                .gap_3()
+                .items_end()
+                .justify_between()
+                .gap_4()
                 .child(
                     div()
-                        .id("usage-freshness")
-                        .role(Role::Status)
+                        .flex_1()
+                        .min_w(px(220.))
                         .flex()
-                        .items_center()
-                        .gap_2()
-                        .font_family(MONO)
-                        .text_size(px(12.))
-                        .text_color(rgb(colors.secondary_ink))
-                        .child(desk::dot(freshness.1, 7.))
-                        .child(freshness.0),
+                        .flex_col()
+                        .gap_1()
+                        .child(desk::page_title(
+                            "USAGE REPORTS",
+                            query.view.title(),
+                            colors,
+                        ))
+                        .child(
+                            div()
+                                .id("usage-view-description")
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(rgb(colors.secondary_ink))
+                                .child(query.view.description()),
+                        ),
                 )
-                .children(range)
-                .children(custom_range)
-                .child(desk::chip("UTC", Tone::Quiet, colors))
-                .child(refresh),
-        );
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .id("usage-freshness")
+                                .role(Role::Status)
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .text_color(rgb(colors.secondary_ink))
+                                .child(desk::dot(freshness.1, 7.))
+                                .child(freshness.0),
+                        )
+                        .child(desk::chip("UTC", Tone::Quiet, colors))
+                        .child(refresh),
+                ),
+        )
+        .when(has_period_bar, |head| {
+            head.child(
+                div()
+                    .id("usage-period-toolbar")
+                    .debug_selector(|| "usage-period-toolbar".into())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .children(range)
+                    .when(query.supports_period_nav(), |bar| {
+                        bar.child(period_nav(query, &submit, colors))
+                    })
+                    .children(custom_range),
+            )
+        });
     let mut navigation = Some(navigation);
     let page = div()
         .id("usage-page")
@@ -2138,9 +2891,11 @@ fn render(
         .flex()
         .flex_col()
         .flex_1()
+        .w_full()
+        .max_w(px(945.))
         .min_h_0()
-        .gap_3()
-        .pt_6()
+        .gap_2()
+        .pt_4()
         .child(head)
         .when(!rail, |page| page.children(navigation.take()))
         .child(controls)
@@ -2357,5 +3112,698 @@ mod tests {
         let (_, cx) = cx.add_window_view(|_, _| Loading);
         assert!(cx.debug_bounds("usage-ledger-loading").is_some());
         assert!(cx.debug_bounds("usage-day-track-0").is_none());
+    }
+
+    #[gpui::test]
+    fn report_views_render_v3_kpi_cards_interactive_chart_and_period_navigation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::usage::Report;
+
+        struct ModelsPage {
+            state: State,
+            actions: Rc<RefCell<Vec<Intent>>>,
+        }
+
+        impl Render for ModelsPage {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let actions = self.actions.clone();
+                div()
+                    .w(px(1000.))
+                    .h(px(760.))
+                    .flex()
+                    .flex_col()
+                    .child(render(
+                        &self.state,
+                        Rc::new(move |intent| actions.borrow_mut().push(intent)),
+                        crate::presentation::shell_palette("dark", false),
+                        px(960.),
+                        false,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let observe = actions.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| {
+            let mut state = State {
+                page: crate::ui::Page::Usage,
+                ..Default::default()
+            };
+            state.usage_query.view = View::Models;
+            state.usage_query.days = Some(7);
+            state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                revision: 2,
+                version: "synthetic".into(),
+                pid: 1,
+            };
+            state.usage = Read::Ready(crate::ui::AtRevision {
+                revision: 2,
+                value: Report {
+                    summary: Some(ReportSummary {
+                        primary_caption: "Top model".into(),
+                        primary_value: "GPT-5".into(),
+                        primary_note: Some("$4.25 recorded · 4 of 6 priced".into()),
+                        secondary_caption: "Models".into(),
+                        secondary_value: "2".into(),
+                        secondary_note: None,
+                    }),
+                    bars: vec![
+                        ReportBar {
+                            label: "GPT-5".into(),
+                            input_tokens: 80_000,
+                            output_tokens: 20_000,
+                            total_tokens: 100_000,
+                            tokens_reported: true,
+                            cost: Spend::Priced(4.25),
+                            requests: 4,
+                            key: Some("openai/gpt-5".into()),
+                            workspace: None,
+                            session_id: None,
+                        },
+                        ReportBar {
+                            label: "Llama".into(),
+                            input_tokens: 40_000,
+                            output_tokens: 10_000,
+                            total_tokens: 50_000,
+                            tokens_reported: true,
+                            cost: Spend::Incomplete(0.0),
+                            requests: 2,
+                            key: Some("local/llama".into()),
+                            workspace: None,
+                            session_id: None,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            });
+            ModelsPage {
+                state,
+                actions: observe,
+            }
+        });
+        assert!(cx.debug_bounds("usage-kpi-grid").is_some());
+        assert!(cx.debug_bounds("usage-report-chart").is_some());
+        assert!(cx.debug_bounds("usage-report-metric").is_some());
+        let prev = cx
+            .debug_bounds("usage-period-prev")
+            .expect("period prev button");
+        cx.simulate_click(prev.center(), Default::default());
+        assert_eq!(
+            *actions.borrow(),
+            vec![Intent::Usage(Control::ShiftPeriod(-1))]
+        );
+    }
+
+    #[gpui::test]
+    fn provider_limits_view_renders_quota_checks_kpi_and_refresh_actions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::usage::{QuotaProvider, Report, Row};
+
+        struct LimitsPage {
+            state: State,
+            actions: Rc<RefCell<Vec<Intent>>>,
+        }
+
+        impl Render for LimitsPage {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let actions = self.actions.clone();
+                div()
+                    .w(px(1000.))
+                    .h(px(760.))
+                    .flex()
+                    .flex_col()
+                    .child(render(
+                        &self.state,
+                        Rc::new(move |intent| actions.borrow_mut().push(intent)),
+                        crate::presentation::shell_palette("dark", false),
+                        px(960.),
+                        false,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let observe = actions.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| {
+            let mut state = State {
+                page: crate::ui::Page::Usage,
+                ..Default::default()
+            };
+            state.usage_query.view = View::Usage;
+            state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                revision: 3,
+                version: "synthetic".into(),
+                pid: 1,
+            };
+            state.usage = Read::Ready(crate::ui::AtRevision {
+                revision: 3,
+                value: Report {
+                    summary: Some(ReportSummary {
+                        primary_caption: "Quota checks".into(),
+                        primary_value: "Unavailable".into(),
+                        primary_note: None,
+                        secondary_caption: "Providers".into(),
+                        secondary_value: "1".into(),
+                        secondary_note: None,
+                    }),
+                    rows: vec![Row {
+                        label: "OpenAI".into(),
+                        lines: vec![],
+                        incident: None,
+                        accounting: None,
+                        detail: None,
+                        quota: Some(QuotaProvider {
+                            account: Some("Pro".into()),
+                            status: Some("available".into()),
+                            windows: vec![QuotaWindow {
+                                label: "5 hours".into(),
+                                group: None,
+                                details: vec!["42%".into(), "Resets in 2h".into()],
+                                percent: Some(42.0),
+                            }],
+                        }),
+                    }],
+                    ..Default::default()
+                },
+            });
+            LimitsPage {
+                state,
+                actions: observe,
+            }
+        });
+        assert!(cx.debug_bounds("usage-kpi-grid").is_some());
+        assert!(cx.debug_bounds("usage-limits-refresh").is_some());
+        let interval = cx
+            .debug_bounds("usage-limits-interval")
+            .expect("refresh interval button");
+        cx.simulate_click(interval.center(), Default::default());
+        assert_eq!(
+            *actions.borrow(),
+            vec![Intent::Show(crate::ui::Page::Settings)]
+        );
+    }
+
+    #[gpui::test]
+    fn session_and_project_retained_details_expose_direct_drilldown_actions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::usage::{Report, Row, RowDetail};
+
+        struct DrillPage {
+            state: State,
+            actions: Rc<RefCell<Vec<Intent>>>,
+        }
+
+        impl Render for DrillPage {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let actions = self.actions.clone();
+                div()
+                    .w(px(1000.))
+                    .h(px(760.))
+                    .flex()
+                    .flex_col()
+                    .child(render(
+                        &self.state,
+                        Rc::new(move |intent| actions.borrow_mut().push(intent)),
+                        crate::presentation::shell_palette("dark", false),
+                        px(960.),
+                        false,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        for (view, key, selector, expected) in [
+            (
+                View::Sessions,
+                "ses_target",
+                "usage-open-session",
+                Intent::SelectSession {
+                    revision: 4,
+                    session_id: "ses_target".into(),
+                },
+            ),
+            (
+                View::Projects,
+                "/tmp/proj-alpha",
+                "usage-open-project",
+                Intent::Show(crate::ui::Page::Projects),
+            ),
+        ] {
+            let actions = Rc::new(RefCell::new(Vec::new()));
+            let observe = actions.clone();
+            let (_, cx) = cx.add_window_view(move |_, _| {
+                let mut state = State {
+                    page: crate::ui::Page::Usage,
+                    ..Default::default()
+                };
+                state.usage_query.view = view;
+                state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                    revision: 4,
+                    version: "synthetic".into(),
+                    pid: 1,
+                };
+                state.usage = Read::Ready(crate::ui::AtRevision {
+                    revision: 4,
+                    value: Report {
+                        rows: vec![Row {
+                            label: "Target".into(),
+                            lines: vec![],
+                            incident: None,
+                            quota: None,
+                            accounting: None,
+                            detail: Some(RowDetail {
+                                key: key.into(),
+                                lines: vec!["Cost $1.00".into()],
+                            }),
+                        }],
+                        ..Default::default()
+                    },
+                });
+                DrillPage {
+                    state,
+                    actions: observe,
+                }
+            });
+            let row = cx.debug_bounds("usage-retained-details-0").unwrap();
+            cx.simulate_click(row.center(), Default::default());
+            assert!(actions.borrow().is_empty());
+            let open = cx.debug_bounds(selector).expect("drilldown action button");
+            cx.simulate_click(open.center(), Default::default());
+            assert_eq!(*actions.borrow(), vec![expected]);
+        }
+    }
+
+    #[gpui::test]
+    fn overview_renders_top_kpi_grid_and_v3_limits_and_incidents_links(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::usage::Report;
+
+        struct OverviewPage {
+            state: State,
+            actions: Rc<RefCell<Vec<Intent>>>,
+        }
+
+        impl Render for OverviewPage {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let actions = self.actions.clone();
+                div()
+                    .w(px(1000.))
+                    .h(px(1200.))
+                    .flex()
+                    .flex_col()
+                    .child(render(
+                        &self.state,
+                        Rc::new(move |intent| actions.borrow_mut().push(intent)),
+                        crate::presentation::shell_palette("dark", false),
+                        px(960.),
+                        false,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let observe = actions.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| {
+            let mut state = State {
+                page: crate::ui::Page::Usage,
+                ..Default::default()
+            };
+            state.usage_query.view = View::Overview;
+            state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                revision: 5,
+                version: "synthetic".into(),
+                pid: 1,
+            };
+            state.usage = Read::Ready(crate::ui::AtRevision {
+                revision: 5,
+                value: Report {
+                    summary: Some(ReportSummary {
+                        primary_caption: "Total spend".into(),
+                        primary_value: "$213.32".into(),
+                        primary_note: None,
+                        secondary_caption: "Recorded steps".into(),
+                        secondary_value: "4,653".into(),
+                        secondary_note: None,
+                    }),
+                    ledger: Some(Ledger {
+                        steps: Some(4653),
+                        tokens: Some("1.3M input · 420k output".into()),
+                        cost: Spend::Priced(213.32),
+                        coverage: None,
+                        days: vec![],
+                        models: vec![],
+                    }),
+                    ..Default::default()
+                },
+            });
+            OverviewPage {
+                state,
+                actions: observe,
+            }
+        });
+        assert!(cx.debug_bounds("usage-kpi-grid").is_some());
+        let limits = cx
+            .debug_bounds("usage-overview-view-limits")
+            .expect("View limits button on Overview");
+        cx.simulate_click(limits.center(), Default::default());
+        let incidents = cx
+            .debug_bounds("usage-overview-view-incidents")
+            .expect("Model incidents button on Overview");
+        cx.simulate_click(incidents.center(), Default::default());
+        assert_eq!(
+            *actions.borrow(),
+            vec![
+                Intent::Usage(Control::Select(View::Usage)),
+                Intent::Usage(Control::Select(View::Incidents)),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn report_chart_selects_latest_bar_by_default_and_matches_v3_plot_height(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::usage::{Report, Row};
+
+        struct ChartPage {
+            state: State,
+        }
+
+        impl Render for ChartPage {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .w(px(1000.))
+                    .h(px(760.))
+                    .flex()
+                    .flex_col()
+                    .child(render(
+                        &self.state,
+                        Rc::new(|_| {}),
+                        crate::presentation::shell_palette("dark", false),
+                        px(960.),
+                        false,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(move |_, _| {
+            let mut state = State {
+                page: crate::ui::Page::Usage,
+                ..Default::default()
+            };
+            state.usage_query.view = View::Models;
+            state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                revision: 6,
+                version: "synthetic".into(),
+                pid: 1,
+            };
+            state.usage = Read::Ready(crate::ui::AtRevision {
+                revision: 6,
+                value: Report {
+                    bars: vec![
+                        ReportBar {
+                            label: "Gemini".into(),
+                            input_tokens: 800_000,
+                            output_tokens: 200_000,
+                            total_tokens: 1_000_000,
+                            tokens_reported: true,
+                            cost: Spend::Priced(12.50),
+                            requests: 14,
+                            key: Some("google/gemini".into()),
+                            workspace: None,
+                            session_id: None,
+                        },
+                        ReportBar {
+                            label: "OpenAI".into(),
+                            input_tokens: 400_000,
+                            output_tokens: 100_000,
+                            total_tokens: 500_000,
+                            tokens_reported: true,
+                            cost: Spend::Priced(6.25),
+                            requests: 7,
+                            key: Some("openai/gpt".into()),
+                            workspace: None,
+                            session_id: None,
+                        },
+                    ],
+                    rows: vec![Row {
+                        label: "Gemini".into(),
+                        lines: vec!["1M tokens".into()],
+                        incident: None,
+                        quota: None,
+                        accounting: None,
+                        detail: None,
+                    }],
+                    ..Default::default()
+                },
+            });
+            ChartPage { state }
+        });
+        assert!(cx.debug_bounds("usage-report-chart-detail").is_some());
+        let bar = cx
+            .debug_bounds("usage-report-bar-0")
+            .expect("first report bar");
+        assert!(
+            bar.size.height >= px(160.),
+            "v3 chart bar column should match 188px plot scale, got {:?}",
+            bar.size.height
+        );
+        assert!(cx.debug_bounds("usage-breakdown-head").is_some());
+    }
+
+    #[gpui::test]
+    fn header_range_and_period_nav_do_not_overlap_on_monthly_or_narrow_widths(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::usage::Report;
+
+        struct MonthlyPage {
+            state: State,
+            width: gpui::Pixels,
+        }
+
+        impl Render for MonthlyPage {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .w(self.width)
+                    .h(px(760.))
+                    .flex()
+                    .flex_col()
+                    .child(render(
+                        &self.state,
+                        Rc::new(|_| {}),
+                        crate::presentation::shell_palette("dark", false),
+                        self.width,
+                        false,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        for width in [px(960.), px(640.)] {
+            let (_, cx) = cx.add_window_view(move |_, _| {
+                let mut state = State {
+                    page: crate::ui::Page::Usage,
+                    ..Default::default()
+                };
+                state.usage_query.view = View::Monthly;
+                state.usage_query.days = Some(30);
+                state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                    revision: 7,
+                    version: "synthetic".into(),
+                    pid: 1,
+                };
+                state.usage = Read::Ready(crate::ui::AtRevision {
+                    revision: 7,
+                    value: Report::default(),
+                });
+                MonthlyPage { state, width }
+            });
+            let range_30 = cx
+                .debug_bounds("usage-range-30")
+                .expect("30 days range button");
+            let period = cx
+                .debug_bounds("usage-period-nav")
+                .expect("period navigation group");
+            assert!(
+                period.left() >= range_30.right() || period.top() >= range_30.bottom(),
+                "range and period nav overlapped at {width:?}: range={range_30:?}, period={period:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn provider_limits_uses_v3_quota_track_height(cx: &mut gpui::TestAppContext) {
+        use crate::usage::{QuotaProvider, Report, Row};
+
+        struct LimitsTrackPage {
+            state: State,
+        }
+
+        impl Render for LimitsTrackPage {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .w(px(1000.))
+                    .h(px(760.))
+                    .flex()
+                    .flex_col()
+                    .child(render(
+                        &self.state,
+                        Rc::new(|_| {}),
+                        crate::presentation::shell_palette("dark", false),
+                        px(960.),
+                        false,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(move |_, _| {
+            let mut state = State {
+                page: crate::ui::Page::Usage,
+                ..Default::default()
+            };
+            state.usage_query.view = View::Usage;
+            state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                revision: 8,
+                version: "synthetic".into(),
+                pid: 1,
+            };
+            state.usage = Read::Ready(crate::ui::AtRevision {
+                revision: 8,
+                value: Report {
+                    rows: vec![Row {
+                        label: "OpenAI".into(),
+                        lines: vec![],
+                        incident: None,
+                        accounting: None,
+                        detail: None,
+                        quota: Some(QuotaProvider {
+                            account: Some("Pro".into()),
+                            status: Some("available".into()),
+                            windows: vec![QuotaWindow {
+                                label: "5 hours".into(),
+                                group: None,
+                                details: vec!["Resets in 2h 12m".into()],
+                                percent: Some(27.0),
+                            }],
+                        }),
+                    }],
+                    ..Default::default()
+                },
+            });
+            LimitsTrackPage { state }
+        });
+        let track = cx
+            .debug_bounds("usage-quota-track-0")
+            .expect("quota progress track");
+        assert_eq!(track.size.height, px(7.));
+    }
+
+    #[gpui::test]
+    fn empty_subreport_renders_honest_chart_frame_and_compact_density_without_fake_bars(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::usage::Report;
+
+        struct EmptyReportPage {
+            state: State,
+        }
+
+        impl Render for EmptyReportPage {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .w(px(1200.))
+                    .h(px(760.))
+                    .flex()
+                    .flex_col()
+                    .child(render(
+                        &self.state,
+                        Rc::new(|_| {}),
+                        crate::presentation::shell_palette("dark", false),
+                        px(1200.),
+                        false,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(move |_, _| {
+            let mut state = State {
+                page: crate::ui::Page::Usage,
+                ..Default::default()
+            };
+            state.usage_query.view = View::Models;
+            state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                revision: 9,
+                version: "synthetic".into(),
+                pid: 1,
+            };
+            state.usage = Read::Ready(crate::ui::AtRevision {
+                revision: 9,
+                value: Report::default(),
+            });
+            EmptyReportPage { state }
+        });
+        let empty_chart = cx
+            .debug_bounds("usage-report-chart-empty")
+            .expect("empty subreport should keep an honest chart frame");
+        assert!(
+            empty_chart.size.height >= px(160.),
+            "empty chart frame should match v3 plot height, got {:?}",
+            empty_chart.size.height
+        );
+        assert!(
+            cx.debug_bounds("usage-report-bar-0").is_none(),
+            "empty report must not fabricate bars"
+        );
     }
 }

@@ -116,7 +116,7 @@ describe("remote inventory feed", () => {
       try {
         await page.setViewport(width, 900)
         await openInventory(page, `http://127.0.0.1:${port}/verify/remote.html?view=sessions&noSelection=1&inventoryCount=240&sessionListDelay=100`)
-        for (let attempt = 0; attempt < 80 && !await page.evaluate(`window.remoteInventoryReport?.().rows === 25 && document.querySelectorAll('.running-sessions__item').length === 10`); attempt++) await Bun.sleep(25)
+        for (let attempt = 0; attempt < 80 && !await page.evaluate(`window.remoteInventoryReport?.().rows === 25 && window.providerAuthState?.().carouselSessions?.length === 10`); attempt++) await Bun.sleep(25)
         await page.evaluate(`const root = document.querySelector('.workspace__scroll'); root.tabIndex = 0; root.focus()`)
         for (let index = 0; index < 3; index++) {
           const requests = await page.evaluate(`window.remoteInventoryReport().workspaceRequests`, decodeNumber)
@@ -207,7 +207,7 @@ describe("remote inventory feed", () => {
         await page.setReducedMotion(reduced)
         await openInventory(page, `http://127.0.0.1:${port}/verify/remote.html?view=sessions&inventoryCount=240&sessionListDelay=900`)
         for (let attempt = 0; attempt < 80 && await page.evaluate(`(Number(document.querySelector('.sessions-table')?.getAttribute('aria-rowcount') ?? 1) - 1)`) !== 25; attempt++) await Bun.sleep(50)
-        for (let attempt = 0; attempt < 80 && await page.evaluate(`document.querySelectorAll('.running-sessions__item').length`) !== 10; attempt++) await Bun.sleep(25)
+        for (let attempt = 0; attempt < 80 && await page.evaluate(`window.providerAuthState?.().carouselSessions?.length ?? 0`) !== 10; attempt++) await Bun.sleep(25)
         for (let attempt = 0; attempt < 100 && !await page.evaluate(`window.remoteInventoryReport().listStatus === 'ready' && document.querySelector('.conversation-pane .transcript-message') !== null`); attempt++) await Bun.sleep(50)
         expect(await page.evaluate(`window.remoteInventoryReport().listStatus === 'ready' && document.querySelector('.conversation-pane .transcript-message') !== null`)).toBe(true)
         const before = await page.evaluate(`(() => { const root = document.querySelector('.workspace__scroll'); root.scrollTop = 180; window.staleRow = [...document.querySelectorAll('.sessions-table__row')].find(row => row.textContent.includes('Inventory Session 0')); return { height: document.querySelector('.sessions-results').getBoundingClientRect().height, scrollHeight: root.scrollHeight, top: window.staleRow.getBoundingClientRect().top }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, height: (decodeNumber)(record["height"]), scrollHeight: (decodeNumber)(record["scrollHeight"]), top: (decodeNumber)(record["top"]) } })
@@ -281,8 +281,8 @@ describe("remote inventory feed", () => {
         await Bun.sleep(100)
       }
       expect(await page.evaluate(`window.remoteInventoryReport()`)).toMatchObject({ workspaceRequests: 1, rows: 25, groups: 2, next: true })
-      for (let attempt = 0; attempt < 40 && await page.evaluate(`document.querySelectorAll('.running-sessions__item').length`) !== 10; attempt += 1) await Bun.sleep(50)
-      expect(await page.evaluate(`document.querySelectorAll('.running-sessions__item').length`)).toBe(10)
+      for (let attempt = 0; attempt < 40 && await page.evaluate(`window.providerAuthState?.().carouselSessions?.length ?? 0`) !== 10; attempt += 1) await Bun.sleep(50)
+      expect(await page.evaluate(`window.providerAuthState?.().carouselSessions?.length ?? 0`)).toBe(10)
       expect(await page.evaluate(`window.remoteInventoryReport().inputs.filter(input => input.workspace === undefined).map(input => ({ status: input.status, limit: input.limit }))`)).toEqual([
         { status: "waiting", limit: 10 }, { status: "running", limit: 10 }, { status: "idle", limit: 10 },
       ])

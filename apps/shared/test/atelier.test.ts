@@ -30,8 +30,11 @@ test("Web and Desktop share Atelier state inks, default planes, interface face a
       expect(desktopColors[role], `${scheme} ${role}`).toBe(ink)
     }
   }
-  expect(mapping(mapping(desktop.typography).body).fontFamily).toBe("Geist Pixel Square")
+  expect(mapping(mapping(desktop.typography).body).fontFamily).toBe("Geist")
+  expect(mapping(web.typography)["font-sans"]).toStartWith('"Geist"')
   expect(mapping(web.typography)["font-app"]).toStartWith('"Geist Pixel Square"')
+  expect(mapping(mapping(desktop.typography).mono).fontFamily).toBe("JetBrains Mono")
+  expect(mapping(web.typography)["font-mono"]).toStartWith('"JetBrains Mono"')
   for (const role of ["detail", "control", "card", "composer"]) {
     const radius = mapping(web.rounded)[role]
     expect(radius).toBeDefined()

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { accountedTask } from "../../../test/usage-fixture"
-import { appendTeamShellOutput, canAnswerSubagent, canCancelSubagent, canContinueRecovery, isDeferredQuestion, taskStateLabel, teamShellCommand, shellOwnerLabel, teamActiveCount, teamActivityLabel, runningExecution, formatCacheHit, formatElapsed, isManagedSubagent, pinAction, shellRows, siblingTargets, taskRows, usageSlots, TEAM_SHELL_OUTPUT_TAIL_LIMIT, blockedSubagentMembers, liveSwarmState, swarmCounts, swarmIndex, swarmSummary, teamSwarmMembers, type SwarmMember, type TeamSubagent } from "./team-model"
+import { createTeamShellReader, type TeamShellOutput, appendTeamShellOutput, canAnswerSubagent, canCancelSubagent, canContinueRecovery, isDeferredQuestion, taskStateLabel, teamShellCommand, shellOwnerLabel, teamActiveCount, teamActivityLabel, runningExecution, formatCacheHit, formatElapsed, isManagedSubagent, pinAction, shellRows, siblingTargets, taskRows, usageSlots, TEAM_SHELL_OUTPUT_TAIL_LIMIT, blockedSubagentMembers, liveSwarmState, swarmCounts, swarmIndex, swarmSummary, teamSwarmMembers, type SwarmMember, type TeamSubagent } from "./team-model"
 
 const task = (id: string, state: TeamSubagent["state"], updatedAt: number): TeamSubagent => ({
   sessionID: id, parentID: "ses_root", agent: "omoikane", description: `Review ${id}`, state, revision: 1,
@@ -269,4 +269,108 @@ test("Team tasks form a Master hierarchy with supervising children as supervisor
   const members = teamSwarmMembers({ rootID: "ses_root", tasks: [task("ses_a", "running", 2), task("ses_lead", "supervising", 3)] })
   expect(members.map((member) => [member.id, member.role, member.state])).toEqual([["ses_root", "master", undefined], ["ses_a", "subagent", "running"], ["ses_lead", "supervisor", "supervising"]])
   expect(swarmIndex(members).children.get("ses_root")).toEqual(["ses_a", "ses_lead"])
+})
+
+test("a selected shell consumes each cursor once, keeps output on error and drains one final page", async () => {
+  const shell = { id: "sh_live", ownerID: "ses_job", command: "test", status: "running" as const, startedAt: 1, pid: 42 }
+  const replies = [
+    { text: "one\n", cursor: 4, size: 4, command: "test full", truncated: false },
+    { text: "one\n", cursor: 4, size: 4, truncated: false },
+    new Error("Connection lost"),
+    { text: "two\n", cursor: 8, size: 8, status: "exited", truncated: false },
+  ]
+  const calls: unknown[] = []
+  const reader = createTeamShellReader(async (owner, id, cursor) => {
+    calls.push([owner, id, cursor])
+    const next = replies.shift()
+    if (!next || next instanceof Error) throw next ?? new Error("unexpected call")
+    return next
+  })
+  await reader.open(shell)
+  await reader.refresh(shell)
+  await reader.refresh(shell)
+  expect(reader.state()?.page).toMatchObject({ text: "one\n", command: "test full" })
+  expect(reader.state()?.error).toBe("Connection lost")
+  await reader.refresh(undefined)
+  expect(calls).toHaveLength(3)
+  await reader.retry(undefined)
+  await reader.refresh(undefined)
+  expect(reader.state()?.page).toMatchObject({ text: "one\ntwo\n", status: "exited" })
+  expect(calls).toEqual([0, 4, 4, 4].map(cursor => ["ses_job", "sh_live", cursor]))
+})
+
+test("returning to a reused shell ID rejects an old response and a changed owner even at the same PID", async () => {
+  const shell = { id: "sh_live", ownerID: "ses_job", command: "test", status: "running" as const, startedAt: 1, pid: 42 }
+  const later = { ...shell, startedAt: 2 }
+  const first = Promise.withResolvers<TeamShellOutput>()
+  const requests: string[] = []
+  const reader = createTeamShellReader(async (owner, id) => {
+    requests.push(`${owner}:${id}`)
+    return requests.length === 1 ? first.promise : { text: "new", cursor: 3, size: 3, truncated: false }
+  })
+  const pending = reader.open(shell)
+  await reader.refresh(shell)
+  await reader.open(later)
+  first.resolve({ text: "old", cursor: 3, size: 3, truncated: false })
+  await pending
+  expect(reader.state()?.page?.text).toBe("new")
+  await reader.refresh({ ...later, ownerID: "ses_other" })
+  expect(requests).toEqual(["ses_job:sh_live", "ses_job:sh_live"])
+  expect(reader.state()?.error).toContain("changed")
+})
+
+test("a live process dropped from inventory gets one terminal read and a stalled cursor cannot spin", async () => {
+  const shell = { id: "sh_live", ownerID: "ses_job", command: "test", status: "running" as const, startedAt: 1 }
+  const cursors: number[] = []
+  const reader = createTeamShellReader(async (_owner, _id, cursor) => {
+    cursors.push(cursor)
+    return { text: "x", cursor: 1, size: cursors.length > 2 ? 8 : 1, truncated: false }
+  })
+  await reader.open(shell)
+  await reader.refresh(undefined)
+  await reader.refresh(undefined)
+  expect(cursors).toEqual([0, 1])
+  await reader.open(shell)
+  await reader.refresh(shell)
+  await reader.refresh(shell)
+  expect(cursors).toEqual([0, 1, 0, 1])
+  expect(reader.state()?.error).toContain("advance")
+})
+
+test("terminal pages drain to the final cursor once and report only lines evicted from scrollback", async () => {
+  const process = { id: "sh_1", ownerID: "ses_a", command: "test", status: "running" as const, startedAt: 10 }
+  const initial = "first\nsecond\n" + "x".repeat(TEAM_SHELL_OUTPUT_TAIL_LIMIT - 13)
+  const cursors: number[] = []
+  const reader = createTeamShellReader(async (_owner, _shell, cursor) => {
+    cursors.push(cursor)
+    if (!cursor) return { text: initial, cursor: initial.length, size: initial.length + 6, status: "exited", truncated: false }
+    return { text: "final\n", cursor: initial.length + 6, size: initial.length + 6, truncated: false }
+  })
+  await reader.open(process)
+  await reader.refresh(process)
+  await reader.refresh(process)
+  expect(cursors).toEqual([0, initial.length])
+  expect(reader.state()?.page?.text).toBe(initial.slice(13) + "final\n")
+  expect(reader.state()?.page?.status).toBe("exited")
+  expect(reader.state()?.page?.truncated).toBe(true)
+  expect(reader.state()?.evictedLines).toBe(2)
+})
+
+test("shell output rejects a shrinking stream and retries from the last verified byte", async () => {
+  const shell = { id: "sh_test", ownerID: "ses_owner", command: "test", status: "running" as const, startedAt: 1, pid: 42 }
+  const calls: number[] = []
+  const reader = createTeamShellReader(async (_owner, _id, cursor) => {
+    calls.push(cursor)
+    if (calls.length === 1) return { text: "first", cursor: 5, size: 9, truncated: false }
+    if (calls.length === 2) return { text: "x", cursor: 6, size: 6, truncated: false }
+    return { text: "last", cursor: 9, size: 9, truncated: false, status: "exited" }
+  })
+  await reader.open(shell)
+  await reader.refresh(shell)
+  expect(reader.state()?.page?.text).toBe("first")
+  expect(reader.state()?.error).toContain("Retry output")
+  await reader.refresh(shell)
+  await reader.retry(shell)
+  expect(calls).toEqual([0, 5, 5])
+  expect(reader.state()?.page?.text).toBe("firstlast")
 })

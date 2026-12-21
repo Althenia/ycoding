@@ -93,7 +93,7 @@ pub(super) fn render(
     state: &State,
     failed_only: bool,
     turn_filter: Option<&str>,
-    selected_id: Option<&str>,
+    selected_id: Option<&(String, String)>,
     buttons: &ToolControls,
 ) -> AnyElement {
     let palette = buttons.palette;
@@ -191,13 +191,18 @@ pub(super) fn render(
             .into_any_element();
     }
 
-    let selected = selected_id
-        .and_then(|id| visible.iter().copied().find(|tool| tool.item.id == id))
-        .unwrap_or(visible[0]);
+    let selected = match selected_id {
+        Some((message, call)) => visible
+            .iter()
+            .copied()
+            .find(|tool| &tool.message_id == message && &tool.item.id == call),
+        None => visible.first().copied(),
+    };
 
     let mut list = div().id("tool-details-list").flex().flex_col().gap_1();
     for tool in &visible {
-        let active = tool.item.id == selected.item.id;
+        let active = selected
+            .is_some_and(|item| item.message_id == tool.message_id && item.item.id == tool.item.id);
         let turn_tag = tool
             .turn_index
             .map_or_else(String::new, |idx| format!("T{idx} · "));
@@ -214,14 +219,30 @@ pub(super) fn render(
             tool.item.display_name, tool.item.status
         );
         list = list.child(buttons.choice_id(
-            format!("tool-details-row-{}", tool.item.id),
+            format!(
+                "tool-details-row-{}:{}:{}",
+                tool.message_id.len(),
+                tool.message_id,
+                tool.item.id
+            ),
             &label,
             active,
             true,
-            Event::SelectToolCall(tool.item.id.clone()),
+            Event::SelectToolCall(tool.message_id.clone(), tool.item.id.clone()),
         ));
     }
 
+    body = body.child(
+        card(palette)
+            .child(panels::caps("Tool calls", palette))
+            .child(list),
+    );
+    let Some(selected) = selected else {
+        return body.child(card(palette)
+            .id("tool-details-stale")
+            .debug_selector(|| "tool-details-stale".into())
+            .child("The selected call is no longer in the loaded history. Choose another call.")).into_any_element();
+    };
     let tone = if selected.failed {
         palette.danger_ink
     } else if selected.running {
@@ -379,13 +400,7 @@ pub(super) fn render(
         );
     }
 
-    body.child(
-        card(palette)
-            .child(panels::caps("Tool calls", palette))
-            .child(list),
-    )
-    .child(detail_card)
-    .into_any_element()
+    body.child(detail_card).into_any_element()
 }
 
 #[cfg(test)]
@@ -468,6 +483,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn stale_tool_selection_never_offers_copy_from_an_unrelated_call(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct View;
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let mut state = State::default();
+                state.connection.phase = ui::ConnectionPhase::Ready {
+                    revision: 4,
+                    version: "test".into(),
+                    pid: 1,
+                };
+                state.chat.transcript = Read::Ready(ui::AtRevision {
+                    revision: 4,
+                    value: sample_messages(),
+                });
+                render(
+                    &state,
+                    false,
+                    None,
+                    Some(&("removed".into(), "t_err".into())),
+                    &ToolControls {
+                        palette: presentation::shell_palette("dark", true),
+                        emit: Rc::new(|_| {}),
+                    },
+                )
+            }
+        }
+        let (_, cx) = cx.add_window_view(move |_, _| View);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tool-details-copy-all").is_none());
+        assert!(cx.debug_bounds("tool-details-stale").is_some());
+    }
+
+    #[gpui::test]
     fn tool_details_renders_selected_failure_and_copy_actions(cx: &mut gpui::TestAppContext) {
         let mut state = State::default();
         state.connection.phase = ui::ConnectionPhase::Ready {
@@ -488,7 +538,7 @@ mod tests {
                     &self.state,
                     false,
                     None,
-                    Some("t_err"),
+                    Some(&("a1".into(), "t_err".into())),
                     &ToolControls {
                         palette: presentation::shell_palette("dark", true),
                         emit: Rc::new(|_| {}),

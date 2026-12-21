@@ -405,6 +405,11 @@ fn png(image: &RgbaImage) -> Result<Vec<u8>, Refusal> {
     Ok(data)
 }
 
+pub(crate) fn encode_png(width: u32, height: u32, rgba: Vec<u8>) -> Option<Vec<u8>> {
+    let image = RgbaImage::from_raw(width, height, rgba)?;
+    png(&image).ok()
+}
+
 pub(crate) fn render(
     decoded: &Decoded,
     crop: Option<PixelRect>,

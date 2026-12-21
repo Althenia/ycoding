@@ -14,6 +14,33 @@ fn options(voice: &str, locale: &str, speed: u16) -> VoiceOptions {
 }
 
 #[test]
+fn explicit_voice_route_excludes_legacy_labels_and_malformed_revisions() {
+    let mut options = VoiceOptions {
+        route_token: Some("a1".repeat(32)),
+        ..Default::default()
+    };
+    assert_eq!(options.check(VoiceProvider::GeminiLive), Ok(()));
+    options.profile = Some("legacy".into());
+    assert_eq!(
+        options.check(VoiceProvider::GeminiLive),
+        Err(VoiceError::Invalid)
+    );
+    options.profile = None;
+    for token in [
+        "x".repeat(64),
+        "A".repeat(64),
+        "0".repeat(63),
+        "1".repeat(65),
+    ] {
+        options.route_token = Some(token);
+        assert_eq!(
+            options.check(VoiceProvider::OpenAIRealtime),
+            Err(VoiceError::Invalid)
+        );
+    }
+}
+
+#[test]
 fn default_options_keep_each_route_default_voice() {
     assert!(
         VoiceOptions::default()

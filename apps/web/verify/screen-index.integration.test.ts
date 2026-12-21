@@ -82,7 +82,7 @@ const open = async (width = 1440, height = 900, hash = "") => {
   await page.setViewport(width, height)
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&sessionView=focus&details=folded${hash}`)
   const ready = hash
-    ? `document.querySelector('#opsNav .index-launch') !== null`
+    ? `document.querySelector('#opsNav .index-launch, #checkBar [data-action="screens"]') !== null`
     : `document.querySelector('#opsNav .index-launch') !== null && document.querySelector('.conversation-pane') !== null`
   await until(page, ready, "workspace and Screens button")
   return page
@@ -232,18 +232,76 @@ test("ScreenIndexDialog opens modally with 19 groups, 135 unique screens, search
   }
 }, 45_000)
 
+test("a direct Session link restores its dock instead of replacing the conversation with a management page", async () => {
+  for (const screen of [4, 6, 16, 17]) {
+    const page = await browser.openPage()
+    try {
+      await page.setViewport(1363, 936)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&machines=distinct&session_id=ses_fixture&device_id=dev_studio#screen/${screen}`)
+      await until(page, `!!document.querySelector('#checkBar strong')`, `review position ${screen}`)
+      expect(await page.evaluate(`location.pathname`)).toBe("/remote/session")
+      await until(page, `!!document.querySelector('#session-companion-panel .quick-dock[data-screen="${screen}"]')`, `Session dock ${screen}`)
+      expect(await page.evaluate(`new URLSearchParams(location.search).get('session_id')`)).toBe("ses_fixture")
+      expect(await page.evaluate(`window.remoteOperationReport().transports`)).toBe(1)
+      if (screen === 4) {
+        await until(page, `!!document.querySelector('.quick-dock__session button')`, "Session rows")
+        expect(await page.evaluate(`(() => {
+          const library = document.querySelector('.quick-dock__body > .quick-dock__row')
+          const first = document.querySelector('.quick-dock__session button')
+          const heading = document.querySelector('.quick-dock h3')
+          const last = document.querySelectorAll('.quick-dock__session').item(document.querySelectorAll('.quick-dock__session').length - 1)
+          return [library.querySelectorAll('svg:first-child path').length, first.querySelector('svg').getBoundingClientRect().width,
+            getComputedStyle(first.querySelector('svg')).strokeWidth, Math.round(heading.getBoundingClientRect().top - last.getBoundingClientRect().bottom)]
+        })()`)).toEqual([2, 17, "1.85px", 23])
+      }
+    } finally { await page.close() }
+  }
+}, 60_000)
+
+test("Sessions overlays the workspace between navigation and review without compressing the phone header", async () => {
+  const page = await browser.openPage()
+  try {
+    for (const [width, height] of [[375, 812], [779, 816]] as const) {
+      await page.setViewport(width, height)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&session_id=ses_fixture&device_id=dev_studio#screen/4`)
+      await until(page, `!!document.querySelector('.quick-dock__session button')`, "Session rows")
+      await until(page, `document.querySelector('#session-companion-panel')?.getAnimations().length === 0`, "settled Sessions panel")
+      expect(await page.evaluate(`(() => {
+        const rect = selector => document.querySelector(selector).getBoundingClientRect()
+        const panel = rect('#session-companion-panel')
+        const nav = rect('#opsNav')
+        const review = rect('#checkBar')
+        return [nav.width, review.width, panel.width, panel.right, panel.top - nav.bottom, panel.bottom - review.top, rect('.workspace').width]
+      })()`)).toEqual([width, width, Math.min(394, width), width, 0, 0, width])
+    }
+  } finally { await page.close() }
+}, 30_000)
+
 test("direct #screen/N hash opens target route and review bar", async () => {
   const page = await open(1440, 900, "#screen/118")
   try {
-    await until(page, `location.pathname === '/remote/usage' && document.querySelector('#checkBar')?.textContent?.includes('118 / 135')`, "hash #screen/118 route")
+    await until(page, `location.pathname === '/remote/usage' && document.querySelector('#checkBar')?.textContent?.includes('118 / 135') && document.querySelector('#opsNav') === null`, "hash #screen/118 route")
     expect(await page.evaluate(`document.querySelector('#checkBar strong')?.textContent?.trim()`)).toBe("Models")
 
     await page.evaluate(`location.hash = '#screen/99'`)
-    await until(page, `location.pathname === '/remote/session' && document.querySelector('.conversation-pane')?.dataset.sessionView === 'board' && document.querySelector('#checkBar')?.textContent?.includes('99 / 135')`, "hashchange #screen/99 route")
+    await until(page, `location.pathname === '/remote/session' && document.querySelector('.conversation-pane')?.dataset.sessionView === 'board' && document.querySelector('#checkBar')?.textContent?.includes('99 / 135') && document.querySelector('#opsNav') === null`, "hashchange #screen/99 route")
   } finally {
     await page.close()
   }
 }, 45_000)
+
+test("file review opens in Changes while Team review remains separate", async () => {
+  const page = await open()
+  try {
+    for (const screen of [22, 88]) {
+      await page.evaluate(`document.querySelector('#opsNav .index-launch').click()`)
+      await until(page, `!!document.querySelector('.jump-to[data-screen="${screen}"]')`, "review destination")
+      await page.evaluate(`document.querySelector('.jump-to[data-screen="${screen}"]').click()`)
+      await until(page, `document.querySelector('#checkBar')?.textContent.includes('${screen} / 135') && !!document.querySelector('#session-companion-panel:not([inert])')`, "review dock")
+      expect(await page.evaluate(`!!document.querySelector('#companion-changes:not([hidden]) .focus-changes')?.getClientRects().length`)).toBe(screen === 22)
+    }
+  } finally { await page.close() }
+}, 30_000)
 
 test("all 135 ycoding-screen events dispatch uniquely after target routes and panels mount", async () => {
   const page = await open()
@@ -416,7 +474,17 @@ test("screens 81, 87, 112, 115 and team ops 8-13, 39 wire real routes and explic
     await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-navigate', { detail: 39 }))`)
     await until(page, `document.querySelector('[data-ops-workspace="team"] [role="menu"], [data-ops-workspace="team"] .team-ops__machine-menu') !== null`, "screen 39 machine filter open")
     await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-navigate', { detail: 13 }))`)
-    await until(page, `document.querySelector('#session-companion-panel .running-ops, #session-companion-panel .team-view') !== null`, "screen 13 running ops view")
+    await until(page, `document.querySelector('#session-companion-panel')?.getClientRects().length > 0`, "screen 13 dock")
+    expect(await page.evaluate(`document.querySelector('#session-companion-panel h2')?.textContent`)).toBe("Running")
+    await until(page, `!!document.querySelector('.quick-dock [data-shell-id="sh_team"]')`, "owned running shell")
+    expect(await page.evaluate(`document.querySelector('.quick-dock nav [aria-current=page]')?.textContent`)).toBe("Running")
+    expect(await page.evaluate(`document.querySelectorAll('.quick-dock__event').length`)).toBe(0)
+    await page.evaluate(`document.querySelector('.quick-dock nav button').click()`)
+    await until(page, `!!document.querySelector('.quick-dock__event')`, "Activity from Running")
+    await page.evaluate(`document.querySelector('.quick-dock nav button:nth-child(2)').click()`)
+    await until(page, `document.querySelector('.quick-dock nav [aria-current=page]')?.textContent === 'Running'`, "return to Running")
+    await page.evaluate(`document.querySelector('.quick-dock [data-shell-id="sh_team"] button').click()`)
+    await until(page, `!!document.querySelector('[data-ops-workspace="shells"] .team-ops__detail')`, "selected shell details")
   } finally {
     await page.close()
   }
@@ -692,3 +760,203 @@ test("project destinations open from a conversation and leave creation when swit
     await page.close()
   }
 }, 30_000)
+
+const jumpAudio = async (page: Page, screen: number, selector: string) => {
+  await page.evaluate(`location.hash = '#screen/${screen}'`)
+  await until(page, `document.querySelector('#checkBar')?.innerText.includes('${screen} / 135') && !!document.querySelector(${JSON.stringify(selector)})?.getClientRects().length`, `screen ${screen} ready`)
+  await page.evaluate(`document.fonts.ready.then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))))`)
+}
+
+for (const [width, height, rail, voice] of [[1363, 936, 300, 1044], [950, 816, 240, 884], [375, 812, 0, 345]] as const) {
+  test(`Audio navigation at ${width}px keeps the v3 header, content and review strip in one frame`, async () => {
+    const page = await open(width, height)
+    try {
+      for (const [screen, selector] of [[23, '.meeting-home'], [24, '.meeting-live-grid'], [25, '[data-meeting-screen=paused]'], [26, '[data-meeting-screen=ask]'], [27, '.meeting-recap'], [28, '[data-voice-screen="28"]'], [113, '.meeting-translation'], [114, '.meeting-empty-view'], [115, '.mac-setup']] as const) {
+        await jumpAudio(page, screen, selector)
+        const geometry = await page.evaluate(`(() => {
+          const target = document.querySelector('${selector}')
+          const nav = document.querySelector('nav[aria-label="All pages"]')
+          const button = nav?.querySelector('button[aria-current="page"]')
+          return {
+            head: document.querySelector('.app__head').offsetHeight,
+            footer: document.querySelector('#checkBar').offsetHeight,
+            redundant: !!document.querySelector('#opsNav,dialog[open],.atelier-tabs')?.getClientRects().length,
+            hidden: !!target.closest('[inert]'),
+            overflow: document.documentElement.scrollWidth - innerWidth,
+            rail: nav?.closest('aside').offsetWidth ?? 0,
+            active: button?.textContent.trim(),
+            back: !!document.querySelector('[aria-label="All pages"]:not(nav)')?.getClientRects().length,
+            width: target.offsetWidth,
+            titleTop: document.querySelector('.audio-access .preferences__heading h1')?.getBoundingClientRect().top,
+            voiceGridTop: document.querySelector('.audio-voices .voice-page__grid')?.getBoundingClientRect().top,
+            controls: document.querySelector('.meeting-controls-card')?.offsetTop,
+            sourceRows: new Set([...document.querySelectorAll('.meeting-home .meeting-source-row button')].map(button => button.offsetTop)).size,
+          }
+        })()`, decodeRecord)
+        expect(geometry.head, `screen ${screen}`).toBe(width <= 700 ? 54 : 65)
+        expect(geometry.footer).toBe(46)
+        expect(geometry.redundant).toBe(false)
+        expect(geometry.hidden).toBe(false)
+        expect(geometry.overflow).toBe(0)
+        expect(geometry.rail).toBe(screen >= 113 ? rail : 0)
+        if (screen >= 113) {
+          expect(geometry.active).toBe(["Meeting translation", "Meeting without speech", "Mac setup"][screen - 113])
+          expect(geometry.back).toBe(!rail)
+          expect(Math.round(decodeNumber(geometry.titleTop))).toBe(width === 1363 ? 151 : width === 950 ? 134 : 161)
+        }
+        if (screen === 23) expect(geometry.sourceRows).toBe(1)
+        if (screen === 24) expect(geometry.controls).toBe(width === 1363 ? 99 : width === 950 ? 78 : 73)
+        if (screen === 28) {
+          expect(geometry.width).toBe(voice)
+          expect(Math.round(decodeNumber(geometry.voiceGridTop))).toBe(width === 1363 ? 223 : width === 950 ? 180 : 231)
+        }
+      }
+      expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+    } finally { await page.close() }
+  }, 60_000)
+}
+
+test("Audio navigation keeps the selected page, review hash, focused heading and Escape destination synchronized", async () => {
+  const page = await open(1363, 936)
+  try {
+    const at = async (id: number, selector: string) => until(page, `location.hash === '#screen/${id}' && document.querySelector('#checkBar')?.innerText.includes('${id} / 135') && !!document.querySelector('${selector}')?.getClientRects().length`, `review follows ${id}`)
+    await jumpAudio(page, 24, '.meeting-live-grid')
+    await page.evaluate(`document.querySelector('[aria-label="Translation view"]').click()`)
+    await at(113, '.meeting-translation')
+    await page.evaluate(`document.querySelector('.meeting-empty-actions button').click()`)
+    await at(27, '.meeting-recap')
+    await page.pressEscape()
+    await at(23, '.meeting-home')
+    await page.evaluate(`document.querySelector('.app__head [aria-label="Voice & audio"]').click()`)
+    await at(28, '.voice-page')
+    await page.pressEscape()
+    await at(23, '.meeting-home')
+    await jumpAudio(page, 115, '.mac-setup')
+    await page.pressKey("/", "Slash", 191, "/")
+    expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Find a page")
+    await page.evaluate(`document.activeElement.value='without speech';document.activeElement.dispatchEvent(new Event('input',{bubbles:true}))`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
+    await at(114, '.meeting-empty-view')
+    expect(await page.evaluate(`document.activeElement.textContent.trim()`)).toBe("Meeting without speech")
+    await page.evaluate(`document.querySelector('.meeting-empty-actions button').click()`)
+    await at(23, '.meeting-home')
+    await page.pressEscape()
+    await until(page, `!location.hash && !document.querySelector('#checkBar') && !!document.querySelector('#opsNav')?.getClientRects().length`, "return to workspace")
+    expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+  } finally { await page.close() }
+}, 45_000)
+
+test("Audio navigation phone list opens, filters and returns keyboard focus to content", async () => {
+  const page = await open(375, 812)
+  try {
+    await jumpAudio(page, 113, '.meeting-translation')
+    await page.evaluate(`document.querySelector('button[aria-label="All pages"]').click()`)
+    expect(await page.evaluate(`document.activeElement.getAttribute('aria-label')`)).toBe("Find a page")
+    await page.pressEscape()
+    expect(await page.evaluate(`document.querySelector('.meeting-translation').offsetWidth`)).toBeGreaterThan(0)
+    expect(await page.evaluate(`document.activeElement.textContent`)).toBe("Meeting translation")
+    await page.evaluate(`document.querySelector('button[aria-label="All pages"]').click()`)
+    await page.evaluate(`[...document.querySelectorAll('nav[aria-label="All pages"] button')].find(b => b.textContent.trim() === 'Mac setup').click()`)
+    await until(page, `location.hash === '#screen/115' && !!document.querySelector('.mac-setup')?.offsetWidth`, "Mac setup detail")
+    await page.pressEscape()
+    await until(page, `!!document.querySelector('#opsNav') && !document.querySelector('.mac-setup')`, "close Mac setup")
+    expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+  } finally { await page.close() }
+}, 45_000)
+
+test("Audio navigation respects workspace menu destinations and does not leave an audio page over Settings", async () => {
+  const page = await open()
+  try {
+    await jumpAudio(page, 23, '.meeting-home')
+    await page.evaluate(`document.querySelector('button[aria-label="YCoding menu"]').click()`)
+    await until(page, `!!document.querySelector('.overlay--sessions-sheet a[data-destination=settings]')`, "settings link")
+    await page.evaluate(`document.querySelector('.overlay--sessions-sheet a[data-destination=settings]').click()`)
+    await until(page, `location.pathname === '/remote/settings'`, "settings route")
+    expect(await page.evaluate(`document.querySelector('.app').classList.contains('app--audio')`)).toBe(false)
+    await until(page, `!!document.querySelector('.preferences__rail')?.offsetWidth`, "visible settings rail")
+    expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+  } finally { await page.close() }
+}, 45_000)
+
+test("Audio navigation returns from voice without losing a meeting link or changing sources", async () => {
+  const page = await open()
+  try {
+    await jumpAudio(page, 23, '.meeting-home')
+    await page.evaluate(`document.querySelector('.meeting-home .meeting-source-row button:last-child').click()`)
+    await page.evaluate(`(() => { const input = document.querySelector('.meeting-link-editor input'); input.value = 'abc-defg-hij'; input.dispatchEvent(new Event('input', {bubbles:true})); document.querySelector('.meeting-link-editor button').click() })()`)
+    await page.evaluate(`document.querySelector('.audio-bar [aria-label="Voice & audio"]').click()`)
+    await until(page, `!!document.querySelector('.audio-voices')`, "voice page")
+    await page.pressEscape()
+    await until(page, `!!document.querySelector('.meeting-home')`, "home restored")
+    expect(await page.evaluate(`document.querySelector('.meeting-home .meeting-source-row button:last-child').innerText`)).toContain("Meet attached")
+    await page.evaluate(`document.querySelector('.meeting-home .meeting-source-row button:last-child').click()`)
+    expect(await page.evaluate(`document.querySelector('.meeting-link-editor input').value`)).toBe("abc-defg-hij")
+    expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+  } finally { await page.close() }
+}, 45_000)
+
+for (const width of [1363, 950, 375]) {
+  test(`An empty selected Session keeps its draft and opens the actual Board and Timeline at ${width}px`, async () => {
+    const page = await browser.openPage()
+    try {
+      await page.setViewport(width, 816)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&responseProbe=1&sessionView=focus&details=folded`)
+      await until(page, `!!document.querySelector('.conversation-pane .session-overview .focus-scenery')`, "verified empty Session", 800)
+      const title = await page.evaluate(`document.querySelector('.top-bar__switcher').ariaLabel`, decodeString)
+      expect(title).toContain("Stream remote output safely")
+      await page.evaluate(`(() => {
+        const input = document.querySelector('.composer-resident .composer__input')
+        input.value = 'Keep the plan unsent'
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+      })()`)
+      for (const [view, selector] of [["board", ".canvas .board-controls"], ["timeline", ".timeline-view"], ["focus", ".session-overview .focus-scenery"]] as const) {
+        await page.evaluate(`document.querySelector('#atelier-tab-${view}').click()`)
+        await until(page, `!!document.querySelector('.conversation-pane[data-session-view=${view}]')`, `${view} selected`)
+        expect(await page.evaluate(`(() => {
+          const pane = document.querySelector('.conversation-pane')
+          const tab = document.querySelector('.atelier-tabs [aria-selected=true]')
+          return [!!pane.querySelector('${selector}')?.getClientRects().length, tab.id, tab.getAttribute('aria-controls') === pane.id,
+            pane.getAttribute('aria-labelledby') === tab.id, document.querySelector('.top-bar__switcher').ariaLabel,
+            document.querySelector('.composer-resident .composer__input').value, !!document.querySelector('#opsNav')?.offsetHeight]
+        })()`)).toEqual([true, `atelier-tab-${view}`, true, true, title, "Keep the plan unsent", true])
+      }
+      expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+    } finally { await page.close() }
+  }, 45_000)
+}
+
+test("Audio navigation leaves the browser history and check strip in sync on Back and Forward", async () => {
+  const page = await open(950, 816)
+  try {
+    await jumpAudio(page, 23, '.meeting-home')
+    await jumpAudio(page, 115, '.mac-setup')
+    await page.evaluate(`history.back()`)
+    await until(page, `location.hash === '#screen/23' && !!document.querySelector('.meeting-home')`, "meeting home after Back")
+    await page.evaluate(`history.back()`)
+    await until(page, `!location.hash`, "workspace history entry")
+    expect(await page.evaluate(`!document.querySelector('#checkBar') && !!document.querySelector('#opsNav')?.offsetWidth`)).toBe(true)
+    await page.evaluate(`history.forward()`)
+    await until(page, `document.querySelector('#checkBar')?.innerText.includes('23 / 135') && !!document.querySelector('.meeting-home')`, "meeting home after Forward")
+    expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+  } finally { await page.close() }
+}, 45_000)
+
+test("Files (#96-100) and Usage reports (#117-129) omit the 51px #opsNav bar while keeping workspace navigation and #checkBar intact", async () => {
+  const page = await open(1363, 936)
+  try {
+    expect(await page.evaluate(`!document.querySelector('#checkBar') && document.querySelector('#opsNav')?.offsetHeight === 51`)).toBe(true)
+    for (const screen of [96, 100, 117, 129]) {
+      await page.evaluate(`location.hash = '#screen/${screen}'`)
+      await until(page, `document.querySelector('#checkBar')?.innerText.includes('${screen} / 135') && document.querySelector('#opsNav') === null`, `screen ${screen} omits opsNav`)
+      const geometry = await page.evaluate(`({
+        head: Math.round(document.querySelector('.app__head').getBoundingClientRect().height),
+        mainTop: Math.round(document.querySelector('#remote-main').getBoundingClientRect().top),
+        checkBar: Math.round(document.querySelector('#checkBar').getBoundingClientRect().height),
+      })`, decodeRecord)
+      expect(geometry).toEqual({ head: 65, mainTop: 65, checkBar: 46 })
+    }
+    await page.evaluate(`document.querySelector('#checkBar [data-action="exit"]').click()`)
+    await until(page, `!location.hash && !document.querySelector('#checkBar')`, "exit review clears checkBar")
+    expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+  } finally { await page.close() }
+}, 45_000)

@@ -1999,6 +1999,7 @@ fn every_page_ends_in_the_status_footer_and_the_composer_holds_no_chips() {
         ("atelier-home-v2", (1280, 840)),
         ("atelier-settings", (1280, 840)),
         ("atelier-usage", (1280, 840)),
+        ("atelier-sessions", (1280, 840)),
         ("atelier-processing", (1000, 700)),
     ] {
         let capture = capture(scene, viewport);
@@ -2017,6 +2018,19 @@ fn every_page_ends_in_the_status_footer_and_the_composer_holds_no_chips() {
                 }
             }
         }
+        if matches!(
+            scene,
+            "atelier-canvas"
+                | "atelier-timeline"
+                | "atelier-settings"
+                | "atelier-usage"
+                | "atelier-sessions"
+        ) {
+            assert!(
+                !capture.has("footer-connection"),
+                "{scene} must keep the shared status footer without the Focus-only connection item"
+            );
+        }
     }
     let stale = capture("atelier-processing-board", (1280, 840));
     assert!(!stale.has("companion-context"));
@@ -2027,11 +2041,48 @@ fn every_page_ends_in_the_status_footer_and_the_composer_holds_no_chips() {
     let focus = capture("atelier-focus", (1280, 840));
     let footer = focus.rect("status-footer");
     for item in [
+        "footer-connection",
         "composer-model",
         "companion-context",
         "companion-context-values",
     ] {
         assert_inside(focus.rect(item), footer, item);
+    }
+}
+
+#[test]
+fn focus_chrome_at_950_keeps_339x42_tabs_five_shortcuts_and_security_controls() {
+    let scene = capture("atelier-focus", (950, 816));
+    let header = scene.rect("main-header");
+    let ops = scene.rect("ops-nav");
+    let tabs = scene.rect("atelier-views");
+    let footer = scene.rect("status-footer");
+    assert_eq!(header[3], 65., "65px top header outside AppKit: {header:?}");
+    assert_eq!(ops[3], 51., "51px ops nav below header: {ops:?}");
+    assert!(
+        (tabs[2] - 339.).abs() <= 1. && (tabs[3] - 42.).abs() <= 1.,
+        "339x42 centered view tabs at 950: {tabs:?}"
+    );
+    for id in [
+        "top-meetings",
+        "top-live-control",
+        "top-voice",
+        "top-settings",
+        "top-commands",
+    ] {
+        let rect = scene.rect(id);
+        assert_inside(rect, header, id);
+        assert!(
+            left(rect) >= right(tabs),
+            "{id} must clear centered tabs at 950: {rect:?} vs {tabs:?}"
+        );
+    }
+    for id in [
+        "footer-connection",
+        "composer-approval",
+        "composer-execution",
+    ] {
+        assert_inside(scene.rect(id), footer, id);
     }
 }
 
@@ -2051,6 +2102,25 @@ fn management_pages_show_the_wordmark_and_page_name_without_view_tabs() {
         ] {
             assert!(!capture.has(tab), "{scene} has no {tab}");
         }
+    }
+}
+
+#[test]
+fn usage_and_settings_hide_ops_nav_while_projects_and_home_keep_it() {
+    for scene in ["atelier-usage", "atelier-settings", "atelier-sessions"] {
+        let frame = capture(scene, (1280, 840));
+        assert!(
+            !frame.has("ops-nav"),
+            "{scene} must not render ops-nav above its own navigation"
+        );
+        assert!(
+            frame.has("toggle-switcher"),
+            "{scene} must keep the top switcher navigation reachable"
+        );
+    }
+    for scene in ["atelier-projects", "atelier-home"] {
+        let frame = capture(scene, (1280, 840));
+        assert!(frame.has("ops-nav"), "{scene} must keep ops-nav rendered");
     }
 }
 

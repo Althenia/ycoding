@@ -5606,3 +5606,240 @@ fn reading_room_recenter_keeps_links_copy_and_cursor() {
         );
     }
 }
+
+#[test]
+fn board_running_prompt_and_agent_footers_show_live_elapsed_time() {
+    let mut app = fixture();
+    app.sheets.view = View::Board;
+    app.draft.replace("keep draft");
+    app.transcript.running = true;
+    app.transcript.clock = Some(70_000);
+    app.transcript.messages[4]["time"] = json!({"created": 5_100});
+    for size in [(160, 48), (80, 24)] {
+        let shown = screen(&app, size);
+        assert!(
+            shown.contains("1m05s"),
+            "missing live elapsed time at {size:?}:\n{shown}"
+        );
+    }
+    assert_eq!(app.draft.text(), "keep draft");
+}
+
+#[test]
+fn narrow_board_tall_sheet_keeps_title_visible_and_gate_keeps_actions_visible() {
+    let mut app = fixture();
+    app.sheets.view = View::Board;
+    app.transcript.messages[3]["text"] = json!(
+        "Top headline stays visible even when this prompt body wraps across many lines in a short terminal viewport so the reader never loses context or orientation."
+    );
+    app.sheets.pinned = true;
+    app.sheets.unit = Some("u2".into());
+    app.sheets.focus = Some(crate::sheet::Key::Prompt("u2".into()));
+    let prompt_frame = screen(&app, (80, 14));
+    assert!(
+        prompt_frame.contains("PROMPT"),
+        "tall non-gate sheet should keep its title visible:\n{prompt_frame}"
+    );
+    assert!(
+        prompt_frame.contains("Top headline"),
+        "tall non-gate sheet should keep its opening line visible:\n{prompt_frame}"
+    );
+
+    let mut gate_app = fixture();
+    gate_app.sheets.view = View::Board;
+    permission(
+        &mut gate_app,
+        json!({
+            "id": "per_tall",
+            "action": "shell",
+            "resources": ["command/line/one", "command/line/two", "command/line/three"],
+            "save": ["command/*"]
+        }),
+    );
+    let gate_id = gate_identity(&gate_app, "per_tall");
+    gate_app.sheets.pinned = true;
+    gate_app.sheets.unit = Some("u2".into());
+    gate_app.sheets.focus = Some(crate::sheet::Key::Gate(gate_id));
+    let gate_frame = screen(&gate_app, (80, 16));
+    assert!(
+        gate_frame.contains("[y] Allow once") || gate_frame.contains("[n] Deny"),
+        "tall gate sheet should keep keyed actions visible:\n{gate_frame}"
+    );
+}
+
+#[test]
+fn focus_live_bar_prioritizes_stall_warning_at_narrow_width() {
+    let mut app = fixture();
+    app.transcript.running = true;
+    app.subagents = 3;
+    app.transcript.messages[4]["time"] = json!({"created": 5_100});
+    app.transcript.clock = Some(5_100 + crate::live::STALL_MS + 5_000);
+    let rows = crate::live::rows(&app, 60);
+    let joined = rows
+        .into_iter()
+        .map(|line| line.text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains("no events for 20s"),
+        "stall warning must survive narrow live bar truncation:\n{joined}"
+    );
+}
+
+#[test]
+fn board_collapsed_lane_hides_sheets_and_keeps_header_and_gate_count() {
+    let mut app = fixture();
+    app.sheets.view = View::Board;
+    permission(
+        &mut app,
+        json!({
+            "id": "per_collapsed",
+            "action": "shell",
+            "resources": ["command/check"],
+            "save": ["command/*"]
+        }),
+    );
+    let size = (160, 48);
+    let (_, spots) = crate::sheet_view::region(&app, size.0, size.1, 0);
+    for lane in 0..crate::sheet::LANES {
+        assert!(
+            spots
+                .iter()
+                .any(|spot| spot.row == 1 && spot.intent == crate::atelier::Intent::Lane(lane)),
+            "missing Intent::Lane({lane}) hotspot on lane header row"
+        );
+    }
+    let gate_spot = view::hotspots(&app, size)
+        .into_iter()
+        .find(|spot| spot.intent == crate::atelier::Intent::Lane(3))
+        .expect("missing gate lane hotspot in view::hotspots");
+    app.edit(
+        Key::MouseDown {
+            row: gate_spot.row,
+            col: gate_spot.cols.start,
+        },
+        size,
+    );
+    let action = app.edit(
+        Key::Click {
+            row: gate_spot.row,
+            col: gate_spot.cols.start,
+        },
+        size,
+    );
+    assert!(matches!(action, Action::None));
+    assert!(app.sheets.lane_collapsed(3));
+    app.sheets.toggle_lane(1);
+    let shown = screen(&app, size);
+    assert!(
+        shown.contains("▸ 02 AGENTS"),
+        "missing collapsed header:\n{shown}"
+    );
+    assert!(
+        shown.contains("▸ 04 GATE"),
+        "missing collapsed gate header:\n{shown}"
+    );
+    assert!(
+        shown.contains("1 pending"),
+        "missing pending gate count:\n{shown}"
+    );
+    assert!(
+        !shown.contains("[y] Allow once"),
+        "collapsed gate lane should hide gate sheet body:\n{shown}"
+    );
+    let (_, collapsed_spots) = crate::sheet_view::region(&app, size.0, size.1, 0);
+    assert!(
+        collapsed_spots
+            .iter()
+            .any(|spot| spot.row == 1 && spot.intent == crate::atelier::Intent::Lane(3)),
+        "collapsed gate lane header must stay clickable to re-expand"
+    );
+    app.edit(
+        Key::MouseDown {
+            row: gate_spot.row,
+            col: gate_spot.cols.start,
+        },
+        size,
+    );
+    app.edit(
+        Key::Click {
+            row: gate_spot.row,
+            col: gate_spot.cols.start,
+        },
+        size,
+    );
+    assert!(!app.sheets.lane_collapsed(3));
+    assert!(screen(&app, size).contains("[y] Allow once"));
+}
+
+#[test]
+fn timeline_80x24_keeps_sandboxed_label_visible_alongside_panels() {
+    let size = (80, 24);
+    let mut app = fixture();
+    app.transcript.info["title"] = json!("Acceptance workspace");
+    app.autonomy = json!({
+        "revision": 1,
+        "permissions": "manual",
+        "guardrails": "manual",
+        "answers": "manual",
+        "effective": {
+            "permissions": "manual",
+            "guardrails": "manual",
+            "answers": "manual",
+            "execution": "sandboxed"
+        }
+    });
+    app.sheets.view = View::Timeline;
+    let rows = crate::testing::grid(&view::frame(&app, size)).rows();
+    let header = &rows[0];
+    assert!(
+        terminal::cell_width(header) <= size.0,
+        "header overflows 80 cols: {header:?}"
+    );
+    assert!(
+        header.contains("TIMELINE")
+            && header.contains("● ready")
+            && header.contains("● SANDBOXED")
+            && header.contains("Panels ▾"),
+        "expected SANDBOXED label alongside Panels on 80x24 Timeline: {header:?}"
+    );
+    assert!(
+        !header.contains("●   Panels ▾"),
+        "header left an orphan execution dot without its label: {header:?}"
+    );
+}
+
+#[test]
+fn board_ignores_unfocused_slash_focus_until_compose_mode_or_view_key() {
+    let size = (80, 24);
+    let mut app = fixture();
+    app.sheets.view = View::Board;
+    app.sheets.composing = false;
+    let shown = screen(&app, size);
+    assert!(shown.contains("i to write"), "{shown}");
+
+    for ch in "/focus".chars() {
+        let _ = app.edit(Key::Char(ch), size);
+    }
+    let _ = app.edit(Key::Enter, size);
+    assert_eq!(app.sheets.view, View::Board);
+    assert!(
+        app.draft.text().is_empty(),
+        "unfocused Board keys must not reach the draft"
+    );
+
+    let _ = app.edit(Key::Char('i'), size);
+    assert!(app.sheets.composing);
+    for ch in "/focus".chars() {
+        let _ = app.edit(Key::Char(ch), size);
+    }
+    let _ = app.edit(Key::Enter, size);
+    assert_eq!(app.sheets.view, View::Focus);
+    assert!(app.draft.text().is_empty());
+
+    app.switch_view(View::Board);
+    assert!(!app.sheets.composing);
+    let _ = app.edit(Key::Char('2'), size);
+    assert_eq!(app.sheets.view, View::Focus);
+    assert!(app.draft.text().is_empty());
+}

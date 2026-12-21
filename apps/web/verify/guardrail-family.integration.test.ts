@@ -218,10 +218,10 @@ for (const width of [390, 1280]) test(`Session activity order and background-she
     await page.setViewport(width, 844); await page.setCoarsePointer(width === 390)
     await page.injectOnNewDocument(`window.fixtureErrors=[]; window.addEventListener('error',(event)=>window.fixtureErrors.push(event.message)); window.addEventListener('unhandledrejection',(event)=>window.fixtureErrors.push(String(event.reason?.stack ?? event.reason)))`)
     await page.navigate(`http://127.0.0.1:${port}/verify/activity-order-fixture.html?relay=${encodeURIComponent(relay.wsURL("dev_1"))}`)
-    await wait(page, `document.querySelectorAll('.sessions-results .sessions-table__row').length === 5 && document.querySelectorAll('.running-sessions__item').length === 5`)
-    expect(await page.evaluate(`[...document.querySelectorAll('.sessions-results .sessions-table__row')].map((row)=>row.querySelector('button').textContent.trim())`)).toEqual(["Background shell", "Recently active", "Activity unreported", "Metadata edit", "Pinned old"])
-    expect(await page.evaluate(`[...document.querySelectorAll('.running-sessions__title')].map((row)=>row.textContent)`)).toEqual(["Background shell", "Recently active", "Activity unreported", "Metadata edit", "Pinned old"])
-    expect(await page.evaluate(`[...document.querySelectorAll('.running-sessions__item')].find((row)=>row.textContent.includes('Activity unreported')).textContent.includes('Last active not reported')`)).toBe(true)
+    await wait(page, `document.querySelectorAll('.sessions-results .sessions-table__row').length === 5 && window.activityStore.state().carouselSessions?.length === 5`)
+    expect(await page.evaluate(`[...document.querySelectorAll('.sessions-results .sessions-table__row')].map((row)=>row.querySelector('.sessions-table__name').textContent.trim())`)).toEqual(["Background shell", "Recently active", "Activity unreported", "Metadata edit", "Pinned old"])
+    expect(await page.evaluate(`(window.activityStore.state().carouselSessions ?? []).map((row)=>row.title)`)).toEqual(["Background shell", "Recently active", "Activity unreported", "Metadata edit", "Pinned old"])
+    expect(await page.evaluate(`(window.activityStore.state().carouselSessions ?? []).find((row)=>row.title==='Activity unreported')?.activeAt === undefined`)).toBe(true)
     await page.evaluate(`window.activityOpen('ses_running')`)
     const team = `document.querySelector('[aria-label="Open Team"]')`
     const activity = async (shells: string, count: string | null) => {

@@ -606,40 +606,66 @@ impl DraftEditor {
 
 pub(crate) const STALE_ANSWER: &str = "Draft kept. The referenced answer changed or is unavailable. Reopen it and select the part or scenario again.";
 
-pub(crate) struct AnswerBlock {
-    revision: u32,
-    parts: Vec<String>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AnswerTargetState {
+    Current,
+    Unavailable,
+    Changed,
 }
 
-pub(crate) fn answer_block(
+pub(crate) fn answer_target_matches(
+    block_revision: u32,
+    spec: &ycoding_client::atelier::spec::Spec,
+    target_revision: u32,
+    part: Option<&str>,
+) -> bool {
+    block_revision == target_revision
+        && part.is_none_or(|id| {
+            spec.scene
+                .as_ref()
+                .is_some_and(|scene| scene.parts.iter().any(|part| part.id == id))
+        })
+}
+
+pub(crate) fn answer_target_state(
     state: &State,
     session: &str,
-    key: &crate::scenario_sync::Key,
-) -> Option<AnswerBlock> {
+    target: &crate::ui::AnswerTarget,
+) -> AnswerTargetState {
     if state.chat.selected_session.as_deref() != Some(session) {
-        return None;
+        return AnswerTargetState::Unavailable;
     }
-    let message = visible(&state.chat.transcript, state.connection.revision())?
-        .iter()
-        .find(|message| !message.from_user && message.id == key.message)?;
+    let Some(message) =
+        visible(&state.chat.transcript, state.connection.revision()).and_then(|messages| {
+            messages
+                .iter()
+                .find(|message| !message.from_user && message.id == target.key.message)
+        })
+    else {
+        return AnswerTargetState::Unavailable;
+    };
     transcript_blocks(message, Default::default())
         .into_iter()
         .find_map(|run| match run {
-            TranscriptBlock::Text { index, text } if index as u64 == key.part => {
+            TranscriptBlock::Text { index, text } if index as u64 == target.key.part => {
                 ycoding_client::atelier::compile(&text)
-                    .block(&key.block)
-                    .map(|block| AnswerBlock {
-                        revision: block.revision,
-                        parts: block
-                            .spec
-                            .scene
-                            .as_ref()
-                            .map(|scene| scene.parts.iter().map(|part| part.id.clone()).collect())
-                            .unwrap_or_default(),
+                    .block(&target.key.block)
+                    .map(|block| {
+                        if answer_target_matches(
+                            block.revision,
+                            &block.spec,
+                            target.revision,
+                            target.part.as_deref(),
+                        ) {
+                            AnswerTargetState::Current
+                        } else {
+                            AnswerTargetState::Changed
+                        }
                     })
             }
             _ => None,
         })
+        .unwrap_or(AnswerTargetState::Unavailable)
 }
 
 pub(crate) fn answer_targets_current(
@@ -647,15 +673,62 @@ pub(crate) fn answer_targets_current(
     session: &str,
     targets: &[crate::ui::AnswerTarget],
 ) -> bool {
-    targets.iter().all(|target| {
-        answer_block(state, session, &target.key).is_some_and(|block| {
-            block.revision == target.revision
-                && target
-                    .part
-                    .as_ref()
-                    .is_none_or(|id| block.parts.contains(id))
+    targets
+        .iter()
+        .all(|target| answer_target_state(state, session, target) == AnswerTargetState::Current)
+}
+
+pub(crate) fn fork_source(state: &State) -> Option<&crate::ui::TranscriptPages> {
+    let history = state.chat.transcript_pages.as_ref()?;
+    let session = state.chat.session.as_ref()?;
+    (state.page == Page::Chat
+        && state.dot_thread.is_none()
+        && state.chat.selected_session.as_ref() == Some(&session.id)
+        && history.page.session == session.id
+        && !history.page.epoch.is_empty()
+        && !history.loading
+        && history.error.is_none()
+        && history.generation == state.connection.generation
+        && Some(history.revision) == state.connection.revision()
+        && state.chat.transcript_refresh_error.is_none()
+        && visible(&state.chat.transcript, Some(history.revision)).is_some())
+    .then_some(history)
+}
+
+pub(crate) fn current_fork(state: &State, change: &SessionManage) -> bool {
+    let SessionManage::ForkAt {
+        session_id,
+        message_id,
+        epoch,
+        revision,
+        generation,
+    } = change
+    else {
+        return true;
+    };
+    let Some(history) = fork_source(state) else {
+        return false;
+    };
+    if &history.page.session != session_id
+        || &history.page.epoch != epoch
+        || history.revision != *revision
+        || history.generation != *generation
+        || !crate::workspace::valid_fork_boundary(message_id)
+    {
+        return false;
+    }
+    let Some(message) = visible(&state.chat.transcript, Some(*revision))
+        .and_then(|messages| messages.iter().find(|entry| &entry.id == message_id))
+    else {
+        return false;
+    };
+    message.from_user
+        && message.delivery == crate::ui::DeliveryStatus::Read
+        && history.page.messages.iter().any(|item| {
+            item["id"] == message_id.as_str()
+                && item["type"] == "user"
+                && item["time"]["consumed"].is_number()
         })
-    })
 }
 
 pub fn manage_session(
@@ -665,6 +738,11 @@ pub fn manage_session(
     let Some(session) = &state.chat.session else {
         return Err(Some(crate::ui::NEEDS_SESSION));
     };
+    if !current_fork(state, &change) {
+        return Err(Some(
+            "That prompt is no longer available to fork. Reopen the prompt map.",
+        ));
+    }
     if change == SessionManage::Background && !session.running {
         return Err(Some(crate::ui::NOT_RUNNING));
     }
@@ -1822,7 +1900,7 @@ fn transcript_part(part: &crate::ui::MessagePart, thinking: bool) -> Option<Stri
     Some(match part {
         MessagePart::Text(text) | MessagePart::Reply { text, .. } => text.clone(),
         MessagePart::Reasoning(part) if thinking => format!("Thinking:\n{}", part.text),
-        MessagePart::Reasoning(_) => return None,
+        MessagePart::Reasoning(_) | MessagePart::Failure { .. } => return None,
         MessagePart::Tool { .. } => build_tool_item(part)?.copy_text,
         MessagePart::Attachment { name, mime, .. } => format!("Attachment: {name} ({mime})"),
         MessagePart::Compaction(compaction) => compaction_summary(compaction),
@@ -1923,6 +2001,7 @@ pub fn transcript_body(message: &crate::ui::Message, thinking: bool) -> String {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum TranscriptBlock {
+    Failure(String),
     Text {
         index: usize,
         text: String,
@@ -1958,6 +2037,7 @@ pub(crate) fn transcript_blocks(
     let part_kind = |part: &MessagePart| match part {
         MessagePart::Tool { .. } => 0,
         MessagePart::Reasoning(_) => 1,
+        MessagePart::Failure { .. } => 3,
         _ => 2,
     };
     let parts = message
@@ -1974,7 +2054,9 @@ pub(crate) fn transcript_blocks(
     let mut blocks = Vec::new();
     for run in parts.chunk_by(|left, right| part_kind(left.1) == part_kind(right.1)) {
         let (start, first) = run[0];
-        if matches!(first, MessagePart::Tool { .. }) {
+        if let MessagePart::Failure { message, .. } = first {
+            blocks.push(TranscriptBlock::Failure(message.clone()));
+        } else if matches!(first, MessagePart::Tool { .. }) {
             let parts = run.iter().map(|(_, part)| *part).collect::<Vec<_>>();
             let mut ordinal = 0;
             for group in crate::presentation::tool_disclosures(&parts, presentation.grouping) {
@@ -2220,7 +2302,7 @@ pub fn rail_groups<'a>(rows: &'a [crate::ui::SessionRow]) -> RailGroups<'a> {
         } else {
             RailKey::Recent
         };
-        if row.archived && matches!(key, RailKey::Pinned | RailKey::Recent) {
+        if (row.archived || row.removed) && matches!(key, RailKey::Pinned | RailKey::Recent) {
             archived += 1;
             continue;
         }
@@ -2456,10 +2538,10 @@ pub fn reply_footer(
     message: &crate::ui::Message,
 ) -> Option<ReplyFooter> {
     let answers = |row: &crate::ui::Message| {
-        !row.from_user
-            && row.parts.iter().any(|part| {
-                matches!(part, crate::ui::MessagePart::Reply { text, .. } if !text.trim().is_empty())
-            })
+        !row.from_user && row.parts.iter().any(|part| {
+            matches!(part, crate::ui::MessagePart::Reply { text, .. } if !text.trim().is_empty())
+                || matches!(part, crate::ui::MessagePart::Failure { .. })
+        })
     };
     let position = messages.iter().position(|row| row.id == message.id)?;
     let output = messages[position..]
@@ -2473,6 +2555,9 @@ pub fn reply_footer(
             matches!(
                 part,
                 crate::ui::MessagePart::Reply {
+                    completed: Some(_),
+                    ..
+                } | crate::ui::MessagePart::Failure {
                     completed: Some(_),
                     ..
                 }
@@ -2935,6 +3020,7 @@ mod transcript_link_and_tool_tests {
             origin: None,
             activity: 0,
             archived: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known: true,
@@ -3120,6 +3206,7 @@ mod transcript_link_and_tool_tests {
             origin: None,
             activity: 0,
             archived: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known: true,

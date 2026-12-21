@@ -330,6 +330,7 @@ impl Fixture {
             roots: roots.clone(),
             diagnostics: vec![],
             plugins: vec![],
+            activation: None,
             ready: Arc::new(|| Box::pin(async { Ok(()) })),
             refresh: Arc::new(|| Box::pin(async { Ok(()) })),
             generate: Arc::new(generate::Service {

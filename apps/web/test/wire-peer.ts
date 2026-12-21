@@ -845,6 +845,7 @@ export function imageStoreFixture(
         close: () => {},
         setPriority: () => {},
         status: () => ({ kind: "open" }),
+        hasMatchingContract: () => true,
         request: async (operation, request) => {
           if (operation === "session.attachment.read") return read(request)
           if (operation === "session.snapshot")

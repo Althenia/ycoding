@@ -23,6 +23,7 @@ pub(in crate::gpui_host) struct State {
     pub(super) metric: LedgerMetric,
     pub(super) quotas_open: bool,
     pub(super) selected_bar: Option<usize>,
+    pub(super) project: Option<String>,
     pub(super) quota_overrides: Vec<(String, bool)>,
     pub(super) scroll: ScrollHandle,
 }
@@ -35,6 +36,7 @@ impl State {
             metric,
             quotas_open,
             selected_bar: None,
+            project: None,
             quota_overrides: Vec::new(),
             scroll: ScrollHandle::new(),
         })
@@ -48,6 +50,7 @@ impl State {
         self.metric = metric;
         self.quotas_open = quotas_open;
         self.selected_bar = None;
+        self.project = None;
         self.quota_overrides.clear();
         true
     }
@@ -55,6 +58,7 @@ impl State {
     pub(super) fn set_range(&mut self, range: LedgerRange) {
         self.range = range;
         self.selected_bar = None;
+        self.project = None;
     }
 
     pub(super) fn set_metric(&mut self, metric: LedgerMetric) {
@@ -180,6 +184,22 @@ fn axis_label(value: f64, metric: LedgerMetric) -> String {
     }
 }
 
+fn quota_details(quota: &QuotaProvider, lines: &[String]) -> String {
+    let mut details = Vec::new();
+    if let Some(account) = &quota.account {
+        details.push(safe_text(account));
+    }
+    for window in &quota.windows {
+        if let Some(group) = &window.group {
+            details.push(safe_text(group));
+        }
+        details.push(safe_text(&window.label));
+        details.extend(window.details.iter().map(|line| safe_text(line)));
+    }
+    details.extend(lines.iter().map(|line| safe_text(line)));
+    details.join(" · ")
+}
+
 fn quota_provider_key(label: &str, quota: &QuotaProvider) -> String {
     match quota.account.as_deref() {
         Some(account) => format!("{label}::{account}"),
@@ -196,6 +216,7 @@ pub(in crate::gpui_host) enum DockAction {
     Refresh,
     ToggleQuotas,
     ToggleQuotaProvider(String),
+    Project(String),
     SelectBar(Option<usize>),
 }
 
@@ -284,15 +305,21 @@ fn bar_grid_lines(palette: ShellPalette) -> impl IntoElement {
     .size_full()
 }
 
+pub(super) struct Data<'a> {
+    pub usage: &'a Read<AtRevision<Report>>,
+    pub projects: Option<&'a Read<Vec<crate::usage::ReportBar>>>,
+}
+
 pub(super) fn render(
     dock: &State,
-    usage: &Read<AtRevision<Report>>,
+    data: Data<'_>,
     revision: Option<u64>,
     palette: ShellPalette,
     on_action: Rc<dyn Fn(DockAction)>,
     window: &mut Window,
     cx: &mut App,
 ) -> gpui::Stateful<Div> {
+    let usage = data.usage;
     let (report, stale_revision) = match usage {
         Read::Ready(at) => (Some(&at.value), revision != Some(at.revision)),
         _ => (None, false),
@@ -304,7 +331,10 @@ pub(super) fn render(
     let headline = headline_text(report, &series);
     let axis = series.axis_limit.max(1.0);
     let bar_count = series.bars.len();
-    let selected_bar = dock.selected_bar.and_then(|index| series.bars.get(index));
+    let selected_bar = report
+        .and_then(|report| report.ledger.as_ref())
+        .and(dock.selected_bar)
+        .and_then(|index| series.bars.get(index));
 
     let range_group = seg_group(
         "usage-dock-range",
@@ -570,7 +600,7 @@ pub(super) fn render(
             .text_size(px(11.))
             .text_color(rgb(palette.ink))
             .child(bar_detail_text(bar, dock.metric)),
-        None if report.is_some() && series.total_input + series.total_output > 0 => div()
+        None if series.bars.iter().any(|bar| bar.tokens_reported) => div()
             .id("usage-dock-unit")
             .role(Role::Status)
             .flex()
@@ -653,7 +683,7 @@ pub(super) fn render(
         .flex()
         .flex_col()
         .gap_2()
-        .pt_3()
+        .pt_2()
         .border_t_1()
         .border_color(rgb(palette.subtle))
         .child(
@@ -757,7 +787,13 @@ pub(super) fn render(
             let primary = quota.windows.first();
             let percent = primary.and_then(|window| window.percent);
             let status_label = percent.map_or_else(
-                || quota.status.as_deref().unwrap_or("unreported").to_owned(),
+                || {
+                    quota
+                        .status
+                        .as_deref()
+                        .unwrap_or("No quota status")
+                        .to_owned()
+                },
                 |used| format!("{:.0}% left", (100.0 - used).clamp(0.0, 100.0)),
             );
             let fill_color = match percent.map(QuotaSeverity::for_percent) {
@@ -811,16 +847,7 @@ pub(super) fn render(
                             track.child(div().h_full().w(gpui::relative(left)).bg(rgb(fill_color)))
                         }),
                 );
-            let mut details = Vec::new();
-            if let Some(window) = primary {
-                details.push(safe_text(&window.label));
-                for line in &window.details {
-                    details.push(safe_text(line));
-                }
-            }
-            for line in &row.lines {
-                details.push(safe_text(line));
-            }
+            let details = quota_details(quota, &row.lines);
             quotas_section = quotas_section.child(
                 div()
                     .flex()
@@ -860,11 +887,69 @@ pub(super) fn render(
                                 )))
                                 .text_size(px(11.))
                                 .text_color(rgb(palette.secondary_ink))
-                                .child(details.join(" · ")),
+                                .child(details),
                         )
                     }),
             );
         }
+    }
+
+    let mut projects = div()
+        .id("usage-dock-projects")
+        .flex()
+        .flex_col()
+        .gap_1()
+        .text_size(px(12.))
+        .text_color(rgb(palette.ink))
+        .child("By project");
+    match data.projects {
+        Some(Read::Ready(rows)) if !rows.is_empty() => {
+            for (index, row) in rows.iter().enumerate() {
+                let Some(key) = row.key.clone() else { continue };
+                let open = dock.project.as_ref() == Some(&key);
+                let action = on_action.clone();
+                let name = safe_text(&row.label);
+                let tokens = crate::usage::bar_value_label(row, crate::usage::ReportMetric::Tokens);
+                let cost = row.cost.label();
+                let trailing = match dock.metric {
+                    LedgerMetric::Tokens => &tokens,
+                    LedgerMetric::Cost => &cost,
+                };
+                let selector = format!("usage-dock-project-{index}");
+                projects = projects.child(
+                    gpui_view::action_button(
+                        selector.clone(),
+                        format!("{name} · {trailing}"),
+                        format!("Inspect {name} · {trailing}"),
+                        Some(open),
+                        Rc::new(move || action(DockAction::Project(key.clone()))),
+                    )
+                    .debug_selector(move || selector)
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .px_2()
+                    .bg(rgb(palette.recess)),
+                );
+                if open {
+                    let mut detail = format!("{tokens} · {cost} · {} requests", row.requests);
+                    if let Some(workspace) = &row.workspace {
+                        detail.push_str(&format!(" · Workspace {}", safe_text(workspace)));
+                    }
+                    projects = projects.child(
+                        div()
+                            .id(format!("usage-dock-project-detail-{index}"))
+                            .role(Role::Status)
+                            .text_color(rgb(palette.secondary_ink))
+                            .child(detail),
+                    );
+                }
+            }
+        }
+        Some(Read::Ready(_)) => projects = projects.child("No project usage rows for this period."),
+        Some(Read::Failed(error)) => projects = projects.child(safe_text(error)),
+        Some(Read::Loading) => projects = projects.child("Reading project usage…"),
+        _ => projects = projects.child("Project usage not reported."),
     }
 
     let models = report
@@ -980,7 +1065,7 @@ pub(super) fn render(
         .aria_label("Usage summary")
         .flex()
         .flex_col()
-        .gap_3()
+        .gap_2()
         .w_full()
         .min_w_0()
         .text_color(rgb(palette.ink))
@@ -1071,6 +1156,7 @@ pub(super) fn render(
         .child(bars_row)
         .child(unit_row)
         .child(quotas_section)
+        .child(projects)
         .child(models_section)
         .child(context_link)
 }
@@ -1171,6 +1257,24 @@ mod tests {
             }),
             ..Report::default()
         }
+    }
+
+    #[test]
+    fn quota_disclosure_keeps_the_profile_and_all_reported_windows() {
+        let mut report = sample_report();
+        let row = &mut report.rows[0];
+        let quota = row.quota.as_mut().unwrap();
+        quota.windows.push(QuotaWindow {
+            label: "Weekly".into(),
+            group: Some("API".into()),
+            details: vec!["Remaining $12.50".into()],
+            percent: None,
+        });
+        let details = quota_details(quota, &row.lines);
+        assert_eq!(
+            details,
+            "work · 5h window · Resets soon · API · Weekly · Remaining $12.50 · Synced"
+        );
     }
 
     #[test]
@@ -1281,7 +1385,10 @@ mod tests {
                 let palette = crate::presentation::shell_palette("dark", true);
                 div().w(px(self.width)).p_3().child(render(
                     &self.dock,
-                    &self.usage,
+                    Data {
+                        usage: &self.usage,
+                        projects: None,
+                    },
                     Some(1),
                     palette,
                     Rc::new(|_| {}),
@@ -1338,7 +1445,21 @@ mod tests {
                 let seen = self.seen.clone();
                 div().w(px(358.)).p_3().child(render(
                     &self.dock,
-                    &Read::Unavailable,
+                    Data {
+                        usage: &Read::Unavailable,
+                        projects: Some(&Read::Ready(vec![crate::usage::ReportBar {
+                            key: Some("opaque::team/7".into()),
+                            label: "Studio".into(),
+                            total_tokens: 2000,
+                            input_tokens: 1800,
+                            output_tokens: 200,
+                            tokens_reported: true,
+                            cost: Spend::Priced(4.50),
+                            requests: 3,
+                            workspace: None,
+                            session_id: None,
+                        }])),
+                    },
                     Some(1),
                     palette,
                     Rc::new(move |action| seen.borrow_mut().push(action)),
@@ -1363,10 +1484,69 @@ mod tests {
             ("usage-dock-context-link", DockAction::OpenContext),
             ("usage-dock-quotas-toggle", DockAction::ToggleQuotas),
             ("usage-dock-refresh", DockAction::Refresh),
+            (
+                "usage-dock-project-0",
+                DockAction::Project("opaque::team/7".into()),
+            ),
         ] {
             let bounds = cx.debug_bounds(selector).expect(selector);
             cx.simulate_click(bounds.center(), Default::default());
             assert_eq!(seen.borrow().last(), Some(&expected));
         }
+    }
+
+    #[gpui::test]
+    fn empty_usage_dock_keeps_chart_frame_and_compact_density_without_fake_bars(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct EmptyDock {
+            dock: State,
+        }
+
+        impl Render for EmptyDock {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let usage = Read::Ready(AtRevision {
+                    revision: 1,
+                    value: Report::default(),
+                });
+                div().w(px(358.)).h(px(640.)).child(render(
+                    &self.dock,
+                    Data {
+                        usage: &usage,
+                        projects: None,
+                    },
+                    Some(1),
+                    crate::presentation::shell_palette("dark", false),
+                    Rc::new(|_| {}),
+                    window,
+                    cx,
+                ))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| EmptyDock {
+            dock: State::for_screen(16).unwrap(),
+        });
+        let bars = cx
+            .debug_bounds("usage-dock-bars")
+            .expect("empty usage dock chart frame");
+        let total = cx
+            .debug_bounds("usage-dock-total")
+            .expect("usage dock headline total");
+        assert!(
+            bars.size.height >= px(100.),
+            "chart frame should retain plot height on empty data, got {:?}",
+            bars.size.height
+        );
+        let gap = bars.top() - total.bottom();
+        assert!(
+            gap <= px(10.),
+            "compact v3 density between total and chart frame should be <= 10px, got {:?}",
+            gap
+        );
     }
 }

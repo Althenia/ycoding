@@ -270,6 +270,7 @@ impl Fixture {
                             time_created: NOW,
                             time_updated: NOW,
                             time_archived: None,
+                            time_removed: None,
                             time_active: None,
                             time_pinned: None,
                             time_suspended: None,

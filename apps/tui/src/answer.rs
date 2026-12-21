@@ -1,30 +1,60 @@
 use crate::{
     chrome::{self, ERROR, INFO, LABEL, SUBDUED, TEXT, WARNING},
     dialog::style,
+    graphics::{Picture, Slice, decode, store::Image},
     session::{App, Modal},
     style::Color,
     terminal::{self, Frame, Key, Line},
     wire::field,
 };
 use serde_json::{Value as Json, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use ycoding_schema::atelier::{
     self as ui, Block, BlockState, Compiled, Compiler,
     eval::{self, Evaluation, State},
-    spec::{Control, Kind, Property, Spec, Value, ViewBody},
+    spec::{Control, Kind, Part, Property, Scene, Shape, Spec, Value, ViewBody},
 };
 
 pub(crate) fn legacy(component: &ui::Component) -> Vec<Vec<Span>> {
-    let mut rows = vec![vec![(component.title.clone(), TEXT, true)]];
+    let mut rows = vec![vec![
+        (terminal::safe(&component.title), TEXT, true),
+        (
+            format!("  {}", terminal::safe(&component.kind)),
+            LABEL,
+            false,
+        ),
+    ]];
     if !component.text.is_empty() {
-        rows.push(vec![(component.text.clone(), SUBDUED, false)]);
+        rows.push(vec![(terminal::safe(&component.text), SUBDUED, false)]);
     }
     if !component.columns.is_empty() {
-        let mut table = vec![component.columns.clone()];
-        table.extend(component.rows.iter().cloned());
+        let mut table = vec![
+            component
+                .columns
+                .iter()
+                .map(|cell| terminal::safe(cell))
+                .collect(),
+        ];
+        table.extend(
+            component
+                .rows
+                .iter()
+                .map(|row| row.iter().map(|cell| terminal::safe(cell)).collect()),
+        );
         for (index, row) in aligned(&table).into_iter().enumerate() {
             rows.push(vec![(row, if index == 0 { LABEL } else { TEXT }, false)]);
         }
+    }
+    if let Some(operation) = &component.operation {
+        rows.push(vec![(
+            format!(
+                "Operation: {} · read-only preview",
+                terminal::safe(operation)
+            ),
+            LABEL,
+            false,
+        )]);
     }
     rows
 }
@@ -36,6 +66,8 @@ const MARKER: &str = "```ycoding-ui";
 const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 const SPARK_CELLS: usize = 32;
 const TABLE_ROWS: usize = 20;
+pub(crate) const MAX_SAVED_PER_BLOCK: usize = 24;
+const MAX_SAVED_BLOCKS: usize = 64;
 const NO_REMOTE: &str = "Open in companion needs Remote · run ycoding remote connect";
 
 pub(crate) fn compiled(text: &str, live: bool) -> Option<Compiled> {
@@ -275,6 +307,746 @@ fn chart_table(spec: &Spec, view: &str, state: &State) -> Vec<Vec<String>> {
     rows
 }
 
+fn rollout_plan(spec: &Spec, state: &State) -> Option<ycoding_client::atelier::RolloutSchedule> {
+    let (people_id, days_id) = ycoding_client::atelier::detect_rollout_inputs(spec)?;
+    let people = match state.get(&people_id)? {
+        Value::Number(value) if value.is_finite() => value.round() as i64,
+        _ => return None,
+    };
+    let days = match state.get(&days_id)? {
+        Value::Number(value) if value.is_finite() => value.round() as i64,
+        _ => return None,
+    };
+    ycoding_client::atelier::rollout_schedule(people, days)
+}
+
+fn rollout_rows(plan: &ycoding_client::atelier::RolloutSchedule) -> Vec<(String, Color, bool)> {
+    let bar_width = 16usize;
+    let mut out = vec![(plan.summary.clone(), TEXT, true)];
+    for (index, (&daily, &cumulative)) in plan.daily.iter().zip(&plan.cumulative).enumerate() {
+        let filled = ((cumulative as usize * bar_width) + (plan.people as usize / 2))
+            / (plan.people.max(1) as usize);
+        let filled = filled.min(bar_width);
+        let bar = format!(
+            "{}{}",
+            "█".repeat(filled),
+            "░".repeat(bar_width.saturating_sub(filled))
+        );
+        out.push((
+            format!(
+                "Day {:<2} {bar}  +{daily:<3} ({cumulative} / {})",
+                index + 1,
+                plan.people
+            ),
+            SUBDUED,
+            false,
+        ));
+    }
+    out.push((
+        "Preview only · adjusting sliders sends no invitations".to_owned(),
+        LABEL,
+        false,
+    ));
+    out
+}
+
+struct CanvasPlot {
+    cols: usize,
+    rows: usize,
+    braille: bool,
+    bits: Vec<u8>,
+    ascii: Vec<char>,
+}
+
+impl CanvasPlot {
+    fn new(cols: usize, rows: usize, braille: bool) -> Self {
+        let cols = cols.max(4);
+        let rows = rows.max(2);
+        Self {
+            cols,
+            rows,
+            braille,
+            bits: vec![0; cols * rows],
+            ascii: vec![' '; cols * rows],
+        }
+    }
+
+    fn px_width(&self) -> usize {
+        if self.braille {
+            self.cols * 2
+        } else {
+            self.cols
+        }
+    }
+
+    fn px_height(&self) -> usize {
+        if self.braille {
+            self.rows * 4
+        } else {
+            self.rows
+        }
+    }
+
+    fn set(&mut self, x: isize, y: isize, glyph: char) {
+        let (w, h) = (self.px_width() as isize, self.px_height() as isize);
+        if x < 0 || y < 0 || x >= w || y >= h {
+            return;
+        }
+        let (x, y) = (x as usize, y as usize);
+        if self.braille {
+            let cell_x = x / 2;
+            let cell_y = y / 4;
+            let bit = match (x % 2, y % 4) {
+                (0, 0) => 0x01,
+                (0, 1) => 0x02,
+                (0, 2) => 0x04,
+                (1, 0) => 0x08,
+                (1, 1) => 0x10,
+                (1, 2) => 0x20,
+                (0, 3) => 0x40,
+                _ => 0x80,
+            };
+            self.bits[cell_y * self.cols + cell_x] |= bit;
+        } else {
+            let idx = y * self.cols + x;
+            if self.ascii[idx] == ' ' || glyph == '*' || glyph == '#' {
+                self.ascii[idx] = glyph;
+            }
+        }
+    }
+
+    fn line(&mut self, mut x0: isize, mut y0: isize, x1: isize, y1: isize, glyph: char) {
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        for _ in 0..512 {
+            self.set(x0, y0, glyph);
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
+    }
+
+    fn into_lines(self) -> Vec<String> {
+        (0..self.rows)
+            .map(|row| {
+                let start = row * self.cols;
+                let end = start + self.cols;
+                if self.braille {
+                    self.bits[start..end]
+                        .iter()
+                        .map(|&bits| char::from_u32(0x2800 + u32::from(bits)).unwrap_or(' '))
+                        .collect()
+                } else {
+                    self.ascii[start..end].iter().collect()
+                }
+            })
+            .collect()
+    }
+}
+
+struct RasterCanvas {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+}
+
+impl RasterCanvas {
+    fn new(width: u32, height: u32, bg: [u8; 3]) -> Self {
+        let width = width.clamp(16, 1024);
+        let height = height.clamp(16, 1024);
+        let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px[0] = bg[0];
+            px[1] = bg[1];
+            px[2] = bg[2];
+            px[3] = 255;
+        }
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    fn plot(&mut self, x: i32, y: i32, color: [u8; 4]) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        self.pixels[idx..idx + 4].copy_from_slice(&color);
+    }
+
+    fn line(&mut self, mut x0: i32, mut y0: i32, x1: i32, y1: i32, color: [u8; 4], thick: bool) {
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        for _ in 0..2048 {
+            self.plot(x0, y0, color);
+            if thick {
+                self.plot(x0 + 1, y0, color);
+                self.plot(x0, y0 + 1, color);
+            }
+            if x0 == x1 && y0 == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y0 += sy;
+            }
+        }
+    }
+
+    fn into_image(self) -> Option<Image> {
+        let png = decode::encode_png(self.width, self.height, self.pixels)?;
+        Some(Image::new(Arc::from(png)))
+    }
+}
+
+fn color_rgb(color: Color) -> [u8; 3] {
+    match color {
+        Color::Rgb { r, g, b } => [r, g, b],
+        _ => [14, 16, 25],
+    }
+}
+
+fn chart_plot_rows(
+    spec: &Spec,
+    view: &str,
+    state: &State,
+    braille: bool,
+    cols: usize,
+    rows: usize,
+    kitty: bool,
+) -> Vec<(String, Option<Slice>)> {
+    let Some(ViewBody::Chart { x, series, .. }) = spec
+        .views
+        .iter()
+        .find(|item| item.id == view)
+        .map(|item| &item.body)
+    else {
+        return Vec::new();
+    };
+    let Some(chart) = eval::chart(spec, view, state) else {
+        return Vec::new();
+    };
+    let (Some(&first_x), Some(&last_x)) = (chart.x.first(), chart.x.last()) else {
+        return Vec::new();
+    };
+    let mut low = f64::INFINITY;
+    let mut high = f64::NEG_INFINITY;
+    for line in &chart.series {
+        for value in line.iter().flatten().copied() {
+            low = low.min(value);
+            high = high.max(value);
+        }
+    }
+    if !low.is_finite() || !high.is_finite() {
+        return Vec::new();
+    }
+    let mut canvas = CanvasPlot::new(cols, rows, braille);
+    let pw = canvas.px_width().saturating_sub(1).max(1) as f64;
+    let ph = canvas.px_height().saturating_sub(1).max(1) as f64;
+    let x_span = (last_x - first_x).abs();
+    let y_span = (high - low).abs();
+    let map_x = |value: f64| {
+        if x_span > 0.0 {
+            ((value - first_x) / (last_x - first_x) * pw).round() as isize
+        } else {
+            0
+        }
+    };
+    let map_y = |value: f64| {
+        if y_span > 0.0 {
+            ((1.0 - (value - low) / (high - low)) * ph).round() as isize
+        } else {
+            (ph / 2.0).round() as isize
+        }
+    };
+    if let Some(Value::Number(now_x)) = state.get(x) {
+        let cx = map_x(*now_x);
+        let step = if braille { 2 } else { 1 };
+        let mut py = 0isize;
+        while py < canvas.px_height() as isize {
+            canvas.set(cx, py, '|');
+            py += step;
+        }
+    }
+    for (series_index, line) in chart.series.iter().enumerate() {
+        let glyph = if series_index == 0 { '*' } else { '+' };
+        let mut prev: Option<(isize, isize)> = None;
+        for (&xv, &yv) in chart.x.iter().zip(line) {
+            if let Some(yv) = yv {
+                let pt = (map_x(xv), map_y(yv));
+                if let Some(last) = prev {
+                    canvas.line(last.0, last.1, pt.0, pt.1, glyph);
+                } else {
+                    canvas.set(pt.0, pt.1, glyph);
+                }
+                prev = Some(pt);
+            } else {
+                prev = None;
+            }
+        }
+    }
+    let primary = series
+        .first()
+        .map(|entry| entry.node.as_str())
+        .unwrap_or("");
+    let hi_label = y_text(spec, primary, Some(high));
+    let lo_label = y_text(spec, primary, Some(low));
+    let label_width = terminal::cell_width(&hi_label)
+        .max(terminal::cell_width(&lo_label))
+        .max(6);
+    let pad = |text: &str| {
+        format!(
+            "{}{text}",
+            " ".repeat(label_width.saturating_sub(terminal::cell_width(text)))
+        )
+    };
+    let plotted = canvas.into_lines();
+    let overlays: Vec<Slice> = if kitty {
+        let bg = color_rgb(chrome::BACKGROUND);
+        let rw = (cols as u32).saturating_mul(8).clamp(32, 640);
+        let rh = (rows as u32).saturating_mul(16).clamp(32, 320);
+        let mut raster = RasterCanvas::new(rw, rh, bg);
+        let grid = [66, 71, 84, 255];
+        for tick in 1..4 {
+            let gy = (rh as i32) * tick / 4;
+            raster.line(0, gy, rw as i32 - 1, gy, grid, false);
+        }
+        let rmap_x = |value: f64| -> i32 {
+            if x_span > 0.0 {
+                (((value - first_x) / (last_x - first_x)) * f64::from(rw - 4) + 2.0).round() as i32
+            } else {
+                2
+            }
+        };
+        let rmap_y = |value: f64| -> i32 {
+            if y_span > 0.0 {
+                ((1.0 - (value - low) / (high - low)) * f64::from(rh - 6) + 3.0).round() as i32
+            } else {
+                (rh / 2) as i32
+            }
+        };
+        if let Some(Value::Number(now_x)) = state.get(x) {
+            let cx = rmap_x(*now_x);
+            raster.line(cx, 0, cx, rh as i32 - 1, [116, 122, 141, 255], false);
+        }
+        let palette = [
+            [144, 184, 255, 255],
+            [115, 227, 189, 255],
+            [246, 195, 107, 255],
+        ];
+        for (series_index, line) in chart.series.iter().enumerate() {
+            let ink = palette[series_index % palette.len()];
+            let mut prev: Option<(i32, i32)> = None;
+            for (&xv, &yv) in chart.x.iter().zip(line) {
+                if let Some(yv) = yv {
+                    let pt = (rmap_x(xv), rmap_y(yv));
+                    if let Some(last) = prev {
+                        raster.line(last.0, last.1, pt.0, pt.1, ink, series_index == 0);
+                    } else {
+                        raster.plot(pt.0, pt.1, ink);
+                    }
+                    prev = Some(pt);
+                } else {
+                    prev = None;
+                }
+            }
+        }
+        raster
+            .into_image()
+            .map(|image| {
+                Slice::rows(
+                    Picture::Overlay(image),
+                    "chart",
+                    (label_width + 5) as u16,
+                    cols as u16,
+                    rows as u16,
+                    bg,
+                )
+                .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut out = Vec::with_capacity(plotted.len() + 1);
+    for (index, row) in plotted.iter().enumerate() {
+        let prefix = if index == 0 {
+            pad(&hi_label)
+        } else if index + 1 == plotted.len() {
+            pad(&lo_label)
+        } else {
+            " ".repeat(label_width)
+        };
+        out.push((format!("{prefix} │{row}"), overlays.get(index).cloned()));
+    }
+    let left_x = x_text(spec, x, first_x);
+    let right_x = x_text(spec, x, last_x);
+    let gap = cols.saturating_sub(terminal::cell_width(&left_x) + terminal::cell_width(&right_x));
+    out.push((
+        format!(
+            "{} └{left_x}{}{right_x}",
+            " ".repeat(label_width),
+            "─".repeat(gap.max(1))
+        ),
+        None,
+    ));
+    out
+}
+
+fn part_origin(scene: &Scene, part: &Part, explode_factor: f64) -> [f64; 3] {
+    let mut pos = part.position;
+    let mut current = part.parent.as_deref();
+    let mut hops = 0;
+    while let Some(parent_id) = current {
+        hops += 1;
+        if hops > 16 {
+            break;
+        }
+        let Some(parent) = scene.parts.iter().find(|item| item.id == parent_id) else {
+            break;
+        };
+        pos[0] += parent.position[0];
+        pos[1] += parent.position[1];
+        pos[2] += parent.position[2];
+        current = parent.parent.as_deref();
+    }
+    let has_explode = part.explode.iter().any(|&v| v.abs() > 1e-6);
+    if has_explode {
+        pos[0] += part.explode[0] * explode_factor;
+        pos[1] += part.explode[1] * explode_factor;
+        pos[2] += part.explode[2] * explode_factor;
+    } else if explode_factor > 0.0 {
+        pos[0] += pos[0] * explode_factor * 0.4;
+        pos[1] += pos[1] * explode_factor * 0.4;
+        pos[2] += pos[2] * explode_factor * 0.4;
+    }
+    pos
+}
+
+fn part_segments(origin: [f64; 3], part: &Part) -> Vec<([f64; 3], [f64; 3])> {
+    let [ox, oy, oz] = origin;
+    let [sx, sy, sz] = [
+        if part.scale[0] == 0.0 {
+            1.0
+        } else {
+            part.scale[0]
+        },
+        if part.scale[1] == 0.0 {
+            1.0
+        } else {
+            part.scale[1]
+        },
+        if part.scale[2] == 0.0 {
+            1.0
+        } else {
+            part.scale[2]
+        },
+    ];
+    let mut segs = Vec::new();
+    let mut ring = |radius: f64, y_off: f64, segments: usize, xy: bool| {
+        for i in 0..segments {
+            let a0 = std::f64::consts::TAU * (i as f64) / (segments as f64);
+            let a1 = std::f64::consts::TAU * ((i + 1) as f64) / (segments as f64);
+            let p0 = if xy {
+                [
+                    ox + a0.cos() * radius * sx,
+                    oy + a0.sin() * radius * sy,
+                    oz + y_off * sz,
+                ]
+            } else {
+                [
+                    ox + a0.cos() * radius * sx,
+                    oy + y_off * sy,
+                    oz + a0.sin() * radius * sz,
+                ]
+            };
+            let p1 = if xy {
+                [
+                    ox + a1.cos() * radius * sx,
+                    oy + a1.sin() * radius * sy,
+                    oz + y_off * sz,
+                ]
+            } else {
+                [
+                    ox + a1.cos() * radius * sx,
+                    oy + y_off * sy,
+                    oz + a1.sin() * radius * sz,
+                ]
+            };
+            segs.push((p0, p1));
+        }
+    };
+    match &part.shape {
+        Shape::Box { size } => {
+            let (hx, hy, hz) = (size[0] * 0.5 * sx, size[1] * 0.5 * sy, size[2] * 0.5 * sz);
+            let corners = [
+                [ox - hx, oy - hy, oz - hz],
+                [ox + hx, oy - hy, oz - hz],
+                [ox + hx, oy + hy, oz - hz],
+                [ox - hx, oy + hy, oz - hz],
+                [ox - hx, oy - hy, oz + hz],
+                [ox + hx, oy - hy, oz + hz],
+                [ox + hx, oy + hy, oz + hz],
+                [ox - hx, oy + hy, oz + hz],
+            ];
+            for (a, b) in [
+                (0, 1),
+                (1, 2),
+                (2, 3),
+                (3, 0),
+                (4, 5),
+                (5, 6),
+                (6, 7),
+                (7, 4),
+                (0, 4),
+                (1, 5),
+                (2, 6),
+                (3, 7),
+            ] {
+                segs.push((corners[a], corners[b]));
+            }
+        }
+        Shape::Cylinder { radius, height } => {
+            let hh = height * 0.5;
+            ring(*radius, -hh, 12, false);
+            ring(*radius, hh, 12, false);
+            for i in 0..4 {
+                let a = std::f64::consts::FRAC_PI_2 * i as f64;
+                let x = ox + a.cos() * radius * sx;
+                let z = oz + a.sin() * radius * sz;
+                segs.push(([x, oy - hh * sy, z], [x, oy + hh * sy, z]));
+            }
+        }
+        Shape::Cone { radius, height } => {
+            let hh = height * 0.5;
+            ring(*radius, -hh, 12, false);
+            let tip = [ox, oy + hh * sy, oz];
+            for i in 0..4 {
+                let a = std::f64::consts::FRAC_PI_2 * i as f64;
+                segs.push((
+                    [
+                        ox + a.cos() * radius * sx,
+                        oy - hh * sy,
+                        oz + a.sin() * radius * sz,
+                    ],
+                    tip,
+                ));
+            }
+        }
+        Shape::Sphere { radius } => {
+            ring(*radius, 0.0, 12, false);
+            ring(*radius, 0.0, 12, true);
+        }
+        Shape::Torus { radius, .. } => {
+            ring(*radius, 0.0, 16, true);
+        }
+        Shape::Tube { points, closed, .. } => {
+            for pair in points.windows(2) {
+                segs.push((
+                    [
+                        ox + pair[0][0] * sx,
+                        oy + pair[0][1] * sy,
+                        oz + pair[0][2] * sz,
+                    ],
+                    [
+                        ox + pair[1][0] * sx,
+                        oy + pair[1][1] * sy,
+                        oz + pair[1][2] * sz,
+                    ],
+                ));
+            }
+            if *closed && points.len() >= 3 {
+                let first = points[0];
+                let last = points[points.len() - 1];
+                segs.push((
+                    [ox + last[0] * sx, oy + last[1] * sy, oz + last[2] * sz],
+                    [ox + first[0] * sx, oy + first[1] * sy, oz + first[2] * sz],
+                ));
+            }
+        }
+        Shape::Extrude { outline, depth } => {
+            let hz = depth * 0.5 * sz;
+            for (i, &a) in outline.iter().enumerate() {
+                let b = outline[(i + 1) % outline.len()];
+                let a0 = [ox + a[0] * sx, oy + a[1] * sy, oz - hz];
+                let b0 = [ox + b[0] * sx, oy + b[1] * sy, oz - hz];
+                let a1 = [ox + a[0] * sx, oy + a[1] * sy, oz + hz];
+                let b1 = [ox + b[0] * sx, oy + b[1] * sy, oz + hz];
+                segs.push((a0, b0));
+                segs.push((a1, b1));
+                segs.push((a0, a1));
+            }
+        }
+        Shape::Mesh { .. } => {
+            let r = 0.25;
+            segs.push(([ox - r, oy, oz], [ox + r, oy, oz]));
+            segs.push(([ox, oy - r, oz], [ox, oy + r, oz]));
+            segs.push(([ox, oy, oz - r], [ox, oy, oz + r]));
+        }
+    }
+    segs
+}
+
+fn part_depth(scene: &Scene, part: &Part) -> usize {
+    let mut depth = 0usize;
+    let mut current = part.parent.as_deref();
+    while let Some(parent_id) = current {
+        if depth >= 8 {
+            break;
+        }
+        depth += 1;
+        current = scene
+            .parts
+            .iter()
+            .find(|item| item.id == parent_id)
+            .and_then(|item| item.parent.as_deref());
+    }
+    depth
+}
+
+fn scene_plot_rows(
+    scene: &Scene,
+    camera: &CameraState,
+    braille: bool,
+    cols: usize,
+    rows: usize,
+    kitty: bool,
+) -> Vec<(String, Option<Slice>)> {
+    let yaw = f64::from(camera.yaw_deg).to_radians();
+    let pitch = f64::from(camera.pitch_deg).to_radians();
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let project = |[x, y, z]: [f64; 3]| -> (f64, f64) {
+        let rx = x * cy + z * sy;
+        let rz = -x * sy + z * cy;
+        let ry = y * cp - rz * sp;
+        (rx, ry)
+    };
+    let explode = f64::from(camera.explode_pct) / 100.0;
+    let mut projected = Vec::new();
+    for part in &scene.parts {
+        if camera.hidden.contains(&part.id) {
+            continue;
+        }
+        if camera
+            .isolated
+            .as_ref()
+            .is_some_and(|isolated| isolated != &part.id)
+        {
+            continue;
+        }
+        let emphasized = camera.selected.as_ref() == Some(&part.id);
+        let origin = part_origin(scene, part, explode);
+        for (a, b) in part_segments(origin, part) {
+            projected.push((project(a), project(b), emphasized));
+        }
+    }
+    if projected.is_empty() {
+        return vec![("(all parts hidden)".to_owned(), None)];
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for ((ax, ay), (bx, by), _) in &projected {
+        min_x = min_x.min(*ax).min(*bx);
+        max_x = max_x.max(*ax).max(*bx);
+        min_y = min_y.min(*ay).min(*by);
+        max_y = max_y.max(*ay).max(*by);
+    }
+    let span_x = (max_x - min_x).max(1e-6);
+    let span_y = (max_y - min_y).max(1e-6);
+    let zoom = f64::from(camera.zoom_pct.clamp(50, 200)) / 100.0;
+    let mut canvas = CanvasPlot::new(cols, rows, braille);
+    let pw = canvas.px_width().saturating_sub(2).max(1) as f64;
+    let ph = canvas.px_height().saturating_sub(2).max(1) as f64;
+    let scale = (pw / span_x).min(ph / span_y) * zoom;
+    let cx = (min_x + max_x) * 0.5;
+    let cy_mid = (min_y + max_y) * 0.5;
+    let half_w = canvas.px_width() as f64 * 0.5;
+    let half_h = canvas.px_height() as f64 * 0.5;
+    let map = |(x, y): (f64, f64)| -> (isize, isize) {
+        (
+            (half_w + (x - cx) * scale).round() as isize,
+            (half_h - (y - cy_mid) * scale).round() as isize,
+        )
+    };
+    for &(a, b, emphasized) in &projected {
+        let p0 = map(a);
+        let p1 = map(b);
+        canvas.line(p0.0, p0.1, p1.0, p1.1, if emphasized { '#' } else { '*' });
+    }
+    let lines = canvas.into_lines();
+    let overlays: Vec<Slice> = if kitty {
+        let bg = color_rgb(chrome::BACKGROUND);
+        let rw = (cols as u32).saturating_mul(8).clamp(48, 640);
+        let rh = (rows as u32).saturating_mul(16).clamp(48, 448);
+        let mut raster = RasterCanvas::new(rw, rh, bg);
+        let rscale = (f64::from(rw - 12) / span_x).min(f64::from(rh - 12) / span_y) * zoom;
+        let rhalf_w = f64::from(rw) * 0.5;
+        let rhalf_h = f64::from(rh) * 0.5;
+        let rmap = |(x, y): (f64, f64)| -> (i32, i32) {
+            (
+                (rhalf_w + (x - cx) * rscale).round() as i32,
+                (rhalf_h - (y - cy_mid) * rscale).round() as i32,
+            )
+        };
+        for &(a, b, emphasized) in &projected {
+            let p0 = rmap(a);
+            let p1 = rmap(b);
+            let ink = if emphasized {
+                [144, 184, 255, 255]
+            } else {
+                [194, 198, 214, 255]
+            };
+            raster.line(p0.0, p0.1, p1.0, p1.1, ink, emphasized);
+        }
+        raster
+            .into_image()
+            .map(|image| {
+                Slice::rows(
+                    Picture::Overlay(image),
+                    "assembly",
+                    3,
+                    cols as u16,
+                    rows as u16,
+                    bg,
+                )
+                .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| (text, overlays.get(index).cloned()))
+        .collect()
+}
+
 fn aligned(rows: &[Vec<String>]) -> Vec<String> {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let widths = (0..columns)
@@ -458,6 +1230,11 @@ pub(crate) fn summary(block: &Block, rejected: Option<&str>) -> Vec<Vec<Span>> {
         rows.push(row);
     }
     rows.extend(view_rows(spec, &state, &evaluation));
+    if let Some(plan) = rollout_plan(spec, &state) {
+        for (text, ink, bold) in rollout_rows(&plan) {
+            rows.push(vec![(text, ink, bold)]);
+        }
+    }
     rows.extend(
         failed_checks(spec, &state, &evaluation)
             .into_iter()
@@ -562,10 +1339,366 @@ pub(crate) async fn open_companion(
     .and_then(|result| result)
 }
 
-struct Saved {
-    label: String,
-    revision: u32,
-    values: Vec<(String, Value)>,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct CameraState {
+    pub yaw_deg: i16,
+    pub pitch_deg: i16,
+    pub zoom_pct: u16,
+    pub explode_pct: u8,
+    pub selected: Option<String>,
+    pub isolated: Option<String>,
+    pub hidden: BTreeSet<String>,
+}
+
+impl Default for CameraState {
+    fn default() -> Self {
+        Self {
+            yaw_deg: 30,
+            pitch_deg: 20,
+            zoom_pct: 100,
+            explode_pct: 0,
+            selected: None,
+            isolated: None,
+            hidden: BTreeSet::new(),
+        }
+    }
+}
+
+impl CameraState {
+    fn for_spec(spec: &Spec) -> Self {
+        for view in &spec.views {
+            if let ViewBody::Scene {
+                yaw,
+                pitch,
+                selected,
+            } = &view.body
+            {
+                let yaw_deg = yaw.round().rem_euclid(360.0) as i16;
+                let pitch_deg = (pitch.round() as i16).clamp(-80, 80);
+                let selected = selected
+                    .as_ref()
+                    .filter(|id| {
+                        spec.scene
+                            .as_ref()
+                            .is_some_and(|scene| scene.parts.iter().any(|part| &part.id == *id))
+                    })
+                    .cloned();
+                return Self {
+                    yaw_deg,
+                    pitch_deg,
+                    zoom_pct: 100,
+                    explode_pct: 0,
+                    selected,
+                    isolated: None,
+                    hidden: BTreeSet::new(),
+                };
+            }
+        }
+        Self::default()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SavedEntry {
+    pub label: String,
+    pub revision: u32,
+    pub values: Vec<(String, Value)>,
+    pub camera: CameraState,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct SavedKey {
+    session: String,
+    message: String,
+    part: usize,
+    block: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SavedBucket {
+    next_number: usize,
+    entries: Vec<SavedEntry>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SavedAnswers {
+    order: Vec<SavedKey>,
+    buckets: BTreeMap<SavedKey, SavedBucket>,
+}
+
+impl SavedAnswers {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save(
+        &mut self,
+        session: &str,
+        message: &str,
+        part: usize,
+        block: &str,
+        revision: u32,
+        values: Vec<(String, Value)>,
+        camera: CameraState,
+    ) -> SavedEntry {
+        let key = SavedKey {
+            session: session.to_owned(),
+            message: message.to_owned(),
+            part,
+            block: block.to_owned(),
+        };
+        self.order.retain(|existing| existing != &key);
+        self.order.push(key.clone());
+        while self.order.len() > MAX_SAVED_BLOCKS {
+            let evicted = self.order.remove(0);
+            self.buckets.remove(&evicted);
+        }
+        let bucket = self.buckets.entry(key).or_default();
+        bucket.entries.retain(|entry| entry.revision == revision);
+        bucket.next_number += 1;
+        let entry = SavedEntry {
+            label: format!("Scenario {}", bucket.next_number),
+            revision,
+            values,
+            camera,
+        };
+        bucket.entries.push(entry.clone());
+        while bucket.entries.len() > MAX_SAVED_PER_BLOCK {
+            bucket.entries.remove(0);
+        }
+        entry
+    }
+
+    pub(crate) fn list(
+        &self,
+        session: &str,
+        message: &str,
+        part: usize,
+        block: &str,
+        revision: u32,
+    ) -> Vec<SavedEntry> {
+        let key = SavedKey {
+            session: session.to_owned(),
+            message: message.to_owned(),
+            part,
+            block: block.to_owned(),
+        };
+        self.buckets
+            .get(&key)
+            .map(|bucket| {
+                bucket
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.revision == revision)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn latest_two_for_message(
+        &self,
+        session: &str,
+        message: &str,
+        revision_of: impl Fn(usize, &str) -> Option<u32>,
+    ) -> Option<(usize, String, SavedEntry, SavedEntry)> {
+        for key in self.order.iter().rev() {
+            if key.session != session || key.message != message {
+                continue;
+            }
+            let Some(current_rev) = revision_of(key.part, &key.block) else {
+                continue;
+            };
+            let Some(bucket) = self.buckets.get(key) else {
+                continue;
+            };
+            let matching: Vec<&SavedEntry> = bucket
+                .entries
+                .iter()
+                .filter(|entry| entry.revision == current_rev)
+                .collect();
+            if matching.len() >= 2 {
+                let len = matching.len();
+                return Some((
+                    key.part,
+                    key.block.clone(),
+                    matching[len - 2].clone(),
+                    matching[len - 1].clone(),
+                ));
+            }
+        }
+        None
+    }
+}
+
+fn raw_value(spec: &Spec, state: &State, evaluation: &Evaluation, id: &str) -> Option<Value> {
+    if spec.nodes.iter().any(|node| node.id == id) {
+        return evaluation.get(id).and_then(|value| value.ok());
+    }
+    state.get(id).copied()
+}
+
+fn values_differ(
+    spec: &Spec,
+    id: &str,
+    left: (&State, &Evaluation),
+    right: (&State, &Evaluation),
+) -> bool {
+    match (
+        raw_value(spec, left.0, left.1, id),
+        raw_value(spec, right.0, right.1, id),
+    ) {
+        (Some(Value::Number(a)), Some(Value::Number(b))) => (a - b).abs() > 1e-12,
+        (Some(Value::Bool(a)), Some(Value::Bool(b))) => a != b,
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+fn precise_pair(
+    spec: &Spec,
+    id: &str,
+    left: (&State, &Evaluation),
+    right: (&State, &Evaluation),
+) -> (String, String, bool) {
+    let mut before = shown(spec, left.0, left.1, id);
+    let mut after = shown(spec, right.0, right.1, id);
+    let differs = values_differ(spec, id, left, right);
+    if differs
+        && before == after
+        && let (Some((a, base_dec, unit_a)), Some((b, _, unit_b))) = (
+            numeric(spec, left.0, left.1, id),
+            numeric(spec, right.0, right.1, id),
+        )
+        && unit_a == unit_b
+    {
+        for dec in (base_dec + 1)..=6 {
+            let fa = with_unit(eval::format(a, dec), unit_a.as_ref());
+            let fb = with_unit(eval::format(b, dec), unit_b.as_ref());
+            if fa != fb {
+                before = fa;
+                after = fb;
+                break;
+            }
+        }
+    }
+    (before, after, differs)
+}
+
+fn compare_saved_entries(
+    spec: &Spec,
+    left: &SavedEntry,
+    right: &SavedEntry,
+) -> crate::river::SavedComparison {
+    let left_state = applied(spec, &left.values);
+    let left_eval = eval::evaluate(spec, &left_state);
+    let right_state = applied(spec, &right.values);
+    let right_eval = eval::evaluate(spec, &right_state);
+    let mut ids = Vec::new();
+    for view in &spec.views {
+        if let ViewBody::Values { items } = &view.body {
+            for id in items {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
+        }
+    }
+    for input in &spec.inputs {
+        if !ids.contains(&input.id) {
+            ids.push(input.id.clone());
+        }
+    }
+    let mut all_rows: Vec<(crate::river::ComparisonRow, bool)> = ids
+        .iter()
+        .map(|id| {
+            let (before, after, differs) = precise_pair(
+                spec,
+                id,
+                (&left_state, &left_eval),
+                (&right_state, &right_eval),
+            );
+            (
+                crate::river::ComparisonRow {
+                    label: label(spec, id),
+                    before,
+                    after,
+                },
+                differs,
+            )
+        })
+        .collect();
+    if let (Some(a), Some(b)) = (
+        rollout_plan(spec, &left_state),
+        rollout_plan(spec, &right_state),
+    ) && a.summary != b.summary
+    {
+        all_rows.insert(
+            0,
+            (
+                crate::river::ComparisonRow {
+                    label: "Rollout".into(),
+                    before: a.summary,
+                    after: b.summary,
+                },
+                true,
+            ),
+        );
+    }
+    if spec.scene.is_some() && left.camera != right.camera {
+        all_rows.push((
+            crate::river::ComparisonRow {
+                label: "Camera".into(),
+                before: format!(
+                    "Yaw {}° · Pitch {}° · Zoom {}% · Explode {}%",
+                    left.camera.yaw_deg,
+                    left.camera.pitch_deg,
+                    left.camera.zoom_pct,
+                    left.camera.explode_pct
+                ),
+                after: format!(
+                    "Yaw {}° · Pitch {}° · Zoom {}% · Explode {}%",
+                    right.camera.yaw_deg,
+                    right.camera.pitch_deg,
+                    right.camera.zoom_pct,
+                    right.camera.explode_pct
+                ),
+            },
+            true,
+        ));
+    }
+    let changed: Vec<crate::river::ComparisonRow> = all_rows
+        .iter()
+        .filter(|(_, differs)| *differs)
+        .map(|(row, _)| row.clone())
+        .collect();
+    let rows = if changed.is_empty() {
+        all_rows.into_iter().map(|(row, _)| row).take(6).collect()
+    } else {
+        changed.into_iter().take(8).collect()
+    };
+    crate::river::SavedComparison {
+        left: format!("{} · rev {}", left.label, left.revision),
+        right: format!("{} · rev {}", right.label, right.revision),
+        rows,
+    }
+}
+
+pub(crate) fn compare_saved(app: &App, message: &str) -> Option<crate::river::SavedComparison> {
+    let item = app
+        .transcript
+        .messages
+        .iter()
+        .find(|item| field(item, "id") == Some(message))?;
+    let session = app.id.as_deref().unwrap_or_default();
+    let is_live = live(item);
+    let (part, block_id, left, right) =
+        app.saved_answers
+            .latest_two_for_message(session, message, |part, block_id| {
+                let compiled = compiled(text_parts(item).nth(part)?, is_live)?;
+                let block = compiled.block(block_id)?;
+                (!matches!(block.state, BlockState::Invalid(_))).then_some(block.revision)
+            })?;
+    let compiled = compiled(text_parts(item).nth(part)?, is_live)?;
+    let block = compiled.block(&block_id)?;
+    Some(compare_saved_entries(&block.spec, &left, &right))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -582,12 +1715,18 @@ pub(crate) struct Explore {
     values: Vec<(String, Value)>,
     undo: Vec<Vec<(String, Value)>>,
     baseline: Option<(String, Vec<(String, Value)>)>,
-    saved: Vec<Saved>,
+    saved: Vec<SavedEntry>,
     cursor: usize,
     entry: Option<String>,
     selected: Option<String>,
     isolated: Option<String>,
     hidden: BTreeSet<String>,
+    yaw_deg: i16,
+    pitch_deg: i16,
+    zoom_pct: u16,
+    explode_pct: u8,
+    expanded: bool,
+    last_valid: Option<Block>,
     table: bool,
     notice: Option<String>,
 }
@@ -617,12 +1756,28 @@ fn found(
     part: usize,
     block: &str,
 ) -> Option<(Block, Option<&'static str>)> {
+    found_live(messages, message, part, block).map(|(block, rejected, _)| (block, rejected))
+}
+
+fn found_live(
+    messages: &[Json],
+    message: &str,
+    part: usize,
+    block: &str,
+) -> Option<(Block, Option<&'static str>, bool)> {
     let item = messages
         .iter()
         .find(|item| field(item, "id") == Some(message))?;
-    let compiled = compiled(text_parts(item).nth(part)?, live(item))?;
+    let is_live = live(item);
+    let compiled = compiled(text_parts(item).nth(part)?, is_live)?;
+    let pending = compiled
+        .segments
+        .iter()
+        .any(|segment| matches!(segment, ui::Segment::Pending));
     let block = compiled.block(block)?;
-    Some((block.clone(), rejected(&compiled, block)))
+    let issue = rejected(&compiled, block);
+    let interrupted = pending || (is_live && issue.is_some());
+    Some((block.clone(), issue, interrupted))
 }
 
 pub(crate) fn open(app: &mut App) -> bool {
@@ -648,7 +1803,7 @@ pub(crate) fn open(app: &mut App) -> bool {
     let Some((message, part, block)) = newest else {
         return false;
     };
-    app.modal = Modal::Answer(Box::new(Explore::new(message, part, block)));
+    open_resolved(app, message, part, block);
     true
 }
 
@@ -657,19 +1812,39 @@ pub(crate) fn open_at(app: &mut App, message: &str, part: &str, block: &str) {
         .strip_prefix("text:")
         .and_then(|part| part.parse().ok())
     {
-        app.modal = Modal::Answer(Box::new(Explore::new(
-            message.to_owned(),
-            part,
-            block.to_owned(),
-        )));
+        open_resolved(app, message.to_owned(), part, block.to_owned());
     }
+}
+
+fn open_resolved(app: &mut App, message: String, part: usize, block: String) {
+    let mut explore = Explore::new(message, part, block);
+    if let Some((found_block, _)) = found(
+        &app.transcript.messages,
+        &explore.message,
+        explore.part,
+        &explore.block,
+    ) {
+        let session = app.id.as_deref().unwrap_or_default();
+        explore.saved = app.saved_answers.list(
+            session,
+            &explore.message,
+            explore.part,
+            &explore.block,
+            found_block.revision,
+        );
+        explore.apply_camera(&CameraState::for_spec(&found_block.spec));
+        if !matches!(found_block.state, BlockState::Invalid(_)) {
+            explore.last_valid = Some(found_block);
+        }
+    }
+    app.modal = Modal::Answer(Box::new(explore));
 }
 
 pub(crate) fn key(app: &mut App, key: &Key) -> Outcome {
     let Modal::Answer(explore) = &app.modal else {
         return Outcome::Stay;
     };
-    let block = found(
+    let live_block = found_live(
         &app.transcript.messages,
         &explore.message,
         explore.part,
@@ -677,15 +1852,78 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Outcome {
     );
     let commands = app.keymap.commands(false, key);
     let session = app.id.clone().unwrap_or_default();
-    let Modal::Answer(explore) = &mut app.modal else {
-        return Outcome::Stay;
+    let mut ask_prompt: Option<String> = None;
+    type SaveRequest = (u32, Vec<(String, Value)>, CameraState);
+    let mut save_request: Option<SaveRequest> = None;
+    let outcome = {
+        let Modal::Answer(explore) = &mut app.modal else {
+            return Outcome::Stay;
+        };
+        let block = match live_block {
+            Some((block, _, _)) => {
+                explore.reconcile(&block);
+                Some(block)
+            }
+            None => explore.last_valid.clone(),
+        };
+        match block {
+            Some(block) => {
+                if *key == Key::Char('?') && explore.entry.is_none() {
+                    let part_note = explore
+                        .selected
+                        .as_deref()
+                        .map(|id| format!(" ({})", part_label(&block.spec, id)))
+                        .unwrap_or_default();
+                    ask_prompt = Some(format!("About {}{part_note}: ", block.spec.title));
+                    Outcome::Close
+                } else {
+                    let out = explore.key(&block, key, &commands, session.clone());
+                    if commands.contains(&"dialog.answer.save")
+                        && explore.entry.is_none()
+                        && !matches!(block.state, BlockState::Invalid(_))
+                    {
+                        save_request = Some((
+                            block.revision,
+                            explore.values.clone(),
+                            explore.camera_state(),
+                        ));
+                    }
+                    out
+                }
+            }
+            None if *key == Key::Escape => Outcome::Close,
+            None => Outcome::Stay,
+        }
     };
-    let outcome = match block {
-        Some((block, _)) => explore.key(&block, key, &commands, session),
-        None if *key == Key::Escape => Outcome::Close,
-        None => Outcome::Stay,
-    };
+    if let Some((revision, values, camera)) = save_request
+        && let Modal::Answer(explore) = &mut app.modal
+    {
+        let entry = app.saved_answers.save(
+            &session,
+            &explore.message,
+            explore.part,
+            &explore.block,
+            revision,
+            values,
+            camera,
+        );
+        explore.notice = Some(format!(
+            "Saved {} · revision {}",
+            entry.label, entry.revision
+        ));
+        explore.saved = app.saved_answers.list(
+            &session,
+            &explore.message,
+            explore.part,
+            &explore.block,
+            revision,
+        );
+    }
+    if let Some(prompt) = ask_prompt {
+        app.draft.insert(&prompt);
+    }
     if matches!(outcome, Outcome::Close) {
+        crate::graphics::retire();
         app.modal = Modal::None;
     }
     outcome
@@ -714,9 +1952,72 @@ impl Explore {
             selected: None,
             isolated: None,
             hidden: BTreeSet::new(),
+            yaw_deg: 30,
+            pitch_deg: 20,
+            zoom_pct: 100,
+            explode_pct: 0,
+            expanded: false,
+            last_valid: None,
             table: false,
             notice: None,
         }
+    }
+
+    fn camera_state(&self) -> CameraState {
+        CameraState {
+            yaw_deg: self.yaw_deg,
+            pitch_deg: self.pitch_deg,
+            zoom_pct: self.zoom_pct,
+            explode_pct: self.explode_pct,
+            selected: self.selected.clone(),
+            isolated: self.isolated.clone(),
+            hidden: self.hidden.clone(),
+        }
+    }
+
+    fn apply_camera(&mut self, camera: &CameraState) {
+        self.yaw_deg = camera.yaw_deg;
+        self.pitch_deg = camera.pitch_deg;
+        self.zoom_pct = camera.zoom_pct;
+        self.explode_pct = camera.explode_pct;
+        self.selected = camera.selected.clone();
+        self.isolated = camera.isolated.clone();
+        self.hidden = camera.hidden.clone();
+    }
+
+    fn reconcile(&mut self, block: &Block) {
+        if matches!(block.state, BlockState::Invalid(_)) {
+            return;
+        }
+        let changed = self
+            .last_valid
+            .as_ref()
+            .is_none_or(|prev| prev.revision != block.revision);
+        if changed {
+            let spec = &block.spec;
+            let mut kept = Vec::new();
+            let mut state = eval::defaults(spec);
+            for (id, value) in &self.values {
+                if let Ok(next) = eval::set(spec, &state, id, *value) {
+                    state = next;
+                    kept.push((id.clone(), *value));
+                }
+            }
+            self.values = kept;
+            let has_part = |id: &String| {
+                spec.scene
+                    .as_ref()
+                    .is_some_and(|scene| scene.parts.iter().any(|part| &part.id == id))
+            };
+            self.hidden.retain(has_part);
+            if self.selected.as_ref().is_some_and(|id| !has_part(id)) {
+                self.selected = None;
+            }
+            if self.isolated.as_ref().is_some_and(|id| !has_part(id)) {
+                self.isolated = None;
+            }
+        }
+        self.last_valid = Some(block.clone());
     }
 
     fn items(&self, spec: &Spec) -> Vec<Item> {
@@ -853,10 +2154,67 @@ impl Explore {
                     self.cursor = if current == 0 { 0 } else { start(current - 1) };
                 }
             }
-            Key::Left | Key::Right => {
-                if let Some(Item::Input(index)) = item {
-                    self.adjust(spec, index, *key == Key::Right);
+            Key::Left | Key::Right => match item {
+                Some(Item::Input(index)) => self.adjust(spec, index, *key == Key::Right),
+                Some(Item::Part(_)) if spec.scene.is_some() => {
+                    let delta = if *key == Key::Right { 15 } else { -15 };
+                    self.yaw_deg = (self.yaw_deg + delta).rem_euclid(360);
+                    self.notice = Some(format!(
+                        "Camera yaw {}° · pitch {}°",
+                        self.yaw_deg, self.pitch_deg
+                    ));
                 }
+                _ => {}
+            },
+            Key::Char('[') | Key::Char(']') if spec.scene.is_some() => {
+                let delta = if *key == Key::Char(']') { 15 } else { -15 };
+                self.yaw_deg = (self.yaw_deg + delta).rem_euclid(360);
+                self.notice = Some(format!(
+                    "Camera yaw {}° · pitch {}°",
+                    self.yaw_deg, self.pitch_deg
+                ));
+            }
+            Key::Char('{') | Key::Char('}') | Key::Char('<') | Key::Char('>')
+                if spec.scene.is_some() =>
+            {
+                let delta = if matches!(key, Key::Char('}') | Key::Char('>')) {
+                    10
+                } else {
+                    -10
+                };
+                self.pitch_deg = (self.pitch_deg + delta).clamp(-80, 80);
+                self.notice = Some(format!(
+                    "Camera yaw {}° · pitch {}°",
+                    self.yaw_deg, self.pitch_deg
+                ));
+            }
+            Key::Char('+') | Key::Char('=') if spec.scene.is_some() => {
+                self.explode_pct = self.explode_pct.saturating_add(10).min(100);
+                self.notice = Some(format!("Explode {}%", self.explode_pct));
+            }
+            Key::Char('_') if spec.scene.is_some() => {
+                self.explode_pct = self.explode_pct.saturating_sub(10);
+                self.notice = Some(format!("Explode {}%", self.explode_pct));
+            }
+            Key::Char('-') if !matches!(item, Some(Item::Input(_))) && spec.scene.is_some() => {
+                self.explode_pct = self.explode_pct.saturating_sub(10);
+                self.notice = Some(format!("Explode {}%", self.explode_pct));
+            }
+            Key::Char('z') if spec.scene.is_some() => {
+                self.zoom_pct = self.zoom_pct.saturating_add(25).min(200);
+                self.notice = Some(format!("Zoom {}%", self.zoom_pct));
+            }
+            Key::Char('Z') if spec.scene.is_some() => {
+                self.zoom_pct = self.zoom_pct.saturating_sub(25).max(50);
+                self.notice = Some(format!("Zoom {}%", self.zoom_pct));
+            }
+            Key::Char('x') => {
+                self.expanded = !self.expanded;
+                self.notice = Some(if self.expanded {
+                    "Expanded viewport".into()
+                } else {
+                    "Compact viewport".into()
+                });
             }
             Key::Char(' ') => {
                 if let Some(Item::Input(index)) = item
@@ -881,26 +2239,31 @@ impl Explore {
                     self.selected = if self.selected == id { None } else { id };
                 }
                 Some(Item::Saved(index)) => {
-                    let saved = &self.saved[index];
-                    self.baseline = Some((saved.label.clone(), saved.values.clone()));
-                    self.notice = Some(format!("Comparing with {}", saved.label));
+                    let saved = self.saved[index].clone();
+                    if self.values != saved.values {
+                        self.undo.push(self.values.clone());
+                        self.values = saved.values.clone();
+                    }
+                    self.apply_camera(&saved.camera);
+                    self.notice = Some(format!(
+                        "Restored {} · revision {}",
+                        saved.label, saved.revision
+                    ));
                 }
                 _ => {}
             },
             _ if has("dialog.answer.baseline") => {
-                self.baseline = Some(("pinned values".into(), self.values.clone()));
-                self.notice = Some("Baseline pinned".into());
+                if let Some(Item::Saved(index)) = item {
+                    let saved = &self.saved[index];
+                    self.baseline = Some((saved.label.clone(), saved.values.clone()));
+                    self.notice = Some(format!("Comparing with {}", saved.label));
+                } else {
+                    self.baseline = Some(("pinned values".into(), self.values.clone()));
+                    self.notice = Some("Baseline pinned".into());
+                }
             }
             _ if has("dialog.answer.clear") => self.baseline = None,
-            _ if has("dialog.answer.save") => {
-                let label = format!("Scenario {}", self.saved.len() + 1);
-                self.notice = Some(format!("Saved {label} · revision {}", block.revision));
-                self.saved.push(Saved {
-                    label,
-                    revision: block.revision,
-                    values: self.values.clone(),
-                });
-            }
+            _ if has("dialog.answer.save") => {}
             _ if has("dialog.answer.undo") => {
                 if let Some(previous) = self.undo.pop() {
                     self.values = previous;
@@ -910,6 +2273,7 @@ impl Explore {
                 if !self.values.is_empty() {
                     self.undo.push(std::mem::take(&mut self.values));
                 }
+                self.apply_camera(&CameraState::for_spec(spec));
             }
             _ if has("dialog.answer.isolate") => {
                 if let Some(Item::Part(index)) = item {
@@ -957,19 +2321,46 @@ impl Explore {
     ) -> Option<String> {
         let (state, evaluation) = baseline?;
         let before = shown(spec, state, evaluation, id);
+        let raw_now = raw_value(spec, current.0, current.1, id);
+        let raw_then = raw_value(spec, state, evaluation, id);
+        match (raw_now, raw_then) {
+            (Some(Value::Bool(now)), Some(Value::Bool(then))) => {
+                return Some(if now != then {
+                    format!("baseline {before} · changed")
+                } else {
+                    format!("baseline {before}")
+                });
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Some(format!("baseline {before} · changed"));
+            }
+            (None, None) => return Some(format!("baseline {before}")),
+            _ => {}
+        }
         let Some((now, decimals, unit)) = numeric(spec, current.0, current.1, id) else {
             return Some(format!("baseline {before}"));
         };
-        let Some((then, ..)) = numeric(spec, state, evaluation, id) else {
+        let Some((then, _, then_unit)) = numeric(spec, state, evaluation, id) else {
             return Some(format!("baseline {before}"));
         };
+        if unit != then_unit {
+            return Some(format!("baseline {before} · unit differs"));
+        }
         let change = eval::difference(now, then);
+        let mut display_decimals = decimals;
+        if change.absolute.abs() > 1e-12 {
+            while display_decimals < 6
+                && (change.absolute.abs() * 10f64.powi(i32::from(display_decimals))).round() == 0.0
+            {
+                display_decimals += 1;
+            }
+        }
         let sign = |value: f64| if value > 0.0 { "+" } else { "" };
         let absolute = with_unit(
             format!(
                 "{}{}",
                 sign(change.absolute),
-                eval::format(change.absolute, decimals)
+                eval::format(change.absolute, display_decimals)
             ),
             unit.as_ref(),
         );
@@ -983,7 +2374,15 @@ impl Explore {
         })
     }
 
-    fn body(&self, block: &Block, rejected: Option<&str>, keys: &Keys) -> (Vec<Row>, usize) {
+    fn body(
+        &self,
+        block: &Block,
+        rejected: Option<&str>,
+        interrupted: bool,
+        braille: bool,
+        kitty: bool,
+        keys: &Keys,
+    ) -> (Vec<Row>, usize) {
         let spec = &block.spec;
         let state = applied(spec, &self.values);
         let evaluation = eval::evaluate(spec, &state);
@@ -1015,6 +2414,16 @@ impl Explore {
         if let Some(rejected) = rejected {
             rows.push(Row::text(
                 &format!("Last change not applied: {rejected}"),
+                WARNING,
+                false,
+            ));
+        }
+        if interrupted {
+            rows.push(Row::text(
+                &format!(
+                    "Interrupted update · showing last valid revision {} — waiting for complete revision",
+                    block.revision
+                ),
                 WARNING,
                 false,
             ));
@@ -1126,12 +2535,24 @@ impl Explore {
                 rows.push(Row::text(&format!("    ⚠ {message}"), WARNING, false));
             }
         }
+        if let Some(plan) = rollout_plan(spec, &state) {
+            heading(&mut rows, "ROLLOUT");
+            for (text, ink, bold) in rollout_rows(&plan) {
+                rows.push(Row::text(&format!("  {text}"), ink, bold));
+            }
+        }
         for view in &spec.views {
             match &view.body {
                 ViewBody::Chart { .. } => {
                     heading(&mut rows, "CHART");
                     for row in chart_rows(spec, &view.id, &state) {
                         rows.push(Row::text(&format!("  {row}"), TEXT, false));
+                    }
+                    let plot_height = if self.expanded { 10 } else { 5 };
+                    for (row, overlay) in
+                        chart_plot_rows(spec, &view.id, &state, braille, 48, plot_height, kitty)
+                    {
+                        rows.push(Row::text(&format!("  {row}"), INFO, false).overlay(overlay));
                     }
                     if self.table {
                         for row in aligned(&chart_table(spec, &view.id, &state)) {
@@ -1207,6 +2628,24 @@ impl Explore {
             }
         }
         if let Some(scene) = &spec.scene {
+            heading(&mut rows, "ASSEMBLY");
+            let camera = self.camera_state();
+            let mut status = format!(
+                "  Yaw {}° · Pitch {}° · Zoom {}% · Explode {}%",
+                camera.yaw_deg, camera.pitch_deg, camera.zoom_pct, camera.explode_pct
+            );
+            if self.expanded {
+                status.push_str(" · Expanded");
+            }
+            if let Some(selected) = &camera.selected {
+                status.push_str(&format!(" · Selected {}", part_label(spec, selected)));
+            }
+            rows.push(Row::text(&status, INFO, false));
+            let scene_height = if self.expanded { 14 } else { 8 };
+            for (row, overlay) in scene_plot_rows(scene, &camera, braille, 52, scene_height, kitty)
+            {
+                rows.push(Row::text(&format!("  {row}"), TEXT, false).overlay(overlay));
+            }
             heading(&mut rows, "PARTS");
             if let Some(isolated) = &self.isolated {
                 rows.push(Row::text(
@@ -1215,10 +2654,21 @@ impl Explore {
                     false,
                 ));
             }
-            let width = scene
+            let part_labels: Vec<String> = scene
                 .parts
                 .iter()
-                .map(|part| terminal::cell_width(&part.label))
+                .map(|part| {
+                    let depth = part_depth(scene, part);
+                    if depth > 0 {
+                        format!("{}└ {}", "  ".repeat(depth), part.label)
+                    } else {
+                        part.label.clone()
+                    }
+                })
+                .collect();
+            let width = part_labels
+                .iter()
+                .map(|label| terminal::cell_width(label))
                 .max()
                 .unwrap_or(0);
             for (index, part) in scene.parts.iter().enumerate() {
@@ -1263,13 +2713,16 @@ impl Explore {
                 } else {
                     TEXT
                 };
+                let display_label = &part_labels[index];
                 rows.push(
                     Row::spans(vec![
                         (
                             format!(
                                 "  {}{}",
-                                part.label,
-                                " ".repeat(width.saturating_sub(terminal::cell_width(&part.label)))
+                                display_label,
+                                " ".repeat(
+                                    width.saturating_sub(terminal::cell_width(display_label))
+                                )
                             ),
                             ink,
                             self.selected.as_ref() == Some(&part.id),
@@ -1364,6 +2817,22 @@ impl Explore {
                 LABEL,
                 false,
             ));
+        } else if self.saved.len() >= 2 {
+            let len = self.saved.len();
+            let diff = compare_saved_entries(spec, &self.saved[len - 2], &self.saved[len - 1]);
+            rows.push(Row::blank());
+            rows.push(Row::text(
+                &format!("  Compare {} → {}", diff.left, diff.right),
+                INFO,
+                true,
+            ));
+            for item in diff.rows {
+                rows.push(Row::text(
+                    &format!("    {}  {} → {}", item.label, item.before, item.after),
+                    SUBDUED,
+                    false,
+                ));
+            }
         }
         (rows, focus)
     }
@@ -1415,6 +2884,7 @@ impl Keys {
             format!("{} hide", self.hide),
             format!("{} show all", self.show_all),
             format!("{} chart table", self.table),
+            "[] rotate · z/Z zoom · +- explode · x expand · ? ask".into(),
             format!("{} open in companion", self.companion),
             "esc close".into(),
         ]
@@ -1425,6 +2895,7 @@ impl Keys {
 struct Row {
     spans: Vec<Span>,
     selected: bool,
+    overlay: Option<Slice>,
 }
 
 impl Row {
@@ -1436,6 +2907,7 @@ impl Row {
         Self {
             spans,
             selected: false,
+            overlay: None,
         }
     }
 
@@ -1457,6 +2929,11 @@ impl Row {
 
     fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    fn overlay(mut self, overlay: Option<Slice>) -> Self {
+        self.overlay = overlay;
         self
     }
 }
@@ -1503,10 +2980,18 @@ fn wrapped_lines(row: &Row, width: usize, background: Color) -> Vec<Line> {
             used += cells;
         }
     }
-    lines
+    let mut out: Vec<Line> = lines
         .iter()
         .map(|spans| line(spans, width, background, edge))
-        .collect()
+        .collect();
+    if let Some(overlay) = &row.overlay
+        && out.len() == 1
+        && usize::from(overlay.col) + usize::from(overlay.cols) <= width
+    {
+        let rendered = out.remove(0).with_overlay_images(vec![overlay.clone()]);
+        out.push(rendered);
+    }
+    out
 }
 
 fn line(spans: &[Span], width: usize, background: Color, edge: Option<Color>) -> Line {
@@ -1533,15 +3018,21 @@ fn line(spans: &[Span], width: usize, background: Color, edge: Option<Color>) ->
 pub(crate) fn frame(app: &App, explore: &Explore, (width, height): (usize, usize)) -> Frame {
     let background = chrome::BACKGROUND;
     let keys = Keys::of(app);
-    let found = found(
+    let live_block = found_live(
         &app.transcript.messages,
         &explore.message,
         explore.part,
         &explore.block,
     );
+    let braille = app.settings.braille_wires();
+    let kitty = app.settings.graphics_mode() != "text";
+    let resolved = match live_block {
+        Some((block, rejected, interrupted)) => Some((block, rejected, interrupted)),
+        None => explore.last_valid.clone().map(|block| (block, None, true)),
+    };
     let mut header = Vec::new();
-    let (rows, focus) = match &found {
-        Some((block, rejected)) => {
+    let (rows, focus) = match &resolved {
+        Some((block, rejected, interrupted)) => {
             header.push(line(
                 &[
                     ("◇ ".into(), INFO, true),
@@ -1560,7 +3051,7 @@ pub(crate) fn frame(app: &App, explore: &Explore, (width, height): (usize, usize
                 chrome::CHROME,
                 None,
             ));
-            explore.body(block, *rejected, &keys)
+            explore.body(block, *rejected, *interrupted, braille, kitty, &keys)
         }
         None => {
             header.push(line(
@@ -1675,5 +3166,352 @@ mod tests {
         ] {
             assert_eq!(companion_url(&remote, &link).unwrap_err(), NO_REMOTE);
         }
+    }
+
+    const ROLLOUT: &str = "Staged invite plan:\n```ycoding-ui\n{\"v\":2,\"op\":\"create\",\"id\":\"rollout\",\"kind\":\"simulator\",\"title\":\"Team rollout\",\"fallback\":\"50 people over 7 days\",\"inputs\":[{\"id\":\"people\",\"type\":\"slider\",\"label\":\"People\",\"min\":10,\"max\":500,\"step\":10,\"default\":50},{\"id\":\"days\",\"type\":\"slider\",\"label\":\"Days\",\"min\":1,\"max\":14,\"step\":1,\"default\":7}],\"nodes\":[{\"id\":\"per-day\",\"label\":\"Base daily\",\"round\":1,\"expr\":{\"op\":\"div\",\"args\":[{\"ref\":\"people\"},{\"ref\":\"days\"}]}}],\"views\":[{\"id\":\"vals\",\"type\":\"values\",\"items\":[\"people\",\"days\",\"per-day\"]}]}\n```\n";
+
+    const SECOND_ASSEMBLY: &str = "```ycoding-ui\n{\"v\":2,\"op\":\"create\",\"id\":\"drone\",\"kind\":\"assembly\",\"title\":\"Quadcopter frame\",\"fallback\":\"Quadcopter assembly\",\"scene\":{\"units\":\"cm\",\"parts\":[{\"id\":\"chassis\",\"label\":\"Carbon chassis\",\"shape\":{\"type\":\"box\",\"size\":[12,2,12]},\"position\":[0,0,0],\"explode\":[0,0,0],\"text\":\"Holds flight controller.\",\"connects\":[\"arm-fl\",\"rotor-fl\"]},{\"id\":\"arm-fl\",\"label\":\"Front-left arm\",\"shape\":{\"type\":\"tube\",\"points\":[[0,0,0],[10,0,10]],\"radius\":1},\"position\":[0,0,0],\"explode\":[6,0,6],\"connects\":[\"chassis\",\"rotor-fl\"]},{\"id\":\"rotor-fl\",\"label\":\"Front-left rotor\",\"shape\":{\"type\":\"torus\",\"radius\":4,\"tube\":0.4},\"position\":[10,1,10],\"explode\":[8,4,8],\"connects\":[\"arm-fl\"]}]},\"views\":[{\"id\":\"scene\",\"type\":\"scene\",\"selected\":\"chassis\"}]}\n```\n";
+
+    fn test_app(session_id: &str, message_id: &str, text: &str, live: bool) -> App {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic/answers".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact(session_id.into()),
+        );
+        let time = if live {
+            json!({"created": 1_100})
+        } else {
+            json!({"created": 1_100, "completed": 1_200})
+        };
+        app.transcript.messages = vec![json!({
+            "id": message_id,
+            "type": "assistant",
+            "content": [{"type": "text", "text": text}],
+            "time": time,
+        })];
+        app
+    }
+
+    fn render_explore(app: &App) -> String {
+        let Modal::Answer(explore) = &app.modal else {
+            panic!("explore modal closed");
+        };
+        frame(app, explore, (120, 90))
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn saved_answers_persist_across_modal_close_enforce_bounds_and_compare_two_actual_saves() {
+        let mut app = test_app("ses_roll", "m1", ROLLOUT, false);
+        assert!(compare_saved(&app, "m1").is_none());
+
+        assert!(open(&mut app));
+        key(&mut app, &Key::Char('s'));
+        assert!(compare_saved(&app, "m1").is_none());
+
+        key(&mut app, &Key::Char('b'));
+        key(&mut app, &Key::Right);
+        assert!(
+            compare_saved(&app, "m1").is_none(),
+            "baseline pin alone must never produce a saved-scenario comparison"
+        );
+
+        key(&mut app, &Key::Char('s'));
+        key(&mut app, &Key::Escape);
+        assert!(matches!(app.modal, Modal::None));
+
+        let comparison = compare_saved(&app, "m1").expect("two actual saved scenarios compare");
+        assert!(comparison.left.contains("Scenario 1"), "{comparison:?}");
+        assert!(comparison.right.contains("Scenario 2"), "{comparison:?}");
+        assert!(
+            comparison
+                .rows
+                .iter()
+                .any(|row| row.before.contains("50") && row.after.contains("60")),
+            "{comparison:?}"
+        );
+
+        assert!(open(&mut app));
+        let reopened = render_explore(&app);
+        assert!(reopened.contains("Scenario 1"), "{reopened}");
+        assert!(reopened.contains("Scenario 2"), "{reopened}");
+
+        app.id = Some("ses_other".into());
+        assert!(compare_saved(&app, "m1").is_none());
+
+        let mut store = SavedAnswers::default();
+        for index in 0..30 {
+            store.save(
+                "ses_a",
+                "m1",
+                0,
+                "rollout",
+                1,
+                vec![("people".into(), Value::Number(10.0 + index as f64 * 10.0))],
+                CameraState::default(),
+            );
+        }
+        assert_eq!(
+            store.list("ses_a", "m1", 0, "rollout", 1).len(),
+            MAX_SAVED_PER_BLOCK
+        );
+        assert!(store.list("ses_a", "m1", 0, "rollout", 2).is_empty());
+    }
+
+    #[test]
+    fn rollout_sliders_distribute_remainder_to_earliest_days_and_never_send_invites() {
+        let mut app = test_app("ses_roll", "m1", ROLLOUT, false);
+        assert!(open(&mut app));
+        let shown = render_explore(&app);
+        assert!(
+            shown.contains("Invite 7–8 people per day to reach 50 in 7 days."),
+            "{shown}"
+        );
+        assert!(shown.contains("Day 1"), "{shown}");
+        assert!(shown.contains("50 / 50"), "{shown}");
+        assert!(shown.contains("sends no invitations"), "{shown}");
+
+        key(&mut app, &Key::Right);
+        let updated = render_explore(&app);
+        assert!(
+            updated.contains("Invite 8–9 people per day to reach 60 in 7 days."),
+            "{updated}"
+        );
+        assert!(updated.contains("60 / 60"), "{updated}");
+        assert!(app.draft.text().is_empty());
+        assert!(app.outbox.is_empty());
+    }
+
+    #[test]
+    fn assembly_controls_rotate_explode_expand_restore_and_ask_about_selected_part() {
+        let mut app = test_app("ses_drone", "m_drone", SECOND_ASSEMBLY, false);
+        assert!(open(&mut app));
+        let initial = render_explore(&app);
+        assert!(initial.contains("Quadcopter frame"), "{initial}");
+        assert!(initial.contains("Carbon chassis"), "{initial}");
+        assert!(initial.contains("Yaw 30°"), "{initial}");
+        assert!(initial.contains("Explode 0%"), "{initial}");
+        assert!(
+            initial
+                .chars()
+                .any(|ch| ('\u{2800}'..='\u{28ff}').contains(&ch)),
+            "expected Braille 3D projection:\n{initial}"
+        );
+
+        key(&mut app, &Key::Char(']'));
+        key(&mut app, &Key::Char('z'));
+        key(&mut app, &Key::Char('+'));
+        key(&mut app, &Key::Char('x'));
+        let moved = render_explore(&app);
+        assert!(moved.contains("Yaw 45°"), "{moved}");
+        assert!(moved.contains("Zoom 125%"), "{moved}");
+        assert!(moved.contains("Explode 10%"), "{moved}");
+        assert!(moved.contains("Expanded"), "{moved}");
+        assert!(moved.contains("Selected Carbon chassis"), "{moved}");
+
+        key(&mut app, &Key::Enter);
+        key(&mut app, &Key::Char('h'));
+        key(&mut app, &Key::Char('s'));
+        key(&mut app, &Key::Char('r'));
+        let reset = render_explore(&app);
+        assert!(
+            reset.contains("Yaw 30°")
+                && reset.contains("Zoom 100%")
+                && reset.contains("Explode 0%")
+                && reset.contains("Selected Carbon chassis"),
+            "{reset}"
+        );
+
+        key(&mut app, &Key::Tab);
+        key(&mut app, &Key::Enter);
+        let restored = render_explore(&app);
+        assert!(
+            restored.contains("Yaw 45°")
+                && restored.contains("Zoom 125%")
+                && restored.contains("Explode 10%")
+                && !restored.contains("Selected Carbon chassis")
+                && restored.contains("hidden"),
+            "explicit empty selection and hidden part must restore: {restored}"
+        );
+
+        key(&mut app, &Key::Char('?'));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(
+            app.draft.text().contains("Quadcopter frame"),
+            "{}",
+            app.draft.text()
+        );
+    }
+
+    #[test]
+    fn interrupted_streamed_update_retains_last_valid_answer_and_reconciles_atomically() {
+        let mut app = test_app("ses_int", "m1", ROLLOUT, true);
+        assert!(open(&mut app));
+        key(&mut app, &Key::Right);
+        let before = render_explore(&app);
+        assert!(before.contains("60"), "{before}");
+
+        let interrupted = format!(
+            "{ROLLOUT}\n```ycoding-ui\n{{\"v\":2,\"op\":\"patch\",\"id\":\"rollout\",\"base\":1,\"title\":\"Broken"
+        );
+        app.transcript.messages[0]["content"][0]["text"] = json!(interrupted);
+        let during = render_explore(&app);
+        assert!(during.contains("Team rollout"), "{during}");
+        assert!(during.contains("60"), "{during}");
+        assert!(during.contains("Interrupted update"), "{during}");
+        assert!(!during.contains("\"op\":\"patch\""), "{during}");
+
+        let recovered = format!(
+            "{ROLLOUT}\n```ycoding-ui\n{{\"v\":2,\"op\":\"patch\",\"id\":\"rollout\",\"base\":1,\"title\":\"Team rollout v2\"}}\n```\n"
+        );
+        app.transcript.messages[0]["content"][0]["text"] = json!(recovered);
+        app.transcript.messages[0]["time"]["completed"] = json!(1_300);
+        let after = render_explore(&app);
+        assert!(after.contains("Team rollout v2"), "{after}");
+        assert!(after.contains("revision 2"), "{after}");
+        assert!(!after.contains("Interrupted update"), "{after}");
+    }
+
+    #[test]
+    fn multi_row_chart_uses_braille_and_kitty_overlays_and_falls_back_cleanly() {
+        let bicycle = include_str!("../../schema/tests/fixtures/ui-v2/bicycle.md");
+        let mut app = test_app("ses_bike", "m1", bicycle, false);
+        assert!(open(&mut app));
+        let Modal::Answer(explore) = &app.modal else {
+            panic!("explore modal closed");
+        };
+        let kitty_frame = frame(&app, explore, (120, 90));
+        assert!(
+            kitty_frame.lines.iter().any(|line| line
+                .images
+                .iter()
+                .any(|slice| matches!(slice.picture, Picture::Overlay(_)))),
+            "graphics mode must attach Kitty overlay slices for charts and assemblies"
+        );
+        let braille = kitty_frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(braille.contains("Speed by cadence"), "{braille}");
+        assert!(braille.contains("Yaw 25° · Pitch 15°"), "{braille}");
+        assert!(
+            braille
+                .chars()
+                .any(|ch| ('\u{2800}'..='\u{28ff}').contains(&ch)),
+            "{braille}"
+        );
+
+        app.settings = crate::settings::Settings::with(json!({
+            "terminal": { "braille": false, "graphics": "text" }
+        }));
+        let Modal::Answer(explore) = &app.modal else {
+            panic!("explore modal closed");
+        };
+        let text_frame = frame(&app, explore, (120, 90));
+        assert!(
+            text_frame.lines.iter().all(|line| line.images.is_empty()),
+            "text fallback mode must emit zero Kitty overlay slices"
+        );
+        let ascii = text_frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(ascii.contains("Speed by cadence"), "{ascii}");
+        assert!(
+            !ascii
+                .chars()
+                .any(|ch| ('\u{2800}'..='\u{28ff}').contains(&ch)),
+            "{ascii}"
+        );
+    }
+
+    #[test]
+    fn typed_comparison_separates_opposite_booleans_zero_small_deltas_and_unknowns() {
+        const TYPED: &str = "```ycoding-ui\n{\"v\":2,\"op\":\"create\",\"id\":\"cmp\",\"kind\":\"comparison\",\"title\":\"Typed delta\",\"fallback\":\"Typed\",\"inputs\":[{\"id\":\"flag\",\"type\":\"toggle\",\"label\":\"Feature\",\"default\":false},{\"id\":\"base\",\"type\":\"slider\",\"label\":\"Base\",\"min\":0,\"max\":10,\"step\":0.001,\"default\":0}],\"nodes\":[{\"id\":\"rounded\",\"label\":\"Rounded\",\"round\":1,\"expr\":{\"ref\":\"base\"}},{\"id\":\"ratio\",\"label\":\"Ratio\",\"round\":2,\"expr\":{\"op\":\"div\",\"args\":[1,{\"ref\":\"base\"}]}}],\"views\":[{\"id\":\"vals\",\"type\":\"values\",\"items\":[\"flag\",\"rounded\",\"ratio\"]}]}\n```\n";
+        let mut app = test_app("ses_cmp", "m1", TYPED, false);
+        assert!(open(&mut app));
+
+        key(&mut app, &Key::Char('s'));
+        key(&mut app, &Key::Char('b'));
+        key(&mut app, &Key::Char(' '));
+        let toggled_on = render_explore(&app);
+        assert!(
+            toggled_on.contains("baseline off · changed"),
+            "{toggled_on}"
+        );
+
+        key(&mut app, &Key::Down);
+        key(&mut app, &Key::Right);
+        let small_delta = render_explore(&app);
+        assert!(small_delta.contains("Δ +0.001"), "{small_delta}");
+        assert!(!small_delta.contains("Δ +0 "), "{small_delta}");
+        assert!(
+            small_delta.contains("baseline unavailable · changed"),
+            "{small_delta}"
+        );
+
+        key(&mut app, &Key::Char('s'));
+        let cmp = compare_saved(&app, "m1").expect("two saved typed scenarios compare");
+        assert!(
+            cmp.rows
+                .iter()
+                .any(|row| row.label == "Feature" && row.before == "off" && row.after == "on"),
+            "{cmp:?}"
+        );
+        assert!(
+            cmp.rows.iter().any(|row| row.label == "Rounded"
+                && row.before != row.after
+                && row.after.contains("0.001")),
+            "small numeric delta must not compare equal through rounding: {cmp:?}"
+        );
+        assert!(
+            cmp.rows.iter().any(|row| row.label == "Ratio"
+                && row.before == "unavailable"
+                && row.after != "unavailable"),
+            "{cmp:?}"
+        );
+
+        key(&mut app, &Key::Up);
+        key(&mut app, &Key::Char('b'));
+        key(&mut app, &Key::Char(' '));
+        let toggled_off = render_explore(&app);
+        assert!(
+            toggled_off.contains("baseline on · changed"),
+            "{toggled_off}"
+        );
+    }
+
+    #[test]
+    fn legacy_mcp_artifact_renders_safe_readable_fallback() {
+        let component = ui::Component {
+            id: "mcp_1".into(),
+            kind: "artifact".into(),
+            title: "Build\x1b[2J summary".into(),
+            text: "Scoped MCP output".into(),
+            columns: vec!["Metric".into(), "Value".into()],
+            rows: vec![vec!["Score".into(), "42".into()]],
+            operation: Some("multiply".into()),
+        };
+        let rows = legacy(&component);
+        let joined = rows
+            .into_iter()
+            .flatten()
+            .map(|(text, _, _)| text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("artifact"), "{joined}");
+        assert!(joined.contains("Scoped MCP output"), "{joined}");
+        assert!(joined.contains("42"), "{joined}");
+        assert!(!joined.contains('\x1b'), "{joined:?}");
     }
 }

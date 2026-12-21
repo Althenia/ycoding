@@ -62,6 +62,8 @@ test("the pen layer only takes the pointer while the pen is on and draws with th
   expect(base('.interaction-preview__ink[data-pen="true"]')).toMatchObject({ "pointer-events": "auto", "touch-action": "none" })
   expect(base('.interaction-preview__ink[data-pen="true"]').cursor).toBeUndefined()
   const foundation = await readStylesheet("base.css")
-  expect(declarationsWhere(foundation, (rule) => rule.header === '.interaction-preview__ink[data-pen="true"]').cursor).toBe("var(--yc-cursor-draw)")
+  for (const selector of ['.interaction-preview__ink[data-pen="true"]', '.interaction-control__screen-ink[data-pen="true"]']) {
+    expect(declarationsWhere(foundation, rule => rule.header.split(",").some(part => part.trim() === selector)).cursor).toBe("var(--yc-cursor-draw)")
+  }
   expect(base(".interaction-preview__ink path")).toMatchObject({ stroke: "var(--yc-pill-warn)", "vector-effect": "non-scaling-stroke" })
 })

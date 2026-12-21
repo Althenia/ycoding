@@ -382,6 +382,7 @@ async fn reconnect_reconciles_an_unacknowledged_prompt_by_its_durable_identity()
 
         let mut observer = Client::open(address, &[]).await.unwrap();
         let pending_request = v5::SessionPendingListRequest {
+            include_edit_revision: None,
             params: v5::SessionPendingListRequestParams {
                 session_id: text(SESSION),
             },

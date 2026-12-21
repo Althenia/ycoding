@@ -510,8 +510,11 @@
 .composer .composer-shortcuts { position:fixed; inset:auto; margin:0; min-inline-size:min(207px, calc(100vw - 18px)); max-inline-size:min(365px, calc(100vw - 18px)); max-block-size:calc(100dvh - 24px); padding:6px; overflow:auto; overscroll-behavior:contain; color:var(--yc-ink); background:var(--yc-plane-sheet); border:var(--yc-border-width) solid var(--yc-line-field); border-radius:15px; box-shadow:var(--yc-elevation-float); --yc-dur-composer-pop:200ms; }
 @supports (backdrop-filter: blur(1px)) { .composer .composer-shortcuts { backdrop-filter:blur(25px); } }
 .composer .composer-shortcuts:popover-open { display:grid; animation:composer-pop var(--yc-dur-composer-pop) var(--yc-ease-workbench); }
-.composer .composer-shortcuts > button, .composer .composer-shortcuts__note { display:flex; align-items:center; justify-content:flex-start; inline-size:100%; gap:10px; padding:10px 9px; border:none; border-radius:var(--yc-radius-control); font:450 15px/1.45 var(--yc-font-sans); text-align:start; white-space:normal; overflow-wrap:anywhere; color:var(--yc-ink-secondary); background:transparent; }
-.composer .composer-shortcuts__note { font-size:var(--yc-size-xs); color:var(--yc-ink-tertiary); }
+.composer .composer-shortcuts > button, .composer .composer-shortcuts__note { display:flex; align-items:center; justify-content:flex-start; inline-size:100%; gap:12px; min-block-size:41px; padding:9px 14px; border:none; border-radius:10px; font:var(--yc-weight-medium) 14.5px/1.45 var(--yc-font-sans); text-align:start; white-space:normal; overflow-wrap:anywhere; color:var(--yc-ink-secondary); background:transparent; }
+.composer .composer-shortcuts__note { min-block-size:37px; padding:8px 12px; font:450 14px/1.5 var(--yc-font-sans); color:var(--yc-ink-tertiary); }
+.composer .composer-shortcuts:has(> .composer-shortcuts__note) > button:last-child::before { content:""; position:absolute; inset-inline:3px; inset-block-start:-6px; block-size:var(--yc-border-width); background:var(--yc-line-divider); }
+.composer .composer-shortcuts:has(> .composer-shortcuts__note) > button:last-child { position:relative; margin-block-start:11px; }
+@media (pointer: coarse) { .composer .composer-shortcuts > button { min-block-size:var(--yc-hit-min); } }
 .composer .composer-shortcuts > button[aria-checked="true"] svg:last-child { margin-inline-start:auto; color:var(--yc-accent-ink); }
 .composer :is(.composer-shortcuts > button, .composer-shortcut, .composer__sessions):focus-visible { outline:2px solid var(--yc-focus); outline-offset:-2px; }
 .composer .composer-shortcuts > button:disabled { opacity:.6; }

@@ -114,6 +114,14 @@ describe("web design contract inventory", () => {
       for (const expected of scenario.expectedText) {
         expect({ id: scenario.id, missing: visibleText.includes(expected) ? undefined : expected }).toEqual({ id: scenario.id, missing: undefined })
       }
+      if (scenario.id.startsWith("coordination-projects-")) {
+        for (const [project, title] of [["Release train", "Release lead"], ["Docs sweep", "Spare research session"]]) {
+          expect(await page.evaluate(`(() => {
+            const master = document.querySelector('button[aria-label="Open Master conversation for ${project}"]')
+            return master?.getClientRects().length && !master.disabled ? master.innerText.trim() : null
+          })()`)).toBe(title)
+        }
+      }
       for (const subpage of scenario.subpages ?? []) {
         await page.evaluate(`location.hash = ${JSON.stringify(subpage.hash)}`)
         const subSettled = `location.hash === ${JSON.stringify(subpage.hash)} && ${JSON.stringify(subpage.expectedText)}.every((text) => document.body.innerText.includes(text))`

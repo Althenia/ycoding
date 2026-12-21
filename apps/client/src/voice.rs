@@ -117,6 +117,7 @@ impl Client {
                     speed_percent: options.speed_percent.map(u32::from),
                     preview: options.preview.then_some(true),
                     profile: options.profile,
+                    route_token: options.route_token,
                     live_generation: options.live_generation,
                     live_intent: options.live_intent,
                     check: options.check.then_some(true),

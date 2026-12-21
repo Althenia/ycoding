@@ -262,6 +262,24 @@ impl View {
         }
     }
 
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Overview => "Usage overview",
+            Self::Usage => "Provider limits",
+            Self::Models => "Models",
+            Self::Daily => "Daily usage",
+            Self::Hourly => "Hourly usage",
+            Self::Monthly => "Monthly usage",
+            Self::Sessions => "Session usage",
+            Self::Projects => "Project usage",
+            Self::Stats => "Performance stats",
+            Self::Agents => "Agent usage",
+            Self::Prompts => "Prompt usage",
+            Self::Tasks => "Task usage",
+            Self::Incidents => "Model incidents",
+        }
+    }
+
     pub const fn for_screen(id: usize) -> Option<Self> {
         match id {
             117 => Some(Self::Overview),
@@ -354,6 +372,7 @@ pub struct Query {
     pub view: View,
     pub offset: u64,
     pub days: Option<u64>,
+    pub period_offset: u32,
     pub ledger_range: LedgerRange,
     pub ledger_metric: LedgerMetric,
     pub ledger_quotas_open: bool,
@@ -376,6 +395,8 @@ pub enum Control {
     Previous,
     Next,
     SetRange(Option<u64>),
+    ShiftPeriod(i32),
+    ResetPeriod,
     SetLedgerRange(LedgerRange),
     SetLedgerMetric(LedgerMetric),
     SetLedgerQuotasOpen(bool),
@@ -615,6 +636,88 @@ impl Report {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReportMetric {
+    #[default]
+    Tokens,
+    Cost,
+    Requests,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReportSummary {
+    pub primary_caption: String,
+    pub primary_value: String,
+    pub primary_note: Option<String>,
+    pub secondary_caption: String,
+    pub secondary_value: String,
+    pub secondary_note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReportBar {
+    pub label: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub tokens_reported: bool,
+    pub cost: Spend,
+    pub requests: u64,
+    pub key: Option<String>,
+    pub workspace: Option<String>,
+    pub session_id: Option<String>,
+}
+
+pub fn bar_value(bar: &ReportBar, metric: ReportMetric) -> Option<f64> {
+    match metric {
+        ReportMetric::Tokens => {
+            (bar.tokens_reported && bar.total_tokens > 0).then_some(bar.total_tokens as f64)
+        }
+        ReportMetric::Cost => match bar.cost {
+            Spend::Priced(amount) if amount.is_finite() && amount > 0.0 => Some(amount),
+            Spend::Incomplete(amount) if amount.is_finite() && amount > 0.0 => Some(amount),
+            _ => None,
+        },
+        ReportMetric::Requests => (bar.requests > 0).then_some(bar.requests as f64),
+    }
+}
+
+pub fn bar_value_label(bar: &ReportBar, metric: ReportMetric) -> String {
+    match metric {
+        ReportMetric::Tokens => {
+            if bar.tokens_reported {
+                format!("{} tokens", compact_tokens(bar.total_tokens))
+            } else {
+                "No token counts".into()
+            }
+        }
+        ReportMetric::Cost => bar.cost.label(),
+        ReportMetric::Requests => format!(
+            "{} {}",
+            wording::grouped(bar.requests),
+            if bar.requests == 1 {
+                "request"
+            } else {
+                "requests"
+            }
+        ),
+    }
+}
+
+pub fn nice_report_axis(peak: f64, metric: ReportMetric) -> f64 {
+    let step = match metric {
+        ReportMetric::Cost => 10.0,
+        ReportMetric::Tokens if peak > 1_000.0 => 100_000.0,
+        ReportMetric::Tokens => 100.0,
+        ReportMetric::Requests if peak > 100.0 => 50.0,
+        ReportMetric::Requests => 10.0,
+    };
+    if !peak.is_finite() || peak <= 0.0 {
+        return step;
+    }
+    (peak / step).ceil() * step
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
     pub freshness: Freshness,
@@ -629,6 +732,8 @@ pub struct Report {
     pub accounting: Option<Row>,
     pub recorded_consumption: Option<Row>,
     pub ledger: Option<Ledger>,
+    pub summary: Option<ReportSummary>,
+    pub bars: Vec<ReportBar>,
 }
 
 /// The Overview ledger over the last seven UTC days: totals, one entry per day and the
@@ -1088,6 +1193,7 @@ impl Query {
                 *self = Self {
                     view,
                     days: retain.then_some(self.days).flatten(),
+                    period_offset: if retain { self.period_offset } else { 0 },
                     custom: retain.then_some(self.custom).flatten(),
                     filters: if retain {
                         self.filters.clone()
@@ -1110,6 +1216,33 @@ impl Query {
             Control::SetRange(days) => {
                 self.custom = None;
                 self.days = days;
+                self.period_offset = 0;
+                self.offset = 0;
+                self.incident = None;
+                self.incident_detail = None;
+                return Ok(());
+            }
+            Control::ShiftPeriod(delta) => {
+                if delta < 0 {
+                    if self.view != View::Overview
+                        && self.view != View::Stats
+                        && self.days.is_none()
+                    {
+                        self.days = Some(7);
+                    }
+                    self.period_offset = self.period_offset.saturating_add(delta.unsigned_abs());
+                } else if delta > 0 {
+                    self.period_offset = self.period_offset.saturating_sub(delta as u32);
+                }
+                self.custom = None;
+                self.offset = 0;
+                self.incident = None;
+                self.incident_detail = None;
+                return Ok(());
+            }
+            Control::ResetPeriod => {
+                self.period_offset = 0;
+                self.custom = None;
                 self.offset = 0;
                 self.incident = None;
                 self.incident_detail = None;
@@ -1117,6 +1250,7 @@ impl Query {
             }
             Control::SetLedgerRange(range) => {
                 self.ledger_range = range;
+                self.period_offset = 0;
                 return Ok(());
             }
             Control::SetLedgerMetric(metric) => {
@@ -1161,6 +1295,7 @@ impl Query {
                     );
                     self.days = None;
                 }
+                self.period_offset = 0;
                 self.offset = 0;
             }
             Control::Filter(index, value) => {
@@ -1215,19 +1350,65 @@ impl Query {
         self.group.or_else(|| self.view.group())
     }
 
-    fn range(&self, query: &mut Value, now: u64) {
+    pub fn supports_period_nav(&self) -> bool {
+        self.view == View::Overview || self.controls()
+    }
+
+    pub fn period_bounds(&self, now: u64) -> Option<(u64, u64)> {
         let today = now / DAY;
         let tomorrow = (today + 1) * DAY;
-        let (from, to) = if self.view == View::Stats {
-            (
+        if self.view == View::Overview {
+            let span = match self.ledger_range {
+                LedgerRange::Days7 => 7_u64,
+                LedgerRange::Weeks4 => 28_u64,
+            };
+            let end_day = today.saturating_sub(u64::from(self.period_offset).saturating_mul(span));
+            let start_day = end_day.saturating_sub(span.saturating_sub(1));
+            return Some((start_day * DAY, (end_day + 1) * DAY));
+        }
+        if self.view == View::Stats {
+            return Some((
                 (today.saturating_sub((today + 4) % 7 + 51 * 7)) * DAY,
                 tomorrow,
-            )
-        } else if let Some(bounds) = self.custom {
-            bounds
-        } else if let Some(days) = self.days {
-            (tomorrow.saturating_sub(days * DAY), tomorrow)
-        } else {
+            ));
+        }
+        if let Some(bounds) = self.custom {
+            return Some(bounds);
+        }
+        let days = self.days?;
+        let end_day = today.saturating_sub(u64::from(self.period_offset).saturating_mul(days));
+        let start_day = end_day.saturating_sub(days.saturating_sub(1));
+        Some((start_day * DAY, (end_day + 1) * DAY))
+    }
+
+    pub fn period_label(&self, now: u64) -> String {
+        if self.view == View::Overview && self.period_offset == 0 {
+            return match self.ledger_range {
+                LedgerRange::Days7 => "Last 7 days".into(),
+                LedgerRange::Weeks4 => "Last 4 weeks".into(),
+            };
+        }
+        if self.period_offset == 0 && self.custom.is_none() {
+            return match self.days {
+                Some(1) => "Last 24 hours".into(),
+                Some(7) => "Last 7 days".into(),
+                Some(30) => "Last 30 days".into(),
+                Some(days) => format!("Last {days} days"),
+                None => "All time".into(),
+            };
+        }
+        match self.period_bounds(now) {
+            Some((from, to)) => format!(
+                "{} – {} UTC",
+                date_key(from),
+                date_key(to.saturating_sub(1))
+            ),
+            None => "All time".into(),
+        }
+    }
+
+    fn range(&self, query: &mut Value, now: u64) {
+        let Some((from, to)) = self.period_bounds(now) else {
             return;
         };
         query["from"] = json!(from);
@@ -1272,15 +1453,17 @@ impl Query {
             payload = serde_json::from_str(&ycoding_schema::stringify_json(&input.encode()))
                 .unwrap_or_default();
         } else if self.view == View::Overview {
-            let today = now / DAY;
             let span_days = match self.ledger_range {
                 LedgerRange::Days7 => 7_u64,
                 LedgerRange::Weeks4 => 28_u64,
             };
-            let (from, to) = (
-                today.saturating_sub(span_days.saturating_sub(1)) * DAY,
-                (today + 1) * DAY,
-            );
+            let (from, to) = self.period_bounds(now).unwrap_or_else(|| {
+                let today = now / DAY;
+                (
+                    today.saturating_sub(span_days.saturating_sub(1)) * DAY,
+                    (today + 1) * DAY,
+                )
+            });
             payload["daily"] = json!({
                 "group": "day", "offset": 0, "limit": span_days, "sort": "key", "order": "asc",
                 "from": from, "to": to,
@@ -1762,7 +1945,7 @@ fn incident_summary(item: &Value) -> String {
     parts.join(" · ")
 }
 
-fn entries(value: &Value) -> impl Iterator<Item = &Value> {
+fn entries(value: &Value) -> impl DoubleEndedIterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
 
@@ -2445,7 +2628,12 @@ fn quota_snapshots(quota: &Value) -> Vec<&Value> {
     }
     let mut snapshots = retained.into_values().collect::<Vec<_>>();
     snapshots.sort_by_key(|snapshot| {
+        let has_windows = snapshot["windows"]
+            .as_array()
+            .is_some_and(|windows| !windows.is_empty());
+        let unsupported = !has_windows && text(snapshot, "status") == Some("unsupported");
         (
+            unsupported,
             text(snapshot, "label").unwrap_or_default().to_lowercase(),
             text(snapshot, "providerID").unwrap_or_default(),
             text(snapshot, "profile").unwrap_or_default(),
@@ -2649,20 +2837,25 @@ fn token_amount(metrics: &Value, key: &str) -> Option<String> {
     ))
 }
 
+#[cfg(test)]
 fn ledger(value: &Value, now: u64, range: LedgerRange) -> Ledger {
+    ledger_with_offset(value, now, range, 0)
+}
+
+fn ledger_with_offset(value: &Value, now: u64, range: LedgerRange, period_offset: u32) -> Ledger {
     const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     let daily = &value["daily"];
     let total = &daily["total"];
-    let today = now / DAY;
     let span_days = match range {
         LedgerRange::Days7 => 7_u64,
         LedgerRange::Weeks4 => 28_u64,
     };
+    let end_day = (now / DAY).saturating_sub(u64::from(period_offset).saturating_mul(span_days));
     let by_date = entries(&daily["rows"])
         .filter_map(|row| Some((text(row, "key")?.get(..10)?, row)))
         .collect::<std::collections::HashMap<_, _>>();
     let days = if daily.is_object() {
-        (today.saturating_sub(span_days.saturating_sub(1))..=today)
+        (end_day.saturating_sub(span_days.saturating_sub(1))..=end_day)
             .map(|day| {
                 let date = date_key(day * DAY);
                 let row = by_date.get(date.as_str()).copied();
@@ -2709,6 +2902,77 @@ fn ledger(value: &Value, now: u64, range: LedgerRange) -> Ledger {
     }
 }
 
+fn spend_note(metrics: &Value) -> Option<String> {
+    let cost = spend(metrics);
+    let price_cov = PriceCoverage::read(metrics).map(|cov| cov.label());
+    match (&cost, price_cov) {
+        (Spend::Incomplete(_), Some(cov)) => Some(format!("{} · {cov}", cost.label())),
+        (Spend::Incomplete(_), None) => Some(cost.label()),
+        (Spend::Priced(_), Some(cov)) => Some(cov),
+        (Spend::Priced(_), None) => Some(cost.label()),
+        (Spend::Unreported, Some(cov)) => Some(cov),
+        (Spend::Unreported, None) => None,
+    }
+}
+
+fn bar_from_entry(entry: &Value, label: String, group: Option<&str>) -> ReportBar {
+    let usage = coverage(entry);
+    let tokens_reported = usage != Some(Coverage::Unreported)
+        && (entry["tokens"]["input"].is_number()
+            || entry["tokens"]["output"].is_number()
+            || entry["tokens"]["total"].is_number());
+    let token_u64 = |key: &str| {
+        entry["tokens"][key]
+            .as_f64()
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .map(|value| value.round() as u64)
+            .unwrap_or(0)
+    };
+    let input_tokens = if tokens_reported {
+        token_u64("input")
+    } else {
+        0
+    };
+    let output_tokens = if tokens_reported {
+        token_u64("output")
+    } else {
+        0
+    };
+    let total_tokens = if tokens_reported {
+        let reported_total = token_u64("total");
+        if reported_total > 0 {
+            reported_total
+        } else {
+            input_tokens.saturating_add(output_tokens)
+        }
+    } else {
+        0
+    };
+    let dimensions = &entry["dimensions"];
+    let key = text(entry, "key").map(str::to_owned);
+    let workspace = text(dimensions, "workspaceID")
+        .or_else(|| text(dimensions, "workspace"))
+        .map(str::to_owned);
+    let session_id = match group {
+        Some("session") => key.clone(),
+        Some("prompt") => text(&dimensions["anchor"], "sessionID").map(str::to_owned),
+        Some("task") => text(dimensions, "sessionID").map(str::to_owned),
+        _ => None,
+    };
+    ReportBar {
+        label,
+        input_tokens,
+        output_tokens,
+        total_tokens,
+        tokens_reported,
+        cost: spend(entry),
+        requests: entry["logical"].as_u64().unwrap_or(0),
+        key,
+        workspace,
+        session_id,
+    }
+}
+
 pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
     let mut report = Report::default();
     if query.view == View::Incidents {
@@ -2747,6 +3011,40 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
             .filter(|groups| next < *groups)
             .map(|_| next);
         let groups = value["groups"].as_u64().unwrap_or_default();
+        report.bars = entries(&value["rows"])
+            .take(8)
+            .filter_map(|incident| {
+                let provider = text(incident, "providerID")?;
+                let model = text(incident, "modelID")?;
+                let label = text(incident, "agent").map_or_else(
+                    || format!("{provider}/{model}"),
+                    |agent| format!("{model} · {agent}"),
+                );
+                let requests = incident["fallbacks"].as_u64().unwrap_or(0)
+                    + incident["escalated"].as_u64().unwrap_or(0)
+                    + incident["rejected"].as_u64().unwrap_or(0);
+                Some(ReportBar {
+                    label,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    total_tokens: 0,
+                    tokens_reported: false,
+                    cost: Spend::Unreported,
+                    requests: requests.max(1),
+                    key: None,
+                    workspace: None,
+                    session_id: None,
+                })
+            })
+            .collect();
+        report.summary = Some(ReportSummary {
+            primary_caption: "Model incidents".into(),
+            primary_value: wording::grouped(groups),
+            primary_note: None,
+            secondary_caption: "Showing".into(),
+            secondary_value: report.rows.len().to_string(),
+            secondary_note: None,
+        });
         report.freshness = if groups == 0 && report.rows.is_empty() {
             report.status = Some("No incidents reported for this range.".into());
             Freshness::Empty
@@ -2879,12 +3177,33 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                     ))
                 }));
             report.rows.extend(quota_rows(&value["quota"], now));
-            report.ledger = Some(ledger(value, now, query.ledger_range));
+            let overview_ledger =
+                ledger_with_offset(value, now, query.ledger_range, query.period_offset);
+            report.summary = Some(ReportSummary {
+                primary_caption: "Total spend".into(),
+                primary_value: overview_ledger.cost.label(),
+                primary_note: overview_ledger.coverage.map(|cov| cov.label()),
+                secondary_caption: "Recorded steps".into(),
+                secondary_value: overview_ledger
+                    .steps
+                    .map_or_else(|| "No steps".into(), wording::grouped),
+                secondary_note: overview_ledger.tokens.clone(),
+            });
+            report.ledger = Some(overview_ledger);
         }
         View::Usage => {
             let quota = &value["quota"];
             let forecast = &quota["forecast"];
             report.rows = quota_rows(quota, now);
+            let provider_count = report.rows.len();
+            report.summary = Some(ReportSummary {
+                primary_caption: "Quota checks".into(),
+                primary_value: "Not loaded".into(),
+                primary_note: None,
+                secondary_caption: "Providers".into(),
+                secondary_value: provider_count.to_string(),
+                secondary_note: None,
+            });
             let has_provider_quotas = !report.rows.is_empty();
             let local = forecast["localRates"].as_array();
             let rates: Vec<_> = local
@@ -2993,6 +3312,28 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
             if let Some(sessions) = value_label(&value["breakdown"]["rowCount"]) {
                 report.rows.push(row("Sessions", vec![sessions]));
             }
+            report.bars = entries(&daily["rows"])
+                .rev()
+                .take(7)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .filter_map(|entry| {
+                    let label = text(entry, "key")
+                        .and_then(|key| key.get(5..10))
+                        .or_else(|| text(entry, "label"))?
+                        .to_owned();
+                    Some(bar_from_entry(entry, label, Some("day")))
+                })
+                .collect();
+            report.summary = Some(ReportSummary {
+                primary_caption: "Total tokens".into(),
+                primary_value: stats_tokens(total).unwrap_or_else(|| "No token counts".into()),
+                primary_note: spend_note(total),
+                secondary_caption: "Active days".into(),
+                secondary_value: format!("{active}/{}", report.activity.len()),
+                secondary_note: Some(format!("Longest streak {longest} {}", day_label(longest))),
+            });
         }
         _ => {
             let breakdown = &value["breakdown"];
@@ -3027,9 +3368,15 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                 } else {
                     metrics
                 };
+                let breakdown_total = &breakdown["total"];
+                let row_count = breakdown["rowCount"]
+                    .as_u64()
+                    .or_else(|| breakdown["rows"].as_array().map(|rows| rows.len() as u64))
+                    .unwrap_or(0);
+                let mut bars = Vec::new();
                 report.rows.push(row(
                     format!("Total{inclusive}"),
-                    report_metrics(&breakdown["total"]),
+                    report_metrics(breakdown_total),
                 ));
                 report
                     .rows
@@ -3043,6 +3390,9 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                             _ => identity(&entry["model"])
                                 .or_else(|| text(entry, "label").map(str::to_owned))?,
                         };
+                        if bars.len() < 12 {
+                            bars.push(bar_from_entry(entry, name.clone(), group));
+                        }
                         let mut lines = report_metrics(entry);
                         let dimensions = &entry["dimensions"];
                         if request_accounting && text(dimensions, "group") == group {
@@ -3077,6 +3427,11 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                         }
                         if let Some(key) = retained_key {
                             let mut lines = pricing_metrics(entry, true);
+                            if let Some(workspace) = text(dimensions, "workspaceID")
+                                .or_else(|| text(dimensions, "workspace"))
+                            {
+                                lines.push(format!("Workspace {workspace}"));
+                            }
                             if let Some(variant) = text(&entry["model"], "variant") {
                                 lines.push(format!("Selected effort {variant}"));
                             }
@@ -3092,6 +3447,106 @@ pub(crate) fn present(query: &Query, value: &Value, now: u64) -> Report {
                         }
                         Some(row)
                     }));
+                let top_label = bars
+                    .first()
+                    .map(|bar| bar.label.clone())
+                    .unwrap_or_else(|| "No usage".into());
+                let total_spend = spend(breakdown_total).label();
+                let cost_note = spend_note(breakdown_total);
+                let steps_label = breakdown_total["logical"]
+                    .as_u64()
+                    .map_or_else(|| "No steps".into(), wording::grouped);
+                let summary = match query.view {
+                    View::Models => ReportSummary {
+                        primary_caption: "Top model".into(),
+                        primary_value: top_label,
+                        primary_note: cost_note,
+                        secondary_caption: "Models".into(),
+                        secondary_value: wording::grouped(row_count),
+                        secondary_note: Some(format!("{steps_label} steps")),
+                    },
+                    View::Daily => ReportSummary {
+                        primary_caption: "Total spend".into(),
+                        primary_value: total_spend,
+                        primary_note: PriceCoverage::read(breakdown_total).map(|cov| cov.label()),
+                        secondary_caption: "Active days".into(),
+                        secondary_value: wording::grouped(row_count),
+                        secondary_note: Some(format!("{steps_label} steps")),
+                    },
+                    View::Hourly => {
+                        let peak = bars.iter().max_by_key(|bar| bar.requests);
+                        ReportSummary {
+                            primary_caption: "Busiest hour".into(),
+                            primary_value: peak
+                                .map(|bar| bar.label.clone())
+                                .unwrap_or_else(|| "No usage".into()),
+                            primary_note: cost_note,
+                            secondary_caption: "Peak requests".into(),
+                            secondary_value: peak
+                                .map(|bar| wording::grouped(bar.requests))
+                                .unwrap_or_else(|| "0".into()),
+                            secondary_note: Some(format!("{steps_label} total steps")),
+                        }
+                    }
+                    View::Monthly => ReportSummary {
+                        primary_caption: "Monthly spend".into(),
+                        primary_value: total_spend,
+                        primary_note: PriceCoverage::read(breakdown_total).map(|cov| cov.label()),
+                        secondary_caption: "Months".into(),
+                        secondary_value: wording::grouped(row_count),
+                        secondary_note: Some(format!("{steps_label} steps")),
+                    },
+                    View::Sessions => ReportSummary {
+                        primary_caption: "Sessions".into(),
+                        primary_value: wording::grouped(row_count),
+                        primary_note: Some(format!("{steps_label} steps")),
+                        secondary_caption: "Total spend".into(),
+                        secondary_value: total_spend,
+                        secondary_note: PriceCoverage::read(breakdown_total).map(|cov| cov.label()),
+                    },
+                    View::Projects => ReportSummary {
+                        primary_caption: "Projects".into(),
+                        primary_value: wording::grouped(row_count),
+                        primary_note: Some(format!("{steps_label} steps")),
+                        secondary_caption: "Total spend".into(),
+                        secondary_value: total_spend,
+                        secondary_note: PriceCoverage::read(breakdown_total).map(|cov| cov.label()),
+                    },
+                    View::Agents => ReportSummary {
+                        primary_caption: "Agents".into(),
+                        primary_value: wording::grouped(row_count),
+                        primary_note: Some("Direct and descendant totals kept separate".into()),
+                        secondary_caption: "Total spend".into(),
+                        secondary_value: total_spend,
+                        secondary_note: PriceCoverage::read(breakdown_total).map(|cov| cov.label()),
+                    },
+                    View::Prompts => ReportSummary {
+                        primary_caption: "Prompts".into(),
+                        primary_value: wording::grouped(row_count),
+                        primary_note: Some("Retained request records".into()),
+                        secondary_caption: "Total spend".into(),
+                        secondary_value: total_spend,
+                        secondary_note: PriceCoverage::read(breakdown_total).map(|cov| cov.label()),
+                    },
+                    View::Tasks => ReportSummary {
+                        primary_caption: "Tasks".into(),
+                        primary_value: wording::grouped(row_count),
+                        primary_note: Some("Inclusive of descendant work".into()),
+                        secondary_caption: "Total spend".into(),
+                        secondary_value: total_spend,
+                        secondary_note: PriceCoverage::read(breakdown_total).map(|cov| cov.label()),
+                    },
+                    _ => ReportSummary {
+                        primary_caption: "Total spend".into(),
+                        primary_value: total_spend,
+                        primary_note: PriceCoverage::read(breakdown_total).map(|cov| cov.label()),
+                        secondary_caption: "Rows".into(),
+                        secondary_value: wording::grouped(row_count),
+                        secondary_note: None,
+                    },
+                };
+                report.summary = Some(summary);
+                report.bars = bars;
             }
         }
     }
@@ -5164,5 +5619,235 @@ mod tests {
             .unwrap();
         assert_eq!(query.days, None);
         assert_eq!(query.filters[0], None);
+    }
+
+    #[test]
+    fn period_navigation_shifts_bounds_and_retains_offset_across_report_views() {
+        let now = 1_766_145_600_000_u64;
+        let mut query = Query::default();
+        let (_, current_payload) = query.operation(false, now);
+        assert_eq!(query.period_offset, 0);
+
+        query.change(Control::ShiftPeriod(-1), None).unwrap();
+        assert_eq!(query.period_offset, 1);
+        let (_, prev_payload) = query.operation(false, now);
+        let prev_from = prev_payload["payload"]["daily"]["from"].as_u64().unwrap();
+        let prev_to = prev_payload["payload"]["daily"]["to"].as_u64().unwrap();
+        assert_eq!(prev_to - prev_from, 7 * DAY);
+        if let Some(cur_from) = current_payload["payload"]["daily"]["from"].as_u64() {
+            assert_eq!(prev_to, cur_from);
+        }
+        let prev_report = present(
+            &query,
+            &json!({
+                "status": "ready",
+                "daily": { "rows": [], "total": { "logical": 0 } },
+                "breakdown": { "rows": [], "total": { "logical": 0 } }
+            }),
+            now,
+        );
+        let prev_ledger = prev_report.ledger.as_ref().unwrap();
+        assert_eq!(prev_ledger.days.len(), 7);
+        assert_eq!(prev_ledger.days[0].date, date_key(prev_from));
+        assert_eq!(prev_ledger.days[6].date, date_key(prev_to - DAY));
+
+        query.change(Control::ResetPeriod, None).unwrap();
+        assert_eq!(query.period_offset, 0);
+
+        query.change(Control::Select(View::Models), None).unwrap();
+        query.change(Control::SetRange(Some(7)), None).unwrap();
+        query.change(Control::ShiftPeriod(-2), None).unwrap();
+        assert_eq!(query.period_offset, 2);
+        query.change(Control::Select(View::Daily), None).unwrap();
+        assert_eq!(query.days, Some(7));
+        assert_eq!(query.period_offset, 2);
+        query.change(Control::ShiftPeriod(1), None).unwrap();
+        assert_eq!(query.period_offset, 1);
+        query.change(Control::SetRange(Some(30)), None).unwrap();
+        assert_eq!(query.period_offset, 0);
+    }
+
+    #[test]
+    fn scoped_report_summary_and_bars_preserve_real_totals_partial_pricing_and_drilldown_targets() {
+        let now = 1_766_145_600_000_u64;
+        let models = present(
+            &Query {
+                view: View::Models,
+                ..Default::default()
+            },
+            &json!({
+                "status": "ready",
+                "breakdown": {
+                    "rowCount": 2,
+                    "total": {
+                        "logical": 6,
+                        "tokens": { "input": 120000, "output": 30000, "total": 150000 },
+                        "cost": 4.25,
+                        "costCoverage": { "pricedRequests": 4, "unpricedRequests": 2 }
+                    },
+                    "rows": [
+                        {
+                            "key": "openai/gpt-5",
+                            "label": "GPT-5",
+                            "logical": 4,
+                            "tokens": { "input": 80000, "output": 20000, "total": 100000 },
+                            "cost": 4.25,
+                            "costCoverage": { "pricedRequests": 4, "unpricedRequests": 0 }
+                        },
+                        {
+                            "key": "local/llama",
+                            "label": "Llama",
+                            "logical": 2,
+                            "tokens": { "input": 40000, "output": 10000, "total": 50000 },
+                            "costCoverage": { "pricedRequests": 0, "unpricedRequests": 2 }
+                        }
+                    ]
+                }
+            }),
+            now,
+        );
+        let summary = models.summary.as_ref().expect("models summary");
+        assert_eq!(summary.primary_value, "GPT-5");
+        assert_eq!(summary.secondary_value, "2");
+        assert!(
+            summary
+                .primary_note
+                .as_deref()
+                .is_some_and(|note| note.contains("$4.25") && note.contains("recorded"))
+        );
+        assert_eq!(models.bars.len(), 2);
+        assert_eq!(models.bars[0].total_tokens, 100_000);
+        assert_eq!(models.bars[0].requests, 4);
+        assert_eq!(bar_value(&models.bars[0], ReportMetric::Cost), Some(4.25));
+        assert_eq!(bar_value(&models.bars[1], ReportMetric::Cost), None);
+        assert_eq!(
+            bar_value_label(&models.bars[1], ReportMetric::Cost),
+            "Not priced"
+        );
+
+        let projects = present(
+            &Query {
+                view: View::Projects,
+                ..Default::default()
+            },
+            &json!({
+                "status": "ready",
+                "breakdown": {
+                    "rowCount": 1,
+                    "total": { "logical": 3, "tokens": { "input": 5000, "output": 1000, "total": 6000 }, "cost": 0.5 },
+                    "rows": [{
+                        "key": "/tmp/example-project",
+                        "label": "Example",
+                        "logical": 3,
+                        "tokens": { "input": 5000, "output": 1000, "total": 6000 },
+                        "cost": 0.5,
+                        "dimensions": { "workspaceID": "ws_main" }
+                    }]
+                }
+            }),
+            now,
+        );
+        assert_eq!(projects.bars.len(), 1);
+        assert_eq!(
+            projects.bars[0].key.as_deref(),
+            Some("/tmp/example-project")
+        );
+        assert_eq!(projects.bars[0].workspace.as_deref(), Some("ws_main"));
+
+        let sessions = present(
+            &Query {
+                view: View::Sessions,
+                ..Default::default()
+            },
+            &json!({
+                "status": "ready",
+                "breakdown": {
+                    "rowCount": 1,
+                    "total": { "logical": 2, "tokens": { "input": 3000, "output": 500, "total": 3500 }, "cost": 0.12 },
+                    "rows": [{
+                        "key": "ses_abc123",
+                        "label": "Release audit",
+                        "logical": 2,
+                        "tokens": { "input": 3000, "output": 500, "total": 3500 },
+                        "cost": 0.12
+                    }]
+                }
+            }),
+            now,
+        );
+        assert_eq!(sessions.bars.len(), 1);
+        assert_eq!(sessions.bars[0].session_id.as_deref(), Some("ses_abc123"));
+    }
+
+    #[test]
+    fn quota_snapshots_rank_active_and_windowed_providers_before_unsupported_catalog_entries() {
+        let now = 1_800_000_000_000;
+        let provider = |id: &str, label: &str, status: &str, windows: Value| {
+            json!({
+                "providerID": id,
+                "label": label,
+                "status": status,
+                "source": "provider_api",
+                "stability": "stable",
+                "updatedAt": now - 60_000,
+                "windows": windows,
+            })
+        };
+        let window = json!([{"id": "5h", "label": "5 hours", "unit": "percent", "used": 27.0}]);
+        let providers = json!([
+            provider("302ai", "302ai", "unsupported", json!([])),
+            provider("abacus", "Abacus", "unsupported", json!([])),
+            provider("openai", "OpenAI", "available", window.clone()),
+            provider("google", "Google", "stale", window),
+            provider("anthropic", "Anthropic", "unauthorized", json!([])),
+        ]);
+        let report = present(
+            &Query {
+                view: View::Usage,
+                ..Query::default()
+            },
+            &json!({
+                "status": "ready",
+                "quota": {
+                    "status": "ready",
+                    "providers": providers,
+                    "forecast": { "localRates": [] }
+                }
+            }),
+            now,
+        );
+        let labels: Vec<&str> = report
+            .rows
+            .iter()
+            .filter(|row| row.quota.is_some())
+            .map(|row| row.label.as_str())
+            .collect();
+        assert_eq!(
+            labels,
+            vec!["Anthropic", "Google", "OpenAI", "302ai", "Abacus"]
+        );
+    }
+
+    #[test]
+    fn view_titles_match_v3_usage_report_headings_for_screens_117_to_129() {
+        let expected = [
+            (117, "Usage overview"),
+            (118, "Models"),
+            (119, "Daily usage"),
+            (120, "Hourly usage"),
+            (121, "Monthly usage"),
+            (122, "Session usage"),
+            (123, "Project usage"),
+            (124, "Performance stats"),
+            (125, "Agent usage"),
+            (126, "Prompt usage"),
+            (127, "Task usage"),
+            (128, "Model incidents"),
+            (129, "Provider limits"),
+        ];
+        for (screen, title) in expected {
+            let view = View::for_screen(screen).expect("screen maps to Usage view");
+            assert_eq!(view.title(), title);
+        }
     }
 }

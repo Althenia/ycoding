@@ -645,3 +645,66 @@ async fn a_reroute_for_a_missing_assistant_creates_no_message() {
             .is_empty()
     );
 }
+
+#[compio::test]
+async fn projects_legacy_archive_and_removed_workspace_events_idempotently() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    let sid = session::Id::new("ses_one").unwrap();
+
+    service
+        .publish(NewEvent {
+            id: "evt_arch_legacy".into(),
+            aggregate_id: "ses_one".into(),
+            created: 100,
+            type_: "session.archived.2".into(),
+            data: parse_json(r#"{"sessionID":"ses_one"}"#).unwrap(),
+        })
+        .await
+        .unwrap();
+    let legacy = service.get(&sid).unwrap().unwrap();
+    assert_eq!(legacy.time.archived.unwrap().epoch_millis(), 100);
+    assert!(legacy.time.removed.is_none());
+
+    service
+        .publish(NewEvent {
+            id: "evt_arch_removed".into(),
+            aggregate_id: "ses_one".into(),
+            created: 200,
+            type_: "session.archived.2".into(),
+            data: parse_json(r#"{"sessionID":"ses_one","removed":true}"#).unwrap(),
+        })
+        .await
+        .unwrap();
+    let removed = service.get(&sid).unwrap().unwrap();
+    assert_eq!(removed.time.archived.unwrap().epoch_millis(), 100);
+    assert_eq!(removed.time.removed.unwrap().epoch_millis(), 200);
+
+    service
+        .publish(NewEvent {
+            id: "evt_arch_stale".into(),
+            aggregate_id: "ses_one".into(),
+            created: 250,
+            type_: "session.archived.2".into(),
+            data: parse_json(r#"{"sessionID":"ses_one"}"#).unwrap(),
+        })
+        .await
+        .unwrap();
+    let still_removed = service.get(&sid).unwrap().unwrap();
+    assert_eq!(still_removed.time.archived.unwrap().epoch_millis(), 100);
+    assert_eq!(still_removed.time.removed.unwrap().epoch_millis(), 200);
+
+    service
+        .publish(NewEvent {
+            id: "evt_unarch".into(),
+            aggregate_id: "ses_one".into(),
+            created: 300,
+            type_: "session.unarchived.2".into(),
+            data: parse_json(r#"{"sessionID":"ses_one"}"#).unwrap(),
+        })
+        .await
+        .unwrap();
+    let restored = service.get(&sid).unwrap().unwrap();
+    assert!(restored.time.archived.is_none());
+    assert!(restored.time.removed.is_none());
+}

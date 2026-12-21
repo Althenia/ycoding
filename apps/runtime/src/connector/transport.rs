@@ -1059,7 +1059,10 @@ async fn connect(
                     shell_invalidation
                         .get_or_insert_with(|| Instant::now() + Duration::from_millis(250));
                 }
-                raised |= matches!(&item.payload, Payload::Durable(event) if event.type_.as_str().is_some_and(|name| name.starts_with("session.created") || name.starts_with("session.deleted") || name.starts_with("session.updated")));
+                raised |= matches!(&item.payload, Payload::Durable(event) if matches!(
+                    event.type_.as_str(),
+                    Some("session.created.2" | "session.deleted.2" | "session.updated.1" | "session.archived.2" | "session.unarchived.2")
+                ));
             }
             while coordination.next().map_err(|_| Error::Transport)?.is_some() {
                 raised = true;

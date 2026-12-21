@@ -2514,6 +2514,22 @@ mod budget_tests {
                     )]),
                 ),
             ]),
+            "session.pending.edit" => wire::object([
+                (
+                    "params",
+                    wire::object([
+                        ("sessionID", wire::text(id)),
+                        ("messageID", wire::text("msg_edit")),
+                    ]),
+                ),
+                (
+                    "payload",
+                    wire::object([
+                        ("expectedRevision", Domain::Number(0.0)),
+                        ("text", wire::text("new")),
+                    ]),
+                ),
+            ]),
             "session.prompt" => wire::object([
                 ("params", params),
                 ("payload", wire::object([("text", wire::text("hello"))])),
@@ -2592,7 +2608,12 @@ mod budget_tests {
             driver.admit(command);
         }
         driver.drain_backlog();
-        for operation in ["session.switchModel", "session.prompt", "session.interrupt"] {
+        for operation in [
+            "session.switchModel",
+            "session.prompt",
+            "session.pending.edit",
+            "session.interrupt",
+        ] {
             let (command, answer) = session_write(operation, "ses_a");
             answers.push(answer);
             driver.admit(command);

@@ -204,6 +204,7 @@ async fn changes_to_an_unknown_session_report_it_missing_and_record_nothing() {
 
     for change in [
         Change::Archive,
+        Change::RemoveFromWorkspace,
         Change::Unarchive,
         Change::Pin,
         Change::Unpin,
@@ -293,4 +294,135 @@ async fn todos_come_back_in_position_order_for_one_session_only() {
     assert_eq!(todos[0].status.as_str(), Some("in_progress"));
     assert_eq!(todos[0].priority.as_str(), Some("high"));
     assert!(sessions.todos(&id("ses_missing")).unwrap().is_empty());
+}
+
+#[compio::test]
+async fn remove_from_workspace_marks_archive_subtype_persists_across_reload_and_unarchive_clears_both()
+ {
+    use ycoding_store::{
+        KeyPart, Metadata, Options, Store,
+        native::{DatabaseKind, catalog},
+        project::{Project, ProjectTable},
+        session::SessionTable,
+        tuple_key,
+    };
+
+    let path = std::env::temp_dir().join(format!(
+        "ycoding-session-remove-workspace-{}.redb",
+        std::process::id()
+    ));
+    let catalog = catalog(DatabaseKind::Core);
+    let store =
+        Store::initialize(&path, Options::core(), catalog, Metadata::new([8; 16], 1)).unwrap();
+    store
+        .submit(|tx| {
+            let one = support::record("ses_one");
+            let two = support::record("ses_two");
+            ProjectTable::insert(
+                tx,
+                &Project {
+                    id: one.project_id.clone(),
+                    worktree: one.directory.clone(),
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                    sandboxes: vec![],
+                    commands: None,
+                },
+            )?;
+            SessionTable::insert(tx, &one)?;
+            SessionTable::insert(tx, &two)
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+
+    let one = id("ses_one");
+    let two = id("ses_two");
+    let sessions = Service::new(store.client());
+
+    assert!(
+        sessions
+            .change(&one, Change::RemoveFromWorkspace)
+            .await
+            .unwrap()
+    );
+    let removed_info = sessions.get(&one).unwrap().unwrap();
+    assert!(removed_info.time.archived.is_some());
+    assert!(removed_info.time.removed.is_some());
+    assert_eq!(events(&sessions, "ses_one"), 1);
+
+    assert!(
+        sessions
+            .change(&one, Change::RemoveFromWorkspace)
+            .await
+            .unwrap()
+    );
+    assert!(sessions.change(&one, Change::Archive).await.unwrap());
+    assert_eq!(events(&sessions, "ses_one"), 1);
+    assert_eq!(
+        sessions.get(&one).unwrap().unwrap().time.removed,
+        removed_info.time.removed
+    );
+
+    assert!(sessions.change(&two, Change::Archive).await.unwrap());
+    let regular_archived = sessions.get(&two).unwrap().unwrap();
+    assert!(regular_archived.time.archived.is_some());
+    assert!(regular_archived.time.removed.is_none());
+    assert!(
+        sessions
+            .change(&two, Change::RemoveFromWorkspace)
+            .await
+            .unwrap()
+    );
+    let upgraded = sessions.get(&two).unwrap().unwrap();
+    assert_eq!(upgraded.time.archived, regular_archived.time.archived);
+    assert!(upgraded.time.removed.is_some());
+    assert_eq!(events(&sessions, "ses_two"), 2);
+
+    drop(sessions);
+    store.shutdown().unwrap();
+
+    let store = Store::open(&path, Options::core(), catalog).unwrap();
+    let sessions = Service::new(store.client());
+    let reloaded_one = sessions.get(&one).unwrap().unwrap();
+    assert_eq!(reloaded_one.time.archived, removed_info.time.archived);
+    assert_eq!(reloaded_one.time.removed, removed_info.time.removed);
+    let row_one = store
+        .client()
+        .snapshot()
+        .unwrap()
+        .get::<SessionTable>(&tuple_key(&[KeyPart::String(one.as_lossless())]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row_one.time_removed,
+        removed_info.time.removed.map(|ts| ts.epoch_millis())
+    );
+
+    assert!(sessions.change(&one, Change::Unarchive).await.unwrap());
+    let restored = sessions.get(&one).unwrap().unwrap();
+    assert!(restored.time.archived.is_none());
+    assert!(restored.time.removed.is_none());
+    assert_eq!(events(&sessions, "ses_one"), 2);
+
+    let deleted = sessions.remove(&two).await.unwrap();
+    assert_eq!(deleted, vec![two.clone()]);
+    assert!(
+        !sessions
+            .change(&two, Change::RemoveFromWorkspace)
+            .await
+            .unwrap()
+    );
+    assert!(!sessions.change(&two, Change::Unarchive).await.unwrap());
+    assert!(sessions.get(&two).unwrap().is_none());
+
+    drop(sessions);
+    store.shutdown().unwrap();
+    let _ = std::fs::remove_file(path);
 }

@@ -1,4 +1,4 @@
-import { Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
+import { Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from "solid-js"
 import { useRemote } from "../context"
 import type { DockedDecision } from "../decision-dock"
 import { CanvasView, TimelineView, type SheetHandlers } from "./board"
@@ -8,6 +8,8 @@ import { boardGate, boardGates } from "./board-gates"
 import { historyKey } from "./timeline-model"
 import { promptUnits } from "./prompt-units"
 import type { ReadingRoom } from "./reading-room"
+import { hasTypedAnswer, workingGroup } from "./intelligent/answer-workspace"
+import { WorkspaceOverview } from "./workspace-overview"
 import { SessionBoardLanes } from "./session-board-lanes"
 
 /**
@@ -39,7 +41,25 @@ export function SessionBoard(props: {
     const timer = setInterval(() => setNow(Date.now()), 1_000)
     onCleanup(() => clearInterval(timer))
   })
-  const units = createMemo(() => promptUnits(state().view?.messages ?? [], state().view?.status))
+  const units = createMemo(() => promptUnits(state().view?.messages ?? [], state().view?.status, state().view?.lastError?.message))
+  const promptView = createMemo(() => hasTypedAnswer(units().find(unit => unit.id === workingGroup())?.final?.text))
+  let workflow: HTMLDivElement | undefined
+  let previewOrigin: { selector: string; top: number; scope: string } | undefined
+  const rememberPreview = (selector: string) => {
+    const scroller = workflow?.closest<HTMLElement>(".workspace__scroll")
+    if (scroller) previewOrigin = { selector, top: scroller.scrollTop, scope: props.reader.explore.scope() }
+  }
+  createEffect(on(promptView, open => {
+    const origin = previewOrigin
+    if (!origin) return
+    if (!open) previewOrigin = undefined
+    queueMicrotask(() => {
+      const scroller = workflow?.closest<HTMLElement>(".workspace__scroll")
+      if (!scroller || origin.scope !== props.reader.explore.scope() || open !== promptView()) return
+      scroller.scrollTop = open ? 0 : origin.top
+      scroller.querySelector<HTMLElement>(open ? '[data-action="project-board"]' : origin.selector)?.focus({ preventScroll: true })
+    })
+  }, { defer: true }))
   const tasks = createMemo(() => (state().team?.tasks ?? []).map((task) => ({
     sessionID: task.sessionID, description: task.description, state: task.state,
     ...(task.agent === undefined ? {} : { agent: task.agent }),
@@ -58,6 +78,7 @@ export function SessionBoard(props: {
   const board = () => boardLayout({ units: units(), tasks: tasks(), changes: changes(), gates: boardGates(props.decisions, state().view?.id), rootSessionID: props.sessionID, olderHistory: olderHistory(), live: live() })
   const handlers: SheetHandlers = {
     now,
+    workingResultID: () => promptView() ? undefined : units().at(-1)?.id,
     explore: props.reader.explore,
     onAttempt: props.reader.evidence.open,
     renderGate: (key) => <Show when={props.decisions.find((decision) => decision.key === key)}>{(decision) => props.renderDecision(decision)}</Show>,
@@ -82,29 +103,35 @@ export function SessionBoard(props: {
     else target.scrollIntoView({ block: "start" })
     if (focus) target.focus({ preventScroll: true })
   }
-  return <Show when={props.mode === "board"} fallback={<TimelineView title={state().selectedSessionInfo?.title}
-    history={props.reader.history} onHistory={node => { if (props.reader.changes()) props.reader.close("changes"); desk.open(node.id, node.messageID) }}
+  const empty = () => <section class="landing landing__body session-overview" data-transcript-state="empty" aria-label="No messages yet">
+    <WorkspaceOverview selected view={props.mode} onOpenSession={props.onOpenSession} />
+  </section>
+  return <Show when={props.mode === "board"} fallback={<TimelineView empty={empty} title={state().selectedSessionInfo?.title}
+    onOpenFocus={props.reader.open} history={props.reader.history} onHistory={node => { if (props.reader.changes()) props.reader.close("changes"); desk.open(node.id, node.messageID) }}
     onLive={() => { props.reader.select(undefined); desk.clear() }} inspection={!!selected() && !props.reader.changes()}
     selectedKey={inspected() && historyKey(inspected()!)}
     onInspect={props.reader.changes() ? props.reader.select : undefined} sessionID={props.sessionID} position={() => props.scrollTop("timeline")} olderHistory={olderHistory()} lanes={lanes()} handlers={handlers} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} pending={props.decisions[0] === undefined ? undefined : boardGate(props.decisions[0], state().view?.id)} pendingCount={props.decisions.length} />}>
-    <Show when={units().length > 0} fallback={<CanvasView board={board()} sessionID={props.sessionID} position={() => props.scrollTop("board")} zoom={props.zoom} onZoom={props.onZoom} handlers={handlers} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} />}>
-      <SessionBoardLanes
-        title={state().selectedSessionInfo?.title ?? "Workspace"}
-        units={units()}
-        changes={changes()}
-        pendingCount={props.decisions.length}
-        olderHistory={olderHistory()}
-        olderLoading={olderLoading()}
-        zoom={props.zoom}
-        now={now}
-        onOpenUnit={(unitID, messageID) => props.onOpenUnit(unitID, `prompt:${unitID}`, messageID)}
-        onOpenSession={props.onOpenSession}
-        onAttempt={props.reader.evidence.open}
-        onLoadOlder={loadOlder}
-        onJumpPending={() => jumpTo('.board-sheet[data-kind="gate"]', true)}
-        onJumpWorkflow={() => jumpTo(document.querySelector('.canvas__group[data-latest]') ? '.canvas__group[data-latest]' : "#board-workflow")}
-      />
-      <div class="session-board__workflow" id="board-workflow">
+    <Show when={units().length > 0} fallback={<>{empty()}<CanvasView board={board()} sessionID={props.sessionID} position={() => props.scrollTop("board")} zoom={props.zoom} onZoom={props.onZoom} handlers={handlers} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} /></>}>
+      <Show when={!promptView()}>
+        <SessionBoardLanes
+          title={state().selectedSessionInfo?.title ?? "Workspace"}
+          units={units()}
+          changes={changes()}
+          pendingCount={props.decisions.length}
+          olderHistory={olderHistory()}
+          olderLoading={olderLoading()}
+          zoom={props.zoom}
+          now={now}
+          onOpenUnit={(unitID, messageID) => props.onOpenUnit(unitID, `prompt:${unitID}`, messageID)}
+          onOpenSession={props.onOpenSession}
+          onAttempt={props.reader.evidence.open}
+          onLoadOlder={loadOlder}
+          onPreview={rememberPreview}
+          onJumpPending={() => jumpTo('.board-sheet[data-kind="gate"]', true)}
+          onJumpWorkflow={() => jumpTo(document.querySelector('.canvas__group[data-latest]') ? '.canvas__group[data-latest]' : "#board-workflow")}
+        />
+      </Show>
+      <div ref={workflow} class="session-board__workflow" id="board-workflow">
         <CanvasView autoReveal={false} board={board()} sessionID={props.sessionID} position={() => props.scrollTop("board")} zoom={props.zoom} onZoom={props.onZoom} handlers={handlers} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} />
       </div>
     </Show>

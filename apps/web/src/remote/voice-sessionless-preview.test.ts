@@ -57,6 +57,7 @@ function createHarness() {
         close: () => {
           currentStatus = { kind: "closed", code: 1000, reason: "closed", retryable: false }
         },
+        hasMatchingContract: () => true,
         request: async (operation) => {
           if (operation === "notice.subscribe") return { status: "ok", value: { notices: [], total: 0, unavailable: false } }
           if (operation === "workspace.list") return { status: "ok", value: { data: [] } }

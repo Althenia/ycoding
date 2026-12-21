@@ -23,10 +23,14 @@ export type IconName =
   | "copy"
   | "check"
   | "check-all"
+  | "chevron-left"
   | "chevron-right"
   | "chevron-down"
   | "chevron-up"
   | "chat"
+  | "messages-square"
+  | "message-square"
+  | "file-text"
   | "sessions"
   | "settings"
   | "send"
@@ -109,9 +113,13 @@ const paths: Record<IconName, readonly string[]> = {
   copy: ["M8.5 9h11v11H8.5z", "M4.5 15V4h11"],
   check: ["M5 12.5l4.5 4.5L19 7"],
   "check-all": ["M2 11.75l4.5 4.5L15 7.25", "M11 15.75l1 1L22 7.25"],
+  "chevron-left": ["M15 6l-6 6 6 6"],
   "chevron-right": ["M9 6l6 6-6 6"],
   "chevron-down": ["M6 9l6 6 6-6"],
   "chevron-up": ["M6 15l6-6 6 6"],
+  "messages-square": ["M16 10a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 14.286V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z", "M20 9a2 2 0 0 1 2 2v10.286a.71.71 0 0 1-1.212.502l-2.202-2.202A2 2 0 0 0 17.172 19H10a2 2 0 0 1-2-2v-1"],
+  "message-square": ["M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"],
+  "file-text": ["M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z", "M14 2v5a1 1 0 0 0 1 1h5", "M10 9H8", "M16 13H8", "M16 17H8"],
   chat: ["M4 4.5h16v11H9l-5 4z"],
   sessions: ["M4 7h16", "M4 12h16", "M4 17h10"],
   settings: ["M3.75 7h10", "M17.75 7h2", "M3.75 12h4", "M11.75 12h8", "M3.75 17h12", "M19.75 17h.5", "M15.75 5v4", "M9.75 10v4", "M17.75 15v4"],

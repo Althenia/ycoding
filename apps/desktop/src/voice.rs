@@ -134,6 +134,7 @@ mod tests {
                 value: vec![ProjectGroup {
                     id: "project".into(),
                     name: "Project".into(),
+                    outcome: None,
                     revision: 1,
                     active,
                     master,

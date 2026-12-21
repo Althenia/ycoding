@@ -1697,7 +1697,7 @@ impl Desktop {
             ))
             .child(fact(
                 "Repositories",
-                repo_count.map_or_else(|| "Unreported".into(), |count| count.to_string()),
+                repo_count.map_or_else(|| "Not loaded".into(), |count| count.to_string()),
             ))
             .child(fact("Sessions", rows.len().to_string()));
 
@@ -1796,6 +1796,7 @@ mod tests {
                     origin: None,
                     activity: 1_765_526_400_000,
                     archived: false,
+                    removed: false,
                     pinned: false,
                     ordinary: true,
                     status_known: true,
@@ -1920,6 +1921,7 @@ mod tests {
             origin: None,
             activity: 0,
             archived: false,
+            removed: false,
             pinned: false,
             ordinary: true,
             status_known: true,

@@ -71,6 +71,7 @@ fn row(id: &str, parent: Option<&str>) -> tables::Session {
         time_created: 1,
         time_updated: 1,
         time_archived: None,
+        time_removed: None,
         time_active: None,
         time_pinned: None,
         time_suspended: None,
@@ -567,6 +568,7 @@ async fn project_member_switch_uses_the_authorized_cli_catalog_and_rechecks_poli
             name: "Switch".into(),
             master_session_id: master.clone(),
             member_session_ids: vec![member.clone(), sid("ses_ready")],
+            outcome: None,
         })
         .await
         .unwrap();
@@ -778,6 +780,7 @@ async fn u5_runtime_owner_routing_supervising_lifecycle_and_member_creation() {
             name: "U5".into(),
             master_session_id: sid("ses_master"),
             member_session_ids: vec![sid("ses_alpha"), sid("ses_beta"), sid("ses_gamma")],
+            outcome: None,
         })
         .await
         .unwrap();
@@ -1735,6 +1738,7 @@ async fn attach_member_boundaries(
             name: "Other".into(),
             master_session_id: sid("ses_other_master"),
             member_session_ids: vec![sid("ses_other_member")],
+            outcome: None,
         })
         .await
         .unwrap();

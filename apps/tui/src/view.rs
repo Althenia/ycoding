@@ -1622,26 +1622,25 @@ pub(crate) fn highlight_draft_selection(
     line.spans = cells;
 }
 
-fn scrap_frame((width, height): (usize, usize)) -> Frame {
-    let mut lines = vec![Line::new("", Ink::Normal); height.saturating_sub(1)];
-    if width > 0 && height > 0 {
-        let path = "~/code/ycoding";
-        let hint = "esc home";
-        let footer = if width >= path.len() + hint.len() + 3 {
-            let gap = width - path.len() - hint.len() - 2;
-            format!(" {path}{:gap$}{hint} ", "")
-        } else if width >= hint.len() + 2 {
-            format!("{:>right$} ", hint, right = width - 1)
-        } else {
-            terminal::trim_cells(hint, width)
-        };
-        lines.push(Line::new(footer, Ink::ElevatedSubdued));
-    }
-    Frame {
+fn scrap_frame(app: &App, size: (usize, usize)) -> Frame {
+    let (width, height) = size;
+    let mut frame = Frame {
         width,
-        lines,
+        lines: vec![chrome::empty(width); height],
         cursor: None,
+    };
+    if width == 0 || height == 0 {
+        return frame;
     }
+    let panel = match &app.scrap {
+        Some(scrap) => scrap.panel(size),
+        None => {
+            let initial = app.settings.scrap_draft(&app.location.directory);
+            crate::dialog::scrap::State::open(app.location.directory.clone(), &initial).panel(size)
+        }
+    };
+    crate::dialog::overlay(&mut frame, panel);
+    frame
 }
 
 pub(crate) fn hotspots(app: &App, size: (usize, usize)) -> Vec<crate::atelier::Hotspot> {
@@ -1661,7 +1660,7 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     let now = std::time::Instant::now();
     let scrap = matches!(app.modal, Modal::Scrap);
     let mut frame = if scrap {
-        scrap_frame(size)
+        scrap_frame(app, size)
     } else if let Modal::Image(preview) = &app.modal {
         crate::image_view::preview_frame(app, preview, size)
     } else if let Modal::Answer(explore) = &app.modal {
@@ -1683,7 +1682,9 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
             selection.highlight(&mut frame);
         }
         crate::message_menu::overlay(app, &mut frame, size);
-        crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
+        if !modal_overlay_open(app) {
+            crate::actions::present_toast(app.actions.toast.as_ref(), &mut frame, size);
+        }
     }
     if let Some(hint) = app.quit_hint(now) {
         crate::actions::overlay_toast(
@@ -1711,6 +1712,16 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
         underline_hover(app, &mut frame);
     }
     frame
+}
+
+fn modal_overlay_open(app: &App) -> bool {
+    !matches!(app.modal, Modal::None)
+        || crate::history::engaged(app)
+        || crate::actions::engaged(app)
+        || crate::drafting::overlay_open(app)
+        || crate::navigate::engaged(app)
+        || crate::skills::dialog_open(app)
+        || crate::composer::project_confirmation(app).is_some()
 }
 
 fn approval_mode(value: Option<&str>) -> Option<(&'static str, crate::style::Color)> {
@@ -2060,28 +2071,9 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
                 size,
             ));
         }
-        Modal::Pending(_) => (
-            "Pending inputs",
-            app.transcript
-                .pending
-                .iter()
-                .map(|item| {
-                    let state = field(item, "delivery").unwrap_or("pending");
-                    let text = if field(item, "id").is_some_and(|id| id.starts_with("msg_goal_")) {
-                        if item["data"]["metadata"]["autonomy"]["restart"] == true
-                            || field(&item["data"], "description") == Some("Goal · restart")
-                        {
-                            "Goal · resumed after restart"
-                        } else {
-                            field(&item["data"], "description").unwrap_or("Goal · continuation")
-                        }
-                    } else {
-                        field(&item["data"], "text").unwrap_or("Non-user input")
-                    };
-                    format!("{state} · {text}")
-                })
-                .collect(),
-            app.pending_target
+        Modal::Pending(_) => {
+            let selected = app
+                .pending_target
                 .as_deref()
                 .and_then(|id| {
                     app.transcript
@@ -2089,10 +2081,44 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
                         .iter()
                         .position(|item| field(item, "id") == Some(id))
                 })
-                .unwrap_or(usize::MAX),
-            "No pending inputs",
-            "↑↓ select · s steer · d withdraw · Esc close",
-        ),
+                .unwrap_or(usize::MAX);
+            let editable = app
+                .transcript
+                .pending
+                .get(selected)
+                .is_some_and(crate::transcript::pending_editable);
+            (
+                "Pending inputs",
+                app.transcript
+                    .pending
+                    .iter()
+                    .map(|item| {
+                        let state = field(item, "delivery").unwrap_or("pending");
+                        let text = if field(item, "id")
+                            .is_some_and(|id| id.starts_with("msg_goal_"))
+                        {
+                            if item["data"]["metadata"]["autonomy"]["restart"] == true
+                                || field(&item["data"], "description") == Some("Goal · restart")
+                            {
+                                "Goal · resumed after restart"
+                            } else {
+                                field(&item["data"], "description").unwrap_or("Goal · continuation")
+                            }
+                        } else {
+                            field(&item["data"], "text").unwrap_or("Non-user input")
+                        };
+                        format!("{state} · {text}")
+                    })
+                    .collect(),
+                selected,
+                "No pending inputs",
+                if editable {
+                    "↑↓ select · e edit · s steer · d withdraw · Esc close"
+                } else {
+                    "↑↓ select · s steer · d withdraw · Esc close"
+                },
+            )
+        }
         _ => return None,
     };
     let options: Vec<_> = rows
@@ -2164,6 +2190,8 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
             | Modal::Mcp(_)
             | Modal::Service(_)
             | Modal::Chrome(_)
+            | Modal::Keys(_)
+            | Modal::PendingEdit
             | Modal::Meeting
             | Modal::Voice
             | Modal::Interaction
@@ -2227,6 +2255,18 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
         Modal::Chrome(scroll) => {
             crate::dialog::overlay(&mut frame, crate::dialog::chrome_panel(*scroll, size))
         }
+        Modal::Keys(state) => {
+            let entries = crate::dialog::keys::entries(&app.keymap, app.id.is_some());
+            crate::dialog::overlay(
+                &mut frame,
+                crate::dialog::keys::panel(state, &entries, size),
+            );
+        }
+        Modal::PendingEdit => {
+            if let Some(panel) = pending_edit_panel(app, size) {
+                crate::dialog::overlay(&mut frame, panel);
+            }
+        }
         Modal::Voice => place(
             &mut frame,
             app.voice.panel(size, app.online, &app.capabilities),
@@ -2235,6 +2275,94 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
         _ => {}
     }
     frame
+}
+
+fn pending_edit_panel(app: &App, size: (usize, usize)) -> Option<crate::dialog::Panel> {
+    let draft = app.pending_edit.as_ref()?;
+    let (x, y, width, height) = crate::dialog::compact_geometry(size);
+    if width < 12 || height < 6 {
+        return None;
+    }
+    let right = width.saturating_sub(crate::dialog::INSET_RIGHT + 1);
+    let inner = right.saturating_sub(3).max(1);
+    let blank = || crate::dialog::row(width, Vec::new());
+    let mut lines = Vec::new();
+    lines.push(blank());
+    let esc = right.saturating_sub(3);
+    let title = crate::dialog::truncate("Edit queued message", esc.saturating_sub(4));
+    lines.push(crate::dialog::row(
+        width,
+        vec![
+            (
+                3,
+                title,
+                crate::dialog::style(crate::dialog::TEXT, crate::dialog::PANEL, true),
+            ),
+            (
+                esc,
+                "esc".into(),
+                crate::dialog::style(crate::dialog::SUBDUED, crate::dialog::PANEL, false),
+            ),
+        ],
+    ));
+    lines.push(blank());
+    let editor_top = lines.len();
+    let reserved = 3 + usize::from(draft.feedback.is_some() || draft.submitting);
+    let body_rows = height.saturating_sub(editor_top + reserved).max(1);
+    let (editor_lines, (caret_col, caret_row)) = draft.editor.view(inner, body_rows);
+    for raw in editor_lines {
+        lines.push(crate::dialog::row(
+            width,
+            vec![(
+                3,
+                raw,
+                crate::dialog::style(crate::dialog::TEXT, crate::dialog::PANEL, false),
+            )],
+        ));
+    }
+    while lines.len() + reserved < height {
+        lines.push(blank());
+    }
+    if let Some(feedback) = &draft.feedback {
+        lines.push(crate::dialog::row(
+            width,
+            vec![(
+                3,
+                crate::dialog::truncate(&terminal::safe(feedback), inner),
+                crate::dialog::style(chrome::ERROR, crate::dialog::PANEL, false),
+            )],
+        ));
+    } else if draft.submitting {
+        lines.push(crate::dialog::row(
+            width,
+            vec![(
+                3,
+                crate::dialog::truncate("Saving queued message...", inner),
+                crate::dialog::style(crate::dialog::INFO, crate::dialog::PANEL, false),
+            )],
+        ));
+    }
+    lines.push(blank());
+    lines.push(crate::dialog::row(
+        width,
+        vec![(
+            3,
+            crate::dialog::truncate("Enter save · Shift+Enter newline · Esc cancel", inner),
+            crate::dialog::style(crate::dialog::SUBDUED, crate::dialog::PANEL, false),
+        )],
+    ));
+    lines.push(blank());
+    lines.truncate(height);
+    let cursor_row = editor_top + caret_row;
+    let cursor = (!draft.submitting && cursor_row < lines.len())
+        .then_some((x + 3 + caret_col.min(inner), y + cursor_row));
+    Some(crate::dialog::Panel {
+        x,
+        y,
+        width,
+        lines,
+        cursor,
+    })
 }
 
 /// The management page a sheet belongs to: it replaces the Session behind it with the page
@@ -2247,6 +2375,7 @@ fn page_name(app: &App) -> Option<&'static str> {
         Modal::Service(dialog) => match dialog.as_ref() {
             Dialog::Settings { .. } => "Settings",
             Dialog::Status(_) | Dialog::Debug { .. } => "System",
+            Dialog::Plugins(_) => "Plugins",
             Dialog::Dots(_) => "Dots",
             Dialog::Connect(_) => "Providers",
             Dialog::Pair(_) => "Remote",
@@ -2410,7 +2539,13 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         }
         Modal::Swarm(page) => {
             let body = crate::swarm::render(app, page, crate::atelier::page_body(size, 0), now);
-            return crate::atelier::page_frame(app, size, "Team", tick, body, 0);
+            let title = if page.is_office() { "Office" } else { "Team" };
+            let page_tick = if page.is_office() && !app.office_animates() {
+                0
+            } else {
+                tick
+            };
+            return crate::atelier::page_frame(app, size, title, page_tick, body, 0);
         }
         Modal::Workspaces(state) => {
             let home = std::env::var("HOME").ok();
@@ -2513,7 +2648,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
     }
     let body = height.saturating_sub(lines.len() + 1);
     match modal {
-        Modal::Scrap => return scrap_frame(size),
+        Modal::Scrap => return scrap_frame(app, size),
         Modal::Usage(usage) => {
             let skip = crate::usage::PAGE_SKIP;
             let body = crate::atelier::page_body(size, skip);
@@ -2871,7 +3006,8 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         | Modal::Terminals(_)
         | Modal::Shells(_)
         | Modal::Decisions(_)
-        | Modal::Pending(_) => {}
+        | Modal::Pending(_)
+        | Modal::PendingEdit => {}
         Modal::ShellOutput {
             shell, text, back, ..
         } => {
@@ -2902,6 +3038,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         | Modal::Mcp(_)
         | Modal::Service(_)
         | Modal::Chrome(_)
+        | Modal::Keys(_)
         | Modal::Voice
         | Modal::Interaction
         | Modal::Projects(_)
@@ -2944,6 +3081,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Mcp(_)
             | Modal::Service(_)
             | Modal::Chrome(_)
+            | Modal::Keys(_)
             | Modal::Voice
             | Modal::Interaction
             | Modal::Projects(_)
@@ -2964,6 +3102,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Changes { .. }
             | Modal::Decisions(_)
             | Modal::Pending(_)
+            | Modal::PendingEdit
             | Modal::Decision
             | Modal::Help
             | Modal::MemberExecution { .. }
@@ -3917,6 +4056,9 @@ pub(crate) fn overlay_slash(
     entries: &[crate::slash::Entry],
     selected: usize,
 ) {
+    if !matches!(app.modal, Modal::None) {
+        return;
+    }
     let draft = app.draft.text();
     let search = crate::slash::search(&draft, app.draft.cursor());
     let shown = crate::slash::matches(entries, search);
@@ -4109,7 +4251,12 @@ impl BoardLayout {
             && height >= 20
             && !app.draft.images().is_empty()
         {
-            top - (crate::pictures::THUMB_ROWS + 1)..top
+            let tray_rows = if app.settings.graphics_mode() == "text" {
+                1
+            } else {
+                crate::pictures::THUMB_ROWS + 1
+            };
+            top.saturating_sub(tray_rows)..top
         } else {
             top..top
         };
@@ -4697,6 +4844,83 @@ mod tests {
                 .lines
                 .iter()
                 .all(|line| !line.text.contains("Press Ctrl+C again to exit"))
+        );
+    }
+
+    #[test]
+    fn warning_toast_does_not_overpaint_visible_modals_and_returns_on_close() {
+        let title = "Model selection needs attention";
+        let message = "The selected model or effort is unavailable in the current catalog. Refresh the catalog or choose an available model and effort; draft retained.";
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        app.online = true;
+        app.fresh = true;
+        crate::actions::toast(
+            &mut app,
+            crate::actions::Variant::Warning,
+            Some(title),
+            message,
+            5_000,
+        );
+        let render = |app: &App, size: (usize, usize)| {
+            frame(app, size)
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        for size in [(140, 42), (80, 24)] {
+            app.modal = Modal::None;
+            let baseline = render(&app, size);
+            assert!(
+                baseline.contains(title),
+                "warning toast must appear when no modal is open at {size:?}"
+            );
+
+            app.modal = Modal::Commands(crate::dialog::Select::default());
+            let with_commands = render(&app, size);
+            assert!(
+                with_commands.contains("Commands"),
+                "Commands modal must render at {size:?}"
+            );
+            assert!(
+                !with_commands.contains(title) && !with_commands.contains("! Warning"),
+                "warning toast must not overpaint Commands modal at {size:?}:\n{with_commands}"
+            );
+            let toast = app
+                .actions
+                .toast
+                .as_ref()
+                .expect("warning toast must be preserved while modal is open");
+            assert_eq!(toast.variant, crate::actions::Variant::Warning);
+            assert_eq!(toast.title.as_deref(), Some(title));
+            assert_eq!(toast.message, message);
+
+            app.modal = Modal::None;
+            let after_close = render(&app, size);
+            assert!(
+                after_close.contains(title),
+                "preserved warning toast must appear again after closing Commands modal at {size:?}"
+            );
+        }
+
+        crate::actions::open(&mut app, crate::actions::Form::Rename, "Sample");
+        let with_prompt = render(&app, (80, 24));
+        assert!(
+            !with_prompt.contains(title) && !with_prompt.contains("! Warning"),
+            "warning toast must not overpaint action prompt overlay:\n{with_prompt}"
+        );
+        app.actions.prompt = None;
+        assert!(
+            render(&app, (80, 24)).contains(title),
+            "preserved warning toast must appear again after closing prompt overlay"
         );
     }
 
@@ -7079,5 +7303,48 @@ mod render_budget {
             "switching back reuses the parked layout instead of rebuilding {} rows",
             switch.built
         );
+    }
+
+    #[test]
+    fn overlay_slash_stays_hidden_while_a_modal_is_open() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/tmp/ycoding/modal-bleed".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        app.draft.insert("/");
+        app.slash = Some(0);
+
+        let landing = frame(&app, (80, 24))
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(landing.contains("/ COMMANDS"));
+
+        app.modal = Modal::DotThreads(crate::dialog::Select::default());
+        let dots = frame(&app, (80, 24))
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(dots.contains("Dot threads"));
+        assert!(!dots.contains("/ COMMANDS"));
+        assert!(!dots.contains('┃'));
+
+        app.modal = Modal::Keys(crate::dialog::keys::State::default());
+        let keys = frame(&app, (80, 24))
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(keys.contains("Shortcuts"));
+        assert!(!keys.contains("/ COMMANDS"));
+        assert!(!keys.contains('┃'));
     }
 }

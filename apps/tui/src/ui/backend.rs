@@ -21,6 +21,7 @@ const PASTE_EVENTS_OFF: &[u8] = b"\x1b[?5522l";
 const MOUSE_ON: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h";
 const MOUSE_OFF: &[u8] = b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
 const GRAPHICS_PROBE: &[u8] = b"\x1b_Gi=16777215,a=q,s=1,v=1,t=d,f=24;AAAA\x1b\\";
+const ANIMATION_PROBE: &[u8] = b"\x1b_Gi=16777214,a=q,e=f\x1b\\";
 const TERMINAL_PROBE: &[u8] = b"\x1b[16t\x1b[c";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -61,6 +62,8 @@ pub(crate) struct Core {
     raw: Option<Raw>,
     geometry: Geometry,
     support: Capability,
+    kitty_animation_supported: bool,
+    text_fallback: bool,
     probe_pending: bool,
     graphics: Vec<u8>,
     images: Option<Arc<Images>>,
@@ -91,6 +94,8 @@ impl Core {
             raw: None,
             geometry: Geometry::default(),
             support: Capability::Unknown,
+            kitty_animation_supported: kitty_animation(),
+            text_fallback: false,
             probe_pending: false,
             graphics: Vec::new(),
             images: None,
@@ -119,12 +124,45 @@ impl Core {
         if let Some(images) = &self.images {
             images.set_capability(match capability {
                 Capability::Kitty => crate::graphics::store::Capability::Kitty {
-                    animation: kitty_animation(),
+                    animation: self.kitty_animation_supported,
                 },
                 Capability::None => crate::graphics::store::Capability::None,
                 Capability::Unknown => crate::graphics::store::Capability::Unknown,
             });
         }
+    }
+
+    fn set_text_fallback(&mut self, enabled: bool) -> io::Result<()> {
+        if self.text_fallback == enabled {
+            return Ok(());
+        }
+        self.text_fallback = enabled;
+        if let Some(images) = self.images.clone() {
+            images.set_text_fallback(enabled);
+            if enabled && self.active {
+                let mut bytes = Vec::new();
+                if images.clear(&mut bytes) {
+                    self.emit(&bytes)?;
+                }
+            }
+        }
+        self.repaint = true;
+        Ok(())
+    }
+
+    fn append_probes(&mut self, bytes: &mut Vec<u8>) {
+        if self.multiplexer == Multiplexer::Screen {
+            self.set_graphics(Capability::None);
+            self.probe_pending = false;
+            bytes.extend_from_slice(TERMINAL_PROBE);
+            return;
+        }
+        let mut probe = Vec::new();
+        self.passthrough(GRAPHICS_PROBE, &mut probe);
+        self.passthrough(ANIMATION_PROBE, &mut probe);
+        bytes.append(&mut probe);
+        bytes.extend_from_slice(TERMINAL_PROBE);
+        self.probe_pending = true;
     }
 
     fn passthrough(&self, sequence: &[u8], out: &mut Vec<u8>) {
@@ -167,11 +205,7 @@ impl Core {
         if self.mouse {
             bytes.extend_from_slice(MOUSE_ON);
         }
-        let mut probe = Vec::new();
-        self.passthrough(GRAPHICS_PROBE, &mut probe);
-        bytes.append(&mut probe);
-        bytes.extend_from_slice(TERMINAL_PROBE);
-        self.probe_pending = true;
+        self.append_probes(&mut bytes);
         if let Some(images) = &self.images {
             images.reset();
         }
@@ -190,6 +224,9 @@ impl Core {
             return;
         }
         let mut bytes = Vec::new();
+        if let Some(images) = self.images.clone() {
+            images.clear(&mut bytes);
+        }
         bytes.extend_from_slice(&std::mem::take(&mut self.graphics));
         if self.mouse {
             bytes.extend_from_slice(MOUSE_OFF);
@@ -202,18 +239,42 @@ impl Core {
         let _ = self.emit(&bytes);
         self.raw = None;
         self.active = false;
+        self.shown = None;
+        self.repaint = true;
         self.placed = None;
     }
 
     fn reply(&mut self, reply: crate::terminal::Reply) {
         use crate::terminal::Reply;
         match reply {
-            Reply::Graphics { id: 16_777_215, ok } => {
+            Reply::Graphics {
+                id: 16_777_215, ok, ..
+            } => {
                 self.set_graphics(if ok {
                     Capability::Kitty
                 } else {
                     Capability::None
                 });
+            }
+            Reply::Graphics {
+                id: 16_777_214,
+                ok,
+                feature,
+                placeholders,
+            } => {
+                if ok && (feature.is_none() || feature == Some(b'f')) {
+                    self.kitty_animation_supported = true;
+                    if self.support == Capability::Kitty {
+                        self.set_graphics(Capability::Kitty);
+                    }
+                } else if !ok && (feature.is_none() || feature == Some(b'f')) {
+                    self.kitty_animation_supported = false;
+                    if self.support == Capability::Kitty {
+                        self.set_graphics(Capability::Kitty);
+                    }
+                } else if ok && placeholders {
+                    self.set_graphics(Capability::Kitty);
+                }
             }
             Reply::CellSize { width, height } if width > 0 && height > 0 => {
                 self.set_geometry(Geometry {
@@ -353,11 +414,22 @@ impl Drop for Raw {
 }
 
 static SAVED: Mutex<Option<Saved>> = Mutex::new(None);
+static ACTIVE_IMAGES: Mutex<Option<std::sync::Weak<Images>>> = Mutex::new(None);
 
 pub(super) fn emergency_restore() {
     let saved = SAVED.try_lock().ok().and_then(|mut saved| saved.take());
     if let Some(saved) = saved {
         let mut out = io::stdout();
+        if let Some(images) = ACTIVE_IMAGES
+            .try_lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().and_then(std::sync::Weak::upgrade))
+        {
+            let mut clear = Vec::new();
+            if images.try_clear(&mut clear) {
+                let _ = out.write_all(&clear);
+            }
+        }
         let _ = out.write_all(MOUSE_OFF);
         let _ = out.write_all(PASTE_EVENTS_OFF);
         let _ = out.write_all(MODES_OFF);
@@ -506,6 +578,7 @@ impl Terminal {
         let (images, queue, wake) =
             Images::new(state.pass(), state.depth == crate::ink::Depth::None);
         Images::spawn_workers(&images, queue);
+        *lock(&ACTIVE_IMAGES) = Some(Arc::downgrade(&images));
         state.images = Some(images.clone());
         state.set_geometry(geometry());
         let core = Arc::new(Mutex::new(state));
@@ -530,7 +603,7 @@ impl Terminal {
                 .disable_mouse_capture()
                 .await
         });
-        Ok(Self {
+        let mut terminal = Self {
             paint_at: Some(Instant::now()),
             stream_after: None,
             stream_pending: false,
@@ -540,7 +613,11 @@ impl Terminal {
             input: receiver,
             _reader: reader,
             renderer,
-        })
+        };
+        if crate::settings::Settings::load().graphics_mode() == "text" {
+            let _ = terminal.set_text_fallback(true);
+        }
+        Ok(terminal)
     }
 
     pub fn size(&self) -> io::Result<(usize, usize)> {
@@ -665,6 +742,13 @@ impl Terminal {
         core.emit(if enabled { MOUSE_ON } else { MOUSE_OFF })
     }
 
+    pub fn set_text_fallback(&mut self, enabled: bool) -> io::Result<()> {
+        lock(&self.core).set_text_fallback(enabled)?;
+        self.request_paint(Instant::now());
+        self.scenes.send_modify(|_| {});
+        Ok(())
+    }
+
     pub fn suspend<T>(&mut self, run: impl FnOnce() -> T) -> io::Result<T> {
         lock(&self.core).release();
         let result = run();
@@ -689,16 +773,8 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let mut core = lock(&self.core);
-        if core.active
-            && let Some(images) = core.images.clone()
-        {
-            let mut bytes = Vec::new();
-            if images.clear(&mut bytes) {
-                let _ = core.emit(&bytes);
-            }
-        }
-        core.release();
+        *lock(&ACTIVE_IMAGES) = None;
+        lock(&self.core).release();
     }
 }
 
@@ -709,6 +785,9 @@ fn resize(core: &Mutex<Core>) {
     if next.cell_width == 0 {
         next.cell_width = previous.cell_width;
         next.cell_height = previous.cell_height;
+    }
+    if (next.cols, next.rows) != (previous.cols, previous.rows) {
+        core.repaint = true;
     }
     core.set_geometry(next);
 }
@@ -1393,6 +1472,8 @@ mod tests {
         core.reply(Reply::Graphics {
             id: 16_777_215,
             ok: true,
+            feature: None,
+            placeholders: false,
         });
         assert_eq!(core.support, Capability::Kitty);
     }
@@ -1536,5 +1617,164 @@ mod tests {
         assert_eq!(PASTE_EVENTS_OFF, b"\x1b[?5522l");
         assert_eq!(MOUSE_ON, b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h");
         assert_eq!(MOUSE_OFF, b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l");
+    }
+
+    #[test]
+    fn release_clears_owned_kitty_images_and_text_fallback_toggles_cleanly() {
+        use crate::graphics::{
+            Picture, Slice,
+            decode::tests::{png_bytes, solid},
+            kitty::{PLACEHOLDER, Passthrough},
+            store::Image,
+        };
+        use crate::terminal::{Ink, Line};
+        let (mut core, written) = core();
+        let (images, queue, _) = Images::new(Passthrough::None, false);
+        core.images = Some(images.clone());
+        core.set_graphics(Capability::Kitty);
+        let red = Image::new(Arc::from(png_bytes(&solid(24, 12, [210, 40, 40, 255]))));
+        let frame = Frame {
+            width: 30,
+            lines: Slice::rows(Picture::Ready(red), "thumb.png", 1, 6, 2, [0, 0, 0])
+                .map(|slice| Line::new("", Ink::Normal).with_images(30, vec![slice]))
+                .collect(),
+            cursor: None,
+        };
+        for _ in 0..4 {
+            let canvas = render_with(&frame, &images);
+            while let Ok(job) = queue.try_recv() {
+                images.complete(job);
+            }
+            core.begin();
+            core.write_canvas(&canvas);
+            core.finish().unwrap();
+        }
+        let placed = render_with(&frame, &images);
+        let placed_text = crate::testing::Grid::from_canvas(&placed).rows().join("\n");
+        assert!(placed_text.contains(PLACEHOLDER), "{placed_text}");
+
+        written.lock().unwrap().clear();
+        core.set_text_fallback(true).unwrap();
+        let cleared_on_fallback = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        assert_eq!(
+            graphics_commands(cleared_on_fallback.as_bytes()),
+            ["a=d,d=I,i=1,q=2"]
+        );
+        let text_only = render_with(&frame, &images);
+        let text_only_rows = crate::testing::Grid::from_canvas(&text_only)
+            .rows()
+            .join("\n");
+        assert!(!text_only_rows.contains(PLACEHOLDER), "{text_only_rows}");
+        assert!(text_only_rows.contains("▣ thumb.png"), "{text_only_rows}");
+
+        core.set_text_fallback(false).unwrap();
+        for _ in 0..4 {
+            let canvas = render_with(&frame, &images);
+            while let Ok(job) = queue.try_recv() {
+                images.complete(job);
+            }
+            core.begin();
+            core.write_canvas(&canvas);
+            core.finish().unwrap();
+        }
+        written.lock().unwrap().clear();
+        core.release();
+        let released = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        assert!(
+            graphics_commands(released.as_bytes())
+                .iter()
+                .any(|cmd| cmd.starts_with("a=d,d=I,i=")),
+            "suspend/release must delete owned Kitty images: {released:?}"
+        );
+        assert!(!released.contains("d=a") && !released.contains("d=A"));
+        assert!(core.shown.is_none());
+    }
+
+    #[test]
+    fn screen_multiplexer_disables_kitty_probes_and_animation_feature_reply_sets_flag() {
+        use crate::graphics::kitty::Passthrough;
+        use crate::terminal::Reply;
+        let (mut core, _) = core();
+        let (images, _, _) = Images::new(Passthrough::None, false);
+        core.images = Some(images.clone());
+        core.probe_pending = true;
+        core.reply(Reply::Graphics {
+            id: 16_777_215,
+            ok: true,
+            feature: None,
+            placeholders: false,
+        });
+        core.reply(Reply::Graphics {
+            id: 16_777_214,
+            ok: true,
+            feature: Some(b'f'),
+            placeholders: false,
+        });
+        assert_eq!(core.support, Capability::Kitty);
+        assert!(core.kitty_animation_supported);
+
+        let (mut screen_core, _) = self::core();
+        screen_core.multiplexer = Multiplexer::Screen;
+        let mut probe = Vec::new();
+        screen_core.append_probes(&mut probe);
+        let probe_text = String::from_utf8_lossy(&probe);
+        assert!(!probe_text.contains("\x1b_G"), "{probe_text:?}");
+        assert_eq!(screen_core.support, Capability::None);
+    }
+
+    #[test]
+    fn overlay_picture_renders_kitty_placeholders_and_preserves_text_in_fallback() {
+        use crate::graphics::{
+            Picture, Slice,
+            decode::tests::{png_bytes, solid},
+            kitty::{PLACEHOLDER, Passthrough},
+            store::Image,
+        };
+        use crate::terminal::{Ink, Line};
+        let (mut core, written) = core();
+        let (images, queue, _) = Images::new(Passthrough::None, false);
+        core.images = Some(images.clone());
+        core.set_graphics(Capability::Kitty);
+        let plot = Image::new(Arc::from(png_bytes(&solid(24, 12, [144, 184, 255, 255]))));
+        let frame = Frame {
+            width: 30,
+            lines: Slice::rows(Picture::Overlay(plot), "chart", 2, 6, 2, [14, 16, 25])
+                .map(|slice| Line::new("  ⣿⣶⣤⣀", Ink::Normal).with_overlay_images(vec![slice]))
+                .collect(),
+            cursor: None,
+        };
+        for _ in 0..4 {
+            let canvas = render_with(&frame, &images);
+            while let Ok(job) = queue.try_recv() {
+                images.complete(job);
+            }
+            core.begin();
+            core.write_canvas(&canvas);
+            core.finish().unwrap();
+        }
+        let kitty_grid = crate::testing::Grid::from_canvas(&render_with(&frame, &images))
+            .rows()
+            .join("\n");
+        assert!(kitty_grid.contains(PLACEHOLDER), "{kitty_grid}");
+
+        core.set_text_fallback(true).unwrap();
+        let text_grid = crate::testing::Grid::from_canvas(&render_with(&frame, &images))
+            .rows()
+            .join("\n");
+        assert!(!text_grid.contains(PLACEHOLDER), "{text_grid}");
+        assert!(text_grid.contains("⣿⣶⣤⣀"), "{text_grid}");
+
+        core.set_text_fallback(false).unwrap();
+        core.set_graphics(Capability::None);
+        let non_kitty_grid = crate::testing::Grid::from_canvas(&render_with(&frame, &images))
+            .rows()
+            .join("\n");
+        assert!(!non_kitty_grid.contains(PLACEHOLDER), "{non_kitty_grid}");
+        assert!(non_kitty_grid.contains("⣿⣶⣤⣀"), "{non_kitty_grid}");
+
+        written.lock().unwrap().clear();
+        core.release();
+        let released = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        assert!(!released.contains("d=a") && !released.contains("d=A"));
     }
 }

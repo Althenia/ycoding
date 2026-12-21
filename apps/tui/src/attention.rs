@@ -5,6 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) enum Effect {
     Notify(String),
     Sound(&'static str, f64),
+    Cue(
+        ycoding_client::voice_device::Cue,
+        ycoding_client::voice_device::CueKind,
+        f64,
+    ),
     Stop,
 }
 
@@ -717,11 +722,28 @@ impl Player {
                 true
             }
             Effect::Sound(name, volume) => self.play(name, volume),
+            Effect::Cue(cue, kind, volume) => {
+                if cue == ycoding_client::voice_device::Cue::Off {
+                    self.stop();
+                    true
+                } else {
+                    let samples = ycoding_client::voice_device::cue_samples(cue, kind);
+                    let bytes = ycoding_client::voice_device::wav(
+                        &samples,
+                        ycoding_client::voice_device::CUE_RATE,
+                    );
+                    self.play_wav(&bytes, volume)
+                }
+            }
         }
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     fn play(&mut self, _: &str, _: f64) -> bool {
+        false
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn play_wav(&mut self, _: &[u8], _: f64) -> bool {
         false
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -745,14 +767,16 @@ impl Player {
         self.linux.play(bytes, volume)
     }
     #[cfg(target_os = "linux")]
+    fn play_wav(&mut self, bytes: &[u8], volume: f64) -> bool {
+        self.linux.play_wav(bytes.to_vec(), volume)
+    }
+    #[cfg(target_os = "linux")]
     fn stop(&mut self) {
         self.linux.stop();
     }
 
     #[cfg(target_os = "macos")]
     fn play(&mut self, name: &str, volume: f64) -> bool {
-        use objc::*;
-        self.stop();
         let bytes: &'static [u8] = match name {
             "question" => {
                 include_bytes!("../assets/audio/bip-bop-03.mp3")
@@ -766,6 +790,13 @@ impl Player {
             }
             _ => include_bytes!("../assets/audio/bip-bop-01.mp3"),
         };
+        self.play_wav(bytes, volume)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn play_wav(&mut self, bytes: &[u8], volume: f64) -> bool {
+        use objc::*;
+        self.stop();
         unsafe {
             let pool = send_id(class(c"NSAutoreleasePool"), c"new");
             let data = send_data(

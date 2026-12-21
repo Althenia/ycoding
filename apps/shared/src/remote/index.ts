@@ -54,6 +54,7 @@ export const remoteOperations = [
   "session.pending.list",
   "session.pending.remove",
   "session.pending.steer",
+  "session.pending.edit",
   "session.message.delete",
   "session.message.rate",
   "session.regenerate",
@@ -180,6 +181,7 @@ export const remoteSessionOperations = [
   "session.pending.list",
   "session.pending.remove",
   "session.pending.steer",
+  "session.pending.edit",
   "session.message.delete",
   "session.message.rate",
   "session.regenerate",
@@ -387,6 +389,7 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.pending.list": "read",
   "session.pending.remove": "mutation",
   "session.pending.steer": "mutation",
+  "session.pending.edit": "mutation",
   "session.message.delete": "mutation",
   "session.message.rate": "mutation",
   "session.regenerate": "mutation",
@@ -1208,6 +1211,10 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     (input.limit === undefined || typeof input.limit === "number" && Number.isSafeInteger(input.limit) && input.limit >= 1 && input.limit <= 200)
   if (operation === "session.attachment.read") return isRecord(input) && typeof input.digest === "string" &&
     /^[0-9a-f]{64}$/.test(input.digest) && Object.keys(input).length === 1
+  if (operation === "session.pending.edit") return isRecord(input) && typeof input.messageID === "string" &&
+    /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) && input.messageID.length <= 128 &&
+    typeof input.expectedRevision === "number" && Number.isSafeInteger(input.expectedRevision) && input.expectedRevision >= 0 &&
+    typeof input.text === "string" && input.text.trim().length > 0 && Object.keys(input).length === 3
   if (operation === "session.pending.remove" || operation === "session.pending.steer" || operation === "session.message.delete") return isRecord(input) && typeof input.messageID === "string" &&
     /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) && input.messageID.length <= 128 && Object.keys(input).length === 1
   if (operation === "session.message.rate") return isRecord(input) && typeof input.messageID === "string" &&
@@ -1290,7 +1297,10 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     ((typeof input.directory === "string" && input.parent === undefined && input.name === undefined) ||
       (input.directory === undefined && typeof input.parent === "string" && typeof input.name === "string"))
   if (operation === "session.subagent.list") return input === undefined || (isRecord(input) && typeof input.cursor === "string" && input.cursor.length > 0 && input.cursor.length <= 1_024 && Object.keys(input).length === 1)
-  if (operation === "session.pin" || operation === "session.unpin" || operation === "session.archive" || operation === "session.unarchive") return input === undefined
+  if (operation === "session.pin" || operation === "session.unpin" || operation === "session.unarchive") return input === undefined
+  if (operation === "session.archive") return input === undefined || (isRecord(input) &&
+    Object.keys(input).every((key) => key === "removed") &&
+    (input.removed === undefined || typeof input.removed === "boolean"))
   if (operation === "session.subagent.message") return isRecord(input) && isSessionID(input.childID) &&
     typeof input.messageID === "string" && /^msg_[A-Za-z0-9_-]{1,124}$/.test(input.messageID) && typeof input.text === "string" && input.text.trim().length > 0 && input.text.length <= 65_536 &&
     (input.delivery === "steer" || input.delivery === "queue") && Object.keys(input).length === 4

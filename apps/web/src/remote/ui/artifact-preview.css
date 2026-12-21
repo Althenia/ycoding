@@ -22,7 +22,7 @@
 .artifact-preview__meta { font-size:var(--yc-size-2xs); line-height:var(--yc-leading-2xs); color:var(--yc-ink-secondary); }
 .artifact-preview__alert { display:flex; align-items:center; justify-content:space-between; gap:var(--yc-space-2); padding:var(--yc-space-2) var(--yc-space-3); background:var(--yc-danger-tonal); color:var(--yc-danger-ink); border-block-end:var(--yc-border-width) solid var(--yc-danger-line); }
 .artifact-preview__alert[data-error-kind="generating"] { background:var(--yc-info-tonal); color:var(--yc-info-ink); border-block-end-color:var(--yc-info-line); }
-.artifact-preview__alert[data-error-kind="changed"], .artifact-preview__alert[data-error-kind="expired"] { background:var(--yc-warning-tonal); color:var(--yc-warning-ink); border-block-end-color:var(--yc-warning-line); }
+.artifact-preview__alert[data-error-kind="changed"], .artifact-preview__alert[data-error-kind="expired"], .artifact-preview__alert[data-error-kind="offline"] { background:var(--yc-warning-tonal); color:var(--yc-warning-ink); border-block-end-color:var(--yc-warning-line); }
 .artifact-preview__actions { border-block-start:var(--yc-border-width) solid var(--yc-line-divider); }
 .artifact-preview__body { position:relative; flex:1; display:grid; grid-template:minmax(0,1fr) / minmax(0,1fr); min-block-size:var(--yc-control-h); overflow:auto; background:var(--yc-plane-canvas); }
 .artifact-preview__body > iframe { display:block; inline-size:100%; block-size:100%; border:0; }
@@ -55,7 +55,12 @@
 .artifact-preview__row-size { font-family:var(--yc-font-mono); font-size:var(--yc-size-2xs); color:var(--yc-ink-tertiary); }
 .artifact-preview__empty { padding:var(--yc-space-4); color:var(--yc-ink-secondary); text-align:center; }
 .artifact-preview__more { display:flex; justify-content:center; padding:var(--yc-space-3); }
+.artifact-preview__row:focus-visible, .artifact-preview__chip:focus-visible { outline:2px solid var(--yc-focus); outline-offset:-2px; }
 @media (max-width:767px) {
   .artifact-preview { inset:0; inline-size:100%; border-radius:0; padding-block:env(safe-area-inset-top) env(safe-area-inset-bottom); }
   .artifact-preview__title { flex-basis:100%; }
+}
+@media (forced-colors: active) {
+  .artifact-preview, .artifact-preview__chip[aria-pressed="true"], .artifact-preview__search { border:1px solid CanvasText; }
+  .artifact-preview__row:focus-visible, .artifact-preview__chip:focus-visible { outline:2px solid Highlight; outline-offset:-2px; }
 }

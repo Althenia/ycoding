@@ -1031,6 +1031,57 @@ describe("snapshot synchronization", () => {
     }
   })
 
+  test("independently delivered deltas cannot extend finalized text before or after Step end, reopen or compaction", async () => {
+    const part = { assistantMessageID: "msg_a", ordinal: 0 }
+    const ended = { id: "msg_a", type: "assistant", agent: "god", content: [{ type: "text", text: "OK" }], time: { created: 1, completed: 4 } }
+    const checkpoint = { jobID: "cmp_done", revision: 1, boundary: { messageID: "msg_a", seq: 4 }, metrics: { excludedMessages: 1, excludedParts: 1, inputTokens: 10, retainedTokens: 4 } }
+    let watermark = 0
+    const h = await harness({ mode: "tracks", snapshot: sessionID => ({
+      sourceEpoch: "epoch_1", session: { id: sessionID },
+      messages: watermark === 0 ? [] : watermark === 4 ? [ended] : [{ ...checkpoint, id: "msg_checkpoint", type: "compaction", trigger: "manual", status: "completed", time: { created: 5 } }],
+      watermark: { type: "log.synced", aggregateID: sessionID, seq: watermark },
+    }) })
+    const send = async (type: string, data: Record<string, unknown>, seq?: number) => {
+      h.relay.pushEvent("ses_a", { type, data, ...(seq === undefined ? {} : { durable: { aggregateID: "ses_a", seq, version: 1 } }) })
+      await h.flush()
+      if (seq !== undefined) await h.runUntil(() => h.store.state().view?.watermark === seq)
+    }
+    const late = () => send("session.text.delta", { ...part, delta: "K" })
+    const text = () => textOf(h.store.state().view)
+    try {
+      await h.store.load()
+      await h.runUntil(() => h.store.state().sessions.length > 0)
+      await h.store.selectSession("ses_a")
+      await send("session.step.started", { assistantMessageID: "msg_a", agent: "god", model }, 1)
+      await send("session.text.started", part, 2)
+      await send("session.text.delta", { ...part, delta: "O" })
+      expect(text()).toEqual(["O"])
+      await send("session.text.ended", { ...part, text: "OK" }, 3)
+      expect(text()).toEqual(["OK"])
+      await late()
+      const beforeStepEnd = text()
+      await send("session.step.ended", { assistantMessageID: "msg_a" }, 4)
+      await late()
+      expect([beforeStepEnd, text()]).toEqual([["OK"], ["OK"]])
+      watermark = 4
+      await h.store.reloadMessages()
+      await late()
+      expect(text()).toEqual(["OK"])
+      await send("session.compaction.ended", checkpoint, 5)
+      await late()
+      expect(text()).toEqual([])
+      watermark = 5
+      await h.store.reloadMessages()
+      await late()
+      expect(text()).toEqual([])
+      const next = { assistantMessageID: "msg_b", ordinal: 0 }
+      await send("session.text.started", next, 6)
+      await send("session.text.delta", { ...next, delta: "K" })
+      expect(text()).toEqual(["K"])
+      expect(h.relay.requests.filter(request => request.operation === "session.prompt")).toHaveLength(0)
+    } finally { await h.stop() }
+  })
+
   test("a resync keeps the streamed text of an open part and appends later deltas once", async () => {
     let watermark = 10
     const content: readonly unknown[] = [{ type: "text", text: "" }]

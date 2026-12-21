@@ -11,14 +11,14 @@ export type SettingsPageInfo = {
 }
 export const settingsPages: readonly SettingsPageInfo[] = [
   { id: 49, slug: "appearance", title: "Appearance", icon: "sun", terms: "theme dark light system accent color density text size animations motion panel position launch", related: [] },
-  { id: 50, slug: "workspace", title: "Workspace", icon: "panel-left", terms: "autonomy sandbox permissions answers guardrails goal tool calls paste model reasoning", related: [71, 76, 75] },
-  { id: 51, slug: "notice", title: "Notifications", icon: "bell", terms: "alerts task input complete failed sound external push lock screen", related: [70] },
-  { id: 52, slug: "keys", title: "Keyboard shortcuts", icon: "key", terms: "commands new session focus bindings stop immediately", related: [69] },
+  { id: 50, slug: "workspace", title: "Workspace", icon: "panel-left", terms: "session autonomy sandbox permissions answers guardrails goal tool calls collapse long pastes model reasoning", related: [71, 76, 75] },
+  { id: 51, slug: "notice", title: "Notifications", icon: "bell", terms: "alerts attention task input complete failed sound external push lock screen", related: [70] },
+  { id: 52, slug: "keys", title: "Keyboard shortcuts", icon: "key", terms: "commands new session focus bindings emergency stop immediately", related: [69] },
   { id: 53, slug: "office", title: "Office", icon: "office", terms: "start view character labels follow speech bubbles motion rendering quality battery saver", related: [87] },
   { id: 54, slug: "models", title: "Models & providers", icon: "cpu", terms: "profile quota refresh interval speed reasoning effort variant accounts registry usage limits", related: [77, 129] },
   { id: 55, slug: "agents", title: "Agents & skills", icon: "team", terms: "activation project memory recall default agent conflict", related: [8, 95, 80] },
   { id: 56, slug: "voice", title: "Voice & audio", icon: "audio-lines", terms: "sounds cues audition persona output speaker preview", related: [112] },
-  { id: 57, slug: "meetings", title: "Meetings", icon: "microphone", terms: "recording transcript language source tab microphone follow history", related: [23, 24, 26, 113] },
+  { id: 57, slug: "meetings", title: "Meetings", icon: "microphone", terms: "recording transcript language source tab microphone follow history recap", related: [23, 24, 26, 113] },
   { id: 58, slug: "control", title: "Live Control", icon: "crosshair", terms: "pill reset takeover pause highlights stop mac", related: [31, 32, 115, 116] },
   { id: 59, slug: "machine", title: "Machine & pairing", icon: "monitor", terms: "backend shared dedicated wake remote access revoke devices", related: [67, 68] },
   { id: 60, slug: "tools", title: "Integrations", icon: "plug", terms: "plugins tools mcp servers dots browser profile chrome", related: [108] },
@@ -47,8 +47,8 @@ export function isManagementPage(id: number): boolean {
 
 export function settingsDestination(screen: number) {
   if (screen === 28 || screen === 29 || screen === 30 || screen === 46) return 56
-  if (screen === 67) return 63
-  if (screen === 68) return 59
+  if (screen === 65 || screen === 66 || screen === 67) return 63
+  if (screen === 64 || screen === 68) return 59
   return allSettingsPages.find((page) => page.id === screen)?.id
 }
 

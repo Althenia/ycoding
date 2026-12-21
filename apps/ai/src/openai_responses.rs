@@ -846,7 +846,7 @@ pub struct Parser {
     tools: Tools,
     tool_arguments: BTreeMap<LosslessString, LosslessString>,
     tool_items: Vec<JsonValue>,
-    settled_items: BTreeSet<LosslessString>,
+    incomplete_output: bool,
     settled_calls: BTreeSet<LosslessString>,
     hosted_items: BTreeSet<LosslessString>,
     lifecycle: Lifecycle,
@@ -927,6 +927,26 @@ fn same_function_item(left: &JsonValue, right: &JsonValue) -> bool {
             .is_some_and(|id| string(right, "call_id") == Some(id)),
     }
 }
+fn merge_function(items: &mut Vec<JsonValue>, item: &JsonValue) -> Result<(), Error> {
+    if let Some(prior) = items
+        .iter_mut()
+        .find(|prior| same_function_item(prior, item))
+    {
+        if ["call_id", "name", "arguments"].iter().any(|key| {
+            string(prior, key)
+                .zip(string(item, key))
+                .is_some_and(|(a, b)| a != b)
+        }) {
+            return Err(Error::output(
+                "OpenAI Responses changed a completed tool call",
+            ));
+        }
+        *prior = json::merge(prior, item);
+    } else {
+        items.push(item.clone());
+    }
+    Ok(())
+}
 impl Parser {
     fn phase_metadata(&self, id: &LosslessString) -> Option<JsonValue> {
         self.phases
@@ -940,6 +960,7 @@ impl Parser {
             .unwrap_or_else(|| "text-0".into());
         let previous = self.text.get(&id).cloned().unwrap_or_default();
         let text = string(event, "text")
+            .or_else(|| string(event, "refusal"))
             .cloned()
             .unwrap_or_else(|| previous.clone());
         let suffix = suffix(
@@ -1146,58 +1167,44 @@ impl Parser {
         }));
         Ok(())
     }
-    fn settle_tool(
-        &mut self,
-        item: &JsonValue,
-        fallback: Option<&JsonValue>,
-        events: &mut Vec<Event>,
-    ) -> Result<(), Error> {
-        let field = |key| string(item, key).or_else(|| fallback.and_then(|item| string(item, key)));
-        let call = field("call_id").filter(|id| !id.is_empty());
-        let item_id = function_item_id(item)
-            .or_else(|| fallback.and_then(function_item_id))
-            .or_else(|| {
-                self.tools
-                    .0
-                    .iter()
-                    .find(|(_, tool)| call == Some(&tool.id))
-                    .map(|(id, _)| id)
-            });
+    fn settle_tool(&mut self, item: &JsonValue, events: &mut Vec<Event>) -> Result<bool, Error> {
+        let call = string(item, "call_id").filter(|id| !id.is_empty());
+        let item_id = function_item_id(item).or_else(|| {
+            self.tools
+                .0
+                .iter()
+                .find(|(_, tool)| call == Some(&tool.id))
+                .map(|(id, _)| id)
+        });
         let Some(id) = item_id.or(call) else {
-            return Ok(());
+            return Ok(false);
         };
-        if !self.settled_items.insert(id.clone())
-            || field("status").is_some_and(|status| status.as_str() != Some("completed"))
-        {
-            return Ok(());
-        }
         let pending = self.tools.get(id);
-        let Some(call) = call
-            .or_else(|| pending.map(|tool| &tool.id))
-            .filter(|value| !value.is_empty())
-        else {
-            return Ok(());
+        let Some(call) = call.or_else(|| pending.map(|tool| &tool.id)) else {
+            return Ok(false);
         };
-        let Some(name) = field("name")
+        let Some(name) = string(item, "name")
             .or_else(|| pending.map(|tool| &tool.name))
             .filter(|value| !value.is_empty())
         else {
-            return Ok(());
+            return Ok(false);
         };
-        let Some(arguments) = field("arguments")
+        let final_args = self.tool_arguments.remove(id);
+        let arguments = string(item, "arguments").filter(|value| !value.is_empty());
+        if arguments
+            .zip(final_args.as_ref())
+            .is_some_and(|(a, b)| a != b)
+        {
+            return Err(Error::output(
+                "OpenAI Responses changed finalized tool arguments",
+            ));
+        }
+        let Some(arguments) = arguments
+            .or(final_args.as_ref())
+            .or_else(|| pending.map(|tool| &tool.input))
             .filter(|value| !value.is_empty())
-            .or_else(|| {
-                self.tool_arguments
-                    .get(id)
-                    .filter(|value| !value.is_empty())
-            })
-            .or_else(|| {
-                pending
-                    .map(|tool| &tool.input)
-                    .filter(|value| !value.is_empty())
-            })
         else {
-            return Ok(());
+            return Ok(false);
         };
         let tail = if let Some(tool) = pending {
             suffix(
@@ -1213,7 +1220,7 @@ impl Parser {
         events.extend(self.tools.append(&id, &tail)?);
         events.extend(self.tools.finish(&id, None));
         self.settled_calls.insert(call);
-        Ok(())
+        Ok(true)
     }
     fn output_done(
         &mut self,
@@ -1223,6 +1230,9 @@ impl Parser {
     ) -> Result<(), Error> {
         let kind = get(item, "type").and_then(json::text).unwrap_or("");
         let id = string(item, "id").filter(|value| !value.is_empty());
+        if matches!(kind, "message" | "function_call") && !allowed(item, "status", &["completed"]) {
+            self.incomplete_output = true;
+        }
         if kind == "message" {
             self.refused |= message_refusal(item);
             if let Some(id) = id {
@@ -1235,17 +1245,17 @@ impl Parser {
                     .iter()
                     .enumerate()
                 {
-                    if get(part, "type").and_then(json::text) == Some("output_text")
-                        && string(part, "text").is_some()
-                    {
+                    let key = match get(part, "type").and_then(json::text) {
+                        Some("output_text") => "text",
+                        Some("refusal") => "refusal",
+                        _ => continue,
+                    };
+                    if let Some(text) = string(part, key) {
                         self.text_done(
                             &json::object([
                                 ("item_id", s(id.clone())),
                                 ("content_index", JsonValue::Number(index as f64)),
-                                (
-                                    "text",
-                                    get(part, "text").cloned().unwrap_or(JsonValue::Null),
-                                ),
+                                ("text", s(text.clone())),
                             ]),
                             events,
                         )?;
@@ -1257,18 +1267,7 @@ impl Parser {
             return Ok(());
         }
         if kind == "function_call" {
-            if id.is_some() || string(item, "call_id").is_some_and(|id| !id.is_empty()) {
-                if let Some(prior) = self
-                    .tool_items
-                    .iter_mut()
-                    .find(|prior| same_function_item(prior, item))
-                {
-                    *prior = json::merge(prior, item);
-                } else {
-                    self.tool_items.push(item.clone());
-                }
-            }
-            return Ok(());
+            return merge_function(&mut self.tool_items, item);
         }
         if compaction(item) {
             self.compaction_seen = true;
@@ -1365,8 +1364,9 @@ impl Parser {
         }
         let mut events = Vec::new();
         match kind {
-            "response.output_text.delta" => {
+            "response.output_text.delta" | "response.refusal.delta" => {
                 if let Some(delta) = string(event, "delta").filter(|value| !value.is_empty()) {
+                    self.refused |= kind == "response.refusal.delta";
                     let id = text_id(event);
                     json::concat(self.text.entry(id.clone()).or_default(), delta);
                     let item = string(event, "item_id")
@@ -1406,13 +1406,16 @@ impl Parser {
             "response.content_part.added" | "response.content_part.done" => {
                 if let Some(part) = get(event, "part") {
                     self.refused |= refusal(part);
-                    if kind != "response.content_part.done"
-                        || get(part, "type").and_then(json::text) != Some("output_text")
-                    {
+                    if kind != "response.content_part.done" {
                         return Ok(events);
                     }
+                    let key = match get(part, "type").and_then(json::text) {
+                        Some("output_text") => "text",
+                        Some("refusal") => "refusal",
+                        _ => return Ok(events),
+                    };
                     let mut event = event.clone();
-                    if let Some(text) = get(part, "text") {
+                    if let Some(text) = get(part, key) {
                         json::set(&mut event, "text", text.clone());
                     }
                     self.text_done(&event, &mut events)?;
@@ -1513,10 +1516,10 @@ impl Parser {
                     self.output_done(item, false, &mut events)?;
                 }
             }
-            "response.refusal.delta" => {
-                self.refused |= string(event, "delta").is_some_and(json::nonblank)
+            "response.refusal.done" => {
+                self.refused = true;
+                self.text_done(event, &mut events)?;
             }
-            "response.refusal.done" => self.refused = true,
             "response.completed" | "response.incomplete" => {
                 let Some(response @ JsonValue::Object(_)) = get(event, "response") else {
                     return Err(Error::output(
@@ -1528,37 +1531,39 @@ impl Parser {
                         Error::output("OpenAI Responses terminal output is not an array")
                     })
                 })?;
-                let refused = self.refused || output.iter().any(message_refusal);
+                if get(response, "error").is_some_and(|error| !matches!(error, JsonValue::Null)) {
+                    return Err(Error::output(
+                        "OpenAI Responses completion contained an error",
+                    ));
+                }
                 let reason = get(response, "incomplete_details")
                     .and_then(|value| get(value, "reason"))
                     .and_then(json::text);
-                let completed = kind == "response.completed"
-                    && reason.is_none()
-                    && allowed(response, "status", &["completed"]);
-                let allow_calls = completed && !refused;
-                let mut tool_items = std::mem::take(&mut self.tool_items);
+                let prior = std::mem::take(&mut self.tool_items);
                 for item in output {
-                    if get(item, "type").and_then(json::text) == Some("function_call") {
-                        if allow_calls {
-                            let fallback = tool_items
-                                .iter()
-                                .position(|prior| same_function_item(prior, item))
-                                .map(|index| tool_items.remove(index));
-                            self.settle_tool(item, fallback.as_ref(), &mut events)?;
-                        }
-                    } else {
-                        self.output_done(item, true, &mut events)?;
-                    }
+                    self.output_done(item, true, &mut events)?;
                 }
-                if allow_calls {
-                    for item in &tool_items {
-                        self.settle_tool(item, None, &mut events)?;
+                let mut completed = kind == "response.completed"
+                    && reason.is_none()
+                    && allowed(response, "status", &["completed"])
+                    && !self.incomplete_output;
+                if completed && !self.refused {
+                    for item in prior {
+                        merge_function(&mut self.tool_items, &item)?;
+                    }
+                    let mut calls = Vec::new();
+                    for item in std::mem::take(&mut self.tool_items) {
+                        completed &= self.settle_tool(&item, &mut calls)?;
+                    }
+                    completed &= self.tools.0.is_empty() && self.tool_arguments.is_empty();
+                    if completed {
+                        events.extend(calls);
                     }
                 }
                 self.end_reasoning(&mut events);
                 self.flush_reasoning_encryption(&mut events);
                 let reason = match reason {
-                    _ if refused => FinishReason::ContentFilter,
+                    _ if self.refused => FinishReason::ContentFilter,
                     Some("max_output_tokens") => FinishReason::Length,
                     Some("content_filter") => FinishReason::ContentFilter,
                     _ if !completed => FinishReason::Incomplete,
