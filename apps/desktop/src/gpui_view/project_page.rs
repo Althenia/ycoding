@@ -442,6 +442,9 @@ fn empty_state(
         )
         .child(
             div()
+                .id("projects-empty-body")
+                .role(Role::Group)
+                .aria_label(copy.empty_body.to_owned())
                 .max_w(px(560.))
                 .text_size(px(14.))
                 .line_height(px(22.))

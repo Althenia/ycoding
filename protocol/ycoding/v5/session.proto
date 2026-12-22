@@ -571,6 +571,12 @@ enum Guardrail_ClosedReason {
   GUARDRAIL_CLOSEDREASON_EXPIRED = 2 [(ycoding.v5.domain_label) = "expired"];
 }
 
+enum Guardrail_DecidedBy {
+  GUARDRAIL_DECIDEDBY_DECISION_MODEL = 1 [(ycoding.v5.domain_label) = "decision-model"];
+  GUARDRAIL_DECIDEDBY_MANUAL = 2 [(ycoding.v5.domain_label) = "manual"];
+  GUARDRAIL_DECIDEDBY_COORDINATOR = 3 [(ycoding.v5.domain_label) = "coordinator"];
+}
+
 enum InstructionEntryValueTooLargeError__tag {
   INSTRUCTIONENTRYVALUETOOLARGEERROR__TAG_INSTRUCTIONENTRYVALUETOOLARGEERROR = 1 [(ycoding.v5.domain_label) = "InstructionEntryValueTooLargeError"];
 }
@@ -4390,6 +4396,7 @@ message Guardrail_Status_decisionsItem {
   optional Guardrail_Status_decisionsItem_ruleIDs ruleIDs = 8;
   optional Guardrail_Source source = 9;
   optional Guardrail_ClosedReason reason = 11;
+  optional Guardrail_DecidedBy decidedBy = 12;
 }
 
 message Guardrail_Status_decisionsItem_grades {
@@ -6855,6 +6862,7 @@ message SessionLogItemValue55_data {
   optional SessionLogItemValue55_data_ruleIDs ruleIDs = 8;
   optional Guardrail_Source source = 9;
   optional Guardrail_ClosedReason reason = 15;
+  optional Guardrail_DecidedBy decidedBy = 16;
   optional SessionLogItemValue55_data_actor actor = 11;
   optional LosslessString coordinatorSessionID = 12 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
   optional LosslessString groupID = 13;

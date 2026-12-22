@@ -10,6 +10,11 @@ test("built App opens provider authentication from the palette and resolves a fa
   const fixture = createProviderAuthFixture()
   const relay = await startRelayDouble({
     handler: (request) => {
+      if (request.operation === "coordination.list") return { ok: true, value: { data: [] } }
+      if (request.operation === "meeting.capabilities")
+        return { ok: true, value: { enabled: false, configured: false, providers: [] } }
+      if (request.operation === "session.interaction.status")
+        return { ok: true, value: { data: { state: "unavailable" } } }
       if (!request.operation.startsWith("provider.auth.")) return "default"
       if (request.operation === "provider.auth.begin") fixture.failRead()
       const outcome = fixture.request(request.operation, request.input)
@@ -37,8 +42,8 @@ test("built App opens provider authentication from the palette and resolves a fa
     }
     const choose = async (label: string, option: string) => {
       await page.evaluate(`document.querySelector('dialog[aria-label="Connect provider"] button[aria-label=${JSON.stringify(label)}]').click()`)
-      await wait(`[...document.querySelectorAll('[role=option]')].some(item=>item.textContent.includes(${JSON.stringify(option)}))`)
-      await page.evaluate(`[...document.querySelectorAll('[role=option]')].find(item=>item.textContent.includes(${JSON.stringify(option)})).click()`)
+      await wait(`[...document.querySelectorAll('[role=option]')].some(item=>item.textContent.trim()===${JSON.stringify(option)})`)
+      await page.evaluate(`[...document.querySelectorAll('[role=option]')].find(item=>item.textContent.trim()===${JSON.stringify(option)}).click()`)
       await wait(`document.querySelector('dialog[aria-label="Connect provider"] button[aria-label=${JSON.stringify(label)}]').textContent.includes(${JSON.stringify(option)})`)
     }
     await page.navigate(`${relay.httpURL}/remote/session?session_id=ses_a&device_id=dev_1`)

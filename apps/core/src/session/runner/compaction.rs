@@ -52,6 +52,29 @@ pub(super) struct GateInput<'a> {
     pub downstream: Option<context_pressure::Downstream>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CompactionBudget {
+    pub context_window: i64,
+    pub token_ratio: f64,
+    pub overhead_tokens: i64,
+}
+
+impl Default for CompactionBudget {
+    fn default() -> Self {
+        Self {
+            context_window: 0,
+            token_ratio: 1.0,
+            overhead_tokens: 0,
+        }
+    }
+}
+
+struct InputSample {
+    pressure: i64,
+    token_ratio: f64,
+    overhead_tokens: i64,
+}
+
 struct MandatoryBudget {
     force: bool,
     context_window: i64,
@@ -90,17 +113,39 @@ impl Local {
             context_safety_margin_tokens: policy.context_safety_margin_tokens,
         };
         let estimate = compaction_gate::estimated_provider_input_tokens(input.request);
-        let (pressure, capabilities) =
+        let overhead_tokens = context_pressure::estimated_overhead_tokens(
+            &input.request.system,
+            &input.request.tools,
+        );
+        let (sample, capabilities) =
             match context_pressure::Window::of(&input.request.model.route.id) {
                 context_pressure::Window::Downstream => {
-                    context_pressure::downstream_budget(capabilities, estimate, input.downstream)
+                    let (pressure, capabilities) = context_pressure::downstream_budget(
+                        capabilities,
+                        estimate,
+                        input.downstream,
+                    );
+                    (
+                        InputSample {
+                            pressure,
+                            token_ratio: 1.0,
+                            overhead_tokens,
+                        },
+                        capabilities,
+                    )
                 }
                 context_pressure::Window::Request => (
-                    self.latest_provider_input_pressure(&input, estimate)
+                    self.latest_provider_input_sample(&input, estimate, overhead_tokens)
                         .await?,
                     capabilities,
                 ),
             };
+        let pressure = sample.pressure;
+        let compaction_budget = CompactionBudget {
+            context_window: capabilities.context_window_tokens,
+            token_ratio: sample.token_ratio,
+            overhead_tokens: sample.overhead_tokens,
+        };
         let cap = context_pressure::hard_input_cap_tokens(&capabilities);
         if cap <= 0 {
             return Ok(Gate::Exceeded(budget_error(0, cap)));
@@ -182,7 +227,8 @@ impl Local {
                                 .await;
                             match admitted {
                                 Ok(Some(job)) => {
-                                    let settled = self.settle(&input, &job).await?;
+                                    let settled =
+                                        self.settle(&input, &job, compaction_budget).await?;
                                     if settled.status.as_str() == Some("ended") {
                                         return Ok(Gate::Restart);
                                     }
@@ -235,7 +281,7 @@ impl Local {
         }
         let pending = services.store.compaction_pending(&input.session.id).await?;
         if let Some(existing) = pending.first() {
-            let _ = self.settle(&input, existing).await?;
+            let _ = self.settle(&input, existing, compaction_budget).await?;
             return Ok(Gate::Restart);
         }
         let target =
@@ -306,7 +352,7 @@ impl Local {
             Err(compaction_job::CompactionError::Store(failure)) => return Err(failure.into()),
             Err(failure) => return Err(error("compaction.admission", &failure.to_string())),
         };
-        let settled = self.settle(&input, &admitted).await?;
+        let settled = self.settle(&input, &admitted, compaction_budget).await?;
         let retryable = match settled.status.as_str() {
             Some("failed") => matches!(
                 settled.error_code.as_ref().and_then(|code| code.as_str()),
@@ -320,11 +366,17 @@ impl Local {
         Ok(Gate::Restart)
     }
 
-    async fn latest_provider_input_pressure(
+    async fn latest_provider_input_sample(
         &self,
         input: &GateInput<'_>,
         estimate: i64,
-    ) -> Result<i64, Error> {
+        overhead_tokens: i64,
+    ) -> Result<InputSample, Error> {
+        let fallback = InputSample {
+            pressure: estimate,
+            token_ratio: 1.0,
+            overhead_tokens,
+        };
         let raw_estimate = context_pressure::estimated_input_tokens(context_pressure::Usage {
             system: &input.request.system,
             tools: &input.request.tools,
@@ -351,7 +403,7 @@ impl Local {
                 _ => None,
             })
         else {
-            return Ok(estimate);
+            return Ok(fallback);
         };
         let message = assistant.id.clone();
         let covered = self
@@ -366,7 +418,7 @@ impl Local {
             })
             .await?;
         if !covered {
-            return Ok(estimate);
+            return Ok(fallback);
         }
         let is_subscription =
             cache_diagnostics::subscription_context(&input.request.model.route.id)
@@ -405,7 +457,7 @@ impl Local {
             }
         };
         let Some(provider_input) = provider_input.filter(|value| *value > 0) else {
-            return Ok(estimate);
+            return Ok(fallback);
         };
         if pruned {
             let resolved = input.request.resolved();
@@ -414,7 +466,7 @@ impl Local {
                 .iter()
                 .any(|message| message.id.as_ref() == Some(assistant.id.as_lossless()));
             if !present {
-                return Ok(estimate);
+                return Ok(fallback);
             }
         }
         let estimate_before = input
@@ -429,12 +481,21 @@ impl Local {
                 };
                 compaction_gate::estimated_provider_input_tokens(&prefix)
             });
-        Ok(context_pressure::calibrated_input_pressure(
+        let token_ratio = context_pressure::provider_token_ratio(
             context_pressure::Window::Request,
-            estimate,
             Some(provider_input),
             estimate_before,
-        ))
+        );
+        Ok(InputSample {
+            pressure: context_pressure::calibrated_input_pressure(
+                context_pressure::Window::Request,
+                estimate,
+                Some(provider_input),
+                estimate_before,
+            ),
+            token_ratio,
+            overhead_tokens,
+        })
     }
 
     fn advisory_boundary(
@@ -725,9 +786,14 @@ impl Local {
         Ok(boundaries)
     }
 
-    async fn settle(&self, input: &GateInput<'_>, job: &Job) -> Result<Job, Error> {
+    async fn settle(
+        &self,
+        input: &GateInput<'_>,
+        job: &Job,
+        budget: CompactionBudget,
+    ) -> Result<Job, Error> {
         match self
-            .run_compaction(input.session, input.selection, job)
+            .run_compaction(input.session, input.selection, job, Some(budget))
             .await
         {
             Ok(settled) => Ok(settled),
@@ -741,11 +807,13 @@ impl Local {
         owner: &session::Info,
         selection: &model::Ref,
         job: &Job,
+        budget: Option<CompactionBudget>,
     ) -> Result<Job, compaction_job::CompactionError> {
         let runner = self.clone();
         let owner = owner.clone();
         let selection = selection.clone();
         let job = job.clone();
+        let budget = budget.unwrap_or_default();
         let (tx, rx) = futures_channel::oneshot::channel();
         crate::exec::spawn(async move {
             let outcome = async move {
@@ -763,7 +831,8 @@ impl Local {
                 }
                 let started = std::time::Instant::now();
                 let result =
-                    Box::pin(runner.execute_compaction(&owner, &selection, &job, &id)).await;
+                    Box::pin(runner.execute_compaction(&owner, &selection, &job, &id, budget))
+                        .await;
                 ycoding_store::analytics::operations::record(
                     ycoding_store::analytics::operations::Metric::CompactionMicros,
                     started.elapsed().as_micros().min(u64::MAX as u128) as u64,
@@ -809,6 +878,7 @@ impl Local {
         selection: &model::Ref,
         job: &Job,
         id: &session_compaction::Id,
+        budget: CompactionBudget,
     ) -> Result<Job, compaction_job::CompactionError> {
         let services = &self.0.services;
         let attribution = Attribution::explicit(
@@ -860,6 +930,9 @@ impl Local {
                     job: &job,
                     policy,
                     helper_context_window: resolved.map(|(helper, _)| helper.context_window),
+                    context_window: budget.context_window,
+                    token_ratio: budget.token_ratio,
+                    overhead_tokens: budget.overhead_tokens,
                     generate: resolved.map(|_| generate),
                     live_state: live,
                 })

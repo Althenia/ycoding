@@ -130,6 +130,7 @@ export function buildCueRequest(
     readonly moment?: CueMoment
   },
 ): AuditionRequest | undefined {
+  if (preferences.cue === "off") return undefined
   const cue = overrides?.cue ?? preferences.cue
   if (cue === "off") return undefined
   return { key, route: "cue", cue, moment: overrides?.moment ?? "listen" }
@@ -235,7 +236,10 @@ export function createVoicePreviewController(options: {
     const request = override ?? (options.isCueMode()
       ? buildCueRequest(options.draft(), key, { moment: options.moment() })
       : buildSpeechRequest(options.draft(), key, options.readiness()))
-    if (!request) return
+    if (!request || (request.route === "cue" && options.draft().cue === "off")) {
+      cancel()
+      return
+    }
     if (request.route !== "cue") options.onCueMode?.(false)
     if (request.route === "device" && !request.voice) {
       setPendingDisclosure(undefined)
@@ -347,7 +351,7 @@ export function createVoicePreviewController(options: {
     cueRenderGeneration++
     const generation = cueRenderGeneration
     setLevels(undefined)
-    if (cue === "off" || typeof OfflineAudioContext === "undefined") return
+    if (cue === "off" || options.draft().cue === "off" || typeof OfflineAudioContext === "undefined") return
     void renderCue(cue, selectedMoment).then((buffer) => {
       if (generation === cueRenderGeneration && isStillActive()) {
         setLevels(cueLevels(buffer, bars))
@@ -602,7 +606,7 @@ export function VoiceAudioPanel(props: { readonly initial?: VoicePreferences; re
   }
   const choiceRow = (row: Row, selected: boolean, key: string, change: Partial<VoicePreferences>, onPreview: () => void, muted = false) => {
     const rowCloudBlocked = () => tab() !== "sounds" && cloudBlocked()
-    const rowDisabled = () => muted || (tab() === "persona" && draft().source === "device" && !speaks())
+    const rowDisabled = () => muted || (tab() === "sounds" && draft().cue === "off") || (tab() === "persona" && draft().source === "device" && !speaks())
     return (
     <div class="voice-lab__choice" data-selected={String(selected)}>
       <button

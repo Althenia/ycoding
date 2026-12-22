@@ -75,9 +75,11 @@ describe("web design contract inventory", () => {
     const page = await requireBrowser().openPage()
     for (const scenario of REMOTE_SCENARIOS) {
       await page.setViewport(scenario.viewport, 900)
-      await page.navigate(`${url("/verify/remote.html")}?scenario=${scenario.name}-${scenario.viewport}`)
-      for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.documentElement.dataset.theme === ${JSON.stringify(scenario.theme)} && (document.querySelector('.app') !== null || document.querySelector('main.sign-in') !== null)`); attempt += 1) await Bun.sleep(50)
+      const expectedScenario = `${scenario.name}-${scenario.viewport}`
+      await page.navigate(`${url("/verify/remote.html")}?scenario=${expectedScenario}`)
+      for (let attempt = 0; attempt < 50 && !await page.evaluate(`new URLSearchParams(location.search).get("scenario") === ${JSON.stringify(expectedScenario)} && document.documentElement.dataset.theme === ${JSON.stringify(scenario.theme)} && (document.querySelector('.app') !== null || document.querySelector('main.sign-in') !== null)`); attempt += 1) await Bun.sleep(50)
       const state = await page.evaluate(`(() => ({
+        scenario: new URLSearchParams(location.search).get("scenario"),
         theme: document.documentElement.dataset.theme ?? "",
         background: getComputedStyle(document.documentElement).getPropertyValue("--yc-plane-canvas").trim(),
         ink: getComputedStyle(document.documentElement).getPropertyValue("--yc-ink").trim(),
@@ -87,7 +89,8 @@ describe("web design contract inventory", () => {
         sessionID: new URLSearchParams(location.search).get("session_id"),
         deviceID: new URLSearchParams(location.search).get("device_id"),
         signIn: document.querySelector("main.sign-in") !== null,
-      }))()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, theme: (decodeString)(record["theme"]), background: (decodeString)(record["background"]), ink: (decodeString)(record["ink"]), overflow: (decodeBoolean)(record["overflow"]), path: (decodeString)(record["path"]), pathname: (decodeString)(record["pathname"]), sessionID: (decodeNullable(decodeString))(record["sessionID"]), deviceID: (decodeNullable(decodeString))(record["deviceID"]), signIn: (decodeBoolean)(record["signIn"]) } })
+      }))()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, scenario: (decodeNullable(decodeString))(record["scenario"]), theme: (decodeString)(record["theme"]), background: (decodeString)(record["background"]), ink: (decodeString)(record["ink"]), overflow: (decodeBoolean)(record["overflow"]), path: (decodeString)(record["path"]), pathname: (decodeString)(record["pathname"]), sessionID: (decodeNullable(decodeString))(record["sessionID"]), deviceID: (decodeNullable(decodeString))(record["deviceID"]), signIn: (decodeBoolean)(record["signIn"]) } })
+      expect({ id: scenario.id, scenario: state.scenario }).toEqual({ id: scenario.id, scenario: expectedScenario })
       expect({ id: scenario.id, theme: state.theme }).toEqual({ id: scenario.id, theme: scenario.theme })
       expect(state.background).not.toBe("")
       expect(state.ink).not.toBe("")

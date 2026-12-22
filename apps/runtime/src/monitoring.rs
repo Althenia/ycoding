@@ -3,7 +3,7 @@ use crate::{
     dispatch::{Failure, Invocation},
     ids, liveness, monitoring_provider,
 };
-use ycoding_core::ycoding_store::analytics::operations;
+use ycoding_core::{observability::memory, ycoding_store::analytics::operations};
 use ycoding_protocol::v5;
 
 const MAX_INTEGER: u64 = 9_007_199_254_740_991;
@@ -53,6 +53,10 @@ pub async fn get(
             v5::MonitoringState::Healthy as i32
         },
         observed_at_ms: now,
+        rss_bytes: memory::resident_bytes().map(number).transpose()?,
+        cpu_pct: memory::cpu_percent_since_last_reading()
+            .map(finite)
+            .transpose()?,
     };
     let mut historical = v5::MonitoringHistorical {
         availability: v5::MonitoringAvailability::Unavailable as i32,

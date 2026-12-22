@@ -60,6 +60,7 @@ export type IconName =
   | "steer"
   | "queue"
   | "panel-left"
+  | "panel-left-right-dashed"
   | "at"
   | "hash"
   | "slash"
@@ -154,6 +155,7 @@ const paths: Record<IconName, readonly string[]> = {
   steer: ["M5 4.5v7a4 4 0 0 0 4 4h10", "M15 11.5l4 4-4 4"],
   queue: ["M4 5h12", "M4 10h12", "M4 15h7", "M17 12v7", "M14 16l3 3 3-3"],
   "panel-left": ["M4 5h16v14H4z", "M9.5 5v14"],
+  "panel-left-right-dashed": ["M15 10V9", "M15 15v-1", "M15 21v-2", "M15 5V3", "M9 10V9", "M9 15v-1", "M9 21v-2", "M9 5V3", "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"],
   plug: ["M9 3v5", "M15 3v5", "M6 8h12v3a6 6 0 0 1-12 0z", "M12 17v4"],
   server: ["M4 4h16v7H4z", "M4 13h16v7H4z", "M8 7.5h.01", "M8 16.5h.01"],
   diff: ["M6 7h12M12 1v12M6 19h12"],

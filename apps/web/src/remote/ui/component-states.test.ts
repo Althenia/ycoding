@@ -456,4 +456,14 @@ describe("component-states model (screens 130-135)", () => {
     expect(css).toContain("@media (prefers-reduced-motion: reduce)")
     expect(css).toContain("animation: none")
   })
+
+  test("#135 swatches stay in one 4-column row on tablet and desktop above 760px and stack to 1 column on phone", () => {
+    const css = readFileSync(join(import.meta.dir, "component-states.css"), "utf8")
+    const swatches = css.match(/\.component-state__swatches\s*\{([^}]*)\}/)?.[1] ?? ""
+    const phone = css.match(/@media\s*\(max-width:\s*760px\)\s*\{([\s\S]*)\}\s*$/)?.[1] ?? ""
+
+    expect(swatches).toContain("grid-template-columns: repeat(4, minmax(0, 1fr))")
+    expect(phone).toContain(".component-state__swatches")
+    expect(phone).toContain("grid-template-columns: minmax(0, 1fr)")
+  })
 })

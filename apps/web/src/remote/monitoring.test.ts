@@ -26,3 +26,33 @@ test("monitoring preserves evidence dimensions without requiring a baseline buil
   const result = readMonitoring({ scope: "machine", live: { state: "healthy", observedAtMs: 10 }, historical: { availability: "fresh", rows: [row], incidents: [incident], regressions: [regression] } })
   expect(result?.historical).toMatchObject({ rows: [row], incidents: [incident], regressions: [regression] })
 })
+
+test("monitoring preserves optional live rssBytes and cpuPct, keeps zero values, and rejects malformed values", () => {
+  const withMetrics = readMonitoring({
+    scope: "machine",
+    live: { state: "healthy", observedAtMs: 100, rssBytes: 402_653_184, cpuPct: 6.8 },
+    historical: { availability: "fresh" },
+  })
+  expect(withMetrics?.live).toEqual({ state: "healthy", observedAtMs: 100, rssBytes: 402_653_184, cpuPct: 6.8 })
+
+  const withZeros = readMonitoring({
+    scope: "machine",
+    live: { state: "healthy", observedAtMs: 100, rssBytes: 0, cpuPct: 0 },
+    historical: { availability: "fresh" },
+  })
+  expect(withZeros?.live).toEqual({ state: "healthy", observedAtMs: 100, rssBytes: 0, cpuPct: 0 })
+
+  const withoutMetrics = readMonitoring({
+    scope: "machine",
+    live: { state: "healthy", observedAtMs: 100 },
+    historical: { availability: "fresh" },
+  })
+  expect(withoutMetrics?.live).toEqual({ state: "healthy", observedAtMs: 100 })
+  expect("rssBytes" in (withoutMetrics?.live ?? {})).toBe(false)
+  expect("cpuPct" in (withoutMetrics?.live ?? {})).toBe(false)
+
+  expect(readMonitoring({ scope: "machine", live: { state: "healthy", observedAtMs: 100, rssBytes: -1 }, historical: { availability: "fresh" } })).toBeUndefined()
+  expect(readMonitoring({ scope: "machine", live: { state: "healthy", observedAtMs: 100, rssBytes: 1.5 }, historical: { availability: "fresh" } })).toBeUndefined()
+  expect(readMonitoring({ scope: "machine", live: { state: "healthy", observedAtMs: 100, cpuPct: Number.NaN }, historical: { availability: "fresh" } })).toBeUndefined()
+  expect(readMonitoring({ scope: "machine", live: { state: "healthy", observedAtMs: 100, cpuPct: "6.8" }, historical: { availability: "fresh" } })).toBeUndefined()
+})

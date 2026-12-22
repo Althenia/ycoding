@@ -269,6 +269,7 @@ impl RenderOnce for Page {
                     .id("team-read-status")
                     .debug_selector(|| "team-read-status".into())
                     .role(role)
+                    .aria_label(label.clone())
                     .text_size(px(14.))
                     .text_color(rgb(palette.secondary_ink))
                     .child(label),

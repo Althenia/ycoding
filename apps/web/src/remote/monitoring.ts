@@ -2,7 +2,12 @@ type Availability = "unavailable" | "fresh" | "stale"
 
 export type Monitoring = {
   readonly scope: "machine"
-  readonly live: { readonly state: "healthy" | "stalled"; readonly observedAtMs: number }
+  readonly live: {
+    readonly state: "healthy" | "stalled"
+    readonly observedAtMs: number
+    readonly rssBytes?: number
+    readonly cpuPct?: number
+  }
   readonly provider?: { readonly availability: Availability; readonly generatedAtMs?: number; readonly windowStartMs?: number; readonly samples?: number; readonly completed?: number; readonly failed?: number; readonly cancelled?: number; readonly firstTokenSamples?: number; readonly firstTokenP95Ms?: number; readonly totalSamples?: number; readonly totalP95Ms?: number; readonly generationSamples?: number; readonly generationTokensPerSecond?: number }
   readonly tasks?: { readonly availability: Availability; readonly generatedAtMs?: number; readonly windowStartMs?: number; readonly samples?: number; readonly nonterminal?: number; readonly completed?: number; readonly failed?: number; readonly cancelled?: number; readonly lost?: number; readonly unknown?: number }
   readonly historical: {
@@ -52,14 +57,21 @@ export function readMonitoring(value: unknown): Monitoring | undefined {
   if (!record(value) || value.scope !== "machine" || !record(value.live) || !record(value.historical) || !optional(value.provider, provider) || !optional(value.tasks, tasks)) return undefined
   const live = value.live
   const h = value.historical
-  if ((live.state !== "healthy" && live.state !== "stalled") || !count(live.observedAtMs) || !availability(h.availability) ||
+  if ((live.state !== "healthy" && live.state !== "stalled") || !count(live.observedAtMs) ||
+    !optional(live.rssBytes, count) || !optional(live.cpuPct, (item): item is number => number(item) && item >= 0) ||
+    !availability(h.availability) ||
     !optional(h.generatedAtMs, count) || !optional(h.windowStartMs, count) || !optional(h.runtimeGeneration, count) ||
     !optional(h.version, string) || !optional(h.build, string) || !optional(h.droppedSamples, count)) return undefined
   const rows = items(h.rows, row)
   const incidents = items(h.incidents, incident)
   const regressions = items(h.regressions, regression)
   if (!rows || !incidents || !regressions) return undefined
-  return { ...(value.provider === undefined ? {} : { provider: value.provider }), ...(value.tasks === undefined ? {} : { tasks: value.tasks }), scope: "machine", live: { state: live.state, observedAtMs: live.observedAtMs }, historical: {
+  return { ...(value.provider === undefined ? {} : { provider: value.provider }), ...(value.tasks === undefined ? {} : { tasks: value.tasks }), scope: "machine", live: {
+    state: live.state,
+    observedAtMs: live.observedAtMs,
+    ...(live.rssBytes === undefined ? {} : { rssBytes: live.rssBytes }),
+    ...(live.cpuPct === undefined ? {} : { cpuPct: live.cpuPct }),
+  }, historical: {
     availability: h.availability, generatedAtMs: h.generatedAtMs, windowStartMs: h.windowStartMs, runtimeGeneration: h.runtimeGeneration,
     version: h.version, build: h.build, droppedSamples: h.droppedSamples, rows, incidents, regressions,
   } }

@@ -5,7 +5,7 @@ use super::{
         self, Candidate, ContextItem, ContextItemKind, CoveredThrough, Manifest, ModelTokens,
         ProtectedStateEntry, RollingSummary, RuntimeEvidence, ValidationInput,
     },
-    context_pressure::{estimate_json, strip_media},
+    context_pressure::{estimate_json, scale_tokens, strip_media},
     model_history::{self, checkpoint_entry},
     skill_status,
     store::Service,
@@ -31,18 +31,24 @@ pub struct LiveState {
 
 pub type LoadLiveState = Arc<dyn Fn(&session::Id) -> Result<LiveState, Failure> + Send + Sync>;
 
+pub const TAIL_BUDGET_PERCENT: i64 = 20;
+
 pub struct Input<'a, 'g> {
     pub store: &'a Service,
     pub job: &'a Job,
     pub policy: &'a Resolved,
     pub helper_context_window: Option<i64>,
+    pub context_window: i64,
+    pub token_ratio: f64,
+    pub overhead_tokens: i64,
     pub generate: Option<Generate<'g>>,
     pub live_state: LoadLiveState,
 }
 
 struct History {
     seqs: Vec<i64>,
-    suffix_units: Vec<usize>,
+    units: Vec<usize>,
+    team_views: Vec<bool>,
     input_tokens: i64,
 }
 
@@ -55,27 +61,39 @@ fn json_units(value: &JsonValue) -> usize {
 }
 
 impl History {
-    fn new(entries: impl Iterator<Item = (i64, JsonValue)>) -> Self {
+    fn new(entries: impl Iterator<Item = (i64, JsonValue, bool)>) -> Self {
         let mut measured = entries
-            .map(|(seq, value)| (seq, json_units(&value)))
+            .map(|(seq, value, team_view)| (seq, json_units(&value), team_view))
             .collect::<Vec<_>>();
-        measured.sort_by_key(|(seq, _)| *seq);
-        let mut suffix_units = vec![0; measured.len() + 1];
-        for index in (0..measured.len()).rev() {
-            suffix_units[index] = suffix_units[index + 1] + measured[index].1;
-        }
-        let input_units = 2 + suffix_units[0] + measured.len().saturating_sub(1);
+        measured.sort_by_key(|(seq, _, _)| *seq);
+        let total_units = measured.iter().map(|(_, units, _)| *units).sum::<usize>();
+        let input_units = 2 + total_units + measured.len().saturating_sub(1);
         Self {
-            seqs: measured.iter().map(|(seq, _)| *seq).collect(),
-            suffix_units,
+            seqs: measured.iter().map(|(seq, _, _)| *seq).collect(),
+            units: measured.iter().map(|(_, units, _)| *units).collect(),
+            team_views: measured
+                .iter()
+                .map(|(_, _, team_view)| *team_view)
+                .collect(),
             input_tokens: tokens(input_units),
         }
     }
 
     fn retained_with(&self, checkpoint: &JsonValue, through: i64) -> i64 {
         let first = self.seqs.partition_point(|seq| *seq <= through);
-        let retained = self.seqs.len() - first;
-        tokens(2 + json_units(checkpoint) + self.suffix_units[first] + retained)
+        let newest_team_view = (first..self.seqs.len())
+            .rev()
+            .find(|&index| self.team_views[index]);
+        let mut retained_units = 0_usize;
+        let mut retained_count = 0_usize;
+        for index in first..self.seqs.len() {
+            if self.team_views[index] && Some(index) != newest_team_view {
+                continue;
+            }
+            retained_units += self.units[index];
+            retained_count += 1;
+        }
+        tokens(2 + json_units(checkpoint) + retained_units + retained_count)
     }
 
     fn retained_tokens(&self, summary: &str, through: i64) -> i64 {
@@ -119,6 +137,8 @@ fn prepare(
     job: &Job,
     session: &session::Id,
     keep_recent_messages: i64,
+    context_window: i64,
+    token_ratio: f64,
 ) -> Result<Prepared, Failure> {
     let snapshot = store
         .client
@@ -219,13 +239,26 @@ fn prepare(
         return Err(Failure::ContextLimitUnresolved);
     }
     let first = items.partition_point(|item| item.terminal_seq <= covered);
+    let uncovered = &items[first..];
+    let uncovered_team_views = uncovered
+        .iter()
+        .map(|item| {
+            decoded
+                .binary_search_by_key(&item.terminal_seq, |(seq, _)| *seq)
+                .ok()
+                .is_some_and(|index| model_history::is_team_view(&decoded[index].1))
+        })
+        .collect::<Vec<_>>();
     let initial_tail = select_tail(
-        &items[first..].iter().collect::<Vec<_>>(),
+        &uncovered.iter().collect::<Vec<_>>(),
+        &uncovered_team_views,
         job.trigger.as_str(),
         keep_recent_messages,
+        context_window,
         job.target_max_input_tokens.unwrap_or(0),
+        token_ratio,
     );
-    let sources = items[first..]
+    let sources = uncovered
         .iter()
         .map(|item| {
             Source::new(
@@ -240,11 +273,13 @@ fn prepare(
             )
         })
         .collect::<Vec<_>>();
-    let history = History::new(
-        selected_before
-            .iter()
-            .map(|entry| (entry.seq, entry.message.encode())),
-    );
+    let history = History::new(selected_before.iter().map(|entry| {
+        (
+            entry.seq,
+            entry.message.encode(),
+            model_history::is_team_view(&entry.message),
+        )
+    }));
     Ok(Prepared {
         items,
         decoded,
@@ -319,12 +354,31 @@ pub async fn manifest(input: Input<'_, '_>) -> Result<Manifest, Failure> {
             .map_err(|_| Failure::MigrationFailed)?,
     )
     .map_err(|_| Failure::MigrationFailed)?;
+    let token_ratio = if input.token_ratio.is_finite() {
+        input.token_ratio.max(1.0)
+    } else {
+        1.0
+    };
+    let overhead_tokens = input.overhead_tokens.max(0);
+    let context_window = input.context_window;
     let prepared = {
         let store = input.store.clone();
         let job = job.clone();
         let session = session.clone();
         let keep_recent = input.policy.keep_recent_messages;
-        Arc::new(blocking(move || prepare(&store, &job, &session, keep_recent)).await??)
+        Arc::new(
+            blocking(move || {
+                prepare(
+                    &store,
+                    &job,
+                    &session,
+                    keep_recent,
+                    context_window,
+                    token_ratio,
+                )
+            })
+            .await??,
+        )
     };
     let max_input_tokens = match input.generate {
         Some(_) => job.target_max_input_tokens.unwrap_or(0).min(
@@ -345,7 +399,19 @@ pub async fn manifest(input: Input<'_, '_>) -> Result<Manifest, Failure> {
     let accepts: Accepts = {
         let prepared = prepared.clone();
         Arc::new(move |summary, through| {
-            prepared.history.retained_tokens(summary, through) < prepared.history.input_tokens
+            scale_tokens(
+                prepared
+                    .history
+                    .retained_tokens(summary, through)
+                    .saturating_add(overhead_tokens),
+                token_ratio,
+            ) < scale_tokens(
+                prepared
+                    .history
+                    .input_tokens
+                    .saturating_add(overhead_tokens),
+                token_ratio,
+            )
         })
     };
     let mandatory = job.trigger.as_str() == Some("mandatory");
@@ -419,7 +485,26 @@ pub async fn manifest(input: Input<'_, '_>) -> Result<Manifest, Failure> {
     };
     let live = live.expect("live state loaded before finalization");
     let job = job.clone();
-    blocking(move || validate(&state.prepared, &job, tail, &state.last, live, &summary)).await?
+    blocking(move || {
+        validate(
+            &state.prepared,
+            &job,
+            tail,
+            &state.last,
+            live,
+            &summary,
+            TokenScale {
+                ratio: token_ratio,
+                overhead_tokens,
+            },
+        )
+    })
+    .await?
+}
+
+struct TokenScale {
+    ratio: f64,
+    overhead_tokens: i64,
 }
 
 fn validate(
@@ -429,11 +514,24 @@ fn validate(
     last: &Source,
     live: LiveState,
     summary: &str,
+    scale: TokenScale,
 ) -> Result<Manifest, Failure> {
     let summary_through = last.terminal_seq;
+    let input_tokens = scale_tokens(
+        prepared
+            .history
+            .input_tokens
+            .saturating_add(scale.overhead_tokens),
+        scale.ratio,
+    );
+    let retained_tokens = scale_tokens(
+        prepared
+            .history
+            .retained_tokens(summary, summary_through)
+            .saturating_add(scale.overhead_tokens),
+        scale.ratio,
+    );
     if let Some(anchor) = &prepared.checkpoint_anchor {
-        let input_tokens = prepared.history.input_tokens;
-        let retained_tokens = prepared.history.retained_tokens(summary, summary_through);
         if retained_tokens >= input_tokens {
             return Err(Failure::ContextLimitUnresolved);
         }
@@ -495,8 +593,8 @@ fn validate(
             digest: last.digest.as_str().into(),
         }),
         model_tokens: Some(ModelTokens {
-            before: prepared.history.input_tokens,
-            after: prepared.history.retained_tokens(summary, summary_through),
+            before: input_tokens,
+            after: retained_tokens,
         }),
     });
     match validated {
@@ -521,23 +619,46 @@ fn validate(
 
 fn select_tail(
     uncovered: &[&ContextItem],
+    is_team_view: &[bool],
     trigger: Option<&str>,
     keep_recent_messages: i64,
+    context_window: i64,
     target_max_input_tokens: i64,
+    token_ratio: f64,
 ) -> usize {
     if trigger == Some("mandatory") {
         return 0;
     }
     let max_tail = (keep_recent_messages.max(0) as usize).min(uncovered.len().saturating_sub(1));
-    if max_tail == 0 || target_max_input_tokens <= 0 {
+    if max_tail == 0 || (context_window <= 0 && target_max_input_tokens <= 0) {
         return max_tail;
     }
-    let tail_budget = target_max_input_tokens / 2;
+    let tail_budget = if context_window > 0 {
+        context_window * TAIL_BUDGET_PERCENT / 100
+    } else {
+        target_max_input_tokens * TAIL_BUDGET_PERCENT / 70
+    };
     let mut kept_tokens = 0_i64;
     let mut kept = 0_usize;
-    for item in uncovered.iter().rev().take(max_tail) {
-        let next = kept_tokens.saturating_add(item.tokens.max(0));
-        if next > tail_budget {
+    let mut saw_team_view = false;
+    for (item, &team_view) in uncovered
+        .iter()
+        .zip(is_team_view.iter())
+        .rev()
+        .take(max_tail)
+    {
+        let item_tokens = if team_view {
+            if saw_team_view {
+                0
+            } else {
+                saw_team_view = true;
+                scale_tokens(item.tokens.max(0), token_ratio)
+            }
+        } else {
+            scale_tokens(item.tokens.max(0), token_ratio)
+        };
+        let next = kept_tokens.saturating_add(item_tokens);
+        if kept > 0 && next > tail_budget {
             break;
         }
         kept_tokens = next;
@@ -597,7 +718,11 @@ mod tests {
         .map(|text| parse_json(text).unwrap());
         let entries = [(3, 0), (1, 1), (4, 2), (2, 3), (5, 4)]
             .map(|(seq, index): (i64, usize)| (seq, values[index].clone()));
-        let history = History::new(entries.iter().cloned());
+        let history = History::new(
+            entries
+                .iter()
+                .map(|(seq, value)| (*seq, value.clone(), false)),
+        );
         let everything = JsonValue::Array(entries.iter().map(|(_, value)| value.clone()).collect());
         assert_eq!(history.input_tokens, estimate_json(&everything));
         assert_eq!(

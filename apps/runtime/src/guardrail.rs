@@ -75,6 +75,7 @@ fn status_wire(status: &guardrail::Status) -> v5::GuardrailStatus {
                         created: count(decision.created),
                         request_id: convert::wire(&decision.request_id),
                         reply: convert::guardrail_reply(decision.reply),
+                        decided_by: decision.decided_by.map(convert::guardrail_decided_by),
                         authority: decision.authority.map(convert::authority),
                         choice: decision.choice.map(convert::decision_choice),
                         confidence: decision.confidence.map(guardrail::Confidence::get),
@@ -155,9 +156,12 @@ pub async fn reply(
         Ok(v5::GuardrailReply::Reject) => guardrail::Reply::Reject,
         Err(_) => return Err(Failure::Invalid("invalid guardrail reply".into())),
     };
-    services
-        .guardrails
-        .reply(&session, &id, reply)
+    let guardrails = services.guardrails.clone();
+    let session_arg = session.clone();
+    let id_arg = id.clone();
+    ycoding_core::exec::spawn_blocking(move || guardrails.reply(&session_arg, &id_arg, reply))
+        .await
+        .map_err(|_| Failure::Unavailable("Guardrail service unavailable".into()))?
         .map_err(|error| failure(error, Some(&request.params.request_id)))?;
     Ok(v5::SessionGuardrailRequestReplyResult { data: v5::Empty {} })
 }
@@ -229,9 +233,12 @@ pub async fn cancel(
                 &convert::domain(&request.params.request_id).unwrap_or_default(),
             ))
         })?;
-    services
-        .guardrails
-        .cancel_request(&session, &id)
+    let guardrails = services.guardrails.clone();
+    let session_arg = session.clone();
+    let id_arg = id.clone();
+    ycoding_core::exec::spawn_blocking(move || guardrails.cancel_request(&session_arg, &id_arg))
+        .await
+        .map_err(|_| Failure::Unavailable("Guardrail service unavailable".into()))?
         .map_err(|error| failure(error, Some(&request.params.request_id)))?;
     Ok(v5::SessionGuardrailRequestCancelResult { data: v5::Empty {} })
 }
@@ -258,10 +265,14 @@ pub async fn retry(
                 &convert::domain(&request.params.request_id).unwrap_or_default(),
             ))
         })?;
-    let request = services
-        .guardrails
-        .retry_request(&session, &id)
-        .map_err(|error| failure(error, Some(&request.params.request_id)))?;
+    let guardrails = services.guardrails.clone();
+    let session_arg = session.clone();
+    let id_arg = id.clone();
+    let request =
+        ycoding_core::exec::spawn_blocking(move || guardrails.retry_request(&session_arg, &id_arg))
+            .await
+            .map_err(|_| Failure::Unavailable("Guardrail service unavailable".into()))?
+            .map_err(|error| failure(error, Some(&request.params.request_id)))?;
     Ok(v5::SessionGuardrailRequestRetryResult {
         data: wire(&request)?,
     })
@@ -313,11 +324,16 @@ mod tests {
         assert_eq!(decision.grades.as_ref().unwrap().items.len(), 1);
         assert_eq!(decision.rule_i_ds.as_ref().unwrap().items.len(), 1);
         assert!(decision.source.is_none());
-        assert!(
-            status_wire(&guardrail::Status::decode(&parse_json(r#"{"rootSessionID":"ses_root","profile":"standard","customRules":0,"approvals":0,"blocked":0,"counters":[],"invalidFiles":[]}"#).unwrap()).unwrap())
-                .dismissals
-                .is_none()
+        let absent = status_wire(
+            &guardrail::Status::decode(&parse_json(r#"{"rootSessionID":"ses_root","profile":"standard","customRules":0,"approvals":0,"blocked":0,"counters":[],"invalidFiles":[]}"#).unwrap()).unwrap(),
         );
+        assert!(absent.dismissals.is_none());
+        assert!(absent.decisions.is_none());
+        let empty = status_wire(
+            &guardrail::Status::decode(&parse_json(r#"{"rootSessionID":"ses_root","profile":"standard","customRules":0,"approvals":0,"blocked":0,"counters":[],"invalidFiles":[],"decisions":[]}"#).unwrap()).unwrap(),
+        );
+        assert!(empty.dismissals.is_none());
+        assert!(empty.decisions.unwrap().items.is_empty());
     }
 
     #[test]

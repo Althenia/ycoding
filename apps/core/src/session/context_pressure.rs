@@ -88,6 +88,34 @@ pub fn calibrated_input_pressure(
     }
 }
 
+pub fn provider_token_ratio(
+    window: Window,
+    provider_input: Option<i64>,
+    estimate_before_measured: Option<i64>,
+) -> f64 {
+    match (window, provider_input, estimate_before_measured) {
+        (Window::Request, Some(reported), Some(before)) if reported > 0 && before > 0 => {
+            (reported as f64 / before as f64).max(1.0)
+        }
+        _ => 1.0,
+    }
+}
+
+pub fn scale_tokens(tokens: i64, ratio: f64) -> i64 {
+    let ratio = if ratio.is_finite() {
+        ratio.max(1.0)
+    } else {
+        1.0
+    };
+    let scaled = (tokens.max(0) as f64) * ratio;
+    let rounded = scaled.round();
+    if (scaled - rounded).abs() <= 1e-12 * scaled.max(1.0) {
+        rounded as i64
+    } else {
+        scaled.ceil() as i64
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Downstream {
     Continued {
@@ -131,9 +159,12 @@ pub fn estimate_json(value: &JsonValue) -> i64 {
     estimate(&stringify_json(&strip_media(value)))
 }
 
+pub fn estimated_overhead_tokens(system: &[llm::TextPart], tools: &[llm::ToolDefinition]) -> i64 {
+    estimate(&system_text(system)) + estimate(&stringify_json(&tools_value(tools)))
+}
+
 pub fn estimated_input_tokens(usage: Usage) -> i64 {
-    estimate(&system_text(usage.system))
-        + estimate(&stringify_json(&tools_value(usage.tools)))
+    estimated_overhead_tokens(usage.system, usage.tools)
         + estimate_json(&JsonValue::Array(
             usage.messages.iter().map(message_value).collect(),
         ))
@@ -357,5 +388,71 @@ pub fn strip_media(value: &JsonValue) -> JsonValue {
             JsonValue::Object(result)
         }
         other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_token_ratio_never_drops_below_one_and_defaults_to_one_without_usage() {
+        assert_eq!(provider_token_ratio(Window::Request, None, Some(1000)), 1.0);
+        assert_eq!(provider_token_ratio(Window::Request, Some(2200), None), 1.0);
+        assert_eq!(
+            provider_token_ratio(Window::Request, Some(0), Some(1000)),
+            1.0
+        );
+        assert_eq!(
+            provider_token_ratio(Window::Request, Some(1000), Some(0)),
+            1.0
+        );
+        assert_eq!(
+            provider_token_ratio(Window::Downstream, Some(2200), Some(1000)),
+            1.0
+        );
+        assert_eq!(
+            provider_token_ratio(Window::Request, Some(800), Some(1000)),
+            1.0
+        );
+        assert!((provider_token_ratio(Window::Request, Some(2200), Some(1000)) - 2.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn scale_tokens_applies_ratio_and_guards_non_finite_values() {
+        assert_eq!(scale_tokens(100_000, 2.2), 220_000);
+        assert_eq!(scale_tokens(10, 2.2), 22);
+        assert_eq!(scale_tokens(1, 2.2), 3);
+        assert_eq!(scale_tokens(100_000, 2.200001), 220_001);
+        assert_eq!(scale_tokens(100_000, 0.5), 100_000);
+        assert_eq!(scale_tokens(100_000, f64::NAN), 100_000);
+        assert_eq!(scale_tokens(100_000, f64::INFINITY), 100_000);
+        assert_eq!(scale_tokens(-50, 2.2), 0);
+    }
+
+    #[test]
+    fn estimated_overhead_tokens_matches_system_plus_tools() {
+        let system_text = "system instructions ".repeat(20);
+        let system = vec![llm::TextPart::from(system_text.as_str())];
+        let tools = vec![llm::ToolDefinition {
+            name: "read".into(),
+            description: "Read a file".into(),
+            input_schema: ycoding_schema::parse_json(r#"{"type":"object"}"#).unwrap(),
+            output_schema: None,
+            cache: None,
+            metadata: None,
+            native: None,
+        }];
+        let overhead = estimated_overhead_tokens(&system, &tools);
+        assert!(overhead > 0);
+        let total = estimated_input_tokens(Usage {
+            system: &system,
+            tools: &tools,
+            messages: &[],
+        });
+        assert_eq!(
+            total,
+            overhead + estimate_json(&JsonValue::Array(Vec::new()))
+        );
     }
 }

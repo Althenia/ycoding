@@ -1695,7 +1695,7 @@ async fn context_hooks_cannot_resurrect_denied_step_limited_or_recovery_tools() 
         let service = Service::new(store.client());
         admit(&service).await;
         let (endpoint, requests, server) = server(if constraint == "recovery" {
-            vec![EMPTY, TEXT]
+            vec![EMPTY, EMPTY, EMPTY, TEXT]
         } else {
             vec![TEXT]
         })
@@ -1752,13 +1752,14 @@ async fn context_hooks_cannot_resurrect_denied_step_limited_or_recovery_tools() 
         let first = bounded(constraint, "first request", requests.recv())
             .await
             .unwrap();
-        let last = if constraint == "recovery" {
-            bounded(constraint, "recovery request", requests.recv())
-                .await
-                .unwrap()
-        } else {
-            first
-        };
+        let mut last = first;
+        if constraint == "recovery" {
+            for _recovery in 0..3 {
+                last = bounded(constraint, "recovery request", requests.recv())
+                    .await
+                    .unwrap();
+            }
+        }
         bounded(constraint, "server drain", server).await.unwrap();
         assert!(requests.try_recv().is_err(), "{constraint}: extra request");
         bounded(constraint, "shutdown", async {

@@ -38,3 +38,42 @@ export function remoteRouteRewrite(): LocationRewrite {
     },
   }
 }
+
+export function projectScreenRouteOptions(
+  pathname: string,
+  search: Readonly<Record<string, unknown>>,
+  hash?: string,
+) {
+  const preserved: Record<string, string> = {}
+  if (pathname === `${REMOTE_ROOT}/projects`) {
+    if (typeof search.group_id === "string") preserved.group_id = search.group_id
+    if (typeof search.device_id === "string") preserved.device_id = search.device_id
+  }
+  return {
+    to: `${REMOTE_ROOT}/projects` as const,
+    ...(Object.keys(preserved).length > 0 ? { search: preserved } : {}),
+    ...(hash ? { hash } : {}),
+  }
+}
+
+export function projectHomeRouteOptions(
+  groupID: string | undefined,
+  deviceID: string | undefined,
+  replace: boolean,
+  hash?: string,
+) {
+  return {
+    to: `${REMOTE_ROOT}/projects` as const,
+    search: groupID === undefined ? {} : { group_id: groupID, ...(deviceID === undefined ? {} : { device_id: deviceID }) },
+    replace,
+    ...(hash ? { hash } : {}),
+  }
+}
+
+export function sessionsRouteOptions(deviceID: string | undefined, hash?: string) {
+  return {
+    to: `${REMOTE_ROOT}/sessions` as const,
+    ...(deviceID === undefined ? {} : { search: { device_id: deviceID } }),
+    ...(hash ? { hash } : {}),
+  }
+}

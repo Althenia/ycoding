@@ -50,6 +50,45 @@ test("staged prompt text passes relay validation and v5 request encoding", () =>
   }
 })
 
+test("GLOBAL provider auth requests use global scope when target IDs are omitted without changing machine or explicit scopes", () => {
+  const target = { workspace: "wsp_browser" }
+  for (const [operation, input] of [
+    ["provider.auth.list", { target }],
+    ["provider.auth.key", { target, integrationID: "openai", label: "work", key: "sk-synthetic" }],
+    ["provider.auth.begin", { target, integrationID: "openai", methodID: "oauth", label: "work", inputs: {} }],
+    ["provider.auth.status", { target, integrationID: "openai", attemptID: "con_auth" }],
+    ["provider.auth.complete", { target, integrationID: "openai", attemptID: "con_auth", code: "code-synthetic" }],
+    ["provider.auth.cancel", { target, integrationID: "openai", attemptID: "con_auth" }],
+    ["provider.auth.refresh", { target, integrationID: "openai", label: "work" }],
+  ] as const) {
+    const prepared = prepareRemoteRequest(operation, { input })
+    expect(prepared.scope.target).toEqual({ case: "global", value: { $typeName: "ycoding.v5.Empty" } })
+    expect(readWireMessage(prepared.codec.request.schema, prepared.codec.request.decode(prepared.payload))).toEqual({
+      payload: input,
+    })
+  }
+  expect(prepareRemoteRequest("dots.get", {}).scope.target).toEqual({
+    case: "machine",
+    value: { $typeName: "ycoding.v5.Empty" },
+  })
+  expect(prepareRemoteRequest("session.list", { input: {} }).scope.target).toEqual({
+    case: "machine",
+    value: { $typeName: "ycoding.v5.Empty" },
+  })
+  expect(prepareRemoteRequest("catalog.get", { workspaceID: "wsp_browser" }).scope.target).toEqual({
+    case: "workspace",
+    value: "wsp_browser",
+  })
+  expect(prepareRemoteRequest("session.snapshot", { sessionID: "ses_browser", input: { limit: 1 } }).scope.target).toEqual({
+    case: "session",
+    value: "ses_browser",
+  })
+  expect(prepareRemoteRequest("session.form.list", { sessionID: "ses_browser", input: {} }).scope.target).toEqual({
+    case: "form",
+    value: "ses_browser",
+  })
+})
+
 test("global Dots and the Usage dashboard use machine-scoped v5 requests", () => {
   for (const [operation, input] of [
     ["dots.get", undefined],
@@ -429,4 +468,19 @@ test("snapshot generation-speed history carries the estimated flag, its model an
     }
     expect(readWireMessage(schema, writeWireMessage(schema, snapshot))).toEqual(snapshot)
   }
+})
+
+test("coordination.detach encodes machine-scoped params.sessionID from input without a session scope", () => {
+  const input = { groupID: "cgrp_release", sessionID: "ses_available" }
+  const prepared = prepareRemoteRequest("coordination.detach", { input })
+  expect(prepared.scope.target).toEqual({ case: "machine", value: { $typeName: "ycoding.v5.Empty" } })
+  expect(
+    readWireMessage(prepared.codec.request.schema, decodeStrict(prepared.codec.request.schema, prepared.payload)),
+  ).toEqual({ params: input })
+  expect(() => prepareRemoteRequest("coordination.detach", { input: { groupID: "cgrp_release" } })).toThrow(
+    "Missing required domain field: ycoding.v5.coordination_detach_Request_params.sessionID",
+  )
+  expect(() =>
+    prepareRemoteRequest("session.get", { input: { sessionID: "ses_available" } }),
+  ).toThrow("Missing required domain field: ycoding.v5.session_get_Request_params.sessionID")
 })

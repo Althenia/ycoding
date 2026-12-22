@@ -24,7 +24,7 @@ pub use service::{
     QuestionSnapshot, Service, Settlement, SwitchAuthorize, SwitchModel,
 };
 pub use view::{
-    Rendered, TEAM_VIEW_BYTES, is_terminal, render_team_observation, render_team_view,
-    task_from_row, truncate_utf8,
+    Rendered, TEAM_OBSERVATION_BYTES, TEAM_VIEW_BYTES, is_terminal, render_team_observation,
+    render_team_view, task_from_row, truncate_utf8,
 };
 pub(crate) use view::{is_restart_recovery_question_text, render_team_observation_with_shells};

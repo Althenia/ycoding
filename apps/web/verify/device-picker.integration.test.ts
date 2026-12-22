@@ -32,6 +32,31 @@ afterAll(async () => {
   if (server) await server.exited
 }, 30_000)
 
+type VerifyPage = Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>
+
+async function openMachineSettings(page: VerifyPage): Promise<void> {
+  const settingsActive = `document.querySelector('.route-panel--active > .preferences') !== null`
+  for (let attempt = 0; attempt < 40 && !await page.evaluate(settingsActive, decodeBoolean); attempt += 1) await Bun.sleep(50)
+  if (!await page.evaluate(settingsActive, decodeBoolean)) throw new Error("Settings view did not mount")
+  if (await page.evaluate(`document.querySelector('.route-panel--active [aria-labelledby="machine-settings"]') !== null`, decodeBoolean)) return
+  const needsList = await page.evaluate(`(() => {
+    const prefs = document.querySelector('.route-panel--active > .preferences')
+    const back = prefs?.querySelector('.preferences__back')
+    return Boolean(prefs && !prefs.classList.contains('preferences--list') && back && back.getClientRects().length > 0)
+  })()`, decodeBoolean)
+  if (needsList) {
+    await page.evaluate(`document.querySelector('.route-panel--active .preferences__back').click()`)
+    for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.route-panel--active > .preferences.preferences--list') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(50)
+  }
+  const machineButton = `[...document.querySelectorAll('.route-panel--active .preferences__rail nav button')].find(btn => btn.textContent?.trim() === 'Machine & pairing')`
+  const machineButtonVisible = `(() => { const btn = ${machineButton}; return Boolean(btn && btn.getClientRects().length > 0) })()`
+  for (let attempt = 0; attempt < 40 && !await page.evaluate(machineButtonVisible, decodeBoolean); attempt += 1) await Bun.sleep(50)
+  if (!await page.evaluate(machineButtonVisible, decodeBoolean)) throw new Error("Machine & pairing navigation button did not become visible")
+  await page.evaluate(`${machineButton}.click()`)
+  for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.route-panel--active [aria-labelledby="machine-settings"]') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(50)
+  if (!await page.evaluate(`document.querySelector('.route-panel--active [aria-labelledby="machine-settings"]') !== null`, decodeBoolean)) throw new Error("Machine & pairing section did not mount")
+}
+
 describe("machine settings row", () => {
   test("keeps offline and unenrolled machine states nonselectable without hiding recovery actions", async () => {
     if (!browser) throw new Error("Chrome was not initialized")
@@ -40,6 +65,7 @@ describe("machine settings row", () => {
       try {
         await page.setViewport(390, 844)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings&devices=${mode}`)
+        await openMachineSettings(page)
         for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] .machine-row__item, [aria-labelledby="machine-settings"] .machine-row__empty') !== null`); attempt += 1) await Bun.sleep(50)
         expect(await page.evaluate(`(() => { const section = document.querySelector('[aria-labelledby="machine-settings"]'); return { selectable: [...section.querySelectorAll('.machine-row__connect')].filter(button => !button.disabled).length, text: section.querySelector('.machine-row__empty, .machine-row__note')?.textContent?.trim() ?? '' } })()`)).toEqual({ selectable: 0, text: placeholder === "No machines online" ? "No machines online." : placeholder })
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&devices=${mode}`)
@@ -107,6 +133,7 @@ describe("machine settings row", () => {
       try {
         await page.setViewport(width, width === 390 ? 844 : 900)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=devices-enrollment-${width}`)
+        await openMachineSettings(page)
         for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] .machine-row__item') !== null`); attempt += 1) await Bun.sleep(50)
         expect(await page.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] .machine-row__note')?.textContent?.trim() ?? ''`)).toBe("1 revoked machine is managed in Settings → Devices.")
         expect(await page.evaluate(`[...document.querySelectorAll('[aria-labelledby="machine-settings"] .machine-row__item')].map(item => item.querySelector('.machine-row__name').textContent + ':' + item.querySelector('.machine-row__state').textContent.trim() + ':' + item.querySelector('.machine-row__connect').disabled)`)).toEqual(["Studio Mac:Online:true", "Workstation-Box:Offline:true"])
@@ -126,7 +153,8 @@ describe("machine settings row", () => {
         await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
         for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.overlay--sessions-sheet[open] .destinations a[data-destination="settings"]') !== null`); attempt += 1) await Bun.sleep(50)
         await page.evaluate(`document.querySelector('.overlay--sessions-sheet .destinations a[data-destination="settings"]').click()`)
-        for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('#device-settings') !== null`); attempt += 1) await Bun.sleep(50)
+        await openMachineSettings(page)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] .machine-row__item') !== null`); attempt += 1) await Bun.sleep(50)
         const current = `[...document.querySelectorAll('[aria-labelledby="machine-settings"] .machine-row__item[aria-current="true"] .machine-row__name')].map(name => name.textContent.trim()).join()`
         expect(await page.evaluate(current)).toBe("Studio Mac")
         await page.evaluate(`[...document.querySelectorAll('[aria-labelledby="machine-settings"] .machine-row__item')].find(item => item.querySelector('.machine-row__name').textContent === 'Dev Linux').querySelector('.machine-row__connect').click()`)
@@ -144,6 +172,7 @@ describe("machine settings row", () => {
       try {
         await page.setViewport(width, 844)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings&machineName=${encodeURIComponent(longName)}`)
+        await openMachineSettings(page)
         for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] .machine-row__name') !== null`); attempt += 1) await Bun.sleep(50)
         const result = await page.evaluate(`(() => {
           const name = document.querySelector('[aria-labelledby="machine-settings"] .machine-row__name')
@@ -170,6 +199,7 @@ describe("machine settings row", () => {
       try {
         await page.setViewport(width, 900)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings&machineName=${encodeURIComponent("Developer-MacBook-Pro.local")}`)
+        await openMachineSettings(page)
         for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] .machine-row__name') !== null`); attempt += 1) await Bun.sleep(50)
         const result = await page.evaluate(`(() => {
           const name = document.querySelector('[aria-labelledby="machine-settings"] .machine-row__name')

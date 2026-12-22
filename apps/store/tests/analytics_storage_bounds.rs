@@ -440,3 +440,106 @@ fn maintenance_reclaims_obsolete_generation_without_touching_canonical_history()
     engine.shutdown().unwrap();
     reopened.shutdown().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn analytics_write_with_exhausted_descriptors_returns_error_instead_of_aborting() {
+    const CHILD_ENV: &str = "YCODING_EMFILE_CHILD";
+    const TEST_NAME: &str =
+        "analytics_write_with_exhausted_descriptors_returns_error_instead_of_aborting";
+    if let Ok(root) = std::env::var(CHILD_ENV) {
+        let root = PathBuf::from(root);
+        let canonical = root.join("canonical.redb");
+        let derived = root.join("derived");
+        let options = || Options {
+            cache_bytes: 1024 * 1024,
+            queue_capacity: 256,
+            max_snapshots: 8,
+        };
+        let store =
+            Store::initialize(&canonical, options(), CATALOG, Metadata::new([53; 16], 1)).unwrap();
+        store
+            .submit(|tx| tx.put::<Facts>(&(1, 42)))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let engine = Engine::start(store.client(), &derived, SOURCES).unwrap();
+        engine.rebuild().unwrap();
+        std::fs::create_dir_all(derived.join("spill/nested")).unwrap();
+        let query = || {
+            vec![Query {
+                sql: "SELECT amount FROM bounded_facts ORDER BY source_id",
+                parameters: vec![],
+                max_rows: 16,
+            }]
+        };
+        for spare in 0..=2_usize {
+            let id = 10_u64 + spare as u64;
+            let amount = 100_i64 + spare as i64;
+            store
+                .submit(move |tx| {
+                    tx.put::<Facts>(&(id, amount))?;
+                    analytics::record(
+                        tx,
+                        analytics::Change {
+                            source: "bounded_facts",
+                            identity: id.to_be_bytes().to_vec(),
+                            delete: false,
+                        },
+                    )?;
+                    Ok(())
+                })
+                .unwrap()
+                .wait()
+                .unwrap();
+            let mut held = Vec::new();
+            loop {
+                match std::fs::File::open("/dev/null") {
+                    Ok(file) => held.push(file),
+                    Err(error) if error.raw_os_error() == Some(24) => break,
+                    Err(error) => panic!("expected EMFILE while exhausting descriptors: {error}"),
+                }
+            }
+            held.truncate(held.len().saturating_sub(spare));
+            let result = engine.report(query());
+            drop(held);
+            assert!(
+                result.is_err(),
+                "spare={spare}: expected analytics write under EMFILE to return Err, got {result:?}"
+            );
+            let expected = std::iter::once(42_i64)
+                .chain((0..=spare).map(|index| 100_i64 + index as i64))
+                .map(|value| vec![Value::BigInt(value)])
+                .collect::<Vec<_>>();
+            assert_eq!(engine.report(query()).unwrap(), vec![expected]);
+            assert_eq!(
+                store
+                    .snapshot()
+                    .unwrap()
+                    .get::<Facts>(&id.to_be_bytes())
+                    .unwrap(),
+                Some((id, amount))
+            );
+        }
+        engine.shutdown().unwrap();
+        store.shutdown().unwrap();
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let root = Fixture::new();
+    let status = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("ulimit -n 256 && exec \"$@\"")
+        .arg("_")
+        .arg(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(TEST_NAME)
+        .arg("--nocapture")
+        .env(CHILD_ENV, &root.0)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "child process aborted or failed under EMFILE: {status:?}"
+    );
+}

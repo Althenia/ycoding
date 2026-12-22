@@ -42,22 +42,36 @@ const read = async (page: Page, expression: string) => decodeRecord(JSON.parse(S
 const offenders = async (page: Page, expression: string) => String(await page.evaluate(`(${expression}).join(" | ")`))
 
 const signedOut = `!!document.querySelector(".sign-in__provider")`
-const accent = { light: { solid: "#066a52", button: "rgb(6, 106, 82)" }, dark: { solid: "#73e3bd", button: "rgb(115, 227, 189)" } }
+const accent = {
+  light: { solid: "#066a52", button: "rgb(6, 106, 82)", ink: "rgb(6, 97, 74)" },
+  dark: { solid: "#73e3bd", button: "rgb(115, 227, 189)", ink: "rgb(115, 227, 189)" },
+}
 
 describe("signed-out sign-in on narrow screens", () => {
   for (const [width, height] of [[320, 640], [390, 844], [1440, 900]] as const) for (const theme of ["light", "dark"] as const) {
     test(`takes the workbench accent at ${width} wide in ${theme}`, async () => {
       const page = await open("signed-out-390", width, height, theme, { ready: signedOut })
       try {
-        const seen = await read(page, `(() => ({
-          solid: getComputedStyle(document.documentElement).getPropertyValue("--yc-accent-solid").trim(),
-          button: getComputedStyle(document.querySelector(".sign-in__provider")).backgroundColor,
-          kicker: getComputedStyle(document.querySelector(".sign-in__kicker"), "::before").backgroundColor,
-          overflow: document.documentElement.scrollWidth > innerWidth,
-        }))()`)
+        const navSelector = width <= 760 ? ".sign-in__content .preferences__back" : '.sign-in__layout .preferences__rail button[aria-current="page"]'
+        const seen = await read(page, `(() => {
+          const provider = document.querySelector(".sign-in__provider")
+          const nav = document.querySelector(${JSON.stringify(navSelector)})
+          const providerBox = provider?.getBoundingClientRect()
+          const navBox = nav?.getBoundingClientRect()
+          return {
+            solid: getComputedStyle(document.documentElement).getPropertyValue("--yc-accent-solid").trim(),
+            button: provider ? getComputedStyle(provider).backgroundColor : null,
+            buttonVisible: !!providerBox && providerBox.width > 0 && providerBox.height > 0,
+            nav: nav ? getComputedStyle(nav).color : null,
+            navVisible: !!navBox && navBox.width > 0 && navBox.height > 0,
+            overflow: document.documentElement.scrollWidth > innerWidth,
+          }
+        })()`)
         expect(seen.solid).toBe(accent[theme].solid)
         expect(seen.button).toBe(accent[theme].button)
-        expect(seen.kicker).toBe(theme === "light" ? "rgb(7, 124, 96)" : "rgb(115, 227, 189)")
+        expect(seen.buttonVisible).toBe(true)
+        expect(seen.nav).toBe(accent[theme].ink)
+        expect(seen.navVisible).toBe(true)
         expect(seen.overflow).toBe(false)
       } finally { await page.close() }
     }, 60_000)
@@ -66,8 +80,27 @@ describe("signed-out sign-in on narrow screens", () => {
   test("keeps every control at least 44px and inside the screen at 320 wide with enlarged text", async () => {
     const page = await open("signed-out-390", 320, 640, "light", { large: true, ready: signedOut })
     try {
-      expect(await page.evaluate(`document.querySelectorAll(".sign-in button, .sign-in input").length >= 3`)).toBe(true)
-      expect(await offenders(page, `[...document.querySelectorAll(".sign-in button, .sign-in input")].map((item) => ({ item, box: item.getBoundingClientRect() })).filter(({ box }) => box.height < 43.5 || box.width < 43.5 || box.right > 320).map(({ item, box }) => (item.getAttribute("aria-label") || item.textContent || item.type).trim().slice(0, 30) + " " + Math.round(box.width) + "x" + Math.round(box.height))`)).toBe("")
+      const closedState = await read(page, `(() => {
+        const dialog = document.getElementById("directory")
+        const rail = document.querySelector(".sign-in__layout .preferences__rail")
+        const allPages = document.querySelector(".sign-in__content .preferences__back")
+        const allPagesBox = allPages?.getBoundingClientRect()
+        return {
+          dialogNoninteractive: !dialog || (!dialog.hasAttribute("open") && getComputedStyle(dialog).display === "none"),
+          railHidden: !!rail && getComputedStyle(rail).display === "none",
+          allPagesVisible: !!allPagesBox && allPagesBox.width > 0 && allPagesBox.height > 0,
+        }
+      })()`)
+      expect(closedState).toEqual({ dialogNoninteractive: true, railHidden: true, allPagesVisible: true })
+      const visibleControls = `[...document.querySelectorAll(".sign-in button, .sign-in input, .sign-in summary, .sign-in a[href]")].filter((item) => {
+        if (item.closest("dialog:not([open])")) return false
+        if (item.closest(".preferences__rail")) return false
+        const details = item.closest("details:not([open])")
+        if (details && item.tagName !== "SUMMARY") return false
+        return true
+      })`
+      expect(await page.evaluate(`${visibleControls}.length >= 4`)).toBe(true)
+      expect(await offenders(page, `${visibleControls}.map((item) => ({ item, box: item.getBoundingClientRect() })).filter(({ box }) => box.height < 43.5 || box.width < 43.5 || box.right > 320).map(({ item, box }) => (item.getAttribute("aria-label") || item.textContent || item.type).trim().slice(0, 30) + " " + Math.round(box.width) + "x" + Math.round(box.height))`)).toBe("")
       expect(await page.evaluate(`document.documentElement.scrollWidth > innerWidth`)).toBe(false)
     } finally { await page.close() }
   }, 60_000)

@@ -70,7 +70,9 @@ export function prepareRemoteRequest(
         ? { case: codec.operation.scope === ScopeKind.FORM ? "form" : "session", value: request.sessionID }
         : request.workspaceID !== undefined
           ? { case: "workspace", value: request.workspaceID }
-          : { case: "machine", value: {} },
+          : codec.operation.scope === ScopeKind.GLOBAL
+            ? { case: "global", value: {} }
+            : { case: "machine", value: {} },
   })
   const fields = Object.fromEntries(
     codec.request.schema.fields.map((field) => {
@@ -83,7 +85,7 @@ export function prepareRemoteRequest(
             field.message!.fields.map((parameter) => [
               parameter.name,
               parameter.name === "sessionID" || parameter.name === "parentID"
-                ? request.sessionID
+                ? request.sessionID ?? (codec.operation.scope === ScopeKind.MACHINE ? input[parameter.name] : undefined)
                 : input[parameter.name],
             ]),
           ),

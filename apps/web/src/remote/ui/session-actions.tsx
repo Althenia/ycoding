@@ -394,7 +394,7 @@ export function SessionManageActions(props: {
       <button
         ref={manageTrigger}
         type="button"
-        class="session-actions__button"
+        class={props.manageOnly ? "session-actions__button session-actions__button--labeled" : "session-actions__button"}
         aria-label={`Manage ${props.session.title}`}
         aria-haspopup="dialog"
         aria-expanded={menuExpanded()}
@@ -402,7 +402,9 @@ export function SessionManageActions(props: {
         disabled={props.disabled === true}
         onClick={openMenu}
       >
-        <Icon name="more" size={16} />
+        <Show when={props.manageOnly} fallback={<Icon name="more" size={16} />}>
+          Manage
+        </Show>
       </button>
       <Show when={!props.manageOnly && error()}>{(message) => <span class="session-actions__error" role="alert">{message()}</span>}</Show>
       <Show when={menuOpen()}>

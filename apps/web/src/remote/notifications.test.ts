@@ -352,8 +352,23 @@ describe("createNotificationDelivery", () => {
   test("lists a synced live notice with the relay id, time, and live mark without raising a System alert itself", () => {
     const test = deliveryWith({})
     test.delivery.receive({ id: "ntc_7", category: "approval-requested", at: 555, sessionID: "ses_a", sessionTitle: "Named" }, "dev_1")
-    expect(test.delivery.entries()).toEqual([{ id: "ntc_7", category: "approval-requested", ...NOTIFICATION_TEXT["approval-requested"], at: 555, sessionID: "ses_a", sessionTitle: "Named", synced: true, live: true }])
+    expect(test.delivery.entries()).toEqual([{ id: "ntc_7", category: "approval-requested", ...NOTIFICATION_TEXT["approval-requested"], at: 555, sessionID: "ses_a", sessionTitle: "Named", deviceID: "dev_1", synced: true, live: true }])
     expect(test.recorder.alerts).toEqual([])
+  })
+
+  test("preserves deviceID on live, replaced, and appended synced notices without altering local entries", () => {
+    const test = deliveryWith({})
+    test.delivery.offline("dev_1", 2_000)
+    test.delivery.deliver("approval-requested", { sessionID: "ses_local" })
+    test.delivery.replaceSynced([{ id: "ntc_2", category: "approval-requested", at: 200, sessionID: "ses_a" }], "dev_1")
+    test.delivery.appendSynced([{ id: "ntc_1", category: "approval-requested", at: 100, sessionID: "ses_a" }], "dev_1")
+    test.delivery.receive({ id: "ntc_3", category: "approval-requested", at: 300, sessionID: "ses_b" }, "dev_2")
+    const entries = test.delivery.entries()
+    expect(entries.find((entry) => entry.id === "ntc_2")?.deviceID).toBe("dev_1")
+    expect(entries.find((entry) => entry.id === "ntc_1")?.deviceID).toBe("dev_1")
+    expect(entries.find((entry) => entry.id === "ntc_3")?.deviceID).toBe("dev_2")
+    expect(entries.find((entry) => entry.category === "machine-offline")?.deviceID).toBeUndefined()
+    expect(entries.find((entry) => entry.sessionID === "ses_local")?.deviceID).toBeUndefined()
   })
 
   test("each presented notice raises its own alert so a repeat in the same Session is not silently replaced", () => {

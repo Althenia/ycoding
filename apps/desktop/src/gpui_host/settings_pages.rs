@@ -1070,11 +1070,14 @@ pub(super) fn pref_value_badge(
     palette: ShellPalette,
 ) -> gpui::Stateful<Div> {
     let id = id.into();
+    let text = text.into();
     let selector = id.clone();
     div()
         .id(gpui::SharedString::from(id.clone()))
         .debug_selector(move || selector.clone())
         .scene_probe(&id)
+        .role(Role::Group)
+        .aria_label(text.clone())
         .flex_none()
         .px(px(8.))
         .py(px(4.))
@@ -1085,7 +1088,7 @@ pub(super) fn pref_value_badge(
         .font_family(crate::fonts::MONO_FAMILY)
         .text_size(px(13.))
         .text_color(rgb(ink))
-        .child(text.into())
+        .child(text)
 }
 
 #[derive(Debug, Eq, PartialEq)]

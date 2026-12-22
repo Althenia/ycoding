@@ -1114,12 +1114,17 @@ async fn guardrail_approve_for_me_allows_once_without_always_and_blocks_deny() {
             .durable_events(&session, "session.guardrail.approved.1")
             .is_empty()
     );
-    assert_eq!(
-        harness
-            .durable_events(&session, "session.guardrail.decided.1")
-            .len(),
-        2
-    );
+    let decided = harness.durable_events(&session, "session.guardrail.decided.1");
+    assert_eq!(decided.len(), 2);
+    for event in &decided {
+        let JsonValue::Object(object) = event else {
+            panic!("expected session.guardrail.decided.1 object");
+        };
+        assert_eq!(
+            object.get(&"decidedBy".into()),
+            Some(&JsonValue::String("decision-model".into()))
+        );
+    }
 }
 
 #[compio::test]

@@ -742,7 +742,8 @@ pub(crate) fn settle(app: &mut App, id: &str, op: Op, result: Result<Value, Stri
         app.actions.submitted_goal = None;
     }
     match (op, result) {
-        (Op::Rename(_), Ok(_)) => {
+        (Op::Rename(title), Ok(_)) => {
+            crate::switcher::apply_renamed_title(app, id, &title);
             if current {
                 app.actions.prompt = None;
             }
@@ -906,10 +907,7 @@ fn prompt_panel(prompt: &Prompt, submit: String, size: (usize, usize)) -> Panel 
         blank(),
         dialog::row(
             panel,
-            vec![
-                (6, "S".into(), style(dialog::INFO, dialog::SELECTED, false)),
-                (6, "Search".into(), style(SUBDUED, PANEL, false)),
-            ],
+            vec![(6, "Search".into(), style(SUBDUED, PANEL, false))],
         ),
         blank(),
         dialog::row(panel, vec![input]),
@@ -1293,9 +1291,48 @@ mod tests {
         settle(&mut app, "ses_palette_keyboard", op, Ok(json!({})));
         assert!(app.actions.prompt.is_none());
         assert!(app.actions.toast.is_none());
+        assert_eq!(app.transcript.info["title"], "x");
         app.fresh = false;
         app.press(Key::Ctrl('r'), size);
         assert!(app.actions.prompt.is_none());
+    }
+
+    #[test]
+    fn rename_settlement_updates_active_title_and_lists_without_stream_event() {
+        let mut app = self::app(manual(false));
+        let id = "ses_palette_keyboard";
+        app.list = vec![json!({"id": id, "title": "Palette keyboard"})];
+        open(&mut app, Form::Rename, "RenamedInSession");
+
+        settle(
+            &mut app,
+            id,
+            Op::Rename("RenamedInSession".into()),
+            Ok(json!({})),
+        );
+        assert!(app.actions.prompt.is_none());
+        assert_eq!(app.transcript.info["title"], "RenamedInSession");
+        assert_eq!(app.list[0]["title"], "RenamedInSession");
+        assert!(render(&app, (140, 42)).contains("RenamedInSession"));
+    }
+
+    #[test]
+    fn prompt_panel_does_not_overlap_search_label() {
+        let mut app = self::app(manual(false));
+        open(&mut app, Form::Rename, "FixtureRenameCheck");
+        let panel = prompt_panel(
+            app.actions.prompt.as_ref().unwrap(),
+            "Enter".into(),
+            (80, 24),
+        );
+        let rendered = panel
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!rendered.contains("SSearch"));
+        assert!(rendered.contains("Search"));
     }
 
     #[test]

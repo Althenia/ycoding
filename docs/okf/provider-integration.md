@@ -46,7 +46,7 @@ Every model call leaves the YCoding runner through one `services.executor.stream
 
 A YCoding Step is one logical LLM request; safe retries without dispatched tools reuse its logical request ID, a tool-result continuation starts a new logical request, `x-should-retry: false` stops automatic retry immediately, and downstream agent routes (`claude-agent`, `antigravity-acp`) are never automatically replayed after streaming begins.[^runtime-doc]
 
-The executor releases local calls only after successful provider settlement. Text-only recovery adds a logical Step, not a physical retry, and disables stored Responses continuation and local tool execution.[^runtime-doc][^efficiency-doc]
+The executor releases local calls only after successful provider settlement. Bad-reply recovery adds up to three additional logical Steps (four attempts total), not physical retries; the first two keep tools with a volatile problem-specific instruction and the third disables stored Responses continuation and local tool execution.[^runtime-doc][^efficiency-doc]
 
 ## Inference and Tool Execution by Route
 

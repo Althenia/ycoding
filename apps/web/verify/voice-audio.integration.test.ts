@@ -408,3 +408,36 @@ test("On this device lists only local voices and keeps Save & try disabled until
     await capture(page, "voice-device-1440x900-dark")
   } finally { await page.close() }
 }, 30_000)
+
+test("screen 30 preserves unsaved persona and cue Off across initial runtime attach and resets when switching to a distinct runtime", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.setViewport(1440, 900)
+    await page.navigate(url + "?surface=page&initialRuntime=none")
+    await page.evaluate(`localStorage.clear()`)
+    await page.navigate(url + "?surface=page&initialRuntime=none")
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.voice-page') !== null && typeof window.voiceConnectionSet === 'function'`); attempt++) await Bun.sleep(25)
+
+    const pressButton = (groupLabel: string, text: string) =>
+      page.evaluate(`(() => { const group = document.querySelector('[role="group"][aria-label=${JSON.stringify(groupLabel)}]'); const btn = [...group.querySelectorAll('button')].find((el) => el.textContent.trim() === ${JSON.stringify(text)}); btn.click(); return btn.getAttribute('aria-pressed') })()`)
+    const pressedState = (groupLabel: string, text: string) =>
+      page.evaluate(`(() => { const group = document.querySelector('[role="group"][aria-label=${JSON.stringify(groupLabel)}]'); const btn = [...group.querySelectorAll('button')].find((el) => el.textContent.trim() === ${JSON.stringify(text)}); return btn.getAttribute('aria-pressed') })()`)
+
+    expect(await pressButton("Persona", "Coach")).toBe("true")
+    expect(await pressButton("Live Control sounds", "Off")).toBe("true")
+    expect(await page.evaluate(`document.querySelector('.voice-page__player-title [role="status"]')?.textContent?.trim() ?? ''`)).toBe("Muted")
+
+    await page.evaluate(`window.voiceConnectionSet("fixture:1", "rt-1")`)
+    await Bun.sleep(50)
+    expect(await pressedState("Persona", "Coach")).toBe("true")
+    expect(await pressedState("Live Control sounds", "Off")).toBe("true")
+    expect(await page.evaluate(`document.querySelector('.voice-page__player-title [role="status"]')?.textContent?.trim() ?? ''`)).toBe("Muted")
+
+    await page.evaluate(`window.voiceConnectionSet("fixture:2", "rt-2")`)
+    await Bun.sleep(50)
+    expect(await pressedState("Persona", "Coach")).toBe("false")
+    expect(await pressedState("Persona", "Direct")).toBe("true")
+    expect(await pressedState("Live Control sounds", "Off")).toBe("false")
+    expect(await pressedState("Live Control sounds", "Glass")).toBe("true")
+  } finally { await page.close() }
+}, 30_000)

@@ -68,8 +68,10 @@ function App() {
   const [restartable, setRestartable] = createSignal(params.get("restartable") === "1")
   const [events, setEvents] = createSignal([])
   const record = (e) => setEvents((list) => [...list, e])
-  const groups = [bundleOf(sampleA), bundleOf(sampleB)]
+  const [groups, setGroups] = createSignal([bundleOf(sampleA), bundleOf(sampleB)])
   const [deviceID, setDeviceID] = createSignal("mac_a")
+  const [holdRuns, setHoldRuns] = createSignal(false)
+  const pendingRuns = []
   const remoteStub = {
     scope: () => ({ deviceID: deviceID(), generation: 1 }),
     state: () => ({ notificationFilter: { scope: "all" }, selectedWorkspaceID: selectedWS() }),
@@ -85,10 +87,10 @@ function App() {
   }
   const data = {
     remote: remoteStub,
-    query: () => ({ data: { groups }, isError: false, isFetching: false, dataUpdatedAt: 1000, errorUpdatedAt: 0, error: undefined }),
+    query: () => ({ data: { groups: groups() }, isError: false, isFetching: false, dataUpdatedAt: 1000, errorUpdatedAt: 0, error: undefined }),
     connected,
-    ready: () => ({ groups }),
-    groups: () => groups,
+    ready: () => ({ groups: groups() }),
+    groups: () => groups(),
     now: () => 5000,
     creating,
     setCreating,
@@ -100,7 +102,11 @@ function App() {
     setDialog: () => {},
     overviewOpen: () => true,
     toggleOverview: () => {},
-    run: async () => true,
+    run: (operation, input) => {
+      record({ operation, input })
+      if (!holdRuns()) return Promise.resolve(true)
+      return new Promise((resolve) => pendingRuns.push(resolve))
+    },
     report: () => true,
     refresh: () => record("refresh"),
     currentSessionID: () => undefined,
@@ -116,6 +122,23 @@ function App() {
     setProjectID,
     setSelectedWS,
     setRestartable,
+    setHoldRuns,
+    pendingRunCount: () => pendingRuns.length,
+    resolveNextRun: (ok = true) => {
+      const next = pendingRuns.shift()
+      if (next) next(ok)
+    },
+    updateProject: (id, patch) => {
+      setGroups((list) => list.map((bundle) => {
+        if (bundle.detail.id !== id) return bundle
+        const detail = {
+          ...bundle.detail,
+          ...patch,
+          settings: patch.settings ? { ...bundle.detail.settings, ...patch.settings } : bundle.detail.settings,
+        }
+        return bundleOf(detail)
+      }))
+    },
     getEvents: () => events(),
     dispatchScreen: (detail) => window.dispatchEvent(new CustomEvent("ycoding-screen", { detail })),
   }
@@ -277,6 +300,72 @@ test("Screen 07 overview resolves matching branch, keeps session count, filters/
   }
 })
 
+test("ProjectSettings retains in-flight name and concurrency edits, clears unchanged saves, and resets across device scope", async () => {
+  const page = await openScenario("scenario=overview&project=cgrp_a&tab=settings")
+  try {
+    await waitFor(page, `!!document.querySelector('.project-settings')`)
+    await page.evaluate(`window.__projectsV3.setHoldRuns(true)`)
+
+    const setName = (value: string) => page.evaluate(`(() => {
+      const input = [...document.querySelectorAll('.project-settings label')].find(el => el.textContent.includes('Project name')).querySelector('input')
+      input.value = ${JSON.stringify(value)}
+      input.dispatchEvent(new InputEvent('input', { bubbles: true }))
+    })()`)
+    const getName = () => page.evaluate(`[...document.querySelectorAll('.project-settings label')].find(el => el.textContent.includes('Project name')).querySelector('input').value`, decodeString)
+    const setLimit = (value: string) => page.evaluate(`(() => {
+      const input = [...document.querySelectorAll('.project-settings label')].find(el => el.textContent.includes('Members running at once')).querySelector('input')
+      input.value = ${JSON.stringify(value)}
+      input.dispatchEvent(new InputEvent('input', { bubbles: true }))
+    })()`)
+    const getLimit = () => page.evaluate(`[...document.querySelectorAll('.project-settings label')].find(el => el.textContent.includes('Members running at once'))?.querySelector('input')?.value ?? ""`, decodeString)
+    const clickButton = (label: string) => page.evaluate(`[...document.querySelectorAll('.project-settings button')].find(el => el.textContent.trim() === ${JSON.stringify(label)}).click()`)
+
+    await setName("Alpha saved")
+    await clickButton("Save name")
+    await waitFor(page, `window.__projectsV3.pendingRunCount() === 1`)
+    await setName("Alpha newer")
+    await page.evaluate(`window.__projectsV3.resolveNextRun(true)`)
+    await waitFor(page, `window.__projectsV3.pendingRunCount() === 0`)
+    await page.evaluate(`window.__projectsV3.updateProject("cgrp_a", { revision: 2, name: "Alpha saved" })`)
+    expect(await getName()).toBe("Alpha newer")
+
+    await setLimit("4")
+    await clickButton("Save concurrency")
+    await waitFor(page, `window.__projectsV3.pendingRunCount() === 1`)
+    await setLimit("6")
+    await page.evaluate(`window.__projectsV3.resolveNextRun(true)`)
+    await waitFor(page, `window.__projectsV3.pendingRunCount() === 0`)
+    await page.evaluate(`window.__projectsV3.updateProject("cgrp_a", { revision: 3, settings: { concurrency: 4 } })`)
+    expect(await getLimit()).toBe("6")
+
+    await clickButton("Save name")
+    await waitFor(page, `window.__projectsV3.pendingRunCount() === 1`)
+    await page.evaluate(`window.__projectsV3.resolveNextRun(true)`)
+    await waitFor(page, `window.__projectsV3.pendingRunCount() === 0`)
+    await page.evaluate(`window.__projectsV3.updateProject("cgrp_a", { revision: 4, name: "Alpha server" })`)
+    expect(await getName()).toBe("Alpha server")
+
+    await clickButton("Save concurrency")
+    await waitFor(page, `window.__projectsV3.pendingRunCount() === 1`)
+    await page.evaluate(`window.__projectsV3.resolveNextRun(true)`)
+    await waitFor(page, `window.__projectsV3.pendingRunCount() === 0`)
+    await page.evaluate(`window.__projectsV3.updateProject("cgrp_a", { revision: 5, settings: { concurrency: 5 } })`)
+    expect(await getLimit()).toBe("5")
+
+    await setName("Dirty on mac_a")
+    await setLimit("9")
+    await page.evaluate(`(() => {
+      window.__projectsV3.setDeviceID("mac_b")
+      window.__projectsV3.updateProject("cgrp_a", { revision: 6, name: "Remote mac_b", settings: { concurrency: null } })
+    })()`)
+    await waitFor(page, `document.querySelector('.project-settings') !== null`)
+    expect(await getName()).toBe("Remote mac_b")
+    expect(await getLimit()).toBe("")
+  } finally {
+    await page.close()
+  }
+})
+
 test("ProjectStatus stale popover dismisses on Escape and restores focus", async () => {
   const page = await openScenario("scenario=status")
   try {
@@ -294,17 +383,68 @@ test("ProjectStatus stale popover dismisses on Escape and restores focus", async
 test("ycoding-screen falls back from stale projectID and Escape cancels New project with preselected workspace", async () => {
   const page = await openScenario("scenario=overview&project=cgrp_deleted&ws=ws_1")
   try {
+    const initialSearch = await page.evaluate(`location.search`, decodeString)
     await waitFor(page, `!!document.querySelector('.project-empty')`)
     await page.evaluate(`window.__projectsV3.dispatchScreen(83)`)
     await waitFor(page, `document.querySelector('h1')?.textContent.trim() === "Project Home"`)
+    expect(await page.evaluate(`JSON.stringify(window.__projectsV3.getEvents().filter(e => typeof e === 'string' && e.startsWith('select:')))`, decodeString)).toBe("[]")
+    expect(await page.evaluate(`location.search`, decodeString)).toBe(initialSearch)
 
     await page.evaluate(`window.__projectsV3.dispatchScreen(82)`)
     await waitFor(page, `!!document.querySelector('form.project-create')`)
+    expect(await page.evaluate(`[...document.querySelectorAll('form.project-create details')].every(d => !d.open)`, decodeBoolean)).toBe(true)
+    await page.evaluate(`(() => {
+      const summary = [...document.querySelectorAll('form.project-create details > summary')].find(el => el.textContent.trim().startsWith('Master session'))
+      summary.click()
+    })()`)
+    await waitFor(page, `[...document.querySelectorAll('form.project-create details > summary')].find(el => el.textContent.trim().startsWith('Master session'))?.closest('details')?.open === true`)
     await page.evaluate(`[...document.querySelectorAll('[role="radio"]')].find(el => el.textContent.includes('Create a new Session')).click()`)
+    await page.evaluate(`(() => {
+      const summary = [...document.querySelectorAll('form.project-create details > summary')].find(el => el.textContent.trim().startsWith('Workspace'))
+      summary.click()
+    })()`)
+    await waitFor(page, `[...document.querySelectorAll('form.project-create details > summary')].find(el => el.textContent.trim().startsWith('Workspace'))?.closest('details')?.open === true`)
     await waitFor(page, `document.querySelector('#project-directory-path')?.value === "/workspace/selected"`)
 
     await page.evaluate(`document.querySelector('form.project-create').dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`)
     await waitFor(page, `!document.querySelector('form.project-create')`)
+  } finally {
+    await page.close()
+  }
+})
+
+test("ycoding-screen #83-86 keeps selection local without rewriting URL and respects valid explicit projectID priority", async () => {
+  const page = await openScenario("scenario=overview")
+  try {
+    const initialSearch = await page.evaluate(`location.search`, decodeString)
+    const selectEvents = () => page.evaluate(`JSON.stringify(window.__projectsV3.getEvents().filter(e => typeof e === 'string' && e.startsWith('select:')))`, decodeString)
+    const projectNameInput = () => page.evaluate(`[...document.querySelectorAll('.project-settings label')].find(el => el.textContent.includes('Project name'))?.querySelector('input')?.value ?? ""`, decodeString)
+
+    await waitFor(page, `document.querySelectorAll('.project-box').length === 2`)
+    for (const [screen, heading] of [[83, "Project Home"], [84, "Project members"], [85, "Project settings"], [86, "Swarm board"]] as const) {
+      await page.evaluate(`window.__projectsV3.dispatchScreen(${screen})`)
+      await waitFor(page, `document.querySelector('h1')?.textContent.trim() === ${JSON.stringify(heading)}`)
+      if (screen === 85) expect(await projectNameInput()).toBe("Alpha")
+    }
+    expect(await selectEvents()).toBe("[]")
+    expect(await page.evaluate(`location.search`, decodeString)).toBe(initialSearch)
+
+    await page.evaluate(`window.__projectsV3.setProjectID("cgrp_b")`)
+    await waitFor(page, `document.querySelector('h1')?.textContent.trim() === "Project Home"`)
+    await page.evaluate(`window.__projectsV3.dispatchScreen(85)`)
+    await waitFor(page, `document.querySelector('h1')?.textContent.trim() === "Project settings"`)
+    expect(await projectNameInput()).toBe("Beta")
+    expect(await selectEvents()).toBe("[]")
+
+    await page.evaluate(`window.__projectsV3.setProjectID("cgrp_deleted")`)
+    await waitFor(page, `document.querySelector('h1')?.textContent.trim() === "Project settings"`)
+    expect(await projectNameInput()).toBe("Beta")
+    expect(await selectEvents()).toBe("[]")
+    expect(await page.evaluate(`location.search`, decodeString)).toBe(initialSearch)
+
+    await page.evaluate(`window.__projectsV3.dispatchScreen(7)`)
+    await waitFor(page, `document.querySelector('h1')?.textContent.trim() === "Projects"`)
+    expect(await selectEvents()).toBe('["select:undefined"]')
   } finally {
     await page.close()
   }

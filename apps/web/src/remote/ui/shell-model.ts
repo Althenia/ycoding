@@ -1,3 +1,4 @@
+import { readStored, writeStored, type StorageLike } from "../../lib/storage"
 import { readSessionSearch, sessionSearch } from "../alert"
 import { contextWindowDisplay, dotSteerDisplay, modelLabel, type ModelRefView, type RemoteMessageView, type SessionView } from "../projection"
 import { approvalModeWord, executionModeWord } from "../autonomy"
@@ -7,6 +8,8 @@ import type { RemoteTransportStatus } from "../transport"
 import type { IconName } from "../../ui/icon"
 import { formatScreenHash, isValidScreenNumber } from "./screen-index-model"
 import { WORKSPACE_DESTINATIONS } from "./shared-workspace"
+import type { WorkspacePresentation } from "../office/storage"
+import type { TranscriptPosition } from "./transcript-nav"
 import {
   connectionDetail,
   lostResultLabel,
@@ -26,10 +29,33 @@ export const views = ["/remote", "/remote/sessions", "/remote/session", "/remote
 
 export type RemoteView = (typeof views)[number]
 
+export type SettingsOrigin = {
+  readonly to: RemoteView
+  readonly search: Readonly<Record<string, unknown>>
+  readonly owner?: string
+  readonly device?: string
+  readonly reviewScreen?: number
+}
+
 export function settingsSessionReturn(value: unknown, owner?: string, device?: string) {
   if (!owner || !device || !value || typeof value !== "object" || !("owner" in value) || value.owner !== owner) return
   const origin = readSessionSearch(value)
   if (origin?.deviceID === device) return sessionSearch(origin.sessionID, device)
+}
+
+export function settingsCloseTarget(
+  origin: SettingsOrigin | undefined,
+  current: { readonly owner?: string; readonly device?: string; readonly reviewAt?: number },
+) {
+  if (!origin || origin.owner !== current.owner || origin.device !== current.device) return undefined
+  const reviewScreen = current.reviewAt !== undefined ? origin.reviewScreen : undefined
+  const hash = reviewScreen === undefined ? undefined : screenRouteHash(reviewScreen, true)
+  return {
+    to: origin.to,
+    search: origin.search,
+    ...(hash ? { hash } : {}),
+    ...(reviewScreen === undefined ? {} : { reviewScreen }),
+  }
 }
 
 export type RemoteActivityDestination = {
@@ -341,6 +367,146 @@ export function isMeetingOpenOnDevice(input: {
   return input.phase !== undefined && OPEN_MEETING_PHASES.has(input.phase)
 }
 
+const COMPANION_CLOSED_KEY = "ycoding.companion.closed.v1"
+const MAX_CLOSED_COMPANION_SCOPES = 32
+
+export type CompanionCloseScope = {
+  readonly ownerID?: string
+  readonly deviceID?: string
+  readonly sessionID?: string
+}
+
+function companionCloseKey(scope: CompanionCloseScope): string | undefined {
+  if (!scope.deviceID || !scope.sessionID) return undefined
+  return JSON.stringify([scope.ownerID ?? "", scope.deviceID, scope.sessionID])
+}
+
+function decodeClosedCompanionScopes(raw: string): readonly string[] | undefined {
+  const value: unknown = JSON.parse(raw)
+  if (!Array.isArray(value)) return undefined
+  return value.filter((item): item is string => typeof item === "string" && item.length > 0).slice(-MAX_CLOSED_COMPANION_SCOPES)
+}
+
+export function isCompanionExplicitlyClosed(
+  storage: StorageLike | null | undefined,
+  scope: CompanionCloseScope,
+): boolean {
+  const key = companionCloseKey(scope)
+  if (key === undefined) return false
+  return readStored(storage, COMPANION_CLOSED_KEY, decodeClosedCompanionScopes)?.includes(key) ?? false
+}
+
+export function recordCompanionExplicitClose(
+  storage: StorageLike | null | undefined,
+  scope: CompanionCloseScope,
+  closed: boolean,
+): boolean {
+  const key = companionCloseKey(scope)
+  if (key === undefined) return false
+  const existing = readStored(storage, COMPANION_CLOSED_KEY, decodeClosedCompanionScopes) ?? []
+  const without = existing.filter((entry) => entry !== key)
+  const next = closed ? [...without, key].slice(-MAX_CLOSED_COMPANION_SCOPES) : without
+  if (next.length === existing.length && next.every((entry, index) => entry === existing[index])) return true
+  return writeStored(storage, COMPANION_CLOSED_KEY, JSON.stringify(next))
+}
+
+export function applyCompanionClose(
+  storage: StorageLike | null | undefined,
+  scope: CompanionCloseScope,
+  input: { readonly explicit: boolean; readonly dockActive: boolean },
+): boolean {
+  if (!input.explicit || input.dockActive) return false
+  return recordCompanionExplicitClose(storage, scope, true)
+}
+
+export function shouldShowPresentationSwitch(input: {
+  readonly sessionStatusShown: boolean
+  readonly phoneLayout: boolean
+  readonly presentation: WorkspacePresentation
+  readonly suitePageActive: boolean
+}): boolean {
+  return input.sessionStatusShown && !input.phoneLayout && input.presentation === "office" && !input.suitePageActive
+}
+
+export type FocusAnchorCapture =
+  | { readonly kind: "unavailable" }
+  | { readonly kind: "tail" }
+  | { readonly kind: "anchor"; readonly position: TranscriptPosition }
+
+export type CachedFocusPosition = {
+  readonly sessionID: string
+  readonly position: TranscriptPosition | undefined
+}
+
+type FocusAnchorRow = {
+  getAttribute(name: string): string | null
+  getBoundingClientRect(): { readonly top: number }
+}
+
+type FocusAnchorTranscript = {
+  readonly isConnected: boolean
+  readonly hidden?: HTMLElement["hidden"]
+  closest(selector: string): unknown
+  querySelectorAll(selector: string): Iterable<FocusAnchorRow>
+}
+
+export type FocusAnchorHost = {
+  readonly isConnected: boolean
+  readonly hidden: HTMLElement["hidden"]
+  readonly scrollTop: number
+  readonly scrollHeight: number
+  readonly clientHeight: number
+  closest(selector: string): unknown
+  getBoundingClientRect(): { readonly top: number; readonly bottom: number; readonly width: number; readonly height: number }
+  querySelector(selector: string): FocusAnchorTranscript | null
+}
+
+export function captureFocusAnchor(host: FocusAnchorHost | undefined): FocusAnchorCapture {
+  if (!host || !host.isConnected || host.hidden !== false || host.closest("[hidden], [inert]") !== null) return { kind: "unavailable" }
+  if (host.clientHeight <= 0) return { kind: "unavailable" }
+  const bounds = host.getBoundingClientRect()
+  if (bounds.height <= 0 || bounds.width <= 0) return { kind: "unavailable" }
+  const transcript = host.querySelector(".transcript")
+  if (!transcript || !transcript.isConnected || (transcript.hidden !== undefined && transcript.hidden !== false) || transcript.closest("[hidden], [inert], .route-panel--exiting") !== null) {
+    return { kind: "unavailable" }
+  }
+  const top = host.scrollTop
+  if (host.scrollHeight - host.clientHeight - top <= 1) return { kind: "tail" }
+  for (const candidate of transcript.querySelectorAll("[data-message-id]")) {
+    const y = candidate.getBoundingClientRect().top
+    if (y >= bounds.top && y < bounds.bottom) {
+      const key = candidate.getAttribute("data-message-id") ?? undefined
+      return { kind: "anchor", position: { top, key, offset: y - bounds.top } }
+    }
+  }
+  return { kind: "anchor", position: { top } }
+}
+
+export function captureVisibleFocusAnchor(host: FocusAnchorHost | undefined, visible: boolean): FocusAnchorCapture {
+  if (!visible) return { kind: "unavailable" }
+  return captureFocusAnchor(host)
+}
+
+export function resolveFocusAnchor(input: {
+  readonly sessionID: string
+  readonly liveSessionID: string | undefined
+  readonly live: FocusAnchorCapture
+  readonly cached: CachedFocusPosition | undefined
+}): { readonly anchor: TranscriptPosition | undefined; readonly cached: CachedFocusPosition | undefined } {
+  if (input.liveSessionID === input.sessionID) {
+    if (input.live.kind === "anchor") {
+      return { anchor: input.live.position, cached: { sessionID: input.sessionID, position: input.live.position } }
+    }
+    if (input.live.kind === "tail") {
+      return { anchor: undefined, cached: { sessionID: input.sessionID, position: undefined } }
+    }
+  }
+  if (input.cached?.sessionID === input.sessionID) {
+    return { anchor: input.cached.position, cached: input.cached }
+  }
+  return { anchor: undefined, cached: input.cached }
+}
+
 export function shouldAutoOpenCompanion(input: {
   readonly alreadyApplied: boolean
   readonly startup: boolean
@@ -349,8 +515,9 @@ export function shouldAutoOpenCompanion(input: {
   readonly officeShown: boolean
   readonly phoneLayout: boolean
   readonly viewportWidth: number
+  readonly explicitlyClosed?: boolean
 }): boolean {
-  return !input.alreadyApplied && input.startup && input.sessionShown && input.hasTeam && !input.officeShown && !input.phoneLayout && input.viewportWidth >= 780
+  return !input.alreadyApplied && input.startup && !input.explicitlyClosed && input.sessionShown && input.hasTeam && !input.officeShown && !input.phoneLayout && input.viewportWidth >= 780
 }
 
 export function companionEdgeForDisplay(input: {
@@ -400,6 +567,13 @@ export function visibleCarouselSessions<T extends { readonly id: string; readonl
 export function screenRouteHash(screen: number, preserveHash: boolean): string | undefined {
   if (!preserveHash || !isValidScreenNumber(screen)) return undefined
   return formatScreenHash(screen).slice(1)
+}
+
+export function shouldClearOverlayOnDeviceChange(
+  previousDeviceID: string | undefined,
+  nextDeviceID: string | undefined,
+): boolean {
+  return previousDeviceID !== undefined && previousDeviceID !== nextDeviceID
 }
 
 export function resolveSettingsCatalogTarget(input: {

@@ -27,8 +27,8 @@ async function wait(page: Page, expression: string) {
 }
 async function choose(page: Page, label: string, option: string) {
   await page.evaluate(`document.querySelector('dialog[aria-label="Connect provider"] button[aria-label=${JSON.stringify(label)}]').click()`)
-  await wait(page, `[...document.querySelectorAll('[role=option]')].some(item=>item.textContent.includes(${JSON.stringify(option)}))`)
-  await page.evaluate(`[...document.querySelectorAll('[role=option]')].find(item=>item.textContent.includes(${JSON.stringify(option)})).click()`)
+  await wait(page, `[...document.querySelectorAll('[role=option]')].some(item=>item.textContent.trim()===${JSON.stringify(option)})`)
+  await page.evaluate(`[...document.querySelectorAll('[role=option]')].find(item=>item.textContent.trim()===${JSON.stringify(option)}).click()`)
   await page.evaluate(`document.querySelector('dialog[aria-label="${label}"] .custom-select__confirm')?.click()`)
   await page.evaluate(`[...document.querySelectorAll('dialog button')].find(item=>item.textContent.trim()==='Confirm Selection')?.click()`)
   await wait(page, `document.querySelector('dialog[aria-label="Connect provider"] button[aria-label=${JSON.stringify(label)}]').textContent.includes(${JSON.stringify(option)})`)

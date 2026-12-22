@@ -328,6 +328,46 @@ impl Snapshot {
         self.policy_pending |= refresh;
         open && refresh
     }
+
+    pub(crate) fn observe_guardrail(&mut self, value: Option<&serde_json::Value>) -> bool {
+        let open = !matches!(self.context, Read::Unavailable);
+        let Some(value) = value else {
+            return open;
+        };
+        if !open {
+            return false;
+        }
+        let event = value.get("event").unwrap_or(value);
+        if !matches!(
+            event["type"]
+                .as_str()
+                .or_else(|| event["typeName"].as_str()),
+            Some(
+                "guardrail.replied"
+                    | "guardrail.cancelled"
+                    | "guardrail.expired"
+                    | "session.guardrail.decided"
+                    | "session.guardrail.decided.1"
+            )
+        ) {
+            return false;
+        }
+        let data = &event["data"];
+        let family_root = match &self.context {
+            Read::Ready(context) => context
+                .guardrails
+                .as_ref()
+                .ok()
+                .and_then(|history| history.root.as_deref()),
+            _ => None,
+        };
+        let session = data["sessionID"].as_str();
+        let root = data["rootSessionID"].as_str();
+        session == Some(self.owner.session.as_str())
+            || root == Some(self.owner.session.as_str())
+            || family_root
+                .is_some_and(|expected| root == Some(expected) || session == Some(expected))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -655,6 +695,74 @@ impl SessionPolicy {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuardrailDecisionMaker {
+    Manual,
+    DecisionModel,
+    Coordinator,
+}
+
+impl GuardrailDecisionMaker {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "manual" => Some(Self::Manual),
+            "decision-model" => Some(Self::DecisionModel),
+            "coordinator" => Some(Self::Coordinator),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Manual => "Manual",
+            Self::DecisionModel => "Automatic · decision model",
+            Self::Coordinator => "Coordinator",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GuardrailDecisionFilter {
+    #[default]
+    All,
+    Manual,
+    DecisionModel,
+    Coordinator,
+    Unknown,
+}
+
+impl GuardrailDecisionFilter {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Manual,
+        Self::DecisionModel,
+        Self::Coordinator,
+        Self::Unknown,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Manual => "Manual",
+            Self::DecisionModel => "Decision model",
+            Self::Coordinator => "Coordinator",
+            Self::Unknown => "Unrecorded",
+        }
+    }
+
+    pub fn matches(self, decision: &GuardrailDecision) -> bool {
+        match self {
+            Self::All => true,
+            Self::Manual => decision.decided_by == Some(GuardrailDecisionMaker::Manual),
+            Self::DecisionModel => {
+                decision.decided_by == Some(GuardrailDecisionMaker::DecisionModel)
+            }
+            Self::Coordinator => decision.decided_by == Some(GuardrailDecisionMaker::Coordinator),
+            Self::Unknown => decision.decided_by.is_none(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuardrailHistory {
     pub root: Option<String>,
@@ -665,6 +773,7 @@ pub struct GuardrailHistory {
 pub struct GuardrailDecision {
     pub created: Option<u64>,
     pub outcome: &'static str,
+    pub decided_by: Option<GuardrailDecisionMaker>,
     pub action: Option<String>,
     pub rules: Vec<String>,
     pub scope: Option<String>,
@@ -676,6 +785,13 @@ pub struct GuardrailDecision {
     pub source_message: Option<String>,
     pub tool_call: Option<String>,
     pub grades: Vec<(Option<String>, Option<String>)>,
+}
+
+impl GuardrailDecision {
+    pub fn decided_by_label(&self) -> &'static str {
+        self.decided_by
+            .map_or("Decision maker unrecorded", GuardrailDecisionMaker::label)
+    }
 }
 
 impl GuardrailHistory {
@@ -699,32 +815,50 @@ impl GuardrailHistory {
             root: recorded(&value["rootSessionID"]),
             decisions: value["decisions"].as_array().map(|rows| {
                 rows.iter()
-                    .map(|row| GuardrailDecision {
-                        outcome: match (row["reason"].as_str(), row["reply"].as_str()) {
-                            (Some("expired"), _) => "Expired · did not run",
-                            (Some("cancelled"), _) => "Cancelled · did not run",
-                            (_, Some("once")) => "Allowed once",
-                            (_, Some("always")) => "Always allowed",
-                            (_, Some("reject")) => "Rejected",
-                            _ => "Decision unrecorded",
-                        },
-                        created: row["created"].as_u64(),
-                        action: recorded(&row["action"]),
-                        rules: recorded_list(&row["ruleIDs"]),
-                        scope: recorded(&row["scope"]),
-                        resources: recorded_list(&row["resources"]),
-                        session: recorded(&row["sessionID"]),
-                        request: recorded(&row["requestID"]),
-                        authority: recorded(&row["authority"]),
-                        confidence: row["confidence"].as_f64(),
-                        source_message: recorded(&row["source"]["messageID"]),
-                        tool_call: recorded(&row["source"]["callID"]),
-                        grades: row["grades"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .map(|grade| (recorded(&grade["choice"]), recorded(&grade["evidence"])))
-                            .collect(),
+                    .map(|row| {
+                        let reason = row["reason"].as_str();
+                        let closed = matches!(reason, Some("expired" | "cancelled"));
+                        let decided_by = if closed {
+                            None
+                        } else {
+                            row["decidedBy"]
+                                .as_str()
+                                .and_then(GuardrailDecisionMaker::parse)
+                                .or_else(|| {
+                                    (row["actor"].as_str() == Some("coordinator"))
+                                        .then_some(GuardrailDecisionMaker::Coordinator)
+                                })
+                        };
+                        GuardrailDecision {
+                            outcome: match (reason, row["reply"].as_str()) {
+                                (Some("expired"), _) => "Expired · did not run",
+                                (Some("cancelled"), _) => "Cancelled · did not run",
+                                (_, Some("once")) => "Allowed once",
+                                (_, Some("always")) => "Always allowed",
+                                (_, Some("reject")) => "Rejected",
+                                _ => "Decision unrecorded",
+                            },
+                            decided_by,
+                            created: row["created"].as_u64(),
+                            action: recorded(&row["action"]),
+                            rules: recorded_list(&row["ruleIDs"]),
+                            scope: recorded(&row["scope"]),
+                            resources: recorded_list(&row["resources"]),
+                            session: recorded(&row["sessionID"]),
+                            request: recorded(&row["requestID"]),
+                            authority: recorded(&row["authority"]),
+                            confidence: row["confidence"].as_f64(),
+                            source_message: recorded(&row["source"]["messageID"]),
+                            tool_call: recorded(&row["source"]["callID"]),
+                            grades: row["grades"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|grade| {
+                                    (recorded(&grade["choice"]), recorded(&grade["evidence"]))
+                                })
+                                .collect(),
+                        }
                     })
                     .collect()
             }),
@@ -2031,6 +2165,114 @@ mod tests {
         assert_eq!(rows[0].outcome, "Expired · did not run");
         assert_eq!(rows[1].outcome, "Cancelled · did not run");
         assert_eq!(rows[2].outcome, "Decision unrecorded");
+    }
+
+    #[test]
+    fn guardrail_history_decided_by_labels_fallback_closed_and_filters() {
+        use serde_json::json;
+
+        let history = GuardrailHistory::reported(&json!({
+            "rootSessionID": "ses_root",
+            "decisions": [
+                {"requestID": "grq_manual", "reply": "once", "decidedBy": "manual"},
+                {"requestID": "grq_model", "reply": "always", "decidedBy": "decision-model"},
+                {"requestID": "grq_coord", "reply": "reject", "decidedBy": "coordinator"},
+                {"requestID": "grq_legacy", "reply": "once", "actor": "coordinator"},
+                {"requestID": "grq_missing", "reply": "once"},
+                {"requestID": "grq_bogus", "reply": "once", "decidedBy": "robot"},
+                {"requestID": "grq_expired_manual", "reason": "expired", "reply": "reject", "decidedBy": "manual"},
+                {"requestID": "grq_cancelled_model", "reason": "cancelled", "reply": "once", "decidedBy": "decision-model"},
+                {"requestID": "grq_cancelled_actor", "reason": "cancelled", "reply": "once", "actor": "coordinator"}
+            ]
+        }));
+        let rows = history.decisions.unwrap();
+        assert_eq!(rows.len(), 9);
+        assert_eq!(rows[0].decided_by, Some(GuardrailDecisionMaker::Manual));
+        assert_eq!(rows[0].decided_by_label(), "Manual");
+        assert_eq!(
+            rows[1].decided_by,
+            Some(GuardrailDecisionMaker::DecisionModel)
+        );
+        assert_eq!(rows[1].decided_by_label(), "Automatic · decision model");
+        assert_eq!(
+            rows[2].decided_by,
+            Some(GuardrailDecisionMaker::Coordinator)
+        );
+        assert_eq!(rows[2].decided_by_label(), "Coordinator");
+        assert_eq!(
+            rows[3].decided_by,
+            Some(GuardrailDecisionMaker::Coordinator)
+        );
+        assert_eq!(rows[3].decided_by_label(), "Coordinator");
+        assert_eq!(rows[4].decided_by, None);
+        assert_eq!(rows[4].decided_by_label(), "Decision maker unrecorded");
+        assert_eq!(rows[5].decided_by, None);
+        assert_eq!(rows[5].decided_by_label(), "Decision maker unrecorded");
+        assert_eq!(rows[6].decided_by, None);
+        assert_eq!(rows[6].outcome, "Expired · did not run");
+        assert_eq!(rows[7].decided_by, None);
+        assert_eq!(rows[7].outcome, "Cancelled · did not run");
+        assert_eq!(rows[8].decided_by, None);
+        assert_eq!(rows[8].outcome, "Cancelled · did not run");
+
+        let count =
+            |filter: GuardrailDecisionFilter| rows.iter().filter(|row| filter.matches(row)).count();
+        assert_eq!(count(GuardrailDecisionFilter::All), 9);
+        assert_eq!(count(GuardrailDecisionFilter::Manual), 1);
+        assert_eq!(count(GuardrailDecisionFilter::DecisionModel), 1);
+        assert_eq!(count(GuardrailDecisionFilter::Coordinator), 2);
+        assert_eq!(count(GuardrailDecisionFilter::Unknown), 5);
+    }
+
+    #[test]
+    fn guardrail_live_events_refresh_open_context_only_for_owned_family() {
+        use serde_json::json;
+
+        let mut data = Snapshot::new(Owner {
+            revision: 1,
+            generation: 1,
+            session: "ses_one".into(),
+        });
+        let event = |kind: &str, session: &str, root: &str| {
+            json!({
+                "type": kind,
+                "data": {
+                    "sessionID": session,
+                    "rootSessionID": root,
+                    "requestID": "grq_live"
+                }
+            })
+        };
+        assert!(!data.observe_guardrail(Some(&event("guardrail.replied", "ses_one", "ses_one"))));
+
+        data.context = Read::Ready(Context {
+            policy: Err(String::new()),
+            defaults: Err(String::new()),
+            guardrails: Ok(GuardrailHistory {
+                root: Some("ses_root".into()),
+                decisions: Some(Vec::new()),
+            }),
+            tasks: Ok(Vec::new()),
+            compactions: Ok(Vec::new()),
+        });
+        assert!(data.observe_guardrail(Some(&event("guardrail.replied", "ses_one", "ses_one"))));
+        assert!(data.observe_guardrail(Some(&event(
+            "session.guardrail.decided.1",
+            "ses_child",
+            "ses_root"
+        ))));
+        assert!(data.observe_guardrail(Some(&event(
+            "guardrail.cancelled",
+            "ses_child",
+            "ses_one"
+        ))));
+        assert!(data.observe_guardrail(Some(&event("guardrail.expired", "ses_one", "ses_other"))));
+        assert!(!data.observe_guardrail(Some(&event(
+            "guardrail.replied",
+            "ses_other",
+            "ses_other"
+        ))));
+        assert!(!data.observe_guardrail(Some(&event("permission.replied", "ses_one", "ses_one"))));
     }
 
     #[test]

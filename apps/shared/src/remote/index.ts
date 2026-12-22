@@ -553,6 +553,7 @@ export type RemoteWorkspaceInfo = {
   readonly directory: string
   readonly workspaceID?: string
   readonly name?: string
+  readonly branch?: string
 }
 
 /** Shared bounds. Both sides enforce the same numbers so neither can drift. */

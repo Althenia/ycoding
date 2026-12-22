@@ -1,7 +1,10 @@
 use serde_json::{Value, json};
 use std::{
     io,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        Mutex, PoisonError,
+        mpsc::{self, Receiver, Sender},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -219,6 +222,30 @@ impl Telemetry {
 
 fn memory_workload(full_locations: usize, active_generations: usize) -> u16 {
     1 + full_locations.min(6) as u16 + 7 * active_generations.min(3) as u16
+}
+
+static CPU_BASELINE: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+
+pub fn resident_bytes() -> Option<u64> {
+    match current_rss() {
+        Reading::Available(bytes) => Some(bytes),
+        _ => None,
+    }
+}
+
+pub fn cpu_percent_since_last_reading() -> Option<f64> {
+    let mut baseline = CPU_BASELINE.lock().unwrap_or_else(PoisonError::into_inner);
+    let Reading::Available(used) = resource_summary().cpu_micros else {
+        return None;
+    };
+    let now = Instant::now();
+    let (then, before) = baseline.replace((now, used))?;
+    cpu_percent(before, used, now.duration_since(then))
+}
+
+fn cpu_percent(before: u64, used: u64, elapsed: Duration) -> Option<f64> {
+    let spent = Duration::from_micros(used.checked_sub(before)?);
+    (!elapsed.is_zero()).then(|| 100.0 * spent.as_secs_f64() / elapsed.as_secs_f64())
 }
 
 fn cpu_micros_per_minute(previous: u64, current: u64, elapsed: Duration) -> Option<u64> {

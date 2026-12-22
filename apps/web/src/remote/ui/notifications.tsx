@@ -6,8 +6,12 @@ import { browserPushPlatform, enablePush, syncPushState, type PushStatus } from 
 import { NOTICE_WINDOW, type RemoteNotificationView } from "../notifications"
 import type { MutationToast, NoticeSyncState } from "../store"
 import { pushCategoriesFor, readNotificationPreferences, type NotificationCategory } from "../preferences"
+import type { PendingRequestView, ReviewItemView, SessionView } from "../projection"
 import { Toast, maxToasts } from "./toast"
 import "./notifications.css"
+
+const READ_STORAGE_KEY = "ycoding.notifications.read.v1"
+const READ_STORAGE_LIMIT = 200
 
 const kinds: Record<NotificationCategory, { readonly icon: IconName; readonly label: string }> = {
   "agent-completed": { icon: "check", label: "Work finished" },
@@ -21,6 +25,192 @@ export type NotificationItemState = RemoteNotificationView & {
   readonly resolved?: boolean
   readonly messageID?: string
   readonly turnID?: string
+  readonly requestID?: string
+  readonly reviewItemID?: string
+  readonly source?: "notice" | "request" | "review"
+  readonly absorbedNoticeIDs?: readonly string[]
+  readonly absorbedSyncedCount?: number
+}
+
+export function notificationReadKey(entry: Pick<NotificationItemState, "id" | "deviceID" | "sessionID" | "requestID" | "reviewItemID">): string {
+  const device = entry.deviceID ?? ""
+  const session = entry.sessionID ?? ""
+  if (entry.requestID) return `req:${device}:${session}:${entry.requestID}`
+  if (entry.reviewItemID) return `rvw:${device}:${session}:${entry.reviewItemID}`
+  return `ntc:${entry.id}`
+}
+
+function browserStorage(): Storage | undefined {
+  if (typeof window === "undefined") return undefined
+  try {
+    return window.localStorage
+  } catch {
+    return undefined
+  }
+}
+
+export function loadReadAlertKeys(storage: Pick<Storage, "getItem"> | undefined = browserStorage()): ReadonlySet<string> {
+  if (storage === undefined) return new Set()
+  try {
+    const raw = storage.getItem(READ_STORAGE_KEY)
+    if (!raw) return new Set()
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return new Set()
+    return new Set(parsed.filter((item): item is string => typeof item === "string" && item.length > 0).slice(-READ_STORAGE_LIMIT))
+  } catch {
+    return new Set()
+  }
+}
+
+export function saveReadAlertKeys(keys: ReadonlySet<string>, storage: Pick<Storage, "setItem"> | undefined = browserStorage()): void {
+  if (storage === undefined) return
+  try {
+    const capped = [...keys].slice(-READ_STORAGE_LIMIT)
+    storage.setItem(READ_STORAGE_KEY, JSON.stringify(capped))
+  } catch {
+    return
+  }
+}
+
+function stringMetadata(metadata: Readonly<Record<string, unknown>> | undefined, key: string): string | undefined {
+  const value = metadata?.[key]
+  return typeof value === "string" && value.length > 0 ? value : undefined
+}
+
+function reviewBody(item: ReviewItemView): string {
+  if (item.kind === "guardrail") return `${item.action} · ${item.resources.join(" ") || item.detail}`
+  if (item.kind === "permission") return `${item.action}${item.resources.length > 0 ? ` · ${item.resources.join(" ")}` : ""}`
+  if (item.kind === "subagent_question") return item.text
+  if (item.kind === "question") return item.form.metadata?.kind === "question" ? item.form.fields[0]?.description || item.form.title : item.form.title
+  return "Uncertain tool calls"
+}
+
+function requestBody(request: PendingRequestView): string {
+  if (request.kind === "guardrail") return `${request.action} · ${request.resources.join(" ") || request.reason}`
+  if (request.kind === "permission") return `${request.action}${request.resources.length > 0 ? ` · ${request.resources.join(" ")}` : ""}`
+  return request.form.title
+}
+
+function requestSignature(kind: string, sessionID: string, action: string, resources: readonly string[]): string {
+  return JSON.stringify([kind, sessionID, action, resources])
+}
+
+export function joinActionableNotifications(input: {
+  readonly notices: readonly NotificationItemState[]
+  readonly view: SessionView | undefined
+  readonly activeDeviceID: string | undefined
+  readonly sessions?: readonly { readonly id: string; readonly title?: string }[]
+  readonly readKeys?: ReadonlySet<string>
+  readonly now?: number
+}): readonly NotificationItemState[] {
+  const deviceID = input.activeDeviceID
+  const view = input.view
+  const readKeys = input.readKeys ?? new Set<string>()
+  const titleBySession = new Map<string, string>()
+  for (const session of input.sessions ?? []) {
+    if (session.title) titleBySession.set(session.id, session.title)
+  }
+  if (view?.title) titleBySession.set(view.id, view.title)
+
+  const derived: NotificationItemState[] = []
+  const reviewIDs = new Set<string>()
+  const reviewSignatures = new Map<string, number>()
+
+  if (view !== undefined) {
+    for (const item of view.review?.items ?? []) {
+      const sessionID = item.sessionID
+      const title = item.sessionTitle || titleBySession.get(sessionID) || sessionID
+      titleBySession.set(sessionID, title)
+      reviewIDs.add(item.itemID)
+      if (item.kind === "guardrail" || item.kind === "permission") {
+        reviewSignatures.set(requestSignature(item.kind, sessionID, item.action, item.resources), derived.length)
+      }
+      const messageID = item.kind === "recovery" ? item.tools[0]?.messageID : undefined
+      derived.push({
+        id: `review:${item.itemID}`,
+        category: "approval-requested",
+        title: "YCoding — needs your attention",
+        body: reviewBody(item),
+        at: item.created,
+        sessionID,
+        sessionTitle: title,
+        ...(deviceID === undefined ? {} : { deviceID }),
+        synced: false,
+        live: false,
+        resolved: false,
+        reviewItemID: item.itemID,
+        source: "review",
+        ...(messageID === undefined ? {} : { messageID }),
+      })
+    }
+
+    for (const request of view.requests) {
+      if (reviewIDs.has(request.id)) continue
+      const sessionID = request.kind === "guardrail" ? request.sessionID : request.kind === "form" ? request.form.sessionID : view.id
+      const messageID = request.kind === "permission" || request.kind === "guardrail" ? stringMetadata(request.metadata, "messageID") : undefined
+      const turnID = request.kind === "permission" || request.kind === "guardrail" ? stringMetadata(request.metadata, "turnID") : undefined
+      if (request.kind === "guardrail" || request.kind === "permission") {
+        const existingIndex = reviewSignatures.get(requestSignature(request.kind, sessionID, request.action, request.resources))
+        if (existingIndex !== undefined) {
+          const existing = derived[existingIndex]!
+          derived[existingIndex] = {
+            ...existing,
+            ...(existing.messageID === undefined && messageID !== undefined ? { messageID } : {}),
+            ...(existing.turnID === undefined && turnID !== undefined ? { turnID } : {}),
+          }
+          continue
+        }
+      }
+      const title = titleBySession.get(sessionID) || sessionID
+      derived.push({
+        id: `request:${request.id}`,
+        category: "approval-requested",
+        title: "YCoding — needs your attention",
+        body: requestBody(request),
+        at: request.kind === "guardrail" ? (request.created ?? request.askedAt) : request.askedAt,
+        sessionID,
+        sessionTitle: title,
+        ...(deviceID === undefined ? {} : { deviceID }),
+        synced: false,
+        live: false,
+        resolved: false,
+        requestID: request.id,
+        source: "request",
+        ...(messageID === undefined ? {} : { messageID }),
+        ...(turnID === undefined ? {} : { turnID }),
+      })
+    }
+  }
+
+  const firstDerivedByKey = new Map<string, number>()
+  derived.forEach((entry, index) => {
+    const key = attentionKey(entry)
+    if (key !== undefined && !firstDerivedByKey.has(key)) firstDerivedByKey.set(key, index)
+  })
+
+  const remainingNotices: NotificationItemState[] = []
+  for (const entry of input.notices) {
+    const normalized: NotificationItemState = entry.deviceID === undefined && deviceID !== undefined ? { ...entry, deviceID } : entry
+    const key = attentionKey(normalized)
+    const targetIndex = key === undefined ? undefined : firstDerivedByKey.get(key)
+    if (targetIndex !== undefined) {
+      const target = derived[targetIndex]!
+      derived[targetIndex] = {
+        ...target,
+        absorbedNoticeIDs: [...(target.absorbedNoticeIDs ?? []), entry.id],
+        absorbedSyncedCount: (target.absorbedSyncedCount ?? 0) + (entry.synced ? 1 : 0),
+      }
+      continue
+    }
+    remainingNotices.push({ ...normalized, source: normalized.source ?? "notice" })
+  }
+
+  return [...derived, ...remainingNotices]
+    .map((entry) => ({
+      ...entry,
+      read: entry.read === true || readKeys.has(notificationReadKey(entry)),
+    }))
+    .sort((a, b) => b.at - a.at)
 }
 
 export function isNotificationUnread(entry: NotificationItemState): boolean {
@@ -69,11 +259,15 @@ export function groupActionableAlertsBySession(entries: readonly NotificationIte
 }
 
 function partitionDayItems(entries: readonly NotificationItemState[]) {
-  const groups = new Map(groupActionableAlertsBySession(entries).filter(group => group.count > 1).map(group => [attentionKey(group.items[0]!), group]))
+  const groups = new Map(
+    groupActionableAlertsBySession(entries)
+      .filter((group) => group.count > 1 || group.items.some((item) => item.source === "request" || item.source === "review"))
+      .map((group) => [attentionKey(group.items[0]!), group]),
+  )
   const blocks = new Map<string, { readonly kind: "item"; readonly item: NotificationItemState } | { readonly kind: "session"; readonly group: ActionableSessionGroup }>()
   for (const entry of entries) {
     const key = attentionKey(entry)
-    const group = groups.get(key)
+    const group = key === undefined ? undefined : groups.get(key)
     if (group) blocks.set(`session:${key}`, { kind: "session", group })
     else blocks.set(`item:${entry.id}`, { kind: "item", item: entry })
   }
@@ -88,10 +282,10 @@ export function notificationAge(at: number, now: number): string {
   return hours < 24 ? `${hours}h` : new Date(at).toLocaleDateString()
 }
 
-export function groupNotifications(entries: readonly RemoteNotificationView[], now: number) {
+export function groupNotifications<T extends RemoteNotificationView>(entries: readonly T[], now: number): readonly { readonly label: string; readonly items: readonly T[] }[] {
   const today = new Date(now).toDateString()
   const yesterday = new Date(new Date(now).setHours(0, 0, 0, 0) - 1).toDateString()
-  return entries.reduce<{ readonly label: string; readonly items: readonly RemoteNotificationView[] }[]>((groups, entry) => {
+  return entries.reduce<{ readonly label: string; readonly items: readonly T[] }[]>((groups, entry) => {
     const date = new Date(entry.at)
     const day = date.toDateString()
     const label = day === today ? "Today" : day === yesterday ? "Yesterday" : date.toLocaleDateString()
@@ -112,7 +306,8 @@ export function enqueueToasts(current: readonly RemoteNotificationView[], added:
 }
 
 export function noticeCenterView(sync: NoticeSyncState, entries: readonly NotificationItemState[]) {
-  const unread = sync.total + entries.filter((entry) => !entry.synced && isNotificationUnread(entry)).length
+  const absorbedSynced = entries.reduce((sum, entry) => sum + (entry.absorbedSyncedCount ?? 0), 0)
+  const unread = Math.max(0, sync.total - absorbedSynced) + entries.filter((entry) => !entry.synced && isNotificationUnread(entry)).length
   const failed = sync.status === "error"
   const older = sync.total > sync.loaded
   return {
@@ -137,6 +332,227 @@ export function systemAlertsView(status: PushStatus | undefined, enabled: boolea
     case "unavailable": return { text: "This server has not enabled System alerts." }
     case "unsupported": return { text: "System alerts are unavailable in this browser. On iPhone or iPad, install YCoding to your Home Screen." }
   }
+}
+
+function NotificationFeed(props: {
+  readonly notifications: () => readonly NotificationItemState[]
+  readonly sync: () => NoticeSyncState
+  readonly view: () => ReturnType<typeof noticeCenterView>
+  readonly groups: () => readonly { readonly label: string; readonly items: readonly NotificationItemState[] }[]
+  readonly clock: () => number
+  readonly alerts: () => ReturnType<typeof systemAlertsView>
+  readonly pushBusy: () => boolean
+  readonly onEnableAlerts: (event: MouseEvent) => void
+  readonly onReadItem: (entry: NotificationItemState) => void
+  readonly onOpenSession: (sessionID: string) => void
+  readonly onOpenTurn?: (sessionID: string, turnID: string) => void
+  readonly onOpenUsage: (deviceID: string) => void
+  readonly onDismiss: (entry: NotificationItemState, event: MouseEvent) => void
+  readonly onAfterOpen?: () => void
+}): JSX.Element {
+  const remote = useRemote()
+  const failed = () => props.view().failed
+  const hasMore = () => props.view().hasMore
+  const capped = () => props.view().capped
+  return (
+    <>
+      <Show when={failed()}>
+        <div class="yc-notification-panel__error" role="alert">
+          <span>{props.sync().message}</span>
+          <button type="button" class="yc-notification-panel__retry" onClick={() => void remote.store.reloadNotifications()}>Retry</button>
+        </div>
+      </Show>
+      <Show when={props.alerts()}>{(view) => (
+        <div class="yc-notification-panel__alerts">
+          <span class="yc-notification-panel__alerts-text" role="status" aria-live="polite">{view().text}</span>
+          <Show when={view().action}>{(action) => <button type="button" class="button button--secondary button--small" aria-busy={props.pushBusy()} onClick={(event) => props.onEnableAlerts(event)}>{props.pushBusy() ? "Turning on…" : action()}</button>}</Show>
+        </div>
+      )}</Show>
+      <div class="yc-notification-panel__scroll">
+        <Show when={props.notifications().length > 0} fallback={<div class="yc-notification-panel__empty">
+          <Icon name={props.sync().status === "ready" && props.sync().total === 0 ? "check" : "bell"} size={24} />
+          <strong>{failed() ? "Notification sync unavailable" : props.sync().status === "loading" ? "Checking for news…" : props.sync().total > 0 ? "Notices hidden by settings" : "You're all caught up"}</strong>
+          <span>{props.sync().total > 0 ? "Load older notices or change In app settings." : failed() ? "Retry to check stored notices." : "New activity lands here."}</span>
+        </div>}>
+          <For each={props.groups().map((group) => group.label)}>{(label) => {
+            const entries = () => props.groups().find((group) => group.label === label)?.items ?? []
+            const blocks = createMemo(() => partitionDayItems(entries()))
+            return <section class="yc-notification-group" aria-label={label}>
+              <h3>{label}</h3>
+              <ul data-stagger><For each={[...blocks().keys()]}>{(key) => {
+                const block = () => blocks().get(key)
+                const renderItem = (item: () => NotificationItemState | undefined) => (
+                  <Show when={item()}>{(current) => {
+                    const target = () => notificationTurnTarget(current())
+                    const derived = () => current().source === "request" || current().source === "review"
+                    return (
+                      <li
+                        class={`yc-notification yc-notification--${current().category}`}
+                        data-alert-source={current().source ?? "notice"}
+                        data-read={isNotificationUnread(current()) ? "false" : "true"}
+                        data-resolved={isNotificationResolved(current()) ? "true" : undefined}
+                        data-request-id={current().requestID ?? current().reviewItemID}
+                      >
+                        <Show when={isNotificationUnread(current())}><span class="yc-notification__unread" aria-label="Unread" /></Show>
+                        <span class="yc-notification__icon" aria-hidden="true"><Icon name={kinds[current().category].icon} size={16} /></span>
+                        <button type="button" class="yc-notification__open" disabled={!current().sessionID && !current().deviceID} onClick={() => {
+                          const entry = current()
+                          const sessionID = entry.sessionID
+                          const deviceID = entry.deviceID
+                          if (!sessionID && !deviceID) return
+                          if (isNotificationUnread(entry)) props.onReadItem(entry)
+                          props.onAfterOpen?.()
+                          const turn = target()
+                          if (turn && props.onOpenTurn) { props.onOpenTurn(turn.sessionID, turn.turnID); return }
+                          if (sessionID) { props.onOpenSession(sessionID); return }
+                          if (deviceID) props.onOpenUsage(deviceID)
+                        }}>
+                          <strong>{kinds[current().category].label}<Show when={isNotificationResolved(current())}> <span class="yc-notification__status">Resolved</span></Show></strong>
+                          <span>{derived() ? current().body : (current().sessionTitle ?? current().body)}</span>
+                        </button>
+                        <time datetime={new Date(current().at).toISOString()}>{notificationAge(current().at, props.clock())}</time>
+                        <button type="button" class="yc-notification__dismiss" aria-label={derived() ? `Mark ${kinds[current().category].label} read` : `Dismiss ${kinds[current().category].label}`} onClick={(event) => props.onDismiss(current(), event)}><Icon name={derived() ? "check" : "close"} size={16} /></button>
+                      </li>
+                    )
+                  }}</Show>
+                )
+                return <Show when={block()}>{(resolved) => {
+                  const current = resolved()
+                  if (current.kind === "item") return renderItem(() => entries().find((entry) => entry.id === current.item.id))
+                  const group = () => {
+                    const latest = resolved()
+                    return latest.kind === "session" ? latest.group : current.group
+                  }
+                  return (
+                    <li class="yc-notification-session-group" data-session-group={group().sessionID} data-pending-count={group().count} data-unread-count={group().unreadCount}>
+                      <div class="yc-notification-session-head">
+                        <span class="yc-notification-session-title">{group().label}</span>
+                        <span class="yc-notification-session-count">{group().count} pending{group().unreadCount > 0 ? ` · ${group().unreadCount} unread` : ""}</span>
+                      </div>
+                      <ul class="yc-notification-session-list">
+                        <For each={group().items.map((entry) => entry.id)}>{(id) => renderItem(() => entries().find((entry) => entry.id === id))}</For>
+                      </ul>
+                    </li>
+                  )
+                }}</Show>
+              }}</For></ul>
+            </section>
+          }}</For>
+        </Show>
+        <Show when={hasMore()}>
+          <button type="button" class="yc-notification-panel__more" disabled={props.sync().loadingMore} onClick={() => void remote.store.loadMoreNotifications()}>{props.sync().loadingMore ? "Fetching more…" : `Load more (${props.view().remaining})`}</button>
+        </Show>
+        <Show when={capped()}><p class="yc-notification-panel__foot">Showing the newest {props.sync().loaded} of {props.sync().total}. Read notifications to see older ones.</p></Show>
+      </div>
+    </>
+  )
+}
+
+function useReadAlerts() {
+  const remote = useRemote()
+  const [readKeys, setReadKeys] = createSignal<ReadonlySet<string>>(loadReadAlertKeys())
+  const markRead = (entry: NotificationItemState) => {
+    const key = notificationReadKey(entry)
+    setReadKeys((current) => {
+      if (current.has(key)) return current
+      const next = new Set(current)
+      next.add(key)
+      saveReadAlertKeys(next)
+      return next
+    })
+    if (entry.source === "request" || entry.source === "review") {
+      for (const noticeID of entry.absorbedNoticeIDs ?? []) {
+        void remote.store.readNotification(noticeID)
+      }
+      return
+    }
+    void remote.store.readNotification(entry.id)
+  }
+  const markAllRead = (entries: readonly NotificationItemState[]) => {
+    setReadKeys((current) => {
+      const next = new Set(current)
+      for (const entry of entries) next.add(notificationReadKey(entry))
+      saveReadAlertKeys(next)
+      return next
+    })
+    void remote.store.readAllNotifications()
+  }
+  return { readKeys, markRead, markAllRead }
+}
+
+export function NotificationsInboxPage(props: {
+  readonly onOpenSession: (sessionID: string) => void
+  readonly onOpenTurn?: (sessionID: string, turnID: string) => void
+  readonly onOpenUsage: (deviceID: string) => void
+  readonly onOpenSettings: () => void
+}): JSX.Element {
+  const remote = useRemote()
+  const [clock, setClock] = createSignal(Date.now())
+  const [push, setPush] = createSignal<PushStatus>()
+  const [pushBusy, setPushBusy] = createSignal(false)
+  const [pushEnabled, setPushEnabled] = createSignal(false)
+  const [pushDetail, setPushDetail] = createSignal("")
+  let root: HTMLElement | undefined
+  onMount(() => {
+    void syncPushState(browserPushPlatform(), createPushHttp(), () => pushCategoriesFor(readNotificationPreferences())).then(setPush)
+    const timer = setInterval(() => setClock(Date.now()), 60_000)
+    onCleanup(() => clearInterval(timer))
+  })
+  const alerts = () => systemAlertsView(push(), pushEnabled(), pushDetail())
+  const enableAlerts = async () => {
+    if (pushBusy()) return
+    setPushBusy(true)
+    const result = await enablePush(browserPushPlatform(), createPushHttp(), () => pushCategoriesFor(readNotificationPreferences()))
+    setPushDetail(result.message ?? "")
+    setPushEnabled(result.status === "on")
+    setPush(result.status)
+    setPushBusy(false)
+  }
+  const { readKeys, markRead, markAllRead } = useReadAlerts()
+  const notifications = createMemo(() => joinActionableNotifications({
+    notices: remote.state().notifications,
+    view: remote.state().view,
+    activeDeviceID: remote.state().activeDeviceID,
+    sessions: remote.state().sessions,
+    readKeys: readKeys(),
+    now: clock(),
+  }))
+  const sync = () => remote.state().noticeSync
+  const view = createMemo(() => noticeCenterView(sync(), notifications()))
+  const groups = createMemo(() => groupNotifications(notifications(), clock()))
+  const dismiss = (entry: NotificationItemState, event: MouseEvent) => {
+    const focused = document.activeElement === event.currentTarget
+    const index = notifications().findIndex((item) => item.id === entry.id)
+    markRead(entry)
+    if (focused) queueMicrotask(() => {
+      const controls = root?.querySelectorAll<HTMLButtonElement>(".yc-notification__dismiss")
+      controls?.[Math.min(index, controls.length - 1)]?.focus()
+    })
+  }
+  return (
+    <section ref={root} class="requests" data-suite-surface="notifications-inbox" aria-label="Notifications inbox">
+      <div class="request__actions">
+        <button type="button" class="button button--secondary button--small" disabled={view().unread === 0} onClick={() => markAllRead(notifications())}>Mark all read</button>
+        <button type="button" class="button button--ghost button--small" onClick={props.onOpenSettings}>Notification settings</button>
+        <Show when={view().unread > 0}><span class="yc-notification-panel__new">{view().unread} unread</span></Show>
+      </div>
+      <NotificationFeed
+        notifications={notifications}
+        sync={sync}
+        view={view}
+        groups={groups}
+        clock={clock}
+        alerts={alerts}
+        pushBusy={pushBusy}
+        onEnableAlerts={() => void enableAlerts()}
+        onReadItem={markRead}
+        onOpenSession={props.onOpenSession}
+        onOpenTurn={props.onOpenTurn}
+        onOpenUsage={props.onOpenUsage}
+        onDismiss={dismiss}
+      />
+    </section>
+  )
 }
 
 export function NotificationCenter(props: { readonly onOpenSession: (sessionID: string) => void; readonly onOpenTurn?: (sessionID: string, turnID: string) => void; readonly onOpenUsage: (deviceID: string) => void }): JSX.Element {
@@ -164,20 +580,33 @@ export function NotificationCenter(props: { readonly onOpenSession: (sessionID: 
     setPushBusy(false)
     if (focused && !alerts()?.action) trigger?.focus()
   }
-  const notifications = () => remote.state().notifications
+  const { readKeys, markRead, markAllRead } = useReadAlerts()
+  const notifications = createMemo(() => joinActionableNotifications({
+    notices: remote.state().notifications,
+    view: remote.state().view,
+    activeDeviceID: remote.state().activeDeviceID,
+    sessions: remote.state().sessions,
+    readKeys: readKeys(),
+    now: clock(),
+  }))
   const sync = () => remote.state().noticeSync
   const view = createMemo(() => noticeCenterView(sync(), notifications()))
   const unread = () => view().unread
   const failed = () => view().failed
-  const hasMore = () => view().hasMore
-  const capped = () => view().capped
   const groups = createMemo(() => groupNotifications(notifications(), clock()))
   let root: HTMLDivElement | undefined
   let trigger: HTMLButtonElement | undefined
+  let panel: HTMLElement | undefined
   const close = (restore: boolean) => {
     setOpen(false)
-    if (restore || (root?.querySelector(".yc-notification-panel")?.contains(document.activeElement) ?? false)) trigger?.focus()
-    setLeaving(!window.matchMedia("(prefers-reduced-motion: reduce)").matches)
+    if (restore || (panel?.contains(document.activeElement) ?? false)) trigger?.focus()
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches || document.documentElement.dataset.animations === "off") {
+      setLeaving(false)
+      return
+    }
+    setLeaving(true)
+    const current = panel
+    requestAnimationFrame(() => void Promise.allSettled(current?.getAnimations().map((animation) => animation.finished) ?? []).then(() => { if (!open()) setLeaving(false) }))
   }
   const finish = (event: AnimationEvent) => {
     if (event.target === event.currentTarget && event.animationName === "yc-notification-out" && leaving()) setLeaving(false)
@@ -193,26 +622,27 @@ export function NotificationCenter(props: { readonly onOpenSession: (sessionID: 
     if (open() && event.target instanceof Node && !root?.contains(event.target)) close(false)
   }
   const key = (event: KeyboardEvent) => {
-    if (event.key === "Escape" && open()) {
+    if (event.key === "Escape" && open() && !document.querySelector("dialog[open]")) {
+      event.preventDefault()
       event.stopPropagation()
       close(true)
     }
   }
   document.addEventListener("pointerdown", pointer)
-  document.addEventListener("keydown", key)
+  document.addEventListener("keydown", key, true)
   onCleanup(() => {
     document.removeEventListener("pointerdown", pointer)
-    document.removeEventListener("keydown", key)
+    document.removeEventListener("keydown", key, true)
   })
   createEffect(() => {
     if (!open()) return
     const timer = setInterval(() => setClock(Date.now()), 60_000)
     onCleanup(() => clearInterval(timer))
   })
-  const dismiss = (id: string, event: MouseEvent) => {
+  const dismiss = (entry: NotificationItemState, event: MouseEvent) => {
     const focused = document.activeElement === event.currentTarget
-    const index = notifications().findIndex((entry) => entry.id === id)
-    void remote.store.readNotification(id)
+    const index = notifications().findIndex((item) => item.id === entry.id)
+    markRead(entry)
     if (focused) queueMicrotask(() => {
       const controls = root?.querySelectorAll<HTMLButtonElement>(".yc-notification__dismiss")
       controls?.[Math.min(index, controls.length - 1)]?.focus()
@@ -227,96 +657,32 @@ export function NotificationCenter(props: { readonly onOpenSession: (sessionID: 
       </button>
       <Show when={open() || leaving()}>
         <div class="yc-notification-scrim" classList={{ "yc-notification-scrim--leaving": leaving() }} aria-hidden="true" onClick={() => close(false)} />
-        <section id="yc-notification-panel" class="yc-notification-panel" classList={{ "yc-notification-panel--leaving": leaving() }} role="region" aria-label="Notifications" aria-hidden={leaving() ? "true" : undefined} inert={leaving()} onAnimationEnd={finish} onAnimationCancel={finish}>
+        <section ref={panel} id="yc-notification-panel" class="yc-notification-panel" classList={{ "yc-notification-panel--leaving": leaving() }} role="region" aria-label="Notifications" aria-hidden={leaving() ? "true" : undefined} inert={leaving()} onAnimationEnd={finish} onAnimationCancel={finish}>
           <header class="yc-notification-panel__head">
             <h2>Notifications</h2>
             <Show when={newCount() > 0}><span class="yc-notification-panel__new">{newCount()} new</span></Show>
             <span class="yc-notification-panel__spacer" />
             <Show when={unread() > 0}>
-              <button type="button" class="yc-notification-panel__action" aria-label="Read all" data-tooltip="Read all" onClick={() => { void remote.store.readAllNotifications(); trigger?.focus() }}><Icon name="check-all" size={16} /></button>
+              <button type="button" class="yc-notification-panel__action" aria-label="Read all" data-tooltip="Read all" onClick={() => { markAllRead(notifications()); trigger?.focus() }}><Icon name="check-all" size={16} /></button>
             </Show>
             <button type="button" class="yc-notification-panel__close" aria-label="Close notifications" onClick={() => close(true)}><Icon name="close" size={16} /></button>
           </header>
-          <Show when={failed()}>
-            <div class="yc-notification-panel__error" role="alert">
-              <span>{sync().message}</span>
-              <button type="button" class="yc-notification-panel__retry" onClick={() => void remote.store.reloadNotifications()}>Retry</button>
-            </div>
-          </Show>
-          <Show when={alerts()}>{(view) => (
-            <div class="yc-notification-panel__alerts">
-              <span class="yc-notification-panel__alerts-text" role="status" aria-live="polite">{view().text}</span>
-              <Show when={view().action}>{(action) => <button type="button" class="button button--secondary button--small" aria-busy={pushBusy()} onClick={(event) => void enableAlerts(event)}>{pushBusy() ? "Turning on…" : action()}</button>}</Show>
-            </div>
-          )}</Show>
-          <div class="yc-notification-panel__scroll">
-            <Show when={notifications().length > 0} fallback={<div class="yc-notification-panel__empty">
-              <Icon name={sync().status === "ready" && sync().total === 0 ? "check" : "bell"} size={24} />
-              <strong>{failed() ? "Notification sync unavailable" : sync().status === "loading" ? "Checking for news…" : sync().total > 0 ? "Notices hidden by settings" : "You're all caught up"}</strong>
-              <span>{sync().total > 0 ? "Load older notices or change In app settings." : failed() ? "Retry to check stored notices." : "New activity lands here."}</span>
-            </div>}>
-              <For each={groups().map((group) => group.label)}>{(label) => {
-                const entries = () => groups().find((group) => group.label === label)?.items ?? []
-                const blocks = createMemo(() => partitionDayItems(entries()))
-                return <section class="yc-notification-group" aria-label={label}>
-                  <h3>{label}</h3>
-                  <ul data-stagger><For each={[...blocks().keys()]}>{(key) => {
-                    const block = () => blocks().get(key)
-                    const renderItem = (item: () => NotificationItemState | undefined) => (
-                      <Show when={item()}>{(current) => {
-                        const target = () => notificationTurnTarget(current())
-                        return (
-                          <li class={`yc-notification yc-notification--${current().category}`} data-resolved={isNotificationResolved(current()) ? "true" : undefined}>
-                            <Show when={isNotificationUnread(current())}><span class="yc-notification__unread" aria-label="Unread" /></Show>
-                            <span class="yc-notification__icon" aria-hidden="true"><Icon name={kinds[current().category].icon} size={16} /></span>
-                            <button type="button" class="yc-notification__open" disabled={!current().sessionID && !current().deviceID} onClick={() => {
-                              const sessionID = current().sessionID
-                              const deviceID = current().deviceID
-                              if (!sessionID && !deviceID) return
-                              if (isNotificationUnread(current())) void remote.store.readNotification(current().id)
-                              close(false)
-                              const turn = target()
-                              if (turn && props.onOpenTurn) props.onOpenTurn(turn.sessionID, turn.turnID)
-                              else if (sessionID) props.onOpenSession(sessionID)
-                              else if (deviceID) props.onOpenUsage(deviceID)
-                            }}>
-                              <strong>{kinds[current().category].label}<Show when={isNotificationResolved(current())}> <span class="yc-notification__status">Resolved</span></Show></strong>
-                              <span>{current().sessionTitle ?? current().body}</span>
-                            </button>
-                            <time datetime={new Date(current().at).toISOString()}>{notificationAge(current().at, clock())}</time>
-                            <button type="button" class="yc-notification__dismiss" aria-label={`Dismiss ${kinds[current().category].label}`} onClick={(event) => dismiss(current().id, event)}><Icon name="close" size={16} /></button>
-                          </li>
-                        )
-                      }}</Show>
-                    )
-                    return <Show when={block()}>{(resolved) => {
-                      const current = resolved()
-                      if (current.kind === "item") return renderItem(() => entries().find((entry) => entry.id === current.item.id))
-                      const group = () => {
-                        const latest = resolved()
-                        return latest.kind === "session" ? latest.group : current.group
-                      }
-                      return (
-                        <li class="yc-notification-session-group" data-session-group={group().sessionID}>
-                          <div class="yc-notification-session-head">
-                            <span>{group().label}</span>
-                            <span>{group().count} alerts{group().unreadCount > 0 ? ` · ${group().unreadCount} unread` : ""}</span>
-                          </div>
-                          <ul class="yc-notification-session-list">
-                            <For each={group().items.map((entry) => entry.id)}>{(id) => renderItem(() => entries().find((entry) => entry.id === id))}</For>
-                          </ul>
-                        </li>
-                      )
-                    }}</Show>
-                  }}</For></ul>
-                </section>
-              }}</For>
-            </Show>
-            <Show when={hasMore()}>
-              <button type="button" class="yc-notification-panel__more" disabled={sync().loadingMore} onClick={() => void remote.store.loadMoreNotifications()}>{sync().loadingMore ? "Fetching more…" : `Load more (${view().remaining})`}</button>
-            </Show>
-            <Show when={capped()}><p class="yc-notification-panel__foot">Showing the newest {sync().loaded} of {sync().total}. Read notifications to see older ones.</p></Show>
-          </div>
+          <NotificationFeed
+            notifications={notifications}
+            sync={sync}
+            view={view}
+            groups={groups}
+            clock={clock}
+            alerts={alerts}
+            pushBusy={pushBusy}
+            onEnableAlerts={(event) => void enableAlerts(event)}
+            onReadItem={markRead}
+            onOpenSession={props.onOpenSession}
+            onOpenTurn={props.onOpenTurn}
+            onOpenUsage={props.onOpenUsage}
+            onDismiss={dismiss}
+            onAfterOpen={() => close(false)}
+          />
         </section>
       </Show>
     </div>

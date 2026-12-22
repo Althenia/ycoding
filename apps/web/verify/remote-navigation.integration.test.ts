@@ -402,6 +402,11 @@ describe("remote navigation", () => {
         await page.setReducedMotion(reduced)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=${theme}&team=two`)
         await until(page, `document.querySelector('[aria-label="Open Team"]') !== null && document.querySelector('.conversation-pane') !== null`)
+        if (theme === themes[0] && !reduced) {
+          await until(page, `document.querySelector('.team-control__panel [aria-label="Close Session companion"]') !== null`)
+          await page.evaluate(`document.querySelector('.team-control__panel [aria-label="Close Session companion"]').click()`)
+          await until(page, `document.querySelector('.team-control__panel') === null`)
+        }
         const entrance = await page.evaluate(`new Promise(resolve => { document.querySelector('[aria-label="Open Team"]').click(); queueMicrotask(() => { const panel=document.querySelector('.team-control__panel'); const duration=panel ? getComputedStyle(panel).transitionDuration : ''; const frames=[]; const sample=() => { frames.push(Number(getComputedStyle(panel).opacity)); if(frames.length===5) resolve({duration,frames}); else requestAnimationFrame(sample) }; requestAnimationFrame(sample) }) })`, (value: unknown) => { const record = decodeRecord(value); return { ...record, duration: (decodeString)(record["duration"]), frames: (decodeArray(decodeNumber))(record["frames"]) } })
         expect(motionDurations(entrance.duration, reduced)).toBe(true)
         if (reduced) expect(entrance.frames.every((opacity) => opacity === 1)).toBe(true)

@@ -590,6 +590,53 @@ fn guardrail_provenance_decodes_old_rows_and_preserves_grades_rule_ids_and_tool_
         }
     }
     let decided = r#"{"sessionID":"ses_root","reviewSessionID":"ses_root","requestID":"grq_always","reply":"always","choice":"approve_all","confidence":0.9}"#;
+    assert_eq!(
+        field(
+            &durable("session.guardrail.decided", decided).unwrap(),
+            "decidedBy",
+        ),
+        None
+    );
+    for decided_by in ["manual", "decision-model", "coordinator"] {
+        let row = format!(r#"{},"decidedBy":"{decided_by}"}}"#, open(decided));
+        assert!(
+            same(
+                &durable("session.guardrail.decided", &row).unwrap(),
+                &json(&row)
+            ),
+            "session.guardrail.decided decidedBy={decided_by}"
+        );
+        let status_row = format!(
+            r#"{{"sessionID":"ses_root","created":10,"requestID":"grq_s","reply":"once","decidedBy":"{decided_by}"}}"#
+        );
+        let decoded = ycoding_schema::guardrail::StatusDecision::decode(&json(&status_row))
+            .expect("StatusDecision should decode decidedBy");
+        assert!(same(&decoded.encode(), &json(&status_row)));
+    }
+    let legacy_status =
+        r#"{"sessionID":"ses_root","created":10,"requestID":"grq_s","reply":"once"}"#;
+    let decoded_legacy = ycoding_schema::guardrail::StatusDecision::decode(&json(legacy_status))
+        .expect("StatusDecision should decode without decidedBy");
+    assert_eq!(decoded_legacy.decided_by, None);
+    assert!(same(&decoded_legacy.encode(), &json(legacy_status)));
+    for invalid_decided_by in [
+        r#","decidedBy":"auto""#,
+        r#","decidedBy":"human""#,
+        r#","decidedBy":null"#,
+    ] {
+        let row = format!(r#"{}{invalid_decided_by}}}"#, open(decided));
+        assert!(
+            durable("session.guardrail.decided", &row).is_err(),
+            "decided accepted {invalid_decided_by}"
+        );
+        let status_row = format!(
+            r#"{{"sessionID":"ses_root","created":10,"requestID":"grq_s","reply":"once"{invalid_decided_by}}}"#
+        );
+        assert!(
+            ycoding_schema::guardrail::StatusDecision::decode(&json(&status_row)).is_err(),
+            "StatusDecision accepted {invalid_decided_by}"
+        );
+    }
     assert!(durable("session.guardrail.decided", decided).is_ok());
     assert!(
         durable(

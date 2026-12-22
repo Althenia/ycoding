@@ -199,4 +199,65 @@ describe("one close control per modal", () => {
       expect(await page.evaluate(`document.activeElement?.getAttribute('aria-label') === 'Open Team'`)).toBe(true)
     } finally { await page.close() }
   }, 30_000)
+
+  test("#133 Escape closes a reversed-DOM-order top-layer dialog in one press and keeps Escape for same-modal tooltips", async () => {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(1024, 768)
+      await page.navigate(`${origin}/verify/modal-focus-fixture.html?nestedTooltip=1&theme=dark`)
+      for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('[data-action="open-outer"]') !== null`); attempt += 1) await Bun.sleep(25)
+
+      const reversed = await page.evaluate(`(() => {
+        const inner = document.querySelector('#top-layer-dialog');
+        const outer = document.querySelector('#outer-dialog');
+        return Boolean(inner && outer && (inner.compareDocumentPosition(outer) & Node.DOCUMENT_POSITION_FOLLOWING));
+      })()`)
+      expect(reversed).toBe(true)
+
+      const clickAt = async (selector: string) => {
+        const point = await page.evaluate(`(() => { const rect = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 }; })()`, (value: unknown) => {
+          const record = decodeRecord(value)
+          return { x: decodeNumber(record["x"]), y: decodeNumber(record["y"]) }
+        })
+        await page.mouse("mousePressed", point.x, point.y)
+        await page.mouse("mouseReleased", point.x, point.y)
+      }
+
+      await clickAt('[data-action="open-outer"]')
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('#outer-dialog[open]') !== null`); attempt += 1) await Bun.sleep(25)
+      await page.evaluate(`(() => {
+        const opener = document.querySelector('[data-action="open-inner"]');
+        opener.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      })()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('#outer-dialog [role="tooltip"]') !== null`); attempt += 1) await Bun.sleep(25)
+      expect(await page.evaluate(`document.querySelector('#outer-dialog [role="tooltip"]') !== null`)).toBe(true)
+
+      await clickAt('[data-action="open-inner"]')
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('#top-layer-dialog[open]') !== null && document.activeElement?.getAttribute('data-action') === 'inner-focus'`); attempt += 1) await Bun.sleep(25)
+      expect(await page.evaluate(`document.querySelector('#top-layer-dialog')?.matches(':modal') === true && document.querySelector('#outer-dialog')?.matches(':modal') === true`)).toBe(true)
+
+      await page.pressEscape()
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('#top-layer-dialog[open]') === null`); attempt += 1) await Bun.sleep(25)
+      expect(await page.evaluate(`({
+        innerOpen: document.querySelector('#top-layer-dialog[open]') !== null,
+        outerOpen: document.querySelector('#outer-dialog[open]') !== null,
+        tooltipOpen: document.querySelector('[role="tooltip"]') !== null,
+        focused: document.activeElement?.getAttribute('data-action') ?? null,
+      })`)).toEqual({ innerOpen: false, outerOpen: true, tooltipOpen: false, focused: "open-inner" })
+
+      await page.evaluate(`(() => {
+        const opener = document.querySelector('[data-action="open-inner"]');
+        opener.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      })()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('#outer-dialog [role="tooltip"]') !== null`); attempt += 1) await Bun.sleep(25)
+      expect(await page.evaluate(`document.querySelector('#outer-dialog [role="tooltip"]') !== null`)).toBe(true)
+      await page.pressEscape()
+      for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('[role="tooltip"]') === null`); attempt += 1) await Bun.sleep(25)
+      expect(await page.evaluate(`({
+        outerOpen: document.querySelector('#outer-dialog[open]') !== null,
+        tooltipOpen: document.querySelector('[role="tooltip"]') !== null,
+        focused: document.activeElement?.getAttribute('data-action') ?? null,
+      })`)).toEqual({ outerOpen: true, tooltipOpen: false, focused: "open-inner" })
+    } finally { await page.close() }
+  }, 30_000)
 })

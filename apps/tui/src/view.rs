@@ -1622,27 +1622,6 @@ pub(crate) fn highlight_draft_selection(
     line.spans = cells;
 }
 
-fn scrap_frame(app: &App, size: (usize, usize)) -> Frame {
-    let (width, height) = size;
-    let mut frame = Frame {
-        width,
-        lines: vec![chrome::empty(width); height],
-        cursor: None,
-    };
-    if width == 0 || height == 0 {
-        return frame;
-    }
-    let panel = match &app.scrap {
-        Some(scrap) => scrap.panel(size),
-        None => {
-            let initial = app.settings.scrap_draft(&app.location.directory);
-            crate::dialog::scrap::State::open(app.location.directory.clone(), &initial).panel(size)
-        }
-    };
-    crate::dialog::overlay(&mut frame, panel);
-    frame
-}
-
 pub(crate) fn hotspots(app: &App, size: (usize, usize)) -> Vec<crate::atelier::Hotspot> {
     if !matches!(app.modal, Modal::None) {
         return Vec::new();
@@ -1658,10 +1637,7 @@ pub(crate) fn hotspots(app: &App, size: (usize, usize)) -> Vec<crate::atelier::H
 
 pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     let now = std::time::Instant::now();
-    let scrap = matches!(app.modal, Modal::Scrap);
-    let mut frame = if scrap {
-        scrap_frame(app, size)
-    } else if let Modal::Image(preview) = &app.modal {
+    let mut frame = if let Modal::Image(preview) = &app.modal {
         crate::image_view::preview_frame(app, preview, size)
     } else if let Modal::Answer(explore) = &app.modal {
         crate::answer::frame(app, explore, size)
@@ -1673,7 +1649,7 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     if let Some(age) = reconnect {
         frame = reconnecting_frame(size, age.as_millis(), app.settings.animations());
     }
-    if !scrap && reconnect.is_none() {
+    if reconnect.is_none() {
         if let Some(selection) = app
             .text_selection
             .as_ref()
@@ -1700,7 +1676,7 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     } else {
         crate::theme::apply(&mut frame, crate::history::theme(app));
     }
-    if !scrap && reconnect.is_none() {
+    if reconnect.is_none() {
         if let Some(selection) = app
             .text_selection
             .as_ref()
@@ -1715,7 +1691,18 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
 }
 
 fn modal_overlay_open(app: &App) -> bool {
-    !matches!(app.modal, Modal::None)
+    let modal = match &app.modal {
+        Modal::None | Modal::Mcp(_) => false,
+        Modal::Workspaces(state) => state.overlay_open(),
+        Modal::Service(dialog) => !matches!(
+            dialog.as_ref(),
+            crate::services::Dialog::Settings { .. }
+                | crate::services::Dialog::Status(_)
+                | crate::services::Dialog::Debug { .. }
+        ),
+        _ => true,
+    };
+    modal
         || crate::history::engaged(app)
         || crate::actions::engaged(app)
         || crate::drafting::overlay_open(app)
@@ -2038,6 +2025,13 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
             "No captured changes",
             "↑↓ navigate · Enter view diff · Ctrl+R retry · Esc back",
         ),
+        Modal::DecisionHistory(selected) => {
+            return Some(crate::decision_history::panel(
+                &app.decision_history,
+                selected,
+                size,
+            ));
+        }
         Modal::Decisions(selected) => {
             let options: Vec<_> = app
                 .live_decisions()
@@ -2061,7 +2055,8 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
             {
                 footer.push(format!("Location Forms: {}", terminal::safe(error)));
             }
-            footer.push("↑↓ select · Enter inspect · Ctrl+R refresh · Esc close".into());
+            footer
+                .push("↑↓ select · Enter inspect · h history · Ctrl+R refresh · Esc close".into());
             return Some(crate::dialog::compact_panel(
                 "Pending decisions",
                 &options,
@@ -2191,6 +2186,7 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
             | Modal::Service(_)
             | Modal::Chrome(_)
             | Modal::Keys(_)
+            | Modal::Scrap
             | Modal::PendingEdit
             | Modal::Meeting
             | Modal::Voice
@@ -2261,6 +2257,17 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
                 &mut frame,
                 crate::dialog::keys::panel(state, &entries, size),
             );
+        }
+        Modal::Scrap => {
+            let panel = match &app.scrap {
+                Some(scrap) => scrap.panel(size),
+                None => {
+                    let directory = &app.location.directory;
+                    let draft = app.settings.scrap_draft(directory);
+                    crate::dialog::scrap::State::open(directory.clone(), &draft).panel(size)
+                }
+            };
+            crate::dialog::overlay(&mut frame, panel);
         }
         Modal::PendingEdit => {
             if let Some(panel) = pending_edit_panel(app, size) {
@@ -2648,7 +2655,6 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
     }
     let body = height.saturating_sub(lines.len() + 1);
     match modal {
-        Modal::Scrap => return scrap_frame(app, size),
         Modal::Usage(usage) => {
             let skip = crate::usage::PAGE_SKIP;
             let body = crate::atelier::page_body(size, skip);
@@ -3039,6 +3045,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         | Modal::Service(_)
         | Modal::Chrome(_)
         | Modal::Keys(_)
+        | Modal::Scrap
         | Modal::Voice
         | Modal::Interaction
         | Modal::Projects(_)
@@ -3049,6 +3056,16 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         | Modal::DotThreads(_)
         | Modal::SessionMemory(_) => {}
         Modal::Decision | Modal::Help | Modal::MemberExecution { .. } | Modal::Update(_) => {}
+        Modal::DecisionHistory(selected) => {
+            for (text, active) in
+                crate::decision_history::frame_lines(&app.decision_history, *selected, body)
+            {
+                lines.push(Line::new(
+                    text,
+                    if active { Ink::Selected } else { Ink::Normal },
+                ));
+            }
+        }
     }
     if height >= 3 {
         lines.resize_with(height - 1, || Line::new("", Ink::Normal));
@@ -3109,6 +3126,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Update(_) => "",
             Modal::SessionMemory(_) => "",
             Modal::Context(_) => "↑↓ scroll · Esc back",
+            Modal::DecisionHistory(_) => crate::decision_history::FOOTER,
         };
         let history = if app.transcript.checkpoint {
             Some("History checkpoint")

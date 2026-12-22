@@ -43,6 +43,102 @@ const EPOCH: &str = "synthetic-connection";
 const FORM_WORKSPACE: &str = "wrk_terminal";
 const CHECKPOINT: &str = "eyJ2ZXJzaW9uIjoxLCJyb290U2Vzc2lvbklEIjoic2VzX3Jvb3QiLCJzb3VyY2VFcG9jaCI6InN5bnRoZXRpYy1zb3VyY2UiLCJjdXJzb3JzIjpbeyJzZXNzaW9uSUQiOiJzZXNfcm9vdCIsImFmdGVyIjowfSx7InNlc3Npb25JRCI6InNlc19jaGlsZCIsImFmdGVyIjowfV19";
 
+static ISOLATED_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct IsolatedEnv {
+    root: std::path::PathBuf,
+    bin: std::path::PathBuf,
+    home: std::path::PathBuf,
+    config: std::path::PathBuf,
+    data: std::path::PathBuf,
+    state: std::path::PathBuf,
+    cache: std::path::PathBuf,
+}
+
+impl IsolatedEnv {
+    fn new(label: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+        std::fs::create_dir_all(base).unwrap();
+        let base = base.canonicalize().unwrap();
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = (0..1024)
+            .find_map(|_| {
+                let seq = ISOLATED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let candidate = base.join(format!("decision-cli-{label}-{pid}-{nanos}-{seq}"));
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => Some(candidate),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(error) => panic!(
+                        "failed to create isolated root {}: {error}",
+                        candidate.display()
+                    ),
+                }
+            })
+            .expect("exhausted isolated root candidates");
+        let bin_dir = root.join("bin");
+        let bin = bin_dir.join("ycoding-tui");
+        let home = root.join("home");
+        let config = root.join("config");
+        let data = root.join("data");
+        let state = root.join("state");
+        let cache = root.join("cache");
+        let env = Self {
+            root,
+            bin,
+            home,
+            config,
+            data,
+            state,
+            cache,
+        };
+        let private = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(&env.root, private.clone()).unwrap();
+        for dir in [
+            &bin_dir,
+            &env.home,
+            &env.config,
+            &env.data,
+            &env.state,
+            &env.cache,
+        ] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::set_permissions(dir, private.clone()).unwrap();
+        }
+        let source = std::path::Path::new(env!("CARGO_BIN_EXE_ycoding-tui"));
+        if std::fs::hard_link(source, &env.bin).is_err() {
+            std::fs::copy(source, &env.bin).unwrap();
+        }
+        env
+    }
+
+    fn command(&self) -> compio::process::Command {
+        let mut command = compio::process::Command::new(&self.bin);
+        command
+            .env_remove("YCODING_PASSWORD")
+            .env_remove("YCODING_SERVER_PASSWORD")
+            .env("HOME", &self.home)
+            .env("YCODING_CONFIG_DIR", &self.config)
+            .env("XDG_CONFIG_HOME", &self.config)
+            .env("XDG_DATA_HOME", &self.data)
+            .env("XDG_STATE_HOME", &self.state)
+            .env("XDG_CACHE_HOME", &self.cache)
+            .env("YCODING_DISABLE_AUTOUPDATE", "1");
+        command
+    }
+}
+
+impl Drop for IsolatedEnv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
 fn payload(name: &str, data: &Value) -> v5::TypedPayload {
     let value = ycoding_client::from_json(ycoding_schema::parse_json(&data.to_string()).unwrap());
     v5::TypedPayload {
@@ -984,9 +1080,9 @@ async fn run(
         if fixture.review_form {
             return review_terminal::interact(address, &pending_seen).await;
         }
-        let mut command = compio::process::Command::new(env!("CARGO_BIN_EXE_ycoding-tui"));
+        let env = IsolatedEnv::new("cli");
+        let mut command = env.command();
         command
-            .env_remove("YCODING_PASSWORD")
             .arg(format!("--server=http://{address}"))
             .arg("decision")
             .args(args)

@@ -18,12 +18,16 @@ export const dockTitles = { 4: "Sessions", 5: "Activity", 6: "Settings", 13: "Ru
 export function QuickDock(props: {
   readonly screen: DockScreen
   readonly close?: () => void
+  readonly flip?: () => void
+  readonly side?: "left" | "right"
   readonly choose: (tab: "activity" | "running" | "changes" | "context") => void
   readonly children: JSX.Element
 }) {
   const title = () => dockTitles[props.screen]
-  return <section class="companion quick-dock" data-screen={props.screen} data-ops-view={props.screen === 13 ? "running" : undefined} aria-label={title()}>
-    <Show when={props.close}><header><h2>{title()}</h2><button type="button" class="rl-icon" aria-label={`Close ${title()}`} onClick={props.close}><Icon name="close" size={18} /></button></header></Show>
+  const flipLabel = () => props.side === "left" ? "Move panel to right side" : props.side === "right" ? "Move panel to left side" : "Move panel to the other side"
+  return <section class="companion quick-dock" data-screen={props.screen} data-ops-view={props.screen === 13 ? "running" : undefined} data-dock-side={props.side} aria-label={title()}>
+    <Show when={props.close}><header><h2>{title()}</h2><div class="quick-dock__tools"><Show when={props.flip}><button type="button" class="rl-icon" aria-label={flipLabel()} data-tooltip={flipLabel()} aria-description={props.side ? `Currently docked ${props.side}.` : undefined} onClick={props.flip}><Icon name="panel-left-right-dashed" size={18} /></button></Show><button type="button" class="rl-icon" aria-label={`Close ${title()}`} onClick={props.close}><Icon name="close" size={18} /></button></div></header></Show>
+    <Show when={props.flip && props.side}><span class="quick-dock__status" role="status" aria-live="polite">{`Panel side set to ${props.side}`}</span></Show>
     <Show when={props.screen !== 16 && props.screen !== 17}>
       <nav aria-label="Session panels"><For each={["activity", "running", "changes", "context"] as const}>{tab =>
         <button type="button" aria-current={props.screen === 5 && tab === "activity" || props.screen === 13 && tab === "running" ? "page" : undefined} onClick={() => props.choose(tab)}>{tab[0]!.toUpperCase() + tab.slice(1)}</button>

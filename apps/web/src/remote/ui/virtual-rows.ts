@@ -59,6 +59,20 @@ export function compensatesSizeChange(change: { readonly cached: boolean; readon
   return change.reflow || !change.cached ? change.start < change.offset : change.end <= change.offset
 }
 
+export function resolveRenderedKeys(input: {
+  readonly previous: readonly string[]
+  readonly items: readonly string[]
+  readonly indexByKey: ReadonlyMap<string, number>
+  readonly retain: boolean
+  readonly extras: readonly (string | undefined)[]
+}): readonly string[] {
+  const held = input.previous.length > 0 && input.retain || input.items.length === 0 && input.indexByKey.size > 0
+  const windowed = (held ? input.previous : input.items).filter((key) => input.indexByKey.has(key))
+  const missing = input.extras.filter((key): key is string => key !== undefined && input.indexByKey.has(key) && !windowed.includes(key))
+  if (missing.length === 0) return windowed
+  return [...new Set([...windowed, ...missing])].sort((left, right) => input.indexByKey.get(left)! - input.indexByKey.get(right)!)
+}
+
 export type RowVirtualizerInput = {
   readonly list: () => HTMLElement | undefined
   readonly scroller: () => HTMLElement | undefined
@@ -72,6 +86,7 @@ export type RowVirtualizerInput = {
   readonly layout?: () => unknown
   readonly compensate?: () => boolean
   readonly retainWindow?: () => boolean
+  readonly pinnedKey?: () => string | undefined
   readonly onChange?: (instance: Virtualizer<HTMLElement, HTMLElement>) => void
 }
 
@@ -265,12 +280,14 @@ export function createRowVirtualizer(input: RowVirtualizerInput) {
 
   const rendered = createMemo<readonly string[]>((previous) => {
     thaws()
-    const items = virtualizer.getVirtualItems()
-    const held = previous.length > 0 && (frozen() || input.retainWindow?.() === true) || items.length === 0 && input.keys().length > 0
-    const windowed = (held ? previous : items.map((item) => String(item.key))).filter((key) => indexByKey().has(key))
-    const extra = revealed()
-    if (extra === undefined || windowed.includes(extra) || !indexByKey().has(extra)) return windowed
-    return [...windowed, extra].sort((left, right) => indexByKey().get(left)! - indexByKey().get(right)!)
+    const items = virtualizer.getVirtualItems().map((item) => String(item.key))
+    return resolveRenderedKeys({
+      previous,
+      items,
+      indexByKey: indexByKey(),
+      retain: frozen() || input.retainWindow?.() === true,
+      extras: [revealed(), input.pinnedKey?.()],
+    })
   }, [], { equals: sameKeys })
 
   createEffect(() => {

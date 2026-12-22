@@ -12,13 +12,7 @@ use std::{
 struct Pty {
     master: PollFd<File>,
     screen: vt100::Parser,
-    config: std::path::PathBuf,
-}
-
-impl Drop for Pty {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.config);
-    }
+    env: IsolatedEnv,
 }
 
 struct SpawnedChild(Option<compio::process::Child>);
@@ -63,18 +57,12 @@ impl Pty {
             unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
             0
         );
-        let config = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "terminal-{}-{}",
-            std::process::id(),
-            master.as_raw_fd()
-        ));
-        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-        std::fs::create_dir(&config).unwrap();
+        let env = IsolatedEnv::new("pty");
         (
             Self {
                 master: PollFd::new(master).unwrap(),
                 screen: vt100::Parser::new(24, 80, 0),
-                config,
+                env,
             },
             slave,
         )
@@ -141,11 +129,9 @@ impl Pty {
         self.screen.screen_mut().set_size(rows, cols);
     }
     fn spawn(&self, slave: File, args: &[String]) -> SpawnedChild {
-        let mut command = compio::process::Command::new(env!("CARGO_BIN_EXE_ycoding-tui"));
+        let mut command = self.env.command();
         command
             .args(args)
-            .env_remove("YCODING_PASSWORD")
-            .env("YCODING_CONFIG_DIR", &self.config)
             .env("TERM", "xterm-256color")
             .stdin(slave.try_clone().unwrap())
             .unwrap()

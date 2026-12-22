@@ -35,7 +35,12 @@ async function open(width = 1440, extra = "", theme = "light", reducedMotion = f
 }
 const button = (name: string) => `[...document.querySelectorAll('button,a')].filter(e=>e.getClientRects().length && !e.closest('[inert]')).find(e=>(e.getAttribute('aria-label')||e.textContent).trim()===${JSON.stringify(name)})`
 const click = (page: Page, name: string) => page.evaluate(`${button(name)}.click()`)
-const setField = (page: Page, label: string, value: string) => page.evaluate(`(()=>{const el=[...document.querySelectorAll('label')].find(e=>e.textContent.includes(${JSON.stringify(label)})).querySelector('input,textarea');el.value=${JSON.stringify(value)};el.dispatchEvent(new InputEvent('input',{bubbles:true}))})()`)
+async function openCreateDisclosure(page: Page, prefix: "Workspace" | "Master session") {
+  await until(page, `[...document.querySelectorAll('form.project-create details > summary')].some(el=>el.getClientRects().length>0 && el.textContent.trim().startsWith(${JSON.stringify(prefix)}))`)
+  await page.evaluate(`(()=>{const summary=[...document.querySelectorAll('form.project-create details > summary')].find(el=>el.getClientRects().length>0 && el.textContent.trim().startsWith(${JSON.stringify(prefix)}));const details=summary.closest('details');if(!details.open)summary.click()})()`)
+  await until(page, `[...document.querySelectorAll('form.project-create details > summary')].find(el=>el.textContent.trim().startsWith(${JSON.stringify(prefix)}))?.closest('details')?.open===true`)
+}
+const setField = (page: Page, label: string, value: string) => page.evaluate(`(()=>{const el=[...document.querySelectorAll('label')].find(e=>e.textContent.includes(${JSON.stringify(label)}) || e.querySelector('input,textarea')?.getAttribute('placeholder')===${JSON.stringify(label)}).querySelector('input,textarea');el.value=${JSON.stringify(value)};el.dispatchEvent(new InputEvent('input',{bubbles:true}))})()`)
 async function chooseKnownDirectory(page: Page) {
   await until(page, `!!${button("Known directory")}`)
   await click(page, "Known directory")
@@ -49,17 +54,26 @@ const sessionCounts = (page: Page) => page.evaluate(`(()=>{
   return {tab:Number(root.querySelector('[aria-label="Project sessions"]').textContent.match(/\\d+/)[0]),rows:root.querySelectorAll('.project-member').length,live}
 })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, tab: (decodeNumber)(record["tab"]), rows: (decodeNumber)(record["rows"]), live: (decodeDictionary(decodeNumber))(record["live"]) } })
 const panel = (width: number) => width < 1024 ? "dialog .project-panel" : ".project-desktop .project-panel"
+const projectHomeButton = (groupID = "cgrp_release") => `document.querySelector('.project-box[data-project-id=${JSON.stringify(groupID)}] .project-box__link--accent')`
+async function openProjectHome(page: Page, groupID = "cgrp_release") {
+  await until(page, `document.querySelectorAll('.project-box').length===2`)
+  await page.evaluate(`${projectHomeButton(groupID)}.click()`)
+  await until(page, `!!document.querySelector('.project-home')`)
+}
 async function openProject(page: Page, width = 1440) {
-  await until(page, `document.querySelectorAll('.project-card').length===2`)
-  if (width < 768) {
-    await click(page, "View project Release train")
-    await until(page, `!!${button("Open Master conversation for Release train")}`)
-  }
+  await until(page, `document.querySelectorAll('.project-box').length===2`)
   await click(page, "Open Master conversation for Release train")
   await until(page, `!!${button("Project")}`)
   await click(page, "Project")
   await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Release train')`)
   await until(page, `document.querySelectorAll('${panel(width)} .project-member').length===5`)
+}
+async function openMasterFromProjectHome(page: Page, name: string) {
+  await until(page, `!!document.querySelector('.project-home') && document.querySelector('.projects')?.textContent.includes(${JSON.stringify(name)})`)
+  await click(page, `Open Master conversation for ${name}`)
+  await until(page, `!!${button("Project")}`)
+  if (await page.evaluate(expanded("Project")) === "false") await click(page, "Project")
+  await until(page, `document.querySelector('.project-context')?.textContent.includes(${JSON.stringify(`Master of ${name}`)})`)
 }
 
 async function openSheet(page: Page) {
@@ -119,6 +133,7 @@ describe("Projects", () => {
     const contents = () => page.evaluate(`${rows}.map(row => Array.from(row.children, field => field.textContent))`)
     const global = ["Destination", "Local build", "Revision 1"]
     try {
+      await openProjectHome(page)
       await until(page, `${home}?.textContent.includes('publication-1') || ${home}?.textContent.includes('Project publication is unreadable')`)
       expect(await contents()).toEqual([global, ["Destination", "Preview build", "Revision 1 · Work work_checkout"]])
       await page.evaluate(`window.originalDecisions=${rows}; window.readStart=requestLog.length; window.remoteProjectPublication('ready')`)
@@ -136,10 +151,12 @@ describe("Projects", () => {
       const home = `document.querySelector('.project-home')`
       const master = "Open Master conversation for Release train"
       try {
-        await until(page, `document.querySelectorAll('.project-card').length===2`)
+        await until(page, `document.querySelectorAll('.project-box').length===2`)
         if (width < 768) {
-          await page.evaluate(`${button("View project Release train")}.focus()`)
+          await page.evaluate(`${projectHomeButton()}.focus()`)
           await page.pressKey("Enter", "Enter", 13, "\r")
+        } else {
+          await page.evaluate(`${projectHomeButton()}.click()`)
         }
         await until(page, `${home}?.innerText.includes('Release the checkout API')`)
         expect(await page.evaluate(`Array.from(${home}.querySelectorAll('h3'), x => x.textContent)`)).toEqual(["Outcome", "Next", "Inbox", "Priorities & blocks", "Responsibilities", "Verified results", "Recorded decisions", "Context"])
@@ -189,6 +206,7 @@ describe("Projects", () => {
     const home = `document.querySelector('.project-home')`
     const readCount = () => page.evaluate(`window.remoteOperationReport().operations['coordination.continuity']`, decodeNumber)
     try {
+      await openProjectHome(page)
       await until(page, `${home}?.textContent.includes('publication-1')`)
       const action = button("Open session Test runner to review")
       await page.evaluate(`${action}.scrollIntoView({block:'center',behavior:'instant'}); ${action}.focus(); window.focusedInboxAction = document.activeElement`)
@@ -243,6 +261,7 @@ describe("Projects", () => {
       return { ...result, top: decodeNumber(result.top), scroll: decodeNumber(result.scroll) }
     })
     try {
+      await openProjectHome(page)
       await until(page, `${home}?.innerText.includes('publication-1') && !!${inbox}`)
       const route = await page.evaluate(`location.href`)
       await page.evaluate(`document.fonts.ready.then(() => { const action = ${inbox}; action.focus({preventScroll:true}); action.scrollIntoView({block:'center',behavior:'instant'}) })`)
@@ -256,7 +275,10 @@ describe("Projects", () => {
       await until(page, `${home}.innerText.includes('The Project roster refresh failed') && ${inbox}.ariaDisabled==='true'`)
       expect(await page.evaluate(`document.activeElement === ${inbox}`)).toBe(true)
       if (approach === "Tab") {
-        for (let i = 0; i < 3; i++) await page.pressKey("Tab", "Tab", 9)
+        for (let i = 0; i < 12; i++) {
+          if (await page.evaluate(`document.activeElement === ${refresh}`)) break
+          await page.pressKey("Tab", "Tab", 9)
+        }
       } else {
         await page.evaluate(`${home}.querySelector('.project-home__freshness').scrollIntoView({block:'center',behavior:'instant'})`)
         await page.evaluate(`(() => { const action = ${refresh}; action.focus({preventScroll:true}); action.scrollIntoView({block:'center',behavior:'instant'}) })()`)
@@ -289,8 +311,7 @@ describe("Projects", () => {
     const home = `document.querySelector('.project-home')`
     const position = () => page.evaluate(`window.inboxAction.getBoundingClientRect().top - window.inboxAction.closest('.overlay__body').getBoundingClientRect().top`, decodeNumber)
     try {
-      await until(page, `!!${button("View project Release train")}`)
-      await click(page, "View project Release train")
+      await openProjectHome(page)
       await until(page, `${home}?.innerText.includes('publication-1')`)
       await page.evaluate(`document.fonts.ready.then(() => Promise.allSettled(document.querySelector('dialog[open]').getAnimations({subtree:true}).filter(a=>a.effect.getComputedTiming().iterations!==Infinity).map(a=>a.finished))).then(()=>undefined)`)
       await page.evaluate(`window.inboxAction=${inbox}; inboxAction.focus({preventScroll:true}); inboxAction.scrollIntoView({block:'center',behavior:'instant'})`)
@@ -324,8 +345,7 @@ describe("Projects", () => {
   for (const width of [320, 1440]) test(`Home keeps Project names and controls readable at enlarged text at ${width}px`, async () => {
     const page = await open(width)
     try {
-      await until(page, `document.querySelectorAll('.project-card').length===2`)
-      if (width < 768) await click(page, "View project Release train")
+      await openProjectHome(page)
       await until(page, `document.querySelector('.project-home')?.innerText.includes('publication-1')`)
       await page.evaluate(`document.fonts.ready.then(() => {
         const root = document.documentElement
@@ -419,7 +439,7 @@ describe("Projects", () => {
   test("Project starts closed and toggles identity and roster without moving the chat", async () => {
     const page = await open()
     try {
-      await until(page, `document.querySelectorAll('.project-card').length===2`)
+      await until(page, `document.querySelectorAll('.project-box').length===2`)
       await click(page, "Open Master conversation for Release train")
       const control = `document.querySelector('.top-bar button[aria-label="Project"]')`
       await until(page, `!!document.querySelector('.transcript') && !!document.querySelector('.composer-resident textarea') && !!${control}`)
@@ -442,7 +462,7 @@ describe("Projects", () => {
       expect(header).toContain("Release train")
       expect(header).toContain("Master")
       expect(header).toContain("Active")
-      for (const action of ["Project home", "Refresh project", "Close project", "Activity"]) expect(await page.evaluate(`${usable(action)} && !!${button(action)}.querySelector('svg')`), action).toBe(true)
+      for (const action of ["Project home", "Refresh project", "Close project", "Activity"]) expect(await page.evaluate(`(()=>{const el=[...document.querySelectorAll('.project-topbar button,.project-topbar a')].filter(e=>e.getClientRects().length && !e.closest('[inert]')).find(e=>(e.getAttribute('aria-label')||e.textContent).trim()===${JSON.stringify(action)});return !!el && !el.disabled && !!el.querySelector('svg')})()`), action).toBe(true)
       expect(await page.evaluate(`document.activeElement.id`)).toBe("project-context-panel")
       await page.pressEscape()
       await until(page, `${control}.getAttribute('aria-expanded') === 'false' && document.activeElement === ${control}`)
@@ -574,7 +594,7 @@ describe("Projects", () => {
       expect(await page.evaluate(`!!document.querySelector('.project-desktop [inert]') || !document.querySelector('.project-desktop').getClientRects().length`)).toBe(true)
       expect(await page.evaluate(`window.remoteMutationReport().length`)).toBe(requests)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=coordination-projects-1440`)
-      await until(page, `document.querySelectorAll('.project-card').length===2`)
+      await until(page, `document.querySelectorAll('.project-box').length===2`)
       await click(page, "Open Master conversation for Release train")
       await until(page, `!!${button("Project")}`)
       expect(await page.evaluate(`${button("Project")}.getAttribute('aria-expanded')`)).toBe("false")
@@ -662,8 +682,7 @@ describe("Projects", () => {
       expect(await page.evaluate(`window.remoteMutationReport().length`)).toBe(0)
       await openSheet(page)
       await page.evaluate(`document.querySelector('.overlay--sessions-sheet a[href="/remote/projects"]').click()`)
-      await until(page, `${button("Docs sweep")} !== undefined`)
-      await click(page, "Docs sweep")
+      await until(page, `document.querySelectorAll('.project-box').length===2`)
       await until(page, `${button("Open Master conversation for Docs sweep")} !== undefined`)
       await click(page, "Open Master conversation for Docs sweep")
       await until(page, `!!${button("Project")}`)
@@ -680,7 +699,7 @@ describe("Projects", () => {
     for (const width of [390, 1440]) for (const theme of ["light", "dark"]) {
       const page = await open(width, "", theme)
       try {
-        await until(page, `document.querySelectorAll('.project-card').length===2`)
+        await until(page, `document.querySelectorAll('.project-box').length===2`)
         expect(await page.evaluate(`document.querySelector('.projects').textContent`)).toContain("Paused · interrupted")
         expect(await page.evaluate(`document.documentElement.scrollWidth<=innerWidth`)).toBe(true)
         await openProject(page, width)
@@ -703,12 +722,13 @@ describe("Projects", () => {
   test("creates a project with an existing Master and does not create another Session", async () => {
     const page = await open()
     try {
-      await until(page, `document.querySelectorAll('.project-card').length===2`)
+      await until(page, `document.querySelectorAll('.project-box').length===2`)
       await click(page, "New project")
       await setField(page, "Project name", "Release next")
+      await openCreateDisclosure(page, "Master session")
       await click(page, "Use as master Triage flaky tests")
       await click(page, "Create project")
-      await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Release next')`)
+      await openMasterFromProjectHome(page, "Release next")
       expect((await mutations(page, "coordination.create"))[0]?.input).toEqual({ name: "Release next", masterSessionID: "ses_available", memberSessionIDs: [] })
       expect(await mutations(page, "session.create")).toHaveLength(0)
     } finally { await page.close() }
@@ -717,13 +737,15 @@ describe("Projects", () => {
   test("creates a Master in a chosen directory then creates the project", async () => {
     const page = await open()
     try {
-      await until(page, `document.querySelectorAll('.project-card').length===2`)
+      await until(page, `document.querySelectorAll('.project-box').length===2`)
       await click(page, "New project")
       await setField(page, "Project name", "New master project")
+      await openCreateDisclosure(page, "Master session")
       await click(page, "Create a new Session")
+      await openCreateDisclosure(page, "Workspace")
       await chooseKnownDirectory(page)
       await click(page, "Create project")
-      await until(page, `document.querySelector('.project-context')?.textContent.includes('New master project')`)
+      await openMasterFromProjectHome(page, "New master project")
       expect(await mutations(page, "session.create")).toHaveLength(1)
       expect(await mutations(page, "coordination.create")).toHaveLength(1)
     } finally { await page.close() }
@@ -732,10 +754,12 @@ describe("Projects", () => {
   test("live counts include the Master everywhere while the concurrency meter counts members only", async () => {
     const page = await open()
     try {
+      await openProjectHome(page)
       await until(page, `document.querySelectorAll('.project-card').length===2`)
       const card = await page.evaluate(`[...document.querySelectorAll('.project-card')].find(e=>e.textContent.includes('Release train')).querySelector('.project-meta').textContent`)
       expect(card).toBe("2 running · 1 waiting · 1 failed · 5 Sessions")
-      await openProject(page)
+      await openMasterFromProjectHome(page, "Release train")
+      await until(page, `document.querySelectorAll('${panel(1440)} .project-member').length===5`)
       await openSheet(page)
       expect(await page.evaluate(`!!document.querySelector('.overlay--sessions-sheet [aria-label="Search sessions"]') && !document.querySelector('.project-rail')`)).toBe(true)
       await closeSheet(page)
@@ -748,15 +772,15 @@ describe("Projects", () => {
   test("a new Master in a chosen directory carries through create project, add existing and create member with consistent counts", async () => {
     const page = await open()
     try {
-      await until(page, `document.querySelectorAll('.project-card').length===2`)
+      await until(page, `document.querySelectorAll('.project-box').length===2`)
       await click(page, "New project")
       await setField(page, "Project name", "Fresh project")
+      await openCreateDisclosure(page, "Master session")
       await click(page, "Create a new Session")
+      await openCreateDisclosure(page, "Workspace")
       await chooseKnownDirectory(page)
       await click(page, "Create project")
-      await until(page, `!!${button("Project")}`)
-      if (await page.evaluate(expanded("Project")) === "false") await click(page, "Project")
-      await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Fresh project')`)
+      await openMasterFromProjectHome(page, "Fresh project")
       const created = await mutations(page, "session.create")
       expect(created).toHaveLength(1)
       expect(created[0]?.input).toEqual({ id: expect.stringMatching(/^ses_/), workspace: "workspace_fixture", title: "Fresh project" })
@@ -796,18 +820,18 @@ describe("Projects", () => {
     for (const typed of ["", "  Release lead  "]) {
       const page = await open()
       try {
-        await until(page, `document.querySelectorAll('.project-card').length===2`)
+        await until(page, `document.querySelectorAll('.project-box').length===2`)
         await click(page, "New project")
         await setField(page, "Project name", "Billing migration")
+        await openCreateDisclosure(page, "Master session")
         await click(page, "Create a new Session")
         expect(await page.evaluate(`[...document.querySelectorAll('label')].find(e=>e.textContent.includes('Session title')).querySelector('input').placeholder`)).toBe("Defaults to the Project name")
         if (typed) await setField(page, "Session title", typed)
+        await openCreateDisclosure(page, "Workspace")
         await chooseKnownDirectory(page)
         await click(page, "Create project")
         const expected = typed.trim() || "Billing migration"
-        await until(page, `!!${button("Project")}`)
-      if (await page.evaluate(expanded("Project")) === "false") await click(page, "Project")
-      await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Billing migration')`)
+        await openMasterFromProjectHome(page, "Billing migration")
         expect((await mutations(page, "session.create"))[0]?.input).toMatchObject({ workspace: "workspace_fixture", title: expected })
         await until(page, `document.querySelector('${panel(1440)} .project-member strong')?.textContent===${JSON.stringify(expected)}`)
       } finally { await page.close() }
@@ -899,15 +923,15 @@ describe("Projects", () => {
   test("a new Project Master at a typed Windows directory is created exactly as typed", async () => {
     const page = await open()
     try {
-      await until(page, `document.querySelectorAll('.project-card').length===2`)
+      await until(page, `document.querySelectorAll('.project-box').length===2`)
       await click(page, "New project")
       await setField(page, "Project name", "Windows project")
+      await openCreateDisclosure(page, "Master session")
       await click(page, "Create a new Session")
+      await openCreateDisclosure(page, "Workspace")
       await typeDirectory(page, "  C:\\Work\\Repo  ")
       await click(page, "Create project")
-      await until(page, `!!${button("Project")}`)
-      if (await page.evaluate(expanded("Project")) === "false") await click(page, "Project")
-      await until(page, `document.querySelector('.project-context')?.textContent.includes('Master of Windows project')`)
+      await openMasterFromProjectHome(page, "Windows project")
       const opened = await mutations(page, "workspace.open")
       expect(opened.map((request) => request.input)).toEqual([{ directory: "C:\\Work\\Repo", create: true }])
       const created = await mutations(page, "session.create")
@@ -977,12 +1001,13 @@ describe("Projects", () => {
   test("deleting a project confirms and preserves every Session", async () => {
     const page = await open()
     try {
+      await openProjectHome(page)
       await until(page, `document.querySelectorAll('.project-card').length===2`)
       await click(page, "Settings")
       await click(page, "Delete project Release train")
       expect(await page.evaluate(`document.querySelector('dialog').textContent`)).toContain("keep running and keep their histories")
       await click(page, "Delete project")
-      await until(page, `document.querySelectorAll('.project-card').length===1`)
+      await until(page, `document.querySelectorAll('.project-box').length===1`)
       expect((await mutations(page, "coordination.delete"))[0]?.input).toEqual({ groupID: "cgrp_release" })
       expect(await mutations(page, "session.remove")).toHaveLength(0)
     } finally { await page.close() }
@@ -1066,9 +1091,10 @@ describe("Projects", () => {
     try {
       await until(page, `!!${button("New project")} && !${button("New project")}.disabled`)
       await click(page, "New project")
-      await until(page, `!!${button("Use as master Triage flaky tests")}`)
       await setField(page, "Project name", "Launch parity")
-      await setField(page, "Project outcome (optional)", "Deliver verified Project Home")
+      await setField(page, "Outcome", "Deliver verified Project Home")
+      await openCreateDisclosure(page, "Master session")
+      await until(page, `!!${button("Use as master Triage flaky tests")}`)
       await click(page, "Use as master Triage flaky tests")
       await click(page, "Create project")
       await until(page, `new URL(location.href).searchParams.get('group_id') === 'cgrp_new_1' || new URL(location.href).pathname === '/remote/session'`)
@@ -1092,8 +1118,9 @@ describe("Projects", () => {
       try {
         await until(page, `!!${button("New project")} && !${button("New project")}.disabled`)
         await click(page, "New project")
-        await until(page, `!!${button("Use as master Triage flaky tests")}`)
         await setField(page, "Project name", "Invalid publication check")
+        await openCreateDisclosure(page, "Master session")
+        await until(page, `!!${button("Use as master Triage flaky tests")}`)
         await click(page, "Use as master Triage flaky tests")
         await click(page, "Create project")
         await until(page, `!!document.querySelector('form.project-create [role="alert"]') || new URL(location.href).pathname !== '/remote/projects' || !document.querySelector('form.project-create')`)

@@ -40,6 +40,7 @@ fn monitoring_optional_evidence_and_task_counts_round_trip() {
             live: v5::MonitoringLive {
                 state: v5::MonitoringState::Healthy as i32,
                 observed_at_ms: 100,
+                ..Default::default()
             },
             historical: v5::MonitoringHistorical {
                 availability: v5::MonitoringAvailability::Fresh as i32,
@@ -59,10 +60,14 @@ fn monitoring_optional_evidence_and_task_counts_round_trip() {
         decode_strict::<v5::MonitoringGetResult>(&value.encode_to_vec()).unwrap()
     };
     let older = round_trip(&result);
+    assert!(older.data.live.rss_bytes.is_none());
+    assert!(older.data.live.cpu_pct.is_none());
     assert!(older.data.tasks.is_none());
     assert!(older.data.historical.rows[0].last_observed_at_ms.is_none());
     assert!(older.data.historical.rows[0].cohort.is_none());
     assert!(older.data.historical.rows[0].p99.is_none());
+    result.data.live.rss_bytes = Some(402_653_184);
+    result.data.live.cpu_pct = Some(6.8);
     result.data.historical.rows[0].p99 = Some(99.01);
     result.data.historical.rows[0].last_observed_at_ms = Some(71);
     result.data.historical.rows[0].cohort = Some(text("warm"));

@@ -117,4 +117,19 @@ mod tests {
             "10 minutes"
         );
     }
+
+    #[test]
+    fn formats_quota_refresh_summary_for_custom_non_preset_intervals() {
+        let custom_ready = Read::Ready(Interval {
+            refresh_interval_seconds: 180,
+            configured: true,
+        });
+        assert_eq!(
+            interval_summary(Some(&custom_ready)),
+            ("Configured interval", "180 seconds".into())
+        );
+        assert!(!is_preset_selected(60, Some(&custom_ready)));
+        assert!(!is_preset_selected(300, Some(&custom_ready)));
+        assert!(is_preset_selected(180, Some(&custom_ready)));
+    }
 }

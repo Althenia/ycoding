@@ -38,6 +38,15 @@ async function open(query: string, width: number, height: number, theme: (typeof
 
 const projectScenario = (width: number) => `scenario=coordination-projects-${width < 768 ? 390 : 1440}`
 const press = (page: Page, name: string) => page.evaluate(`[...document.querySelectorAll('button,a')].filter(e=>e.getClientRects().length&&!e.closest('[inert]')).find(e=>(e.getAttribute('aria-label')||e.textContent).trim()===${JSON.stringify(name)}).click()`)
+async function openDisclosure(page: Page, prefix: "Workspace" | "Master session") {
+  await until(page, `[...document.querySelectorAll('form.project-create details > summary')].some(el => el.getClientRects().length > 0 && el.textContent.trim().startsWith(${JSON.stringify(prefix)}))`)
+  await page.evaluate(`(() => {
+    const summary = [...document.querySelectorAll('form.project-create details > summary')].find(el => el.getClientRects().length > 0 && el.textContent.trim().startsWith(${JSON.stringify(prefix)}))
+    const details = summary.closest('details')
+    if (!details.open) summary.click()
+  })()`)
+  await until(page, `[...document.querySelectorAll('form.project-create details > summary')].find(el => el.textContent.trim().startsWith(${JSON.stringify(prefix)}))?.closest('details')?.open === true`)
+}
 async function newProject(width: number, height: number, theme: (typeof themes)[number]) {
   const page = await open(projectScenario(width), width, height, theme, "Release train")
   await press(page, "New project")
@@ -47,41 +56,111 @@ async function newProject(width: number, height: number, theme: (typeof themes)[
 }
 
 describe("New project form", () => {
-  test("centers on the 64rem Settings track and spaces its blocks evenly", async () => {
+  test("aligns the 580px single form to the start with collapsed Workspace and Master session disclosures, Outcome textarea, and visible actions", async () => {
     for (const theme of themes) for (const [width, height] of [[1440, 900], [2560, 1440]] as const) {
       const page = await newProject(width, height, theme)
       try {
         const state = await page.evaluate(`(() => {
-          const form = document.querySelector('.project-create').getBoundingClientRect(), panel = document.querySelector('.route-panel--active:not(.composer-resident)').getBoundingClientRect();
-          const blocks = [...document.querySelectorAll('.project-create > .project-pagehead, .project-create .project-step, .project-create > .projects__notice, .project-create > .project-actions')].filter(node => node.getClientRects().length).map(node => node.getBoundingClientRect());
-          return { width: form.width, panel: panel.width, start: form.left - panel.left, end: panel.right - form.right, gaps: blocks.slice(1).map((box, index) => box.top - blocks[index].bottom), padding: [...document.querySelectorAll('.project-step')].map(step => getComputedStyle(step).paddingBottom) };
+          const formEl = document.querySelector('form.project-create')
+          const projectsEl = formEl?.closest('.projects')
+          const innerEl = projectsEl?.closest('.preferences__inner')
+          const form = formEl.getBoundingClientRect()
+          const projects = projectsEl.getBoundingClientRect()
+          const inner = innerEl.getBoundingClientRect()
+          const projectsStyle = getComputedStyle(projectsEl)
+          const contentStart = projects.left + parseFloat(projectsStyle.paddingLeft) + parseFloat(projectsStyle.borderLeftWidth)
+          const contentEnd = projects.right - parseFloat(projectsStyle.paddingRight) - parseFloat(projectsStyle.borderRightWidth)
+          const contentWidth = contentEnd - contentStart
+          const disclosures = [...formEl.querySelectorAll('details > summary')].map((summary) => {
+            const rect = summary.getBoundingClientRect()
+            return {
+              text: summary.textContent.trim(),
+              open: summary.closest('details').open,
+              visible: rect.width > 0 && rect.height > 0,
+            }
+          })
+          const outcome = formEl.querySelector('textarea.project-create__outcome')
+          const outcomeRect = outcome?.getBoundingClientRect()
+          const actions = [...formEl.querySelectorAll('.project-create__actions button')].map((btn) => {
+            const rect = btn.getBoundingClientRect()
+            return {
+              label: btn.textContent.trim(),
+              inViewport: rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth + 1 && rect.bottom <= innerHeight + 1,
+              insideForm: rect.left >= form.left - 1 && rect.right <= form.right + 1,
+            }
+          })
+          return {
+            hasInner: Boolean(innerEl),
+            width: form.width,
+            contentWidth,
+            start: form.left - contentStart,
+            end: contentEnd - form.right,
+            clipped: form.left < inner.left - 1 || form.right > inner.right + 1 || form.right > contentEnd + 1 || form.left < 0 || form.right > innerWidth + 1 || formEl.scrollWidth > formEl.clientWidth + 1 || projectsEl.scrollWidth > projectsEl.clientWidth + 1 || innerEl.scrollWidth > innerEl.clientWidth + 1,
+            steps: formEl.querySelectorAll('.project-step').length,
+            disclosures,
+            outcomeVisible: Boolean(outcomeRect && outcomeRect.width > 0 && outcomeRect.height > 0 && outcomeRect.left >= form.left - 1 && outcomeRect.right <= form.right + 1 && outcomeRect.top >= 0 && outcomeRect.bottom <= innerHeight + 1),
+            actions,
+            overflow: document.documentElement.scrollWidth > innerWidth,
+          }
         })()`, decodeRecord)
         const detail = JSON.stringify({ theme, width, state })
-        expect(Math.abs(decodeNumber(state["width"]) - Math.min(decodeNumber(state["panel"]), 1024)), detail).toBeLessThanOrEqual(1)
-        expect(Math.abs(decodeNumber(state["start"]) - decodeNumber(state["end"])), detail).toBeLessThanOrEqual(1)
-        const gaps = decodeArray(decodeNumber)(state["gaps"])
-        expect(gaps.length, detail).toBeGreaterThanOrEqual(3)
-        for (const gap of gaps) expect(Math.abs(gap - 32), detail).toBeLessThanOrEqual(1)
-        expect(decodeArray(decodeString)(state["padding"]), detail).toEqual(["0px", "0px"])
+        expect(decodeBoolean(state["hasInner"]), detail).toBe(true)
+        expect(Math.abs(decodeNumber(state["width"]) - Math.min(decodeNumber(state["contentWidth"]), 580)), detail).toBeLessThanOrEqual(2)
+        expect(Math.abs(decodeNumber(state["start"])), detail).toBeLessThanOrEqual(2)
+        expect(decodeNumber(state["end"]), detail).toBeGreaterThan(Math.abs(decodeNumber(state["start"])))
+        expect(decodeBoolean(state["clipped"]), detail).toBe(false)
+        expect(decodeNumber(state["steps"]), detail).toBe(0)
+        const disclosures = decodeArray(decodeRecord)(state["disclosures"])
+        expect(disclosures.length, detail).toBe(2)
+        expect(decodeString(disclosures[0]!["text"]).startsWith("Workspace"), detail).toBe(true)
+        expect(decodeBoolean(disclosures[0]!["open"]), detail).toBe(false)
+        expect(decodeBoolean(disclosures[0]!["visible"]), detail).toBe(true)
+        expect(decodeString(disclosures[1]!["text"]).startsWith("Master session"), detail).toBe(true)
+        expect(decodeBoolean(disclosures[1]!["open"]), detail).toBe(false)
+        expect(decodeBoolean(disclosures[1]!["visible"]), detail).toBe(true)
+        expect(decodeBoolean(state["outcomeVisible"]), detail).toBe(true)
+        const actions = decodeArray(decodeRecord)(state["actions"])
+        expect(actions.map((item) => [decodeString(item["label"]), decodeBoolean(item["inViewport"]), decodeBoolean(item["insideForm"])]), detail).toEqual([
+          ["Create project", true, true],
+          ["Cancel", true, true],
+        ])
+        expect(decodeBoolean(state["overflow"]), detail).toBe(false)
       } finally { await page.close() }
     }
   }, 60_000)
 
-  test("centers each step digit on its circle", async () => {
+  test("expands Workspace and Master session disclosures cleanly inside the single-column form across desktop and phone", async () => {
     for (const theme of themes) for (const width of [1440, 390] as const) {
       const page = await newProject(width, 900, theme)
       try {
-        const offsets = await page.evaluate(`(() => [...document.querySelectorAll('.project-step h2 > span')].map(circle => {
-          const range = document.createRange(); range.selectNodeContents(circle);
-          const text = range.getBoundingClientRect(), box = circle.getBoundingClientRect(), style = getComputedStyle(circle);
-          const context = document.createElement('canvas').getContext('2d'); context.font = style.fontStyle + ' ' + style.fontWeight + ' ' + style.fontSize + ' ' + style.fontFamily;
-          const metrics = context.measureText(circle.textContent);
-          const baseline = text.top + metrics.fontBoundingBoxAscent;
-          const ink = baseline + (metrics.actualBoundingBoxDescent - metrics.actualBoundingBoxAscent) / 2;
-          return ink - (box.top + box.height / 2);
-        }))()`, decodeArray(decodeNumber))
-        expect(offsets.length).toBe(2)
-        for (const offset of offsets) expect(Math.abs(offset), JSON.stringify({ theme, width, offsets })).toBeLessThanOrEqual(1)
+        const before = await page.evaluate(`(() => ({
+          steps: document.querySelectorAll('.project-create .project-step').length,
+          openCount: [...document.querySelectorAll('form.project-create details')].filter(d => d.open).length,
+          overflow: document.documentElement.scrollWidth > innerWidth,
+        }))()`, decodeRecord)
+        expect(decodeNumber(before["steps"]), JSON.stringify({ theme, width, before })).toBe(0)
+        expect(decodeNumber(before["openCount"]), JSON.stringify({ theme, width, before })).toBe(0)
+        expect(decodeBoolean(before["overflow"]), JSON.stringify({ theme, width, before })).toBe(false)
+
+        await openDisclosure(page, "Master session")
+        await until(page, `!!document.querySelector('.project-segmented .filters__option')`)
+        await press(page, "Create a new Session")
+        await openDisclosure(page, "Workspace")
+        await until(page, `!!document.querySelector('#project-directory-path')`)
+
+        const after = await page.evaluate(`(() => {
+          const form = document.querySelector('form.project-create').getBoundingClientRect()
+          const dir = document.querySelector('#project-directory-path').getBoundingClientRect()
+          const seg = document.querySelector('.project-segmented').getBoundingClientRect()
+          return {
+            dirInside: dir.left >= form.left - 1 && dir.right <= form.right + 1,
+            segInside: seg.left >= form.left - 1 && seg.right <= form.right + 1,
+            overflow: document.documentElement.scrollWidth > innerWidth,
+          }
+        })()`, decodeRecord)
+        expect(decodeBoolean(after["dirInside"]), JSON.stringify({ theme, width, after })).toBe(true)
+        expect(decodeBoolean(after["segInside"]), JSON.stringify({ theme, width, after })).toBe(true)
+        expect(decodeBoolean(after["overflow"]), JSON.stringify({ theme, width, after })).toBe(false)
       } finally { await page.close() }
     }
   }, 60_000)
@@ -90,6 +169,7 @@ describe("New project form", () => {
     for (const theme of themes) {
       const project = await newProject(1440, 900, theme)
       try {
+        await openDisclosure(project, "Master session")
         const fills = await project.evaluate(`(() => {
           const options = [...document.querySelectorAll('.project-segmented .filters__option')].map(option => getComputedStyle(option).backgroundColor);
           const probe = document.createElement('span'); probe.style.backgroundColor = 'var(--yc-accent-tonal)'; document.body.append(probe); const tonal = getComputedStyle(probe).backgroundColor; probe.remove();
@@ -121,6 +201,7 @@ describe("New project form", () => {
     for (const theme of themes) {
       const page = await newProject(1440, 900, theme)
       try {
+        await openDisclosure(page, "Master session")
         await page.evaluate(`(() => { const field = document.querySelector('.project-picker input[type=search]'); field.value = 'zzzz-no-match'; field.dispatchEvent(new InputEvent('input', { bubbles: true })) })()`)
         await until(page, `document.body.innerText.includes('Nothing matches that filter.')`)
         const note = await page.evaluate(`(() => {

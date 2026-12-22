@@ -152,8 +152,8 @@ export type NotificationDelivery = {
   readonly offline: (deviceID: string, at: number) => void
   readonly present: (items: readonly RemoteNoticePresentation[], deviceID: string) => void
   readonly quota: (quota: RemoteQuota, deviceID: string, at: number) => void
-  readonly replaceSynced: (notices: readonly SyncedNotice[]) => void
-  readonly appendSynced: (notices: readonly SyncedNotice[]) => void
+  readonly replaceSynced: (notices: readonly SyncedNotice[], deviceID?: string) => void
+  readonly appendSynced: (notices: readonly SyncedNotice[], deviceID?: string) => void
   readonly entries: () => readonly RemoteNotificationView[]
   readonly syncedLoaded: () => number
   readonly syncedHidden: () => number
@@ -189,10 +189,11 @@ export function createNotificationDelivery(options: NotificationDeliveryOptions 
     if (!preferences()[category].desktop) return
     desktop.show({ ...NOTIFICATION_TEXT[category], tag, ...(sessionID === undefined ? {} : { sessionID }) })
   }
-  const view = (notice: { readonly id: string; readonly category: NotificationCategory; readonly at: number; readonly sessionID?: string; readonly sessionTitle?: string }, synced: boolean, live: boolean): RemoteNotificationView => ({
+  const view = (notice: { readonly id: string; readonly category: NotificationCategory; readonly at: number; readonly sessionID?: string; readonly sessionTitle?: string; readonly deviceID?: string }, synced: boolean, live: boolean): RemoteNotificationView => ({
     id: notice.id, category: notice.category, ...NOTIFICATION_TEXT[notice.category], at: notice.at, synced, live,
     ...(notice.sessionID === undefined ? {} : { sessionID: notice.sessionID }),
     ...(notice.sessionTitle === undefined ? {} : { sessionTitle: notice.sessionTitle }),
+    ...(notice.deviceID === undefined ? {} : { deviceID: notice.deviceID }),
   })
   const listed = (category: NotificationCategory) => preferences()[category]["in-app"]
   const sequence = (id: string) => noticeSequence(id) ?? 0
@@ -207,13 +208,13 @@ export function createNotificationDelivery(options: NotificationDeliveryOptions 
     hidden = new Set([...hidden].filter((id) => kept.has(id)))
     entries = [...local, ...ordered.filter((entry) => entry.synced && kept.has(entry.id))].sort(newestFirst)
   }
-  const admit = (notice: SyncedNotice, live: boolean) => {
+  const admit = (notice: SyncedNotice, live: boolean, deviceID?: string) => {
     if (known(notice.id)) return undefined
     if (!listed(notice.category)) {
       hidden.add(notice.id)
       return undefined
     }
-    return view(notice, true, live)
+    return view(deviceID === undefined ? notice : { ...notice, deviceID }, true, live)
   }
 
   return {
@@ -254,18 +255,18 @@ export function createNotificationDelivery(options: NotificationDeliveryOptions 
     },
     receive: (notice, deviceID) => {
       if (known(notice.id)) return
-      const entry = admit(notice, true)
+      const entry = admit(notice, true, deviceID)
       const local = entries.filter((item) => item.synced || item.sessionID !== notice.sessionID || item.category !== notice.category)
       bounded(entry === undefined ? local : [...local, entry])
     },
-    replaceSynced: (notices) => {
+    replaceSynced: (notices, deviceID) => {
       hidden = new Set()
       entries = entries.filter((entry) => !entry.synced)
-      const admitted = notices.flatMap((notice) => admit(notice, false) ?? [])
+      const admitted = notices.flatMap((notice) => admit(notice, false, deviceID) ?? [])
       bounded([...entries, ...admitted])
     },
-    appendSynced: (notices) => {
-      const admitted = notices.flatMap((notice) => admit(notice, false) ?? [])
+    appendSynced: (notices, deviceID) => {
+      const admitted = notices.flatMap((notice) => admit(notice, false, deviceID) ?? [])
       bounded([...entries, ...admitted])
     },
     entries: () => entries,

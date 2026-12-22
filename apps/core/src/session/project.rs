@@ -37,11 +37,19 @@ pub struct InventoryPage {
 
 const PROBE_CONCURRENCY: usize = 8;
 const PROBE_WAIT: Duration = Duration::from_secs(1);
+const MAX_GIT_METADATA_BYTES: usize = 4096;
+const MAX_BRANCH_UTF16_UNITS: usize = 255;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DirectoryObservation {
+    available: bool,
+    branch: Option<LosslessString>,
+}
 
 struct DirectoryProbe {
     started: Instant,
     observation: Arc<Availability>,
-    result: BoxFuture<'static, Result<Option<bool>, Error>>,
+    result: BoxFuture<'static, Result<Option<DirectoryObservation>, Error>>,
 }
 
 #[cfg(test)]
@@ -137,7 +145,10 @@ impl DirectoryProbes {
         }
     }
 
-    async fn available(self: &Arc<Self>, path: &str) -> Result<Option<bool>, Error> {
+    async fn available(
+        self: &Arc<Self>,
+        path: &str,
+    ) -> Result<Option<DirectoryObservation>, Error> {
         let Some(lease) = self.reserve(path).await? else {
             return Ok(None);
         };
@@ -148,7 +159,14 @@ impl DirectoryProbes {
             if let Some(gate) = gate {
                 gate(&lease.path);
             }
-            Some(Path::new(lease.path.as_ref()).is_dir())
+            let directory = Path::new(lease.path.as_ref());
+            let available = directory.is_dir();
+            let branch = if available {
+                read_branch(directory)
+            } else {
+                None
+            };
+            Some(DirectoryObservation { available, branch })
         })
         .await
         .map_err(|error| {
@@ -165,15 +183,176 @@ pub(super) const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_AGE: Duration = Duration::from_secs(30);
 const OBSERVATION_BATCH: usize = 64;
 
+fn strip_single_newline(text: &str) -> Option<&str> {
+    text.strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .or(Some(text))
+        .filter(|line| !line.contains(['\r', '\n']))
+}
+
+fn read_regular_bounded(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes || bytes.contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        left.dev() == right.dev() && left.ino() == right.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (left, right);
+        true
+    }
+}
+
+fn parse_head_branch(text: &str) -> Option<LosslessString> {
+    let line = strip_single_newline(text)?;
+    let branch = line.strip_prefix("ref: refs/heads/")?;
+    if branch.is_empty()
+        || branch.encode_utf16().count() > MAX_BRANCH_UTF16_UNITS
+        || branch.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(LosslessString::from(branch))
+}
+
+fn read_branch(directory: &Path) -> Option<LosslessString> {
+    let dot_git = directory.join(".git");
+    let dot_meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if dot_meta.file_type().is_symlink() {
+        return None;
+    }
+    let head_path = if dot_meta.is_dir() {
+        dot_git.join("HEAD")
+    } else if dot_meta.is_file() {
+        let content = read_regular_bounded(&dot_git, MAX_GIT_METADATA_BYTES)?;
+        let target = strip_single_newline(&content)?.strip_prefix("gitdir: ")?;
+        if target.is_empty() {
+            return None;
+        }
+        let raw_gitdir = if Path::new(target).is_absolute() {
+            Path::new(target).to_path_buf()
+        } else {
+            directory.join(target)
+        };
+        let gitdir_meta = std::fs::symlink_metadata(&raw_gitdir).ok()?;
+        if !gitdir_meta.is_dir() {
+            return None;
+        }
+        let gitdir = std::fs::canonicalize(&raw_gitdir).ok()?;
+        let dir_canon = std::fs::canonicalize(directory).ok()?;
+        let expected_link = dir_canon.join(".git");
+
+        let back_text = read_regular_bounded(&gitdir.join("gitdir"), MAX_GIT_METADATA_BYTES)?;
+        let back_target = strip_single_newline(&back_text)?;
+        if back_target.is_empty() {
+            return None;
+        }
+        let back_raw = if Path::new(back_target).is_absolute() {
+            Path::new(back_target).to_path_buf()
+        } else {
+            gitdir.join(back_target)
+        };
+        let back_meta = std::fs::symlink_metadata(&back_raw).ok()?;
+        if back_meta.file_type().is_symlink() || !back_meta.is_file() {
+            return None;
+        }
+        let back_parent = std::fs::canonicalize(back_raw.parent()?).ok()?;
+        if back_parent.join(back_raw.file_name()?) != expected_link
+            || !same_file(&dot_meta, &back_meta)
+        {
+            return None;
+        }
+
+        let common_text = read_regular_bounded(&gitdir.join("commondir"), MAX_GIT_METADATA_BYTES)?;
+        let common_target = strip_single_newline(&common_text)?;
+        if common_target.is_empty() {
+            return None;
+        }
+        let common_raw = if Path::new(common_target).is_absolute() {
+            Path::new(common_target).to_path_buf()
+        } else {
+            gitdir.join(common_target)
+        };
+        let common_meta = std::fs::symlink_metadata(&common_raw).ok()?;
+        if !common_meta.is_dir() {
+            return None;
+        }
+        let common = std::fs::canonicalize(&common_raw).ok()?;
+        if gitdir.parent() != Some(common.join("worktrees").as_path()) {
+            return None;
+        }
+        gitdir.join("HEAD")
+    } else {
+        return None;
+    };
+    let head = read_regular_bounded(&head_path, MAX_GIT_METADATA_BYTES)?;
+    parse_head_branch(&head)
+}
+
+#[derive(Clone)]
+struct Observed {
+    at: Instant,
+    available: bool,
+    branch: Option<LosslessString>,
+}
+
 #[derive(Default)]
-struct Availability(Mutex<Option<(Instant, bool)>>);
+struct Availability(Mutex<Option<Observed>>);
 
 impl Availability {
+    fn published_state(&self) -> (bool, Option<LosslessString>) {
+        let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(observed) = guard.as_ref() else {
+            return (false, None);
+        };
+        if observed.available && observed.at.elapsed() <= MAX_AGE {
+            (true, observed.branch.clone())
+        } else {
+            (false, None)
+        }
+    }
+
+    #[cfg(test)]
     fn published(&self) -> bool {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .is_some_and(|(observed, available)| available && observed.elapsed() <= MAX_AGE)
+            .as_ref()
+            .is_some_and(|observed| observed.available && observed.at.elapsed() <= MAX_AGE)
+    }
+
+    fn published_branch(&self) -> Option<LosslessString> {
+        let guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let observed = guard.as_ref()?;
+        if observed.available && observed.at.elapsed() <= MAX_AGE {
+            observed.branch.clone()
+        } else {
+            None
+        }
     }
 }
 
@@ -214,14 +393,21 @@ impl ObservationBatch {
                     cursor += 1;
                     continue;
                 };
-                if let Some(available) = result? {
+                if let Some(observed) = result? {
                     let mut current = probe
                         .observation
                         .0
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    if current.is_none_or(|(previous, _)| probe.started > previous) {
-                        *current = Some((probe.started, available));
+                    if current
+                        .as_ref()
+                        .is_none_or(|previous| probe.started > previous.at)
+                    {
+                        *current = Some(Observed {
+                            at: probe.started,
+                            available: observed.available,
+                            branch: observed.branch,
+                        });
                     }
                 }
             }
@@ -550,9 +736,26 @@ impl ProjectIndex {
             query,
         )
     }
+
+    pub(super) fn directory_branch(&self, directory: &LosslessString) -> Option<LosslessString> {
+        self.paths
+            .get(directory)
+            .and_then(|(_, observation)| observation.published_branch())
+    }
+}
+
+pub struct DirectoryBranches(Arc<super::index::SessionIndexSnapshot>);
+
+impl DirectoryBranches {
+    pub fn get(&self, directory: &LosslessString) -> Option<LosslessString> {
+        self.0.projects.directory_branch(directory)
+    }
 }
 
 impl Service {
+    pub fn directory_branches_snapshot(&self) -> Result<DirectoryBranches, Error> {
+        Ok(DirectoryBranches(self.index_snapshot()?))
+    }
     pub fn project_list(&self) -> Result<Vec<contract::Info>, Error> {
         self.index_snapshot()?
             .projects
@@ -634,6 +837,7 @@ fn inventory_page<'a>(
             let sessions = i64::try_from(candidate.sessions)
                 .map_err(|_| Error::Rejected("project session count exceeds supported range"))?;
             let time_active = candidate.time_active.max(0);
+            let (available, branch) = candidate.availability.published_state();
             Ok(contract::InventoryEntry {
                 project_id: contract::Id::new(candidate.project_id.clone())
                     .map_err(|error| Error::Record(Box::new(error)))?,
@@ -649,7 +853,8 @@ fn inventory_page<'a>(
                     .map_err(|error| Error::Record(Box::new(error)))?,
                 time_active: NonNegativeInt::new(time_active)
                     .map_err(|error| Error::Record(Box::new(error)))?,
-                available: candidate.availability.published(),
+                available,
+                branch,
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
@@ -962,7 +1167,11 @@ async fn check_stalled_directories(stalled: usize) {
     let mut refreshed = true;
     for _ in 0..2 {
         for (_, state) in service.index_snapshot().unwrap().projects.paths.values() {
-            *state.0.lock().unwrap() = Some((Instant::now() - MAX_AGE, true));
+            *state.0.lock().unwrap() = Some(Observed {
+                at: Instant::now() - MAX_AGE,
+                available: true,
+                branch: None,
+            });
         }
         assert_eq!(available(), (0, false));
         let result =
@@ -997,10 +1206,31 @@ async fn check_stalled_directories(stalled: usize) {
 fn final_review_unobserved_and_expired_directory_availability_is_conservative() {
     let availability = Availability::default();
     assert!(!availability.published());
-    *availability.0.lock().unwrap() = Some((Instant::now(), true));
+    assert_eq!(availability.published_branch(), None);
+    *availability.0.lock().unwrap() = Some(Observed {
+        at: Instant::now(),
+        available: true,
+        branch: Some(LosslessString::from("feature/parity")),
+    });
     assert!(availability.published());
-    *availability.0.lock().unwrap() = Some((Instant::now() - MAX_AGE, true));
+    assert_eq!(
+        availability.published_branch(),
+        Some(LosslessString::from("feature/parity"))
+    );
+    *availability.0.lock().unwrap() = Some(Observed {
+        at: Instant::now(),
+        available: false,
+        branch: Some(LosslessString::from("stale")),
+    });
     assert!(!availability.published());
+    assert_eq!(availability.published_branch(), None);
+    *availability.0.lock().unwrap() = Some(Observed {
+        at: Instant::now() - MAX_AGE,
+        available: true,
+        branch: Some(LosslessString::from("expired")),
+    });
+    assert!(!availability.published());
+    assert_eq!(availability.published_branch(), None);
 }
 
 #[compio::test]
@@ -1045,10 +1275,295 @@ async fn final_review_completed_directory_stat_expires_before_caller_repoll() {
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
     std::fs::remove_dir(&root).unwrap();
     let (second, first) = futures_util::join!(probes.available(path), first);
-    assert_eq!(first.unwrap(), Some(true));
+    assert_eq!(
+        first.unwrap(),
+        Some(DirectoryObservation {
+            available: true,
+            branch: None,
+        })
+    );
     assert_eq!(
         second.unwrap(),
-        Some(false),
+        Some(DirectoryObservation {
+            available: false,
+            branch: None,
+        }),
         "later query reused a completed stat"
     );
+}
+
+#[cfg(test)]
+struct OwnedTempDir(std::path::PathBuf);
+
+#[cfg(test)]
+impl OwnedTempDir {
+    fn create(prefix: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let candidate = base.join(format!("{prefix}-{pid}-{nanos}-{seq}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => return Self(candidate),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    panic!("failed to create temp dir {}: {error}", candidate.display());
+                }
+            }
+        }
+        panic!("failed to allocate unique temp dir for {prefix}");
+    }
+}
+
+#[cfg(test)]
+impl Drop for OwnedTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn read_branch_handles_regular_repos_linked_worktrees_and_rejects_adverse_paths() {
+    let owned_base = OwnedTempDir::create("ycoding-branch-test");
+    let base = owned_base.0.as_path();
+
+    let repo = base.join("repo");
+    let git_dir = repo.join(".git");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    assert_eq!(read_branch(base), None);
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    assert_eq!(read_branch(&repo), Some(LosslessString::from("main")));
+
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/feat/parity\r\n").unwrap();
+    assert_eq!(
+        read_branch(&repo),
+        Some(LosslessString::from("feat/parity"))
+    );
+
+    std::fs::write(
+        git_dir.join("HEAD"),
+        "0123456789abcdef0123456789abcdef01234567\n",
+    )
+    .unwrap();
+    assert_eq!(read_branch(&repo), None);
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/tags/v1.0\n").unwrap();
+    assert_eq!(read_branch(&repo), None);
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/\n").unwrap();
+    assert_eq!(read_branch(&repo), None);
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/bad\nline\n").unwrap();
+    assert_eq!(read_branch(&repo), None);
+    std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/bad\x07ctrl\n").unwrap();
+    assert_eq!(read_branch(&repo), None);
+    std::fs::write(
+        git_dir.join("HEAD"),
+        format!("ref: refs/heads/{}\n", "a".repeat(256)),
+    )
+    .unwrap();
+    assert_eq!(read_branch(&repo), None);
+    std::fs::write(
+        git_dir.join("HEAD"),
+        format!("ref: refs/heads/{}\n", "a".repeat(MAX_GIT_METADATA_BYTES)),
+    )
+    .unwrap();
+    assert_eq!(read_branch(&repo), None);
+
+    let wt = base.join("wt");
+    std::fs::create_dir_all(&wt).unwrap();
+    let wt_gitdir = git_dir.join("worktrees").join("wt");
+    std::fs::create_dir_all(&wt_gitdir).unwrap();
+    let wt_canon = std::fs::canonicalize(&wt).unwrap();
+    let wt_gitdir_canon = std::fs::canonicalize(&wt_gitdir).unwrap();
+    std::fs::write(
+        wt.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir_canon.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        wt_gitdir.join("gitdir"),
+        format!("{}\n", wt_canon.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+    std::fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/linked-topic\n").unwrap();
+    assert_eq!(read_branch(&wt), Some(LosslessString::from("linked-topic")));
+
+    std::fs::write(wt.join(".git"), "gitdir: repo/.git/worktrees/wt\n").unwrap();
+    assert_eq!(read_branch(&wt), None);
+    std::fs::write(wt.join(".git"), "gitdir: ../repo/.git/worktrees/wt\n").unwrap();
+    assert_eq!(read_branch(&wt), Some(LosslessString::from("linked-topic")));
+
+    std::fs::write(wt_gitdir.join("gitdir"), "/nonexistent/.git\n").unwrap();
+    assert_eq!(read_branch(&wt), None);
+    std::fs::write(
+        wt_gitdir.join("gitdir"),
+        format!("{}\n", wt_canon.join(".git").display()),
+    )
+    .unwrap();
+    std::fs::write(wt_gitdir.join("commondir"), "..").unwrap();
+    assert_eq!(read_branch(&wt), None);
+
+    let external = base.join("external");
+    let ext_git = external.join(".git");
+    std::fs::create_dir_all(&ext_git).unwrap();
+    std::fs::write(ext_git.join("HEAD"), "ref: refs/heads/secret\n").unwrap();
+    let spoof = base.join("spoof");
+    std::fs::create_dir_all(&spoof).unwrap();
+    std::fs::write(
+        spoof.join(".git"),
+        format!("gitdir: {}\n", ext_git.display()),
+    )
+    .unwrap();
+    assert_eq!(read_branch(&spoof), None);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_repo = base.join("sym-repo");
+        std::fs::create_dir_all(&sym_repo).unwrap();
+        symlink(&ext_git, sym_repo.join(".git")).unwrap();
+        assert_eq!(read_branch(&sym_repo), None);
+
+        let sym_head_repo = base.join("sym-head-repo");
+        let sym_head_git = sym_head_repo.join(".git");
+        std::fs::create_dir_all(&sym_head_git).unwrap();
+        symlink(ext_git.join("HEAD"), sym_head_git.join("HEAD")).unwrap();
+        assert_eq!(read_branch(&sym_head_repo), None);
+
+        let sym_wt = base.join("sym-wt");
+        std::fs::create_dir_all(&sym_wt).unwrap();
+        let sym_target = base.join("sym-gitdir-link");
+        symlink(&wt_gitdir, &sym_target).unwrap();
+        std::fs::write(
+            sym_wt.join(".git"),
+            format!("gitdir: {}\n", sym_target.display()),
+        )
+        .unwrap();
+        assert_eq!(read_branch(&sym_wt), None);
+    }
+}
+
+#[compio::test]
+async fn staged_branch_shared_between_inventory_and_directory_branches_snapshot() {
+    use ycoding_store::{Metadata, Options, Store, native};
+
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([75; 16], 1),
+    )
+    .unwrap();
+    let owned_root = OwnedTempDir::create("ycoding-shared-branch");
+    let root = owned_root.0.as_path();
+    let repo = root.join("repo");
+    let plain = root.join("plain");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/shared\n").unwrap();
+    std::fs::create_dir_all(&plain).unwrap();
+    let repo_key = LosslessString::from(repo.to_str().unwrap());
+    let plain_key = LosslessString::from(plain.to_str().unwrap());
+    let worktree = LosslessString::from(root.to_str().unwrap());
+    let repo_insert = repo_key.clone();
+    let plain_insert = plain_key.clone();
+    store
+        .submit(move |tx| {
+            ProjectTable::insert(
+                tx,
+                &Project {
+                    id: "prj_branch".into(),
+                    worktree,
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                    sandboxes: vec![],
+                    commands: None,
+                },
+            )?;
+            for dir in [repo_insert, plain_insert] {
+                DirectoryTable::insert(
+                    tx,
+                    &Directory {
+                        project_id: "prj_branch".into(),
+                        directory: dir,
+                        type_: None,
+                        strategy: None,
+                        time_created: 1,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+
+    let service = Service::new(store.client());
+    let query = InventoryQuery {
+        limit: 10,
+        search: None,
+        after: None,
+    };
+    let unobserved = service.project_inventory(&query).unwrap();
+    assert!(unobserved.data.iter().all(|entry| entry.branch.is_none()));
+    let unobserved_branches = service.directory_branches_snapshot().unwrap();
+    assert_eq!(unobserved_branches.get(&repo_key), None);
+    assert_eq!(unobserved_branches.get(&plain_key), None);
+
+    service.pipeline.reconcile_directories().await.unwrap();
+    let observed = service.project_inventory(&query).unwrap();
+    let repo_entry = observed
+        .data
+        .iter()
+        .find(|entry| entry.directory.as_lossless() == &repo_key)
+        .unwrap();
+    let plain_entry = observed
+        .data
+        .iter()
+        .find(|entry| entry.directory.as_lossless() == &plain_key)
+        .unwrap();
+    assert!(repo_entry.available);
+    assert_eq!(repo_entry.branch, Some(LosslessString::from("feat/shared")));
+    assert!(plain_entry.available);
+    assert_eq!(plain_entry.branch, None);
+
+    let branches = service.directory_branches_snapshot().unwrap();
+    assert_eq!(
+        branches.get(&repo_key),
+        Some(LosslessString::from("feat/shared"))
+    );
+    assert_eq!(branches.get(&plain_key), None);
+
+    for (_, state) in service.index_snapshot().unwrap().projects.paths.values() {
+        *state.0.lock().unwrap() = Some(Observed {
+            at: Instant::now() - MAX_AGE,
+            available: true,
+            branch: Some(LosslessString::from("feat/shared")),
+        });
+    }
+    let expired = service.project_inventory(&query).unwrap();
+    assert!(
+        expired
+            .data
+            .iter()
+            .all(|entry| !entry.available && entry.branch.is_none())
+    );
+    assert_eq!(
+        service
+            .directory_branches_snapshot()
+            .unwrap()
+            .get(&repo_key),
+        None
+    );
+
+    store.shutdown().unwrap();
 }

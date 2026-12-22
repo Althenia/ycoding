@@ -350,7 +350,7 @@ fn signature(metadata: Option<&JsonValue>) -> Option<&LosslessString> {
 #[derive(Default)]
 struct Parser {
     blocks: BTreeMap<i64, Block>,
-    pending_calls: Vec<ToolCall>,
+    pending_events: Vec<Event>,
     usage: Option<Usage>,
     started: bool,
     ended: bool,
@@ -407,11 +407,11 @@ impl StreamParser for Parser {
                     .map(usage)
                     .or_else(|| self.usage.clone());
                 self.usage = usage.clone();
-                if reason == FinishReason::ToolCalls {
-                    output.extend(self.pending_calls.drain(..).map(Event::ToolCall));
-                } else {
-                    self.pending_calls.clear();
-                }
+                output.extend(self.pending_events.drain(..).filter(|event| {
+                    reason == FinishReason::ToolCalls
+                        || (reason == FinishReason::Length
+                            && matches!(event, Event::ToolInputError { .. }))
+                }));
                 let finish = Finish {
                     reason,
                     usage,
@@ -576,15 +576,21 @@ impl Parser {
                 }),
             })),
             Block::Tool(id, name, raw) => {
-                let input = ycoding_schema::parse_json(&raw)
-                    .map_err(|_| Error::output("Invalid Antigravity tool arguments"))?;
-                self.pending_calls.push(ToolCall {
-                    id,
-                    name,
-                    input,
-                    provider_executed: None,
-                    provider_metadata: None,
-                });
+                let raw_lossless: LosslessString = raw.into();
+                match json::parse_tool_input(&raw_lossless) {
+                    Ok(input) => self.pending_events.push(Event::ToolCall(ToolCall {
+                        id,
+                        name,
+                        input,
+                        provider_executed: None,
+                        provider_metadata: None,
+                    })),
+                    Err(_) => self.pending_events.push(Event::ToolInputError {
+                        id,
+                        name,
+                        raw: raw_lossless,
+                    }),
+                }
             }
         }
         Ok(())

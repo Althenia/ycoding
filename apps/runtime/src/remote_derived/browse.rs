@@ -654,6 +654,7 @@ pub async fn open_workspace(
                     .as_ref()
                     .map(|id| convert::wire(id.as_lossless())),
                 name,
+                branch: None,
             },
         },
     })

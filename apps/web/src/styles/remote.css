@@ -2477,7 +2477,7 @@ form .request__actions .button--secondary {
   .app--audio .audio-page .meeting-home__hero h1 { font-size: 29px; line-height: 35px; }
   .app--audio .audio-page .meeting-home__hero .meeting-source-row { gap: 4px; }
   .app--audio .audio-page .meeting-home__hero .meeting-source-row button { font-size: 14px; padding-inline: 5px; gap: 6px; }
-  .audio-access .preferences__body { padding: 24px 18px 50px; }
+  .audio-access .preferences__body { padding: 26px 18px 50px; }
   .audio-access .preferences__heading { margin-block-end: 14px; }
   .audio-access .preferences__back { min-block-size: 32px; }
   .audio-access .preferences__inner h1 { font-size: 25px; }

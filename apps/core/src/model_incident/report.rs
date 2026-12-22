@@ -241,7 +241,7 @@ fn source_versions(snapshot: &Snapshot) -> Result<ycoding_store::Versions, Error
 }
 
 impl Index {
-    fn current(&self, client: &Client) -> bool {
+    pub(super) fn current(&self, client: &Client) -> bool {
         self.versions
             .as_ref()
             .is_none_or(|versions| client.versions_current(versions))

@@ -302,9 +302,7 @@ pub(crate) fn record(event: &Ephemeral, epoch: &LosslessString) -> R<v5::EventRe
                     .text()
                     .map_err(|_| unrepresentable())?,
                 reply: convert::guardrail_reply(data.reply),
-                decided_by: data.decided_by.map(|decided_by| match decided_by {
-                    ycoding_core::ycoding_schema::guardrail::DecidedBy::DecisionModel => 1,
-                }),
+                decided_by: data.decided_by.map(convert::guardrail_decided_by),
                 authority: data.authority.map(convert::authority),
                 choice: data.choice.map(convert::decision_choice),
                 confidence: data.confidence.map(|confidence| confidence.get()),

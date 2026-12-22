@@ -21,6 +21,7 @@ mod cycle;
 mod decision;
 #[cfg(unix)]
 mod decision_cli;
+mod decision_history;
 mod dialog;
 mod diff;
 mod dock;

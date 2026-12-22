@@ -15,12 +15,12 @@
 }
 :root[data-text-size="Small"] .app .remote-conversation-view { --yc-size-md: 14px; --yc-prose-size: 14px; }
 :root[data-text-size="Large"] .app .remote-conversation-view { --yc-size-md: 20px; --yc-prose-size: 20px; }
-.app--settings .workspace__scroll:has(> .route-panel--active > .preferences) {
+.app--settings .workspace__scroll:has(> .route-panel--active > .preferences:not(.suite-page)) {
   padding: 0;
   overflow: hidden;
   scrollbar-gutter: auto;
 }
-.route-panel:has(> .preferences) { block-size: 100%; overflow: hidden; }
+.route-panel:has(> .preferences:not(.suite-page)) { block-size: 100%; overflow: hidden; }
 .preferences {
   --pref-bg: var(--yc-plane-canvas);
   --pref-rail: var(--yc-plane-sheet);
@@ -32,11 +32,13 @@
   --pref-wash: color-mix(in srgb, var(--yc-accent-ink) 10%, transparent);
   display: grid;
   grid-template-columns: clamp(240px, 22vw, 304px) minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
-  block-size: 100%;
   color: var(--pref-ink);
   background: var(--pref-bg);
   font: 450 16px/1.45 var(--yc-font-sans);
+}
+.preferences:not(.suite-page) {
+  grid-template-rows: minmax(0, 1fr);
+  block-size: 100%;
 }
 :root[data-scheme="default"][data-theme="dark"] .preferences {
   --pref-bg: #101116;
@@ -121,7 +123,8 @@
   color: var(--pref-soft);
   font: 430 13px/1.4 var(--yc-font-sans);
 }
-.preferences__body { min-block-size: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-gutter: stable; padding: clamp(30px, 4vw, 58px) clamp(32px, 6.5vw, 121px) 65px; }
+.preferences__body { min-block-size: 0; padding: clamp(30px, 4vw, 58px) clamp(32px, 6.5vw, 121px) 65px; }
+.preferences:not(.suite-page) > .preferences__body { overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-gutter: stable; }
 .preferences__inner { max-inline-size: 865px; margin-inline: auto; }
 .preferences__heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-block-end: 30px; }
 .preferences__inner h1 { margin: 0; font: 530 clamp(27px, 2.4vw, 34px)/1.2 var(--yc-font-sans); letter-spacing: -.04em; }

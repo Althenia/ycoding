@@ -1336,6 +1336,7 @@ mod tests {
                         directory: convert::text("/fixture"),
                         workspace_id: None,
                         name: Some(convert::text(&"x".repeat(800))),
+                        branch: None,
                     })
                     .collect(),
             },

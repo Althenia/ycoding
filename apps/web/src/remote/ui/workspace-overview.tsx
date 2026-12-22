@@ -1,13 +1,14 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
 import { useRemote } from "../context"
 import { sessionProjectLabel } from "../view-model"
-import { formatElapsed, landingActiveRows, landingEmptyState, landingFocusSummary, type LandingActiveRow } from "./landing-model"
+import { contextualFocusSuggestions, formatLiveElapsed, landingActiveRows, landingEmptyState, landingFocusSummary, type LandingActiveRow } from "./landing-model"
 import { Icon } from "../../ui/icon"
 import "./landing.css"
 
 const groupOrder = ["Subagent", "Shell", "Session"] as const
 const groupTitles = { Subagent: "Subagents", Shell: "Shells", Session: "Sessions" } as const
 const groupIcons = { Subagent: "cpu", Shell: "terminal", Session: "chat" } as const
+const starterIcons = { Orient: "list", Fix: "code", Review: "shield", Test: "terminal" } as const
 const SCENERY_STARS = Array.from({ length: 25 }, (_, i) => ({
   x: (i * 31 + 12) % 285,
   y: 3 + (i * i * 17) % 40,
@@ -59,8 +60,10 @@ export function moveBetween(event: KeyboardEvent & { readonly currentTarget: HTM
 export function WorkspaceOverview(props: {
   readonly view?: "focus" | "board" | "timeline"
   readonly selected?: boolean
+  readonly hasWorkspace?: boolean
   readonly repositoryCount?: number
   readonly onOpenSession?: (sessionID: string) => void
+  readonly onSuggest?: (text: string) => void
 }): JSX.Element {
   const remote = useRemote()
   const state = () => remote.state()
@@ -75,6 +78,8 @@ export function WorkspaceOverview(props: {
     tasks: state().team?.tasks,
     shells: state().team?.shells,
     sessions: state().sessions,
+    activeRunningSessionID: state().view?.status === "running" ? state().view?.id : undefined,
+    activeRunningStartedAt: state().view?.status === "running" ? state().view?.executionStarted : undefined,
     workspaceLabel: sessionProjectLabel,
   }))
   const groupedActive = createMemo(() =>
@@ -83,11 +88,17 @@ export function WorkspaceOverview(props: {
       .filter((entry) => entry.rows.length > 0),
   )
   createEffect(() => {
-    if (!activeRows().some(row => row.running)) return
-    const timer = setInterval(() => {
+    if (!activeRows().some((row) => row.running && row.startedAt !== undefined)) return
+    setNow(Date.now())
+    const tick = () => {
       if (!document.hidden) setNow(Date.now())
-    }, 1_000)
-    onCleanup(() => clearInterval(timer))
+    }
+    const timer = setInterval(tick, 1_000)
+    document.addEventListener("visibilitychange", tick)
+    onCleanup(() => {
+      clearInterval(timer)
+      document.removeEventListener("visibilitychange", tick)
+    })
   })
   const summary = createMemo(() => landingFocusSummary({
     connected: connected(),
@@ -97,8 +108,14 @@ export function WorkspaceOverview(props: {
     activeCount: activeRows().length,
     machineName: machineName(),
   }))
+  const selectedSuggestions = createMemo(() => contextualFocusSuggestions({
+    selected: true,
+    activeCount: activeRows().length,
+    hasWorkspace: props.hasWorkspace === true,
+  }))
+  const selectedSuggestionContext = () => activeRows().length > 0 ? "selected-running" : props.hasWorkspace === true ? "selected-workspace" : "selected-empty"
   const renderActiveRow = (row: LandingActiveRow) => (
-    <li class="landing-task-row">
+    <li class="landing-task-row" data-task-id={row.id} data-session-id={row.openSessionID} data-group={row.group} data-owner={row.owner}>
       <button type="button" class="landing-task-hit" disabled={!props.onOpenSession} onClick={() => props.onOpenSession?.(row.openSessionID)}>
         <span class="landing-task-avatar" data-group={row.group}>
           <Icon name={groupIcons[row.group]} size={18} />
@@ -112,7 +129,7 @@ export function WorkspaceOverview(props: {
           <small>{row.meta || row.statusLabel}</small>
         </span>
         <span class="landing-task-age">
-          <time>{row.running ? formatElapsed(now() - row.startedAt) : row.statusLabel}</time>
+          <time data-live-elapsed={row.running && row.startedAt !== undefined ? "true" : undefined}>{formatLiveElapsed(row, now())}</time>
           <Icon name="chevron-right" size={14} />
         </span>
       </button>
@@ -151,6 +168,14 @@ export function WorkspaceOverview(props: {
           </ul>
         </section>
       }</For>
+    </Show>
+    <Show when={props.selected && props.onSuggest !== undefined && (props.view === undefined || props.view === "focus")}>
+      <ul class="landing-starters" data-context={selectedSuggestionContext()} role="group" aria-label="Starting points" onKeyDown={moveBetween}>
+        <For each={selectedSuggestions()}>{(suggestion) => <li><button type="button" class="landing-starter" data-tone={suggestion.tone} onClick={() => props.onSuggest?.(suggestion.title)}>
+          <span class="landing-starter__kind" aria-hidden="true"><Icon name={starterIcons[suggestion.kind]} size={14} /></span>
+          <span class="landing-starter__title">{suggestion.title}</span>
+        </button></li>}</For>
+      </ul>
     </Show>
   </div>
   return <Show when={emptyView()} fallback={activity()}>{panel =>

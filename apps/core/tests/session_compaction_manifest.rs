@@ -235,6 +235,9 @@ async fn build_with(
         job,
         policy,
         helper_context_window: respond.map(|_| 100_000),
+        context_window: 0,
+        token_ratio: 1.0,
+        overhead_tokens: 0,
         generate: respond.map(|_| generate),
         live_state,
     })
@@ -684,6 +687,9 @@ async fn a_timed_out_helper_releases_the_running_job_with_a_local_checkpoint() {
                 job: &job,
                 policy,
                 helper_context_window: Some(100_000),
+                context_window: 0,
+                token_ratio: 1.0,
+                overhead_tokens: 0,
                 generate: Some(generate),
                 live_state: no_live_state(),
             })
@@ -964,4 +970,378 @@ fn bounded_text_omits_base64_data_urls_without_scanning_quadratically() {
     assert_eq!(bounded_text(plain, 128), plain);
     let adversarial = "data:".repeat(200_000);
     assert_eq!(bounded_text(&adversarial, 32).chars().count(), 32);
+}
+
+#[compio::test]
+async fn compaction_scales_metrics_and_tail_budget_by_provider_token_ratio_and_overhead() {
+    let texts = (0..12)
+        .map(|index| format!("message {index:02} {}", "x".repeat(4000)))
+        .collect::<Vec<_>>();
+    let (_store, service) = prepared(&texts);
+    let job = admit(
+        &service,
+        texts.len(),
+        session_compaction::Trigger::Consider,
+        350_000,
+    )
+    .await;
+    let policy = policy(10, 8);
+    let baseline = compaction::manifest(Input {
+        store: &service,
+        job: &job,
+        policy: &policy,
+        helper_context_window: None,
+        context_window: 500_000,
+        token_ratio: 1.0,
+        overhead_tokens: 0,
+        generate: None,
+        live_state: no_live_state(),
+    })
+    .await
+    .unwrap();
+    let overhead_tokens = 15_000;
+    let token_ratio = 2.2;
+    let scaled = compaction::manifest(Input {
+        store: &service,
+        job: &job,
+        policy: &policy,
+        helper_context_window: None,
+        context_window: 500_000,
+        token_ratio,
+        overhead_tokens,
+        generate: None,
+        live_state: no_live_state(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        scaled.input_tokens,
+        ycoding_core::session::context_pressure::scale_tokens(
+            baseline.input_tokens + overhead_tokens,
+            token_ratio,
+        )
+    );
+    assert!(scaled.retained_tokens < scaled.input_tokens);
+    assert!(scaled.retained_tokens > baseline.retained_tokens);
+}
+
+#[compio::test]
+async fn compaction_keeps_only_newest_team_view_in_retained_tail_and_preserves_stored_rows() {
+    let store = support::store();
+    store
+        .submit(move |tx| {
+            RevisionTable::insert(
+                tx,
+                &Revision {
+                    session_id: "ses_one".into(),
+                    revision: 0,
+                    parent_revision: None,
+                    manifest_digest: None,
+                    covered_through_message_id: None,
+                    covered_through_seq: None,
+                    activation_event_id: None,
+                    activation_sequence: None,
+                    time_created: 0,
+                },
+            )?;
+            ContextStateTable::insert(
+                tx,
+                &ContextState {
+                    session_id: "ses_one".into(),
+                    status: "active".into(),
+                    revision: 0,
+                    manifest_digest: None,
+                    covered_through_message_id: None,
+                    covered_through_seq: None,
+                    activated_event_id: None,
+                    time_activated: None,
+                    error_code: None,
+                },
+            )?;
+            let rows = [
+                ("msg_01", "user", 1_i64, r#"{"text":"start task","time":{"created":1,"consumed":1}}"#.to_string()),
+                ("msg_02", "assistant", 2_i64, format!(r#"{{"agent":"build","model":{{"providerID":"test","id":"m"}},"content":[{{"type":"text","text":"{}"}}],"finish":"stop","time":{{"created":2,"completed":2}}}}"#, "a".repeat(2000))),
+                ("msg_03", "synthetic", 3_i64, format!(r#"{{"metadata":{{"contextSource":"team-view"}},"text":"tv old {}","description":"TeamView update","time":{{"created":3}}}}"#, "b".repeat(4000))),
+                ("msg_04", "synthetic", 4_i64, format!(r#"{{"metadata":{{"contextSource":"team-view"}},"text":"tv mid {}","description":"TeamView update","time":{{"created":4}}}}"#, "c".repeat(4000))),
+                ("msg_05", "synthetic", 5_i64, format!(r#"{{"metadata":{{"contextSource":"team-view"}},"text":"tv new {}","description":"TeamView update","time":{{"created":5}}}}"#, "d".repeat(4000))),
+                ("msg_06", "user", 6_i64, r#"{"text":"keep this user prompt","time":{"created":6,"consumed":6}}"#.to_string()),
+            ];
+            for (id, kind, seq, data) in rows {
+                MessageTable::insert(
+                    tx,
+                    &Message {
+                        id: id.into(),
+                        session_id: "ses_one".into(),
+                        type_: kind.into(),
+                        seq,
+                        time_created: seq,
+                        time_updated: seq,
+                        data: parse_json(&data).unwrap(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let service = Service::new(store.client());
+    let job = admit(&service, 6, session_compaction::Trigger::Consider, 50_000).await;
+    let policy = policy(6, 8);
+    let manifest = compaction::manifest(Input {
+        store: &service,
+        job: &job,
+        policy: &policy,
+        helper_context_window: None,
+        context_window: 500_000,
+        token_ratio: 1.0,
+        overhead_tokens: 0,
+        generate: None,
+        live_state: no_live_state(),
+    })
+    .await
+    .unwrap();
+    assert!(manifest.retained_tokens < manifest.input_tokens);
+    use ycoding_schema::DomainEncode;
+    let manifest_digest =
+        ycoding_core::session::context_manifest::payload_digest(&manifest.encode());
+    let blob = ycoding_store::session::Manifest {
+        digest: manifest_digest.as_str().into(),
+        schema_version: 1,
+        content: ycoding_store::session::Document::new(manifest.encode()).unwrap(),
+        input_tokens: manifest.input_tokens,
+        retained_tokens: manifest.retained_tokens,
+        time_created: 10,
+    };
+    let revision_digest = manifest_digest.clone();
+    store
+        .submit(move |tx| {
+            ycoding_store::session::ManifestTable::insert(tx, &blob)?;
+            RevisionTable::insert(
+                tx,
+                &Revision {
+                    session_id: "ses_one".into(),
+                    revision: 1,
+                    parent_revision: Some(0),
+                    manifest_digest: Some(revision_digest.as_str().into()),
+                    covered_through_message_id: Some("msg_06".into()),
+                    covered_through_seq: Some(6),
+                    activation_event_id: Some("evt_act".into()),
+                    activation_sequence: Some(10),
+                    time_created: 10,
+                },
+            )?;
+            ContextStateTable::put(
+                tx,
+                &ContextState {
+                    session_id: "ses_one".into(),
+                    status: "active".into(),
+                    revision: 1,
+                    manifest_digest: Some(manifest_digest.as_str().into()),
+                    covered_through_message_id: Some("msg_06".into()),
+                    covered_through_seq: Some(6),
+                    activated_event_id: Some("evt_act".into()),
+                    time_activated: Some(10),
+                    error_code: None,
+                },
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let visible = ycoding_core::session::model_history::select(
+        &store.client().snapshot().unwrap(),
+        &session::Id::new("ses_one").unwrap(),
+    )
+    .unwrap();
+    let tv_ids = visible
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.message, session_message::Info::Synthetic(s) if s.description.as_ref().and_then(|d| d.as_str()) == Some("TeamView update"))
+        })
+        .map(|entry| entry.message.id().as_lossless().to_utf8().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(tv_ids, vec!["msg_05".to_string()]);
+    assert!(
+        visible
+            .iter()
+            .any(|entry| entry.message.id().as_lossless().as_str() == Some("msg_06"))
+    );
+    for stored_id in ["msg_03", "msg_04", "msg_05", "msg_06"] {
+        assert!(
+            store
+                .client()
+                .snapshot()
+                .unwrap()
+                .get::<MessageTable>(&ycoding_store::tuple_key(&[
+                    ycoding_store::KeyPart::String(&stored_id.into(),)
+                ]))
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[compio::test]
+async fn compaction_ratio_2_2_on_500k_stays_under_200k_and_avoids_immediate_recompact() {
+    let texts = (0..16)
+        .map(|index| format!("turn {index:02} {}", "z".repeat(4000)))
+        .collect::<Vec<_>>();
+    let (_store, service) = prepared(&texts);
+    let job = admit(
+        &service,
+        texts.len(),
+        session_compaction::Trigger::Consider,
+        350_000,
+    )
+    .await;
+    let policy = policy(10, 8);
+    let token_ratio = 2.2;
+    let overhead_tokens = 15_000;
+    let manifest = compaction::manifest(Input {
+        store: &service,
+        job: &job,
+        policy: &policy,
+        helper_context_window: None,
+        context_window: 500_000,
+        token_ratio,
+        overhead_tokens,
+        generate: None,
+        live_state: no_live_state(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        manifest.retained_tokens < 200_000,
+        "retained_tokens {} must stay under 200,000",
+        manifest.retained_tokens
+    );
+    let next_small_step = manifest.retained_tokens + 2_000;
+    let capabilities = ycoding_core::session::context_pressure::Capabilities {
+        context_window_tokens: 500_000,
+        max_output_tokens: 32_000,
+        context_safety_margin_tokens: 0,
+    };
+    let level =
+        ycoding_core::session::context_pressure::level(&capabilities, &policy, next_small_step);
+    assert_eq!(
+        level,
+        ycoding_core::session::context_pressure::Level::Normal,
+        "small step after compaction ({next_small_step} tokens) must not re-admit compaction"
+    );
+}
+
+#[compio::test]
+async fn model_history_deduplicates_retained_tail_team_views_preserves_appends_and_survives_reload()
+{
+    let dir = std::env::temp_dir().join(format!(
+        "ycoding_part_a_reload_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("store.redb");
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ycoding_store::Store::initialize(
+        &db_path,
+        ycoding_store::Options::core(),
+        support::CATALOG,
+        ycoding_store::Metadata::new([7; 16], 1),
+    )
+    .unwrap();
+    store
+        .submit(move |tx| {
+            support::seed(tx)?;
+            RevisionTable::insert(
+                tx,
+                &Revision {
+                    session_id: "ses_one".into(),
+                    revision: 0,
+                    parent_revision: None,
+                    manifest_digest: None,
+                    covered_through_message_id: None,
+                    covered_through_seq: None,
+                    activation_event_id: None,
+                    activation_sequence: None,
+                    time_created: 0,
+                },
+            )?;
+            RevisionTable::insert(
+                tx,
+                &Revision {
+                    session_id: "ses_one".into(),
+                    revision: 1,
+                    parent_revision: Some(0),
+                    manifest_digest: None,
+                    covered_through_message_id: Some("msg_tv_6".into()),
+                    covered_through_seq: Some(6),
+                    activation_event_id: Some("evt_act".into()),
+                    activation_sequence: Some(10),
+                    time_created: 10,
+                },
+            )?;
+            ContextStateTable::insert(
+                tx,
+                &ContextState {
+                    session_id: "ses_one".into(),
+                    status: "active".into(),
+                    revision: 1,
+                    manifest_digest: None,
+                    covered_through_message_id: Some("msg_tv_6".into()),
+                    covered_through_seq: Some(6),
+                    activated_event_id: Some("evt_act".into()),
+                    time_activated: Some(10),
+                    error_code: None,
+                },
+            )?;
+            let rows = [
+                ("msg_01", "user", 1_i64, r#"{"text":"start","time":{"created":1,"consumed":1}}"#),
+                ("msg_tv_3", "synthetic", 3_i64, r#"{"metadata":{"contextSource":"team-view"},"text":"tv old","description":"TeamView update","time":{"created":3}}"#),
+                ("msg_tv_5", "synthetic", 5_i64, r#"{"metadata":{"contextSource":"team-view"},"text":"tv tail older","description":"TeamView update","time":{"created":5}}"#),
+                ("msg_tv_6", "synthetic", 6_i64, r#"{"metadata":{"contextSource":"team-view"},"text":"tv tail newest","description":"TeamView update","time":{"created":6}}"#),
+                ("msg_tv_7", "synthetic", 7_i64, r#"{"metadata":{"contextSource":"team-view"},"text":"tv post compaction","description":"TeamView update","time":{"created":7}}"#),
+            ];
+            for (id, kind, seq, data) in rows {
+                MessageTable::insert(
+                    tx,
+                    &Message {
+                        id: id.into(),
+                        session_id: "ses_one".into(),
+                        type_: kind.into(),
+                        seq,
+                        time_created: seq,
+                        time_updated: seq,
+                        data: parse_json(data).unwrap(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let session_id = session::Id::new("ses_one").unwrap();
+    let ids = |store: &ycoding_store::Store| {
+        ycoding_core::session::model_history::select(
+            &store.client().snapshot().unwrap(),
+            &session_id,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.message.id().as_lossless().to_utf8().unwrap())
+        .collect::<Vec<_>>()
+    };
+    let before_reload = ids(&store);
+    assert_eq!(before_reload, vec!["msg_01", "msg_tv_6", "msg_tv_7"]);
+    drop(store);
+    let reopened =
+        ycoding_store::Store::open(&db_path, ycoding_store::Options::core(), support::CATALOG)
+            .unwrap();
+    let after_reload = ids(&reopened);
+    assert_eq!(after_reload, before_reload);
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
 }

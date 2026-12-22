@@ -7,16 +7,6 @@
 }
 
 .workspaces-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: end;
-  justify-content: space-between;
-  gap: var(--yc-space-3);
-  padding-block-end: var(--yc-space-4);
-  border-block-end: var(--yc-border-width) solid var(--yc-line-divider);
-}
-
-.workspaces-head__copy {
   display: grid;
   gap: var(--yc-space-1);
   min-inline-size: 0;
@@ -24,7 +14,7 @@
 
 .workspaces-head__eyebrow {
   color: var(--yc-ink-tertiary);
-  font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
+  font: var(--yc-weight-medium) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
   letter-spacing: var(--yc-tracking-wide);
   text-transform: uppercase;
 }
@@ -38,17 +28,99 @@
   letter-spacing: var(--yc-tracking-tight);
 }
 
-.workspaces-head p {
-  margin: 0;
-  color: var(--yc-ink-secondary);
-  font-size: var(--yc-size-sm);
+.workspaces-band {
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding: 0;
+  overflow: hidden;
+  border: var(--yc-border-width) solid var(--yc-line-divider);
+  border-radius: var(--yc-radius-card);
+  background: var(--yc-plane-chrome);
 }
 
-.workspaces-head__actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+.workspaces-band--landscape {
+  block-size: 154px;
+  min-block-size: 154px;
+}
+
+.workspaces-band--landscape .workspaces-band__landscape {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  inline-size: 462px;
+  block-size: 154px;
+  background: url("../office/assets/office-ridge.svg") right center / 462px 154px no-repeat;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.workspaces-band__scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    var(--yc-plane-chrome) 0%,
+    var(--yc-plane-chrome) 38%,
+    color-mix(in srgb, var(--yc-plane-chrome) 76%, transparent) 62%,
+    transparent 100%
+  );
+  pointer-events: none;
+  z-index: 1;
+}
+
+.workspaces-band__body {
+  position: relative;
+  z-index: 2;
+  display: grid;
   gap: var(--yc-space-2);
+  padding: var(--yc-space-5);
+  inline-size: 100%;
+  max-inline-size: min(100%, 42rem);
+  min-inline-size: 0;
+}
+
+.workspaces-band__kicker {
+  color: var(--yc-accent-ink);
+  font: var(--yc-weight-medium) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
+  letter-spacing: var(--yc-tracking-wide);
+  text-transform: uppercase;
+}
+
+.workspaces-band__path {
+  margin: 0;
+  color: var(--yc-ink);
+  font-family: var(--yc-font-sans);
+  font-size: var(--yc-size-xl);
+  line-height: var(--yc-leading-xl);
+  font-weight: var(--yc-weight-medium);
+  letter-spacing: var(--yc-tracking-tight);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.workspaces-band__path-sr {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.workspaces-band__path--empty {
+  color: var(--yc-ink-secondary);
+}
+
+.workspaces-band__meta {
+  color: var(--yc-ink-secondary);
+  font-size: var(--yc-size-xs);
+  line-height: var(--yc-leading-xs);
+  overflow-wrap: anywhere;
 }
 
 .workspaces-notice {
@@ -75,7 +147,14 @@
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-items: start;
-  gap: 0;
+  gap: var(--yc-space-4);
+  min-inline-size: 0;
+}
+
+.workspaces-rail-column {
+  display: grid;
+  align-content: start;
+  gap: var(--yc-space-3);
   min-inline-size: 0;
 }
 
@@ -87,6 +166,14 @@
   border: var(--yc-border-width) solid var(--yc-line-divider);
   border-radius: var(--yc-radius-control);
   overflow: hidden;
+}
+
+.workspaces-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--yc-space-2);
+  min-inline-size: 0;
 }
 
 .workspaces-rail__bar {
@@ -168,7 +255,7 @@
 .workspaces-page .workspace-nav__inspect {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: start;
+  align-items: center;
   gap: var(--yc-space-3);
   inline-size: 100%;
   min-block-size: var(--yc-hit-min);
@@ -181,7 +268,6 @@
 }
 
 .workspaces-page .workspace-nav__inspect > svg:first-child {
-  margin-block-start: var(--yc-space-1);
   color: var(--yc-accent-ink);
   flex: none;
 }
@@ -192,30 +278,104 @@
   min-inline-size: 0;
 }
 
-.workspaces-page .workspace-nav__inspect strong {
+.workspaces-page .workspace-nav__inspect .workspace-nav__path {
+  display: block;
+  font-family: var(--yc-font-sans);
   font-size: var(--yc-size-sm);
   line-height: var(--yc-leading-sm);
   font-weight: var(--yc-weight-medium);
+  color: var(--yc-ink);
   overflow-wrap: anywhere;
 }
 
 .workspaces-page .workspace-nav__inspect .project-meta {
-  display: block;
+  font-size: var(--yc-size-2xs);
+  line-height: var(--yc-leading-2xs);
+  font-family: var(--yc-font-mono);
   color: var(--yc-ink-secondary);
-  font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
   overflow-wrap: anywhere;
+}
+
+.workspaces-page .workspace-nav__branch {
+  color: var(--yc-accent-ink);
+  font-family: var(--yc-font-mono);
+}
+
+.workspaces-page .workspace-nav__check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--yc-accent-ink);
+  flex: none;
+}
+
+.workspaces-page .workspace-nav__chevron {
+  display: inline-flex;
+  color: var(--yc-ink-tertiary);
+  flex: none;
 }
 
 .workspaces-row__status {
   display: inline-flex;
   align-items: center;
-  gap: var(--yc-space-1);
-  color: var(--yc-success-ink);
+  padding: var(--yc-space-1) var(--yc-space-2);
+  border: var(--yc-border-width) solid var(--yc-accent-line);
+  border-radius: var(--yc-radius-pill);
+  background: var(--yc-accent-tonal);
+  color: var(--yc-accent-ink);
+  font: var(--yc-weight-medium) var(--yc-size-2xs)/1 var(--yc-font-mono);
+}
+
+.workspaces-disclosure {
+  display: grid;
+  min-inline-size: 0;
+  background: var(--yc-plane-chrome);
+  border: var(--yc-border-width) solid var(--yc-line-divider);
+  border-radius: var(--yc-radius-control);
+  overflow: hidden;
+}
+
+.workspaces-disclosure__summary {
+  display: flex;
+  align-items: center;
+  gap: var(--yc-space-3);
+  min-block-size: var(--yc-hit-min);
+  padding: var(--yc-space-3) var(--yc-space-4);
+  list-style: none;
+  color: var(--yc-ink-secondary);
+  font: var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans);
+}
+
+.workspaces-disclosure__summary::-webkit-details-marker {
+  display: none;
+}
+
+.workspaces-disclosure__summary:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--yc-focus);
+}
+
+.workspaces-disclosure__meta {
+  margin-inline-start: auto;
+  color: var(--yc-ink-tertiary);
   font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
 }
 
+.workspaces-disclosure__chevron {
+  color: var(--yc-ink-tertiary);
+  flex: none;
+  transition: transform 150ms ease;
+}
+
+.workspaces-disclosure[open] .workspaces-disclosure__chevron {
+  transform: rotate(90deg);
+}
+
 .workspaces-detail {
-  display: none;
+  display: grid;
+  align-content: start;
+  padding: var(--yc-space-4);
+  border-block-start: var(--yc-border-width) solid var(--yc-line-divider);
   min-inline-size: 0;
 }
 
@@ -356,39 +516,9 @@
 }
 
 @media (min-width: 768px) {
-  .workspaces-shell {
-    grid-template-columns: 15.5rem minmax(0, 1fr);
-    gap: var(--yc-space-6);
-  }
-
-  .workspaces-rail {
-    position: sticky;
-    inset-block-start: var(--yc-space-4);
-    max-block-size: calc(100dvh - 12rem);
-    display: flex;
-    flex-direction: column;
-  }
-
-  .workspaces-page .workspace-nav__list {
-    overflow-y: auto;
-    overscroll-behavior: contain;
-  }
-
-  .workspaces-detail {
-    display: grid;
-    align-content: start;
-    min-inline-size: 0;
-  }
-
-  .workspaces-page .workspace-nav__inspect > svg:last-child {
-    display: none;
-  }
-}
-
-@media (min-width: 1024px) {
-  .workspaces-shell {
-    grid-template-columns: 18.75rem minmax(0, 1fr);
-    gap: var(--yc-space-8);
+  .workspaces-band__path {
+    font-size: var(--yc-size-2xl);
+    line-height: var(--yc-leading-2xl);
   }
 }
 
@@ -421,5 +551,11 @@
 @media (hover: hover) {
   .workspaces-page .workspace-nav__item:not([data-selected="true"]):hover {
     background: var(--yc-plane-hover);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspaces-disclosure__chevron {
+    transition: none;
   }
 }

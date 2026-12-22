@@ -462,6 +462,8 @@ pub(super) const VIA: &[(&str, i32)] = &[
     ("approve-for-me", 5),
 ];
 pub(super) const ACTOR: &[(&str, i32)] = &[("coordinator", 1)];
+pub(super) const DECIDED_BY: &[(&str, i32)] =
+    &[("decision-model", 1), ("manual", 2), ("coordinator", 3)];
 pub(super) const SESSION_ORIGIN: &[(&str, i32)] = &[("dots-executor", 1), ("dots-unattributed", 2)];
 pub(super) const SESSION_SCOPE: &[(&str, i32)] = &[("bound", 1), ("standalone", 2)];
 pub(super) const CONTEXT_SOURCE: &[(&str, i32)] = &[

@@ -3987,11 +3987,18 @@ async fn settled_empty_output_gets_one_text_only_recovery_without_an_extra_user_
     let service = Service::new(store.client());
     admit(&service).await;
     let (endpoint, requests, server) = server(vec![EMPTY, TEXT]).await;
-    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
         .await
         .unwrap();
+    assert_eq!(*delays.lock().unwrap(), vec![1_000]);
     let history = service
         .context(&session::Id::new("ses_one").unwrap())
         .unwrap();
@@ -4018,8 +4025,9 @@ async fn settled_empty_output_gets_one_text_only_recovery_without_an_extra_user_
             .any(|message| matches!(message, ycoding_schema::session_message::Info::Synthetic(_)))
     );
     requests.recv().await.unwrap();
-    let recovery = requests.recv().await.unwrap();
-    assert!(!ycoding_schema::stringify_json(&recovery).contains("\"tools\""));
+    let recovery = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(recovery.contains("empty"));
+    assert!(!recovery.contains(RECOVERY_REQUEST));
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
 }
@@ -4034,8 +4042,15 @@ async fn recovery_after_tools_and_a_silent_thought_asks_for_the_final_answer_onc
     admit(&service).await;
     let (tools, _registration) = admitting_echo(&store, Vec::new());
     let (endpoint, requests, server) = server(vec![TOOL, REASONING_STOP, TEXT, TEXT]).await;
-    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, tools)));
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        tools,
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
     coordinator.run(&id).await.unwrap();
+    assert_eq!(*delays.lock().unwrap(), vec![1_000]);
     let bodies = (0..3)
         .map(|_| ycoding_schema::stringify_json(&requests.try_recv().unwrap()))
         .collect::<Vec<_>>();
@@ -4043,11 +4058,13 @@ async fn recovery_after_tools_and_a_silent_thought_asks_for_the_final_answer_onc
     assert!(!bodies[0].contains(RECOVERY_REQUEST));
     assert!(!bodies[1].contains(RECOVERY_REQUEST));
     let recovery = &bodies[2];
-    assert!(!recovery.contains("\"tools\""));
+    assert!(recovery.contains("\"tools\""));
     assert!(!recovery.contains("Thinking"));
-    assert_eq!(recovery.matches(RECOVERY_REQUEST).count(), 1);
+    assert!(!recovery.contains(RECOVERY_REQUEST));
+    assert!(recovery.contains("empty"));
     assert!(
-        recovery.find(RECOVERY_REQUEST).unwrap() > recovery.rfind("call_fixture").unwrap(),
+        recovery.find("Your previous response was empty").unwrap()
+            > recovery.rfind("call_fixture").unwrap(),
         "the request follows the tool result: {recovery}"
     );
     let types = event_types(&store);
@@ -4092,20 +4109,23 @@ async fn recovery_request_follows_every_silent_or_unfinished_ending() {
         let service = Service::new(store.client());
         admit(&service).await;
         let (endpoint, requests, server) = server(vec![ending, TEXT]).await;
-        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+        let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let coordinator = Coordinator::new(Arc::new(local_clock(
+            &store,
+            &endpoint,
+            registry(),
+            Arc::new(ImmediateClock(delays.clone())),
+        )));
         coordinator
             .run(&session::Id::new("ses_one").unwrap())
             .await
             .unwrap();
+        assert_eq!(*delays.lock().unwrap(), vec![1_000]);
         let first = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
         let recovery = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
         assert!(requests.try_recv().is_err());
         assert!(!first.contains(RECOVERY_REQUEST));
-        assert_eq!(recovery.matches(RECOVERY_REQUEST).count(), 1, "{ending}");
-        assert!(
-            recovery.contains("in the format they asked for"),
-            "{ending}"
-        );
+        assert!(!recovery.contains(RECOVERY_REQUEST), "{ending}");
         assert!(!recovery.contains("ended without"), "{ending}");
         assert!(last_assistant(&service).error.is_none(), "{ending}");
         server.await.unwrap();
@@ -4122,11 +4142,18 @@ async fn output_limit_recovers_with_or_without_partial_text() {
         let service = Service::new(store.client());
         admit(&service).await;
         let (endpoint, requests, server) = server(vec![truncated, TEXT]).await;
-        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+        let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let coordinator = Coordinator::new(Arc::new(local_clock(
+            &store,
+            &endpoint,
+            registry(),
+            Arc::new(ImmediateClock(delays.clone())),
+        )));
         coordinator
             .run(&session::Id::new("ses_one").unwrap())
             .await
             .unwrap();
+        assert_eq!(*delays.lock().unwrap(), vec![1_000]);
         let history = assistants(&service);
         assert_eq!(history.len(), 2);
         assert_eq!(
@@ -4137,7 +4164,8 @@ async fn output_limit_recovers_with_or_without_partial_text() {
         let recovery = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
         assert!(!recovery.contains("Unfinished thought"));
         assert!(!recovery.contains("Partial answer"));
-        assert!(!recovery.contains("\"tools\""));
+        assert!(!recovery.contains(RECOVERY_REQUEST));
+        assert!(recovery.contains("output token limit"));
         assert!(history[1].content.iter().any(|part| {
             matches!(part, ycoding_schema::session_message::AssistantContent::Text(part) if part.text.as_str() == Some("Answer"))
         }));
@@ -4153,11 +4181,18 @@ async fn clean_stream_end_without_terminal_uses_text_only_recovery() {
     let service = Service::new(store.client());
     admit(&service).await;
     let (endpoint, requests, server) = server(vec![PARTIAL_TEXT, TEXT]).await;
-    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
         .await
         .unwrap();
+    assert_eq!(*delays.lock().unwrap(), vec![1_000]);
     let history = assistants(&service);
     assert_eq!(history.len(), 2);
     assert_eq!(
@@ -4173,7 +4208,8 @@ async fn clean_stream_end_without_terminal_uses_text_only_recovery() {
     requests.try_recv().unwrap();
     let recovery = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
     assert!(!recovery.contains("Abandoned answer"));
-    assert!(!recovery.contains("\"tools\""));
+    assert!(!recovery.contains(RECOVERY_REQUEST));
+    assert!(recovery.contains("ended before settling"));
     let types = event_types(&store);
     assert!(!types.iter().any(|kind| kind == "session.retry.scheduled.1"));
     assert!(requests.try_recv().is_err());
@@ -4188,7 +4224,13 @@ async fn quiet_handback_and_team_view_do_not_request_a_second_answer() {
     let id = session::Id::new("ses_one").unwrap();
     admit(&service).await;
     let (endpoint, requests, server) = server(vec![TEXT, METERED_STOP, REASONING_STOP, TEXT]).await;
-    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
     coordinator.run(&id).await.unwrap();
     requests.try_recv().unwrap();
     admit_handback_pair(&service).await;
@@ -4227,13 +4269,14 @@ async fn quiet_handback_and_team_view_do_not_request_a_second_answer() {
     );
     admit_input(&service, "next", "Continue", "steer").await;
     coordinator.run(&id).await.unwrap();
+    assert_eq!(*delays.lock().unwrap(), vec![1_000]);
     assert_eq!(assistants(&service).len(), 4);
     assert!(requests.try_recv().is_ok());
     let recovery = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
     assert!(
         !recovery.contains("hidden thought")
             && !recovery.contains("Thinking")
-            && !recovery.contains("\"tools\"")
+            && !recovery.contains(RECOVERY_REQUEST)
     );
     assert!(last_assistant(&service).error.is_none());
     server.await.unwrap();
@@ -4278,8 +4321,21 @@ async fn quiet_handback_cannot_hide_co_promoted_user_failure_even_with_active_wo
     let service = Service::new(store.client());
     let id = session::Id::new("ses_one").unwrap();
     admit(&service).await;
-    let (endpoint, requests, server) = server(vec![TEXT, REASONING_STOP, REASONING_STOP]).await;
-    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    let (endpoint, requests, server) = server(vec![
+        TEXT,
+        REASONING_STOP,
+        REASONING_STOP,
+        REASONING_STOP,
+        REASONING_STOP,
+    ])
+    .await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
     coordinator.run(&id).await.unwrap();
     store
         .submit(|tx| ycoding_store::session::TaskTable::insert(tx, &child_task("supervising", 3)))
@@ -4289,11 +4345,12 @@ async fn quiet_handback_cannot_hide_co_promoted_user_failure_even_with_active_wo
     admit_input(&service, "real", "Observation A", "steer").await;
     admit_handback_pair(&service).await;
     coordinator.run(&id).await.unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
+    assert_eq!(requests.len(), 5);
     let history = assistants(&service);
-    assert_eq!(history.len(), 3);
-    assert_recovery_failure(&history[2], NO_ANSWER_AFTER_RECOVERY);
-    assert_eq!(history[1].model, history[2].model);
+    assert_eq!(history.len(), 5);
+    assert_recovery_failure(&history[4], NO_ANSWER_AFTER_RECOVERY);
+    assert_eq!(history[1].model, history[4].model);
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
 }
@@ -4411,26 +4468,47 @@ async fn user_reply_survives_tool_rounds_and_co_promoted_notices_while_a_child_r
         admit_handback_pair(&service).await;
         admit_completion(&service, "notice").await;
         let (tools, _registration) = admitting_echo(&store, Vec::new());
-        let (endpoint, requests, server) =
-            server(vec![TEXT_THEN_TOOL, echo_round(2), ending, recovery]).await;
-        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, tools)));
+        let replies = if recovery == EMPTY {
+            vec![TEXT_THEN_TOOL, echo_round(2), ending, EMPTY, EMPTY, EMPTY]
+        } else {
+            vec![TEXT_THEN_TOOL, echo_round(2), ending, recovery]
+        };
+        let expected_requests = replies.len();
+        let (endpoint, requests, server) = server(replies).await;
+        let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let coordinator = Coordinator::new(Arc::new(local_clock(
+            &store,
+            &endpoint,
+            tools,
+            Arc::new(ImmediateClock(delays.clone())),
+        )));
         coordinator.run(&id).await.unwrap();
-        assert_eq!(requests.len(), 4, "one text-only recovery after both tools");
-        for _ in 0..3 {
+        assert_eq!(
+            requests.len(),
+            expected_requests,
+            "recovery after both tools"
+        );
+        for _ in 0..(expected_requests - 1) {
             assert!(
                 !ycoding_schema::stringify_json(&requests.try_recv().unwrap())
                     .contains(RECOVERY_REQUEST)
             );
         }
         let body = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
-        assert!(body.contains(RECOVERY_REQUEST) && !body.contains("\"tools\""));
+        if recovery == EMPTY {
+            assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
+            assert!(body.contains(RECOVERY_REQUEST) && !body.contains("\"tools\""));
+        } else {
+            assert_eq!(*delays.lock().unwrap(), vec![1_000]);
+            assert!(!body.contains(RECOVERY_REQUEST) && body.contains("\"tools\""));
+        }
         assert!(body.contains("call_fixture") && body.contains("call_round_2"));
         let events = event_types(&store);
         assert_eq!(count(&events, "session.tool.success"), 2);
         assert_eq!(count(&events, "session.work.completed"), 0);
         assert_eq!(
             count(&events, "session.step.ended") + count(&events, "session.step.failed"),
-            4
+            expected_requests
         );
         if recovery == EMPTY {
             assert_recovery_failure(&last_assistant(&service), NO_ANSWER_AFTER_RECOVERY);
@@ -4569,8 +4647,21 @@ async fn completion_cannot_hide_a_co_promoted_user_input_even_with_active_work()
     let service = Service::new(store.client());
     let id = session::Id::new("ses_one").unwrap();
     admit(&service).await;
-    let (endpoint, requests, server) = server(vec![TEXT, REASONING_STOP, REASONING_STOP]).await;
-    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    let (endpoint, requests, server) = server(vec![
+        TEXT,
+        REASONING_STOP,
+        REASONING_STOP,
+        REASONING_STOP,
+        REASONING_STOP,
+    ])
+    .await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
     coordinator.run(&id).await.unwrap();
     store
         .submit(|tx| ycoding_store::session::TaskTable::insert(tx, &child_task("running", 1)))
@@ -4580,10 +4671,11 @@ async fn completion_cannot_hide_a_co_promoted_user_input_even_with_active_work()
     admit_input(&service, "real", "Observation A", "steer").await;
     admit_completion(&service, "first").await;
     coordinator.run(&id).await.unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
+    assert_eq!(requests.len(), 5);
     let history = assistants(&service);
-    assert_eq!(history.len(), 3);
-    assert_recovery_failure(&history[2], NO_ANSWER_AFTER_RECOVERY);
+    assert_eq!(history.len(), 5);
+    assert_recovery_failure(&history[4], NO_ANSWER_AFTER_RECOVERY);
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
 }
@@ -4593,20 +4685,32 @@ async fn repeated_empty_stop_records_an_incomplete_reply_without_a_third_step() 
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, requests, server) = server(vec![EMPTY, EMPTY]).await;
-    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    let (endpoint, requests, server) = server(vec![EMPTY, EMPTY, EMPTY, EMPTY]).await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
         .await
         .unwrap();
+    assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
     requests.recv().await.unwrap();
     requests.recv().await.unwrap();
+    requests.recv().await.unwrap();
+    let final_req = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(final_req.contains(RECOVERY_REQUEST) && !final_req.contains("\"tools\""));
     assert!(requests.try_recv().is_err());
     let history = assistants(&service);
-    assert_eq!(history.len(), 2);
-    assert!(history[0].error.is_none());
-    assert_eq!(history[0].finish.as_ref().unwrap().0.as_str(), Some("stop"));
-    assert_recovery_failure(&history[1], NO_ANSWER_AFTER_RECOVERY);
+    assert_eq!(history.len(), 4);
+    for attempt in &history[..3] {
+        assert!(attempt.error.is_none());
+        assert_eq!(attempt.finish.as_ref().unwrap().0.as_str(), Some("stop"));
+    }
+    assert_recovery_failure(&history[3], NO_ANSWER_AFTER_RECOVERY);
     assert!(history.iter().all(|assistant| assistant.content.is_empty()));
     let types = event_types(&store);
     assert_eq!(
@@ -4614,7 +4718,7 @@ async fn repeated_empty_stop_records_an_incomplete_reply_without_a_third_step() 
             .iter()
             .filter(|type_| *type_ == "session.step.started.1")
             .count(),
-        2
+        4
     );
     assert_eq!(
         types
@@ -4727,39 +4831,48 @@ async fn reasoning_only_unknown_finish_recovers_once_then_closes_incomplete() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, requests, server) = server(vec![REASONING_UNKNOWN, REASONING_UNKNOWN]).await;
-    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    let (endpoint, requests, server) = server(vec![
+        REASONING_UNKNOWN,
+        REASONING_UNKNOWN,
+        REASONING_UNKNOWN,
+        REASONING_UNKNOWN,
+    ])
+    .await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
         .await
         .unwrap();
+    assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
+    requests.recv().await.unwrap();
+    requests.recv().await.unwrap();
     requests.recv().await.unwrap();
     requests.recv().await.unwrap();
     assert!(requests.try_recv().is_err());
     let history = assistants(&service);
-    assert_eq!(history.len(), 2);
-    assert_eq!(
-        history[0]
-            .finish
-            .as_ref()
-            .and_then(|finish| finish.0.as_str()),
-        Some("unknown")
-    );
-    assert!(history[0].error.is_none());
-    assert!(matches!(
-        history[0].content[0],
-        ycoding_schema::session_message::AssistantContent::Reasoning(_)
-    ));
-    let error = history[1].error.as_ref().unwrap();
+    assert_eq!(history.len(), 4);
+    for attempt in &history[..3] {
+        assert_eq!(
+            attempt.finish.as_ref().and_then(|finish| finish.0.as_str()),
+            Some("unknown")
+        );
+        assert!(attempt.error.is_none());
+        assert!(matches!(
+            attempt.content[0],
+            ycoding_schema::session_message::AssistantContent::Reasoning(_)
+        ));
+    }
+    let error = history[3].error.as_ref().unwrap();
     assert_eq!(error.r#type.as_str(), Some("provider.invalid-output"));
+    assert_eq!(error.message.as_str(), Some(UNKNOWN_FINISH_AFTER_RECOVERY));
     assert_eq!(
-        error.message.as_str(),
-        Some(
-            "I couldn’t produce a final answer after two attempts. Check any tool results above before retrying; earlier actions may have completed."
-        )
-    );
-    assert_eq!(
-        history[1]
+        history[3]
             .finish
             .as_ref()
             .and_then(|finish| finish.0.as_str()),
@@ -4796,11 +4909,18 @@ async fn reasoning_only_ending_answers_through_one_recovery_without_the_unfinish
     let service = Service::new(store.client());
     admit(&service).await;
     let (endpoint, requests, server) = server(vec![REASONING_UNKNOWN, TEXT]).await;
-    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
         .await
         .unwrap();
+    assert_eq!(*delays.lock().unwrap(), vec![1_000]);
     requests.recv().await.unwrap();
     let recovery = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
     assert!(!recovery.contains("Thinking"));
@@ -4826,15 +4946,31 @@ async fn answerless_recovery_ending_is_omitted_from_later_requests() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, requests, server) = server(vec![REASONING_STOP, REASONING_RECOVERY, TEXT]).await;
-    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    let (endpoint, requests, server) = server(vec![
+        REASONING_STOP,
+        REASONING_RECOVERY,
+        REASONING_RECOVERY,
+        REASONING_RECOVERY,
+        TEXT,
+    ])
+    .await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
     let id = session::Id::new("ses_one").unwrap();
     coordinator.run(&id).await.unwrap();
+    assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
+    requests.recv().await.unwrap();
+    requests.recv().await.unwrap();
     requests.recv().await.unwrap();
     requests.recv().await.unwrap();
     let history = assistants(&service);
-    assert_eq!(history.len(), 2);
-    assert!(history[1].error.is_some());
+    assert_eq!(history.len(), 4);
+    assert!(history[3].error.is_some());
     admit_input(&service, "later", "Continue", "steer").await;
     coordinator.run(&id).await.unwrap();
     let later = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
@@ -4855,9 +4991,19 @@ async fn commentary_only_stop_requests_a_final_answer_once() {
         initial_context(&store);
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, requests, server) = server(vec![COMMENTARY, reply]).await;
-        let coordinator = Coordinator::new(Arc::new(responses_local(
-            &store, &endpoint, "fixture", "gpt-5.5",
+        let replies = if reply == COMMENTARY {
+            vec![COMMENTARY, COMMENTARY, COMMENTARY, COMMENTARY]
+        } else {
+            vec![COMMENTARY, reply]
+        };
+        let expected_requests = replies.len();
+        let (endpoint, requests, server) = server(replies).await;
+        let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let coordinator = Coordinator::new(Arc::new(responses_local_with_registry_clock(
+            &store,
+            &endpoint,
+            registry(),
+            Arc::new(ImmediateClock(delays.clone())),
         )));
         coordinator
             .run(&session::Id::new("ses_one").unwrap())
@@ -4867,10 +5013,16 @@ async fn commentary_only_stop_requests_a_final_answer_once() {
         assert!(
             matches!(&history[0].content[..], [session_message::AssistantContent::Text(text)] if text.phase.as_ref().and_then(|p| p.as_str()) == Some("commentary"))
         );
-        assert_eq!(requests.len(), 2, "commentary is not a final answer");
+        assert_eq!(
+            requests.len(),
+            expected_requests,
+            "commentary is not a final answer"
+        );
         if reply == COMMENTARY {
-            assert_recovery_failure(&history[1], NO_ANSWER_AFTER_RECOVERY);
+            assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
+            assert_recovery_failure(&history[3], NO_ANSWER_AFTER_RECOVERY);
         } else {
+            assert_eq!(*delays.lock().unwrap(), vec![1_000]);
             assert!(history[1].error.is_none());
             assert!(history[1].content.iter().any(|part| matches!(part, session_message::AssistantContent::Text(text) if text.phase.as_ref().and_then(|p| p.as_str()) == Some("final_answer"))));
         }
@@ -4887,16 +5039,33 @@ async fn text_only_recovery_keeps_tool_definitions_on_responses_routes() {
     admit(&service).await;
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (registry, _registration) = responses_registry(calls.clone());
-    let (endpoint, requests, server) = server(vec![RESPONSES_EMPTY, RESPONSES]).await;
-    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
-        &store, &endpoint, registry,
+    let (endpoint, requests, server) = server(vec![
+        RESPONSES_EMPTY,
+        RESPONSES_EMPTY,
+        RESPONSES_EMPTY,
+        RESPONSES,
+    ])
+    .await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry_clock(
+        &store,
+        &endpoint,
+        registry,
+        Arc::new(ImmediateClock(delays.clone())),
     )));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
         .await
         .unwrap();
+    assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
     let first = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
     assert!(first.contains("\"name\":\"echo\""), "{first}");
+    let retry_1 = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(retry_1.contains("\"name\":\"echo\""), "{retry_1}");
+    assert!(!retry_1.contains("\"tool_choice\":\"none\""), "{retry_1}");
+    let retry_2 = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(retry_2.contains("\"name\":\"echo\""), "{retry_2}");
+    assert!(!retry_2.contains("\"tool_choice\":\"none\""), "{retry_2}");
     let recovery = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
     assert!(recovery.contains("\"name\":\"echo\""), "{recovery}");
     assert!(recovery.contains("\"tool_choice\":\"none\""), "{recovery}");
@@ -4906,9 +5075,9 @@ async fn text_only_recovery_keeps_tool_definitions_on_responses_routes() {
 }
 
 const RECOVERY_TOOLS_DISABLED: &str = "Tools are disabled for terminal response recovery";
-const NO_ANSWER_AFTER_RECOVERY: &str = "I couldn’t produce a final answer after two attempts. Check any tool results above before retrying; earlier actions may have completed.";
-const TOOL_DURING_RECOVERY: &str =
-    "The provider tried to call a tool while recovering the answer. No local tool was run.";
+const NO_ANSWER_AFTER_RECOVERY: &str = "The model returned an empty response after 4 attempts. Check any tool results above before retrying; earlier actions may have completed.";
+const UNKNOWN_FINISH_AFTER_RECOVERY: &str = "The provider did not confirm completion with a recognized finish reason after 4 attempts. Check any tool results above before retrying; earlier actions may have completed.";
+const TOOL_DURING_RECOVERY: &str = "The provider tried to call a tool while recovering the answer after 4 attempts. No local tool was run. Check any tool results above before retrying; earlier actions may have completed.";
 const PARTIAL_TEXT_TWO_TOOLS: &str = "data: {\"id\":\"tools\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Partial answer\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"tools\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_one\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"value\\\":\\\"one\\\"}\"}},{\"index\":1,\"id\":\"call_two\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"value\\\":\\\"two\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"tools\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
 const WHITESPACE_TEXT: &str = "data: {\"id\":\"blank\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" \\n\\t\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"blank\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
 const WHITESPACE_REASONING: &str = "data: {\"id\":\"blank\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" \\n\\t\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"blank\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
@@ -4949,14 +5118,27 @@ async fn tool_call_during_text_only_recovery_is_rejected_without_execution() {
     admit(&service).await;
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (registry, _registration) = responses_registry(calls.clone());
-    let (endpoint, requests, server) = server(vec![RESPONSES_EMPTY, RESPONSES_TOOL]).await;
-    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
-        &store, &endpoint, registry,
+    let (endpoint, requests, server) = server(vec![
+        RESPONSES_EMPTY,
+        RESPONSES_EMPTY,
+        RESPONSES_EMPTY,
+        RESPONSES_TOOL,
+    ])
+    .await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry_clock(
+        &store,
+        &endpoint,
+        registry,
+        Arc::new(ImmediateClock(delays.clone())),
     )));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
         .await
         .unwrap();
+    assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
+    requests.recv().await.unwrap();
+    requests.recv().await.unwrap();
     requests.recv().await.unwrap();
     requests.recv().await.unwrap();
     assert!(requests.try_recv().is_err());
@@ -4981,33 +5163,46 @@ async fn recovery_tools_and_partial_text_after_an_unknown_ending_settle_incomple
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, requests, server) =
-        server(vec![REASONING_UNKNOWN, PARTIAL_TEXT_TWO_TOOLS]).await;
-    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+    let (endpoint, requests, server) = server(vec![
+        REASONING_UNKNOWN,
+        REASONING_UNKNOWN,
+        REASONING_UNKNOWN,
+        PARTIAL_TEXT_TWO_TOOLS,
+    ])
+    .await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
         .await
         .unwrap();
+    assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
+    requests.recv().await.unwrap();
+    requests.recv().await.unwrap();
     requests.recv().await.unwrap();
     requests.recv().await.unwrap();
     assert!(requests.try_recv().is_err());
     let history = assistants(&service);
-    assert_eq!(history.len(), 2);
-    assert_eq!(
-        history[0]
-            .finish
-            .as_ref()
-            .and_then(|finish| finish.0.as_str()),
-        Some("unknown")
-    );
-    assert_recovery_failure(&history[1], TOOL_DURING_RECOVERY);
-    assert_eq!(history[1].content.len(), 3);
+    assert_eq!(history.len(), 4);
+    for attempt in &history[..3] {
+        assert_eq!(
+            attempt.finish.as_ref().and_then(|finish| finish.0.as_str()),
+            Some("unknown")
+        );
+    }
+    assert_recovery_failure(&history[3], TOOL_DURING_RECOVERY);
+    assert_eq!(history[3].content.len(), 3);
     assert!(matches!(
-        &history[1].content[0],
+        &history[3].content[0],
         ycoding_schema::session_message::AssistantContent::Text(text) if text.text.as_str() == Some("Partial answer")
     ));
-    assert_rejected_recovery_tool(&history[1].content[1], "call_one");
-    assert_rejected_recovery_tool(&history[1].content[2], "call_two");
+    assert_rejected_recovery_tool(&history[3].content[1], "call_one");
+    assert_rejected_recovery_tool(&history[3].content[2], "call_two");
     let types = event_types(&store);
     assert_eq!(
         types
@@ -5032,12 +5227,21 @@ async fn whitespace_only_recovery_output_settles_incomplete_without_a_third_requ
         let store = support::store();
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, requests, server) = server(vec![EMPTY, reply]).await;
-        let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
+        let (endpoint, requests, server) = server(vec![EMPTY, EMPTY, EMPTY, reply]).await;
+        let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let coordinator = Coordinator::new(Arc::new(local_clock(
+            &store,
+            &endpoint,
+            registry(),
+            Arc::new(ImmediateClock(delays.clone())),
+        )));
         coordinator
             .run(&session::Id::new("ses_one").unwrap())
             .await
             .unwrap();
+        assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
+        requests.recv().await.unwrap();
+        requests.recv().await.unwrap();
         requests.recv().await.unwrap();
         requests.recv().await.unwrap();
         assert!(requests.try_recv().is_err());
@@ -5897,8 +6101,9 @@ async fn dropped_messages_stream_does_not_execute_or_replay_an_unsettled_tool() 
         "{continuation}"
     );
     assert!(continuation.contains("\"tools\""), "{continuation}");
+    assert!(continuation.contains("did not settle it"), "{continuation}");
     assert!(
-        continuation.contains("\"tool_choice\":{\"type\":\"none\"}"),
+        !continuation.contains("\"tool_choice\":{\"type\":\"none\"}"),
         "{continuation}"
     );
     let types = event_types(&store);
@@ -6207,7 +6412,7 @@ async fn a_failed_step_after_a_settled_answer_keeps_usage_cost_and_cache_diagnos
             )
             .into_boxed_str(),
     );
-    let (endpoint, _requests, server) = server(vec![unanswered, unanswered]).await;
+    let (endpoint, _requests, server) = server(vec![unanswered; 4]).await;
     let mut catalog = Catalog::new(
         models_dev::normalize(
             &parse_json(include_str!(
@@ -6487,24 +6692,25 @@ async fn a_step_that_fails_before_settlement_records_a_not_reported_zero_usage_r
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, requests, server) = server(vec![MALFORMED, MALFORMED]).await;
+    let (endpoint, requests, server) = server(vec![MALFORMED; 4]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
     coordinator
         .run(&session::Id::new("ses_one").unwrap())
         .await
         .unwrap();
     let rows = provider_requests(&store);
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 4);
     for row in rows {
         assert_eq!(row.invalidation.as_str(), Some("provider-not-reported"));
         assert_eq!(row.cache_read_reported, None);
         assert_eq!(row.cost, None);
         assert_eq!(row.tokens.domain().unwrap().input.get(), 0.0);
     }
-    assert_eq!(count(&event_types(&store), "session.step.failed"), 2);
+    assert_eq!(count(&event_types(&store), "session.step.failed"), 4);
     assert_eq!(count(&event_types(&store), "session.execution.failed"), 0);
-    requests.try_recv().unwrap();
-    requests.try_recv().unwrap();
+    for _attempt in 0..4 {
+        requests.try_recv().unwrap();
+    }
     assert!(requests.try_recv().is_err());
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
@@ -6774,10 +6980,11 @@ fn responses_registry(
     (registry, registration)
 }
 
-fn responses_local_with_registry(
+fn responses_local_with_registry_clock(
     store: &ycoding_store::Store,
     endpoint: &str,
     registry: Arc<Registry>,
+    clock: Arc<dyn ycoding_core::session::runner::Clock>,
 ) -> Local {
     let mut catalog = Catalog::new(
         models_dev::normalize(
@@ -6791,7 +6998,7 @@ fn responses_local_with_registry(
         catalog,
         vec![agent::empty("build".into())],
         registry,
-        Arc::new(WallClock),
+        clock,
         Vec::new(),
     )
 }
@@ -9972,4 +10179,411 @@ async fn recall_delegated_reference_and_prompt_recall_inject_the_concept_once() 
                 && data.contains("\"stage\":\"restored\""))
     );
     f.finish(coordinator).await;
+}
+
+#[compio::test]
+async fn bad_reply_recovery_retries_four_attempts_with_backoff_tools_then_text_only_and_usage() {
+    let empty_with_usage = |id: &str, prompt: u64, completion: u64| {
+        format!(
+            "data: {{\"id\":\"{id}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{prompt},\"completion_tokens\":{completion},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
+            prompt + completion
+        )
+    };
+    let replies = vec![
+        empty_with_usage("e1", 10, 1),
+        empty_with_usage("e2", 11, 2),
+        empty_with_usage("e3", 12, 3),
+        empty_with_usage("e4", 13, 4),
+    ];
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let tools = registry();
+    let _registration = tools
+        .register(
+            vec![(
+                "echo".into(),
+                Arc::new(ycoding_core::tools::registry::DynamicTool::new(
+                    "Echo input",
+                    parse_json(
+                        r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#,
+                    )
+                    .unwrap(),
+                    None,
+                    None,
+                    |input, _| {
+                        Box::pin(async move {
+                            Ok(ycoding_ai::llm::ToolOutput {
+                                structured: input,
+                                content: Vec::new(),
+                            })
+                        })
+                    },
+                )),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, requests, server) =
+        server(replies.into_iter().map(|reply| &*reply.leak()).collect()).await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        tools,
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
+    let req1 = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    let req2 = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    let req3 = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    let req4 = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(requests.try_recv().is_err());
+    assert!(req1.contains("\"tools\""));
+    assert!(
+        req2.contains("\"tools\"") && req2.contains("empty") && !req2.contains(RECOVERY_REQUEST)
+    );
+    assert!(
+        req3.contains("\"tools\"") && req3.contains("empty") && !req3.contains(RECOVERY_REQUEST)
+    );
+    assert!(!req4.contains("\"tools\"") && req4.contains(RECOVERY_REQUEST));
+    let rows = provider_requests(&store);
+    assert_eq!(rows.len(), 4);
+    for (index, expected) in [10.0, 11.0, 12.0, 13.0].into_iter().enumerate() {
+        assert_eq!(rows[index].tokens.domain().unwrap().input.get(), expected);
+    }
+    let types = event_types(&store);
+    assert_eq!(count(&types, "session.step.started"), 4);
+    assert_eq!(count(&types, "session.step.ended"), 3);
+    assert_eq!(count(&types, "session.step.failed"), 1);
+    let history = assistants(&service);
+    assert_eq!(history.len(), 4);
+    let error = history[3].error.as_ref().unwrap();
+    assert_eq!(error.r#type.as_str(), Some("provider.invalid-output"));
+    assert!(
+        error
+            .message
+            .as_str()
+            .unwrap()
+            .contains("earlier actions may have completed")
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn malformed_tool_call_retries_with_backoff_and_never_executes_bad_call() {
+    const MALFORMED_TOOL: &str = "data: {\"id\":\"bad_tool\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_bad\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{bad\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"bad_tool\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let called = calls.clone();
+    let tools = registry();
+    let _registration = tools
+        .register(
+            vec![(
+                "echo".into(),
+                Arc::new(ycoding_core::tools::registry::DynamicTool::new(
+                    "Echo input",
+                    parse_json(
+                        r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#,
+                    )
+                    .unwrap(),
+                    None,
+                    None,
+                    move |input, _| {
+                        let called = called.clone();
+                        Box::pin(async move {
+                            called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            Ok(ycoding_ai::llm::ToolOutput {
+                                structured: input,
+                                content: Vec::new(),
+                            })
+                        })
+                    },
+                )),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, requests, server) = server(vec![
+        MALFORMED_TOOL,
+        MALFORMED_TOOL,
+        MALFORMED_TOOL,
+        MALFORMED_TOOL,
+    ])
+    .await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        tools,
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
+    let _req1 = requests.recv().await.unwrap();
+    let req2 = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    let req3 = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    let req4 = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(requests.try_recv().is_err());
+    assert!(
+        req2.contains("\"tools\"")
+            && req2.contains("malformed")
+            && !req2.contains(RECOVERY_REQUEST)
+    );
+    assert!(
+        req3.contains("\"tools\"")
+            && req3.contains("malformed")
+            && !req3.contains(RECOVERY_REQUEST)
+    );
+    assert!(!req4.contains("\"tools\"") && req4.contains(RECOVERY_REQUEST));
+    let types = event_types(&store);
+    assert_eq!(count(&types, "session.tool.success"), 0);
+    assert_eq!(count(&types, "session.step.started"), 4);
+    assert_eq!(count(&types, "session.step.ended"), 3);
+    assert_eq!(count(&types, "session.step.failed"), 1);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn unknown_tool_call_never_resets_recovery_and_exhausts_after_four_attempts() {
+    const UNKNOWN_TOOL: &str = "data: {\"id\":\"unk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_unk\",\"type\":\"function\",\"function\":{\"name\":\"no_such_tool\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"unk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let tools = registry();
+    let _registration = tools
+        .register(
+            vec![(
+                "echo".into(),
+                Arc::new(ycoding_core::tools::registry::DynamicTool::new(
+                    "Echo input",
+                    parse_json(r#"{"type":"object"}"#).unwrap(),
+                    None,
+                    None,
+                    |input, _| {
+                        Box::pin(async move {
+                            Ok(ycoding_ai::llm::ToolOutput {
+                                structured: input,
+                                content: Vec::new(),
+                            })
+                        })
+                    },
+                )),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, requests, server) =
+        server(vec![UNKNOWN_TOOL, UNKNOWN_TOOL, UNKNOWN_TOOL, UNKNOWN_TOOL]).await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        tools,
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(*delays.lock().unwrap(), vec![1_000, 2_000, 4_000]);
+    let _req1 = requests.recv().await.unwrap();
+    let req2 = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    let req3 = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    let req4 = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(requests.try_recv().is_err());
+    assert!(
+        req2.contains("\"tools\"")
+            && req2.contains("unknown tool")
+            && !req2.contains(RECOVERY_REQUEST)
+    );
+    assert!(
+        req3.contains("\"tools\"")
+            && req3.contains("unknown tool")
+            && !req3.contains(RECOVERY_REQUEST)
+    );
+    assert!(!req4.contains("\"tools\"") && req4.contains(RECOVERY_REQUEST));
+    let types = event_types(&store);
+    assert_eq!(count(&types, "session.tool.success"), 0);
+    assert_eq!(count(&types, "session.step.started"), 4);
+    assert_eq!(count(&types, "session.step.ended"), 3);
+    assert_eq!(count(&types, "session.step.failed"), 1);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn partial_text_unfinished_recovers_without_replaying_partial_text_or_tools() {
+    const PARTIAL_LENGTH: &str = "data: {\"id\":\"trunc\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Half written answer\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"trunc\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let called = calls.clone();
+    let tools = registry();
+    let _registration = tools
+        .register(
+            vec![(
+                "echo".into(),
+                Arc::new(ycoding_core::tools::registry::DynamicTool::new(
+                    "Echo input",
+                    parse_json(
+                        r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#,
+                    )
+                    .unwrap(),
+                    None,
+                    None,
+                    move |input, _| {
+                        let called = called.clone();
+                        Box::pin(async move {
+                            called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            Ok(ycoding_ai::llm::ToolOutput {
+                                structured: input,
+                                content: Vec::new(),
+                            })
+                        })
+                    },
+                )),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, requests, server) = server(vec![TOOL, PARTIAL_LENGTH, TEXT]).await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        tools,
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(*delays.lock().unwrap(), vec![1_000]);
+    let _req1 = requests.recv().await.unwrap();
+    let _req2 = requests.recv().await.unwrap();
+    let req3 = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(requests.try_recv().is_err());
+    assert!(req3.contains("\"tools\"") && req3.contains("output token limit"));
+    assert!(!req3.contains("Half written answer"));
+    let history = assistants(&service);
+    assert_eq!(history.len(), 3);
+    assert!(history[1].content.iter().any(|part| {
+        matches!(part, ycoding_schema::session_message::AssistantContent::Text(part) if part.text.as_str() == Some("Half written answer"))
+    }));
+    assert!(history[2].error.is_none());
+    let types = event_types(&store);
+    assert_eq!(count(&types, "session.tool.success"), 1);
+    assert_eq!(count(&types, "session.step.started"), 3);
+    assert_eq!(count(&types, "session.step.ended"), 2);
+    assert_eq!(count(&types, "session.step.failed"), 1);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn content_filter_and_quiet_handback_never_enter_recovery_backoff() {
+    const FILTERED: &str = "data: {\"id\":\"blocked\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n";
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, requests, server) = server(vec![FILTERED]).await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(ImmediateClock(delays.clone())),
+    )));
+    let error = coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("content policy"), "{error}");
+    assert!(delays.lock().unwrap().is_empty());
+    requests.recv().await.unwrap();
+    assert!(requests.try_recv().is_err());
+    let history = assistants(&service);
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        history[0].error.as_ref().unwrap().r#type.as_str(),
+        Some("provider.content-filter")
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn steer_input_during_recovery_backoff_interrupts_wait_immediately() {
+    struct GatedClock {
+        delays: Arc<std::sync::Mutex<Vec<u64>>>,
+        started: async_channel::Sender<()>,
+        release: async_channel::Receiver<()>,
+    }
+    impl ycoding_core::session::runner::Clock for GatedClock {
+        fn now(&self) -> i64 {
+            WallClock.now()
+        }
+        fn sleep(
+            &self,
+            milliseconds: u64,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+            self.delays.lock().unwrap().push(milliseconds);
+            let started = self.started.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                let _ = started.try_send(());
+                let _ = release.recv().await;
+            })
+        }
+    }
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, requests, server) = server(vec![EMPTY, TEXT]).await;
+    let delays = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (started_tx, started_rx) = async_channel::bounded(1);
+    let (_release_tx, release_rx) = async_channel::bounded(1);
+    let coordinator = Coordinator::new(Arc::new(local_clock(
+        &store,
+        &endpoint,
+        registry(),
+        Arc::new(GatedClock {
+            delays: delays.clone(),
+            started: started_tx,
+            release: release_rx,
+        }),
+    )));
+    let id = session::Id::new("ses_one").unwrap();
+    let run = ycoding_core::exec::spawn({
+        let coordinator = coordinator.clone();
+        let id = id.clone();
+        async move { coordinator.run(&id).await }
+    });
+    started_rx.recv().await.unwrap();
+    admit_input(&service, "steer_now", "New steer direction", "steer").await;
+    run.await.unwrap().unwrap();
+    assert_eq!(*delays.lock().unwrap(), vec![1_000]);
+    let _req1 = requests.recv().await.unwrap();
+    let req2 = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(requests.try_recv().is_err());
+    assert!(req2.contains("New steer direction"));
+    assert!(!req2.contains("previous response was empty"));
+    assert!(!req2.contains(RECOVERY_REQUEST));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
 }

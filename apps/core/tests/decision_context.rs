@@ -20,8 +20,8 @@ use ycoding_core::{
     tools::policy::{Effect, forms::Forms},
 };
 use ycoding_schema::{
-    DomainDecode, JsonValue, LosslessString, coordination as c, form, guardrail, parse_json,
-    permission,
+    DomainDecode, DomainEncode, JsonValue, LosslessString, coordination as c, form, guardrail,
+    parse_json, permission,
     session_id::SessionId,
     session_review::{Fingerprint, Payload},
 };
@@ -861,6 +861,104 @@ async fn auto_reconsideration_approves_a_pending_guardrail_review_even_after_pri
     assert_eq!(result.outcome, DecisionOutcome::Allowed);
     assert_eq!(result.via, Some("auto-guardrail"));
     settled(second.wait.unwrap()).await.unwrap().release();
+
+    let decided = durable(&harness.fixture, &root, "session.guardrail.decided.1");
+    assert_eq!(decided.len(), 2);
+    assert_eq!(get(&decided[0], "requestID"), &rejected.id.encode());
+    assert_eq!(text(get(&decided[0], "reply")), "reject");
+    assert_eq!(text(get(&decided[0], "decidedBy")), "manual");
+    assert_eq!(get(&decided[1], "requestID"), &again.id.encode());
+    assert_eq!(text(get(&decided[1], "actor")), "coordinator");
+    assert_eq!(text(get(&decided[1], "decidedBy")), "coordinator");
+    let replied = published(&harness.fixture, "guardrail.replied")
+        .iter()
+        .map(|data| guardrail::RepliedData::decode(data).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(replied.len(), 2);
+    assert_eq!(replied[0].decided_by, Some(guardrail::DecidedBy::Manual));
+    assert_eq!(
+        replied[1].decided_by,
+        Some(guardrail::DecidedBy::Coordinator)
+    );
+    let status = service.status(&root).unwrap();
+    let decisions = status
+        .decisions
+        .expect("status decisions should be present");
+    assert_eq!(decisions.len(), 2);
+    assert_eq!(decisions[0].request_id.encode(), rejected.id.encode());
+    assert_eq!(decisions[0].decided_by, Some(guardrail::DecidedBy::Manual));
+    assert_eq!(decisions[1].request_id.encode(), again.id.encode());
+    assert_eq!(
+        decisions[1].decided_by,
+        Some(guardrail::DecidedBy::Coordinator)
+    );
+}
+
+#[compio::test]
+async fn manual_always_reply_publish_failure_leaves_no_grant_and_no_decision_history() {
+    let harness = Harness::new();
+    let root = harness.fixture.session_with(
+        "ses_root",
+        None,
+        ["manual", "manual", "manual"],
+        false,
+        None,
+    );
+    let fail_replied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_flag = Arc::clone(&fail_replied);
+    let base_publish = harness.publish.clone();
+    let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
+        if event.type_ == "guardrail.replied"
+            && fail_flag.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err("synthetic replied publish failure".into());
+        }
+        base_publish(event)
+    });
+    let service = Guardrails::new(harness.fixture.authority(), settings(), publish)
+        .with_reviews(harness.review_policy());
+
+    let first = service.assert(review_input(&root)).unwrap();
+    assert_eq!(first.effect, Effect::Ask);
+    let first_req = first.request.unwrap();
+
+    fail_replied.store(true, std::sync::atomic::Ordering::Release);
+    assert!(matches!(
+        service.reply(&root, &first_req.id, guardrail::Reply::Always),
+        Err(ycoding_core::process::guardrails::Error::Publish(_))
+    ));
+    assert!(matches!(
+        settled(first.wait.unwrap()).await,
+        Err(ycoding_core::process::guardrails::Error::Declined)
+    ));
+    assert!(durable(&harness.fixture, &root, "session.guardrail.approved.1").is_empty());
+    assert!(durable(&harness.fixture, &root, "session.guardrail.decided.1").is_empty());
+    assert!(service.status(&root).unwrap().decisions.unwrap().is_empty());
+
+    fail_replied.store(false, std::sync::atomic::Ordering::Release);
+    let second = service.assert(review_input(&root)).unwrap();
+    assert_eq!(second.effect, Effect::Ask);
+    let second_req = second.request.unwrap();
+    service
+        .reply(&root, &second_req.id, guardrail::Reply::Always)
+        .unwrap();
+    settled(second.wait.unwrap()).await.unwrap().release();
+
+    assert_eq!(
+        durable(&harness.fixture, &root, "session.guardrail.approved.1").len(),
+        1
+    );
+    let decided = durable(&harness.fixture, &root, "session.guardrail.decided.1");
+    assert_eq!(decided.len(), 1);
+    assert_eq!(text(get(&decided[0], "reply")), "always");
+    assert_eq!(text(get(&decided[0], "decidedBy")), "manual");
+    let decisions = service.status(&root).unwrap().decisions.unwrap();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].request_id.encode(), second_req.id.encode());
+    assert_eq!(decisions[0].decided_by, Some(guardrail::DecidedBy::Manual));
+
+    let third = service.assert(review_input(&root)).unwrap();
+    assert_eq!(third.effect, Effect::Allow);
 }
 
 #[compio::test]

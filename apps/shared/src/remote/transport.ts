@@ -50,7 +50,9 @@ import {
   type EventBatch,
 } from "../protocol/v5/index"
 import {
+  MOQ_PUBLISH_DONE_UNAUTHORIZED,
   MOQ_REQUEST_ERROR_DOES_NOT_EXIST,
+  MOQ_REQUEST_ERROR_NOT_SUPPORTED,
   MOQ_REQUEST_ERROR_UNAUTHORIZED,
   MOQ_SUBPROTOCOL,
   MoqCarrier,
@@ -322,6 +324,13 @@ type Owner = {
   carrier?: MoqCarrier
   voice?: ReturnType<typeof createVoiceChannel>
   moqMode?: MoqActiveMode
+  indexRequestID?: number
+  indexReceiptID?: string
+  indexThrough?: bigint
+  indexRetries: number
+  indexStopped: boolean
+  indexNeedsResync: boolean
+  cancelIndexResubscribe?: () => void
   started: boolean
   readonly outbox: Uint8Array<ArrayBuffer>[]
   writing: boolean
@@ -411,6 +420,7 @@ const terminalCodes = new Set<number>([
 ])
 const resendWaitMs = 10_000
 const supervisedCleanupCapMs = 15_000
+const maxIndexResubscribes = 3
 
 function unsentOutcome(): RemoteRequestOutcome {
   const outcome: RemoteRequestOutcome = { status: "unavailable", reason: "not-connected" }
@@ -601,6 +611,12 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     value.voice?.disconnect()
     value.tick?.cancel()
     value.cancelProbe?.()
+    value.cancelIndexResubscribe?.()
+    value.cancelIndexResubscribe = undefined
+    value.indexRequestID = undefined
+    value.indexReceiptID = undefined
+    value.indexThrough = undefined
+    value.indexNeedsResync = false
     value.remove?.()
     for (const stop of value.resendFences) stop()
     value.resendFences.clear()
@@ -657,6 +673,49 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     if (value.establishedAt !== undefined && now() - value.establishedAt >= 60_000) attempt = 0
     disconnected(code, reason, timeout, value.establishedAt !== undefined)
   }
+  const subscribeIndex = (value: Owner) => {
+    if (
+      !currentOwner(value) ||
+      value.moqMode !== "tracks" ||
+      !value.carrier ||
+      value.socket.readyState !== 1 ||
+      value.indexStopped ||
+      value.indexRequestID !== undefined
+    ) return
+    value.cancelIndexResubscribe?.()
+    value.cancelIndexResubscribe = undefined
+    value.indexReceiptID = undefined
+    value.indexThrough = undefined
+    const subscribed = value.carrier.subscribe("index", true)
+    value.indexRequestID = subscribed.requestID
+    write(value, subscribed.send)
+  }
+  const resetIndex = (value: Owner, unsubscribe: boolean, requestID: number, retryable: boolean) => {
+    if (!currentOwner(value)) return
+    value.cancelIndexResubscribe?.()
+    value.cancelIndexResubscribe = undefined
+    const receiptID = value.indexReceiptID ?? "index"
+    value.indexRequestID = undefined
+    value.indexReceiptID = undefined
+    value.indexThrough = undefined
+    value.indexNeedsResync = true
+    if (unsubscribe && value.carrier && value.socket.readyState === 1)
+      write(value, value.carrier.unsubscribe(requestID))
+    if (value.connection.state !== "closed")
+      process(value, value.connection.resetTrack(receiptID, now()))
+    if (!retryable || value.indexStopped || value.indexRetries >= maxIndexResubscribes) {
+      value.indexStopped = true
+      return
+    }
+    const base = options.resetDelayMs ?? 500
+    const retry = Math.min(options.maxDelayMs ?? 2_000, base * 2 ** value.indexRetries)
+    const delayMs = Math.round(retry * (0.5 + random() / 2))
+    value.indexRetries += 1
+    value.cancelIndexResubscribe = schedule(() => {
+      value.cancelIndexResubscribe = undefined
+      subscribeIndex(value)
+    }, delayMs)
+  }
   const process = (value: Owner, decisions: readonly Decision[]) => {
     if (!currentOwner(value)) return
     const completed = decisions.filter(
@@ -693,6 +752,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         if (!currentOwner(value)) return
         publish({ kind: "open" })
         if (!currentOwner(value)) return
+        subscribeIndex(value)
         enqueuePriority(value)
         if (reconnected && currentOwner(value)) handlers.onReconnect?.()
         continue
@@ -1385,6 +1445,9 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       assets: new ReservationBudget(32 * 1024 * 1024),
       trackFragments: new Map(),
       trackFragmentBudget: new ReservationBudget(WireLimit.BULK_MESSAGE_BYTES),
+      indexRetries: 0,
+      indexStopped: false,
+      indexNeedsResync: false,
       started: false,
       outbox: [],
       writing: false,
@@ -1414,6 +1477,24 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     }
     const receiveTrackSubscribeEvent = (trackEvent: MoqTrackEvent) => {
       if (trackEvent.track.startsWith("voice/")) return value.voice?.event(trackEvent)
+      if (trackEvent.track === "index") {
+        if (value.indexRequestID === undefined || trackEvent.requestID !== value.indexRequestID) return
+        if (trackEvent.type === "subscribeOk") {
+          if (value.indexNeedsResync) {
+            value.indexNeedsResync = false
+            handlers.onSessions?.()
+          }
+          return
+        }
+        if (trackEvent.type === "subscribeError") {
+          const retryable =
+            trackEvent.code !== MOQ_REQUEST_ERROR_UNAUTHORIZED &&
+            trackEvent.code !== MOQ_REQUEST_ERROR_NOT_SUPPORTED &&
+            (trackEvent.code !== MOQ_REQUEST_ERROR_DOES_NOT_EXIST || agentReasons.has(trackEvent.reason))
+          resetIndex(value, false, trackEvent.requestID, retryable)
+        }
+        return
+      }
       const pending = value.pendingTrackSubs.get(trackEvent.requestID)
       if (!pending) return
       if (pending.deadline !== undefined && now() >= pending.deadline) return pending.expire()
@@ -1464,6 +1545,19 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     const receiveTrackLifecycleEvent = (trackEvent: MoqTrackEvent) => {
       value.lastInboundAt = now()
       if (trackEvent.track.startsWith("voice/")) return value.voice?.event(trackEvent)
+      if (trackEvent.track === "index") {
+        if (value.indexRequestID === undefined || trackEvent.requestID !== value.indexRequestID) return
+        if (trackEvent.type === "publishDone") {
+          releaseTrackFragment(value, trackEvent.requestID)
+          resetIndex(value, false, trackEvent.requestID, trackEvent.code !== MOQ_PUBLISH_DONE_UNAUTHORIZED)
+          return
+        }
+        if (trackEvent.type === "trackFailed" || (trackEvent.type === "subgroupReset" && trackEvent.subgroup === 0)) {
+          releaseTrackFragment(value, trackEvent.requestID)
+          resetIndex(value, true, trackEvent.requestID, true)
+        }
+        return
+      }
       if (trackEvent.type === "publishDone" || trackEvent.type === "trackFailed" ||
           (trackEvent.type === "subgroupReset" && trackEvent.subgroup === 0))
         releaseTrackFragment(value, trackEvent.requestID)
@@ -1494,13 +1588,23 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       if (trackFrame.track.startsWith("voice/")) return value.voice?.frame(trackFrame)
       const trackSub = value.trackSubsByRequest.get(trackFrame.requestID)
       const isIndex = trackFrame.track === "index"
-      if (!trackSub && !isIndex) return
+      if (isIndex) {
+        if (value.indexRequestID === undefined || trackFrame.requestID !== value.indexRequestID) return
+      } else if (!trackSub) {
+        return
+      }
       let decoded: Frame
       try {
         decoded = decodeCompatible(FrameSchema, trackFrame.bytes)
       } catch {
-        if (trackSub && trackFrame.subgroup === 0)
-          removeTrackSub(value, trackSub, { notify: true, unsubscribe: true, detail: { reason: "malformed_track_frame" } })
+        if (trackFrame.subgroup === 0) {
+          if (isIndex) {
+            releaseTrackFragment(value, trackFrame.requestID)
+            resetIndex(value, true, trackFrame.requestID, true)
+          } else if (trackSub) {
+            removeTrackSub(value, trackSub, { notify: true, unsubscribe: true, detail: { reason: "malformed_track_frame" } })
+          }
+        }
         return
       }
       if (decoded.body.case === "eventBatch") {
@@ -1510,7 +1614,11 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         const receiptID = keyed ? incoming.subscriptionId : trackFrame.track
         const acknowledge = () => {
           if (!reliable || !currentOwner(value)) return
-          if (trackSub) {
+          if (isIndex) {
+            if (value.indexRequestID !== trackFrame.requestID) return
+            value.indexReceiptID = receiptID
+            value.indexThrough = decoded.deliveryOrdinal
+          } else if (trackSub) {
             if (value.trackSubsByRequest.get(trackFrame.requestID) !== trackSub) return
             trackSub.receiptID = receiptID
             trackSub.through = decoded.deliveryOrdinal
@@ -1524,9 +1632,10 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           const revision: number = WireLimit.REVISION
           if (decoded.revision !== revision || decoded.ledger !== LedgerClass.EVENT) throw new Error("invalid event envelope")
           if (reliable) {
-            const through = trackSub?.through ?? 0n
+            const through = isIndex ? (value.indexThrough ?? 0n) : (trackSub?.through ?? 0n)
+            const expectedReceipt = isIndex ? value.indexReceiptID : trackSub?.receiptID
             const wireID = trackFrame.wireRequestID ?? trackFrame.requestID
-            if (decoded.deliveryOrdinal <= through || (trackSub?.receiptID && trackSub.receiptID !== receiptID))
+            if (decoded.deliveryOrdinal <= through || (expectedReceipt && expectedReceipt !== receiptID))
               throw new Error("event receipt changed")
             if (keyed && (receiptID !== "delivery:" + wireID || decoded.connectionEpoch !== value.connection.connectionEpoch ||
               !incoming.sourceEpoch || decoded.deliveryOrdinal !== through + 1n)) throw new Error("event delivery gap")
@@ -1536,34 +1645,47 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
               incoming.scope.target.value !== trackSub.sessionID))) throw new Error("event track scope changed")
           if (keyed && reliable && !value.connection.admitDynamicEvent(receiptID, decoded.deliveryOrdinal, trackFrame.bytes.byteLength))
             throw new Error("event delivery window exceeded")
-          if (keyed && reliable && trackSub) trackSub.receiptID = receiptID
+          if (keyed && reliable) {
+            if (isIndex) value.indexReceiptID = receiptID
+            else if (trackSub) trackSub.receiptID = receiptID
+          }
           assembled = trackFrame.subgroup === 0
             ? assembleTrackBatch(value, trackFrame.requestID, incoming)
             : { batch: incoming, bytes: 0 }
         } catch {
           if (!reliable) return
           releaseTrackFragment(value, trackFrame.requestID)
-          if (trackSub)
+          if (isIndex)
+            resetIndex(value, true, trackFrame.requestID, true)
+          else if (trackSub)
             removeTrackSub(value, trackSub, { notify: true, unsubscribe: true, detail: { reason: "invalid_event_fragment" } })
-          else {
-            if (value.carrier && value.socket.readyState === 1) write(value, value.carrier.unsubscribe(trackFrame.requestID))
-            if (value.connection.state !== "closed") process(value, value.connection.resetTrack("index", now()))
-          }
           return
         }
         if (!assembled) return acknowledge()
         const batch = assembled.batch
         const eventBytes = assembled.bytes || trackFrame.bytes.byteLength
         if (isIndex) {
+          let notices: unknown[]
           try {
-            const notices = batch.events.flatMap((record) => {
-              if (record.event?.typeName !== IndexNoticeSchema.typeName) return []
+            notices = batch.events.flatMap((record) => {
+              if (!record.event) throw new Error("missing index event")
+              if (record.event.typeName !== IndexNoticeSchema.typeName) return []
               const notice = decodeCompatible(IndexNoticeSchema, record.event.payload)
               return [readWireMessage(IndexNoticeSchema, notice)]
             })
-            if (notices.length > 0) handlers.onIndexNotices?.(notices)
           } catch {
+            if (!reliable) return
+            releaseTrackFragment(value, trackFrame.requestID)
+            resetIndex(value, true, trackFrame.requestID, true)
             return
+          }
+          if (notices.length > 0) {
+            value.indexRetries = 0
+            if (value.indexNeedsResync) {
+              value.indexNeedsResync = false
+              handlers.onSessions?.()
+            }
+            handlers.onIndexNotices?.(notices)
           }
         }
         if (!isIndex && batch.scope?.target.case !== "machine" && trackSub) {
@@ -1612,8 +1734,13 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         }
         acknowledge()
       }
-      if (decoded.body.case !== "eventBatch" && trackFrame.subgroup === 0 && trackSub && currentOwner(value)) {
-        removeTrackSub(value, trackSub, { notify: true, unsubscribe: true, detail: { reason: "stream_ended" } })
+      if (decoded.body.case !== "eventBatch" && trackFrame.subgroup === 0 && currentOwner(value)) {
+        if (isIndex) {
+          releaseTrackFragment(value, trackFrame.requestID)
+          resetIndex(value, true, trackFrame.requestID, true)
+        } else if (trackSub) {
+          removeTrackSub(value, trackSub, { notify: true, unsubscribe: true, detail: { reason: "stream_ended" } })
+        }
       }
     }
     const receiveFrame = (bytes: Uint8Array) => {
@@ -2180,7 +2307,11 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     }
     const subscriptionID = input.input?.subscription_id
     if (operation === "event.subscribe" || operation === "session.log") {
-      let subscriptions = value.liveByID.size + value.pendingTrackSubs.size + value.logs.size
+      let subscriptions =
+        value.liveByID.size +
+        value.pendingTrackSubs.size +
+        value.logs.size +
+        (value.indexRequestID !== undefined ? 1 : 0)
       for (const pending of value.pending.values())
         if (pending.operation === "event.subscribe" || pending.operation === "session.log") subscriptions++
       for (const queued of value.queuedOrdinary) if (queued.stream) subscriptions++

@@ -1,22 +1,80 @@
-.skill-conflict, .skill-conflict article, .skill-conflict article > div {
+.skill-conflict, .skill-conflict article, .skill-conflict__options, .skill-conflict__option {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 14px;
+  gap: var(--yc-space-3);
   overflow-wrap: anywhere;
 }
+
+.skill-conflict__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--yc-space-2);
+}
+
 .skill-conflict article {
-  padding: clamp(14px, 3vw, 28px);
+  padding: var(--yc-space-5);
   border: 1px solid var(--yc-line-field);
-  border-radius: 20px;
+  border-radius: var(--yc-radius-card);
   background: var(--yc-plane-sheet);
 }
+
+.skill-conflict__option {
+  padding: var(--yc-space-4);
+  border: 1px solid var(--yc-line-divider);
+  border-radius: var(--yc-radius-card);
+  background: var(--yc-plane-sheet);
+  align-content: start;
+}
+
+.skill-conflict__option-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--yc-space-2);
+}
+
+.skill-conflict__source {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px var(--yc-space-2);
+  border: 1px solid var(--yc-line-divider);
+  border-radius: var(--yc-radius-detail);
+  background: var(--yc-plane-recess);
+  color: var(--yc-ink-secondary);
+  font-size: var(--yc-size-xs);
+  line-height: var(--yc-leading-xs);
+  font-weight: var(--yc-weight-medium);
+}
+
 .skill-conflict code, .skill-conflict pre {
-  background: var(--yc-plane-base);
-  padding: 14px;
-  border-radius: 12px;
+  background: var(--yc-plane-recess);
+  padding: var(--yc-space-3);
+  border-radius: var(--yc-radius-control);
   white-space: pre-wrap;
   color: var(--yc-ink-secondary);
+  font-family: var(--yc-font-mono);
+  font-size: var(--yc-size-xs);
+  line-height: var(--yc-leading-xs);
   max-block-size: 18rem;
   overflow: auto;
+  user-select: text;
 }
+
+.skill-conflict__alert {
+  margin: 0;
+  padding: var(--yc-space-3);
+  border: 1px solid var(--yc-danger-line);
+  border-radius: var(--yc-radius-card);
+  background: var(--yc-danger-tonal);
+  color: var(--yc-danger-ink);
+}
+
 .skill-conflict button { justify-self: start; max-inline-size: 100%; white-space: normal; }
+
+@media (min-width: 768px) {
+  .skill-conflict--standalone .skill-conflict__options {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

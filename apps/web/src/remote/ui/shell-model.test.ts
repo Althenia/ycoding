@@ -2,15 +2,19 @@ import { describe, expect, test } from "bun:test"
 import type { SessionView } from "../projection"
 import type { SessionInfoView } from "../store"
 import {
+  settingsCloseTarget,
   settingsSessionReturn,
   activeWorkspaceTool,
+  applyCompanionClose,
   companionEdgeForDisplay,
   crossWorkspaceSessionStatus,
   filterSessionLibraryRows,
   groupRailSessions,
+  isCompanionExplicitlyClosed,
   isMeetingOpenOnDevice,
   missingCapabilityKeys,
   readCapabilityMap,
+  recordCompanionExplicitClose,
   resolveSettingsCatalogTarget,
   routePanelExitMs,
   reconcilePresence,
@@ -21,6 +25,7 @@ import {
   sessionRowSignal,
   settlePresence,
   shouldAutoOpenCompanion,
+  shouldClearOverlayOnDeviceChange,
   transcriptContextMessages,
   visibleCarouselSessions,
 } from "./shell-model"
@@ -32,6 +37,26 @@ test("closing restored Settings only reopens the original owner's Session on the
   expect(settingsSessionReturn(origin, "owner-1", "dev_3")).toBeUndefined()
   expect(settingsSessionReturn({ ...origin, session_id: "bad!" }, "owner-1", "dev_2")).toBeUndefined()
   expect(settingsSessionReturn(undefined, "owner-1", "dev_2")).toBeUndefined()
+})
+
+test("closing Settings restores the origin screen review hash only when review remains active on the same owner and device", () => {
+  const origin = { to: "/remote/sessions" as const, search: { device_id: "dev_1" }, owner: "owner-1", device: "dev_1", reviewScreen: 71 }
+  expect(settingsCloseTarget(origin, { owner: "owner-1", device: "dev_1", reviewAt: 49 })).toEqual({
+    to: "/remote/sessions",
+    search: { device_id: "dev_1" },
+    hash: "screen/71",
+    reviewScreen: 71,
+  })
+  expect(settingsCloseTarget(origin, { owner: "owner-1", device: "dev_1", reviewAt: undefined })).toEqual({
+    to: "/remote/sessions",
+    search: { device_id: "dev_1" },
+  })
+  expect(settingsCloseTarget({ ...origin, reviewScreen: undefined }, { owner: "owner-1", device: "dev_1", reviewAt: 49 })).toEqual({
+    to: "/remote/sessions",
+    search: { device_id: "dev_1" },
+  })
+  expect(settingsCloseTarget(origin, { owner: "owner-2", device: "dev_1", reviewAt: 49 })).toBeUndefined()
+  expect(settingsCloseTarget(origin, { owner: "owner-1", device: "dev_2", reviewAt: 49 })).toBeUndefined()
 })
 
 const session = (patch: Partial<SessionInfoView> = {}): SessionInfoView => ({
@@ -281,9 +306,64 @@ describe("workspace display companion bindings", () => {
     expect(shouldAutoOpenCompanion({ ...ready, phoneLayout: true })).toBe(false)
     expect(shouldAutoOpenCompanion({ ...ready, startup: false })).toBe(false)
     expect(shouldAutoOpenCompanion({ ...ready, alreadyApplied: true })).toBe(false)
+    expect(shouldAutoOpenCompanion({ ...ready, explicitlyClosed: true })).toBe(false)
+    expect(shouldAutoOpenCompanion({ ...ready, explicitlyClosed: false })).toBe(true)
     expect(shouldAutoOpenCompanion({ ...ready, officeShown: true })).toBe(false)
     expect(shouldAutoOpenCompanion({ ...ready, hasTeam: false })).toBe(false)
     expect(shouldAutoOpenCompanion({ ...ready, sessionShown: false })).toBe(false)
+  })
+
+  test("persists explicit companion closure only for the same owner, machine, and Session and clears on reopen", () => {
+    const store = new Map<string, string>()
+    const storage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => { store.set(key, value) },
+    }
+    const target = { ownerID: "owner_1", deviceID: "dev_1", sessionID: "ses_1" }
+    expect(isCompanionExplicitlyClosed(storage, target)).toBe(false)
+    expect(recordCompanionExplicitClose(storage, target, true)).toBe(true)
+    expect(isCompanionExplicitlyClosed(storage, target)).toBe(true)
+    expect(shouldAutoOpenCompanion({ ...ready, explicitlyClosed: isCompanionExplicitlyClosed(storage, target) })).toBe(false)
+
+    expect(isCompanionExplicitlyClosed(storage, { ownerID: "owner_1", deviceID: "dev_1", sessionID: "ses_2" })).toBe(false)
+    expect(isCompanionExplicitlyClosed(storage, { ownerID: "owner_1", deviceID: "dev_2", sessionID: "ses_1" })).toBe(false)
+    expect(isCompanionExplicitlyClosed(storage, { ownerID: "owner_2", deviceID: "dev_1", sessionID: "ses_1" })).toBe(false)
+    expect(isCompanionExplicitlyClosed(storage, { ownerID: "owner_1", deviceID: "dev_1" })).toBe(false)
+    expect(recordCompanionExplicitClose(storage, { ownerID: "owner_1", deviceID: "dev_1" }, true)).toBe(false)
+
+    const sibling = { ownerID: "owner_1", deviceID: "dev_1", sessionID: "ses_keep" }
+    expect(recordCompanionExplicitClose(storage, sibling, true)).toBe(true)
+    expect(recordCompanionExplicitClose(storage, target, false)).toBe(true)
+    expect(isCompanionExplicitlyClosed(storage, target)).toBe(false)
+    expect(isCompanionExplicitlyClosed(storage, sibling)).toBe(true)
+
+    store.set("ycoding.companion.closed.v1", "{bad-json")
+    expect(isCompanionExplicitlyClosed(storage, sibling)).toBe(false)
+    expect(isCompanionExplicitlyClosed(undefined, sibling)).toBe(false)
+  })
+
+  test("records explicit companion dismiss separately from internal navigation and dock closes", () => {
+    const store = new Map<string, string>()
+    const storage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => { store.set(key, value) },
+    }
+    const target = { ownerID: "owner_1", deviceID: "dev_1", sessionID: "ses_1" }
+
+    expect(applyCompanionClose(storage, target, { explicit: false, dockActive: false })).toBe(false)
+    expect(isCompanionExplicitlyClosed(storage, target)).toBe(false)
+    expect(shouldAutoOpenCompanion({ ...ready, explicitlyClosed: isCompanionExplicitlyClosed(storage, target) })).toBe(true)
+
+    expect(applyCompanionClose(storage, target, { explicit: true, dockActive: true })).toBe(false)
+    expect(isCompanionExplicitlyClosed(storage, target)).toBe(false)
+
+    expect(applyCompanionClose(storage, target, { explicit: true, dockActive: false })).toBe(true)
+    expect(isCompanionExplicitlyClosed(storage, target)).toBe(true)
+    expect(shouldAutoOpenCompanion({ ...ready, explicitlyClosed: isCompanionExplicitlyClosed(storage, target) })).toBe(false)
+
+    expect(recordCompanionExplicitClose(storage, target, false)).toBe(true)
+    expect(isCompanionExplicitlyClosed(storage, target)).toBe(false)
+    expect(shouldAutoOpenCompanion({ ...ready, explicitlyClosed: isCompanionExplicitlyClosed(storage, target) })).toBe(true)
   })
 
   test("syncs companion dock side from workspace display without clobbering floating or bottom layouts on load", () => {
@@ -456,5 +536,22 @@ describe("filterSessionLibraryRows and crossWorkspaceSessionStatus", () => {
     ).toBe("Waiting for you")
     expect(crossWorkspaceSessionStatus(session({ running: true }), undefined)).toBe("Running")
     expect(crossWorkspaceSessionStatus(session(), undefined)).toBe("Recent")
+  })
+
+  test("preserves cold initial deep link while clearing overlays on disconnect and device switch", () => {
+    expect(shouldClearOverlayOnDeviceChange(undefined, undefined)).toBe(false)
+    expect(shouldClearOverlayOnDeviceChange(undefined, "dev_1")).toBe(false)
+    expect(shouldClearOverlayOnDeviceChange("dev_1", "dev_1")).toBe(false)
+    expect(shouldClearOverlayOnDeviceChange("dev_1", undefined)).toBe(true)
+    expect(shouldClearOverlayOnDeviceChange("dev_1", "dev_2")).toBe(true)
+
+    const transitions: Array<string | undefined> = ["dev_1", undefined, "dev_2"]
+    let previous: string | undefined = undefined
+    const clearedAt = transitions.map((next) => {
+      const clear = shouldClearOverlayOnDeviceChange(previous, next)
+      previous = next
+      return clear
+    })
+    expect(clearedAt).toEqual([false, true, false])
   })
 })

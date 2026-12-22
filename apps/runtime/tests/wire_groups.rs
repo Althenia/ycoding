@@ -253,6 +253,7 @@ async fn project_inventory_searches_aggregates_and_pages_with_opaque_cursors() {
     assert_eq!(units(&first_item.directory), "/wire-inventory-marker/a");
     assert_eq!(units(first_item.strategy.as_ref().unwrap()), "strategy-a");
     assert!(!first_item.available);
+    assert_eq!(first_item.branch, None);
     let cursor = first.data.cursor.next.as_ref().unwrap();
 
     let second: v5::ProjectInventoryResult = ask(

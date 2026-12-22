@@ -349,9 +349,9 @@ mod tests {
             },
             crate::launch::Selection::Home,
         );
+        app.switch("ses_pending".into());
         app.online = true;
         app.fresh = true;
-        app.switch("ses_pending".into());
         app.transcript.record_pending(serde_json::json!({
             "id": "msg_direct_q",
             "sessionID": "ses_pending",

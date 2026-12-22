@@ -285,3 +285,37 @@ test("Screen 13 QuickDock exposes data-ops-view=running, filters to active tasks
   expect(activityDock).toContain('data-screen="5"')
   expect(activityDock).not.toContain("data-ops-view")
 })
+
+test("QuickDock renders Flip control beside Close with accessible side feedback only when flip is provided", () => {
+  const withRight = renderToString(() => (
+    <QuickDock screen={4} side="right" close={() => {}} flip={() => {}} choose={() => {}}>
+      <span />
+    </QuickDock>
+  ))
+  expect(withRight).toContain('data-dock-side="right"')
+  expect(withRight).toContain('class="quick-dock__tools"')
+  expect(withRight).toContain('aria-label="Move panel to left side"')
+  expect(withRight).toContain('role="status"')
+  expect(withRight).toContain("Panel side set to right")
+  expect(withRight.indexOf('aria-label="Move panel to left side"')).toBeLessThan(
+    withRight.indexOf('aria-label="Close Sessions"'),
+  )
+
+  const withLeft = renderToString(() => (
+    <QuickDock screen={4} side="left" close={() => {}} flip={() => {}} choose={() => {}}>
+      <span />
+    </QuickDock>
+  ))
+  expect(withLeft).toContain('data-dock-side="left"')
+  expect(withLeft).toContain('aria-label="Move panel to right side"')
+  expect(withLeft).toContain("Panel side set to left")
+
+  const withoutFlip = renderToString(() => (
+    <QuickDock screen={4} close={() => {}} choose={() => {}}>
+      <span />
+    </QuickDock>
+  ))
+  expect(withoutFlip).not.toContain("Move panel to")
+  expect(withoutFlip).not.toContain("Panel side set to")
+  expect(withoutFlip).toContain('aria-label="Close Sessions"')
+})

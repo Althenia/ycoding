@@ -227,7 +227,10 @@ impl Core {
         if let Some(images) = self.images.clone() {
             images.clear(&mut bytes);
         }
-        bytes.extend_from_slice(&std::mem::take(&mut self.graphics));
+        let graphics = std::mem::take(&mut self.graphics);
+        if !graphics.is_empty() {
+            self.passthrough(&graphics, &mut bytes);
+        }
         if self.mouse {
             bytes.extend_from_slice(MOUSE_OFF);
         }
@@ -1635,7 +1638,7 @@ mod tests {
         let red = Image::new(Arc::from(png_bytes(&solid(24, 12, [210, 40, 40, 255]))));
         let frame = Frame {
             width: 30,
-            lines: Slice::rows(Picture::Ready(red), "thumb.png", 1, 6, 2, [0, 0, 0])
+            lines: Slice::rows(Picture::Ready(red), "thumb.png", 1, 12, 2, [0, 0, 0])
                 .map(|slice| Line::new("", Ink::Normal).with_images(30, vec![slice]))
                 .collect(),
             cursor: None,
@@ -1677,6 +1680,10 @@ mod tests {
             core.write_canvas(&canvas);
             core.finish().unwrap();
         }
+        let restored = crate::testing::Grid::from_canvas(&render_with(&frame, &images))
+            .rows()
+            .join("\n");
+        assert!(restored.contains(PLACEHOLDER), "{restored}");
         written.lock().unwrap().clear();
         core.release();
         let released = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
@@ -1686,7 +1693,104 @@ mod tests {
                 .any(|cmd| cmd.starts_with("a=d,d=I,i=")),
             "suspend/release must delete owned Kitty images: {released:?}"
         );
+        assert!(released.contains(std::str::from_utf8(MOUSE_OFF).unwrap()));
+        assert!(released.contains(std::str::from_utf8(MODES_OFF).unwrap()));
+        assert!(released.contains(std::str::from_utf8(LEAVE).unwrap()));
         assert!(!released.contains("d=a") && !released.contains("d=A"));
+        assert!(!core.active);
+        assert!(core.shown.is_none());
+    }
+
+    #[test]
+    fn release_passthrough_wraps_pending_graphics_and_narrow_fallback_stays_within_slice() {
+        use crate::graphics::{
+            Picture, Slice,
+            decode::tests::{png_bytes, solid},
+            kitty::{PLACEHOLDER, Passthrough},
+            store::Image,
+        };
+        use crate::terminal::{Ink, Line};
+        let (mut core, written) = core();
+        core.multiplexer = Multiplexer::Tmux;
+        let (images, queue, _) = Images::new(Passthrough::Tmux, false);
+        core.images = Some(images.clone());
+        core.set_graphics(Capability::Kitty);
+        let red = Image::new(Arc::from(png_bytes(&solid(24, 12, [210, 40, 40, 255]))));
+        let frame = Frame {
+            width: 30,
+            lines: Slice::rows(Picture::Ready(red), "thumb.png", 1, 6, 2, [0, 0, 0])
+                .map(|slice| Line::new("", Ink::Normal).with_images(30, vec![slice]))
+                .collect(),
+            cursor: None,
+        };
+        for _ in 0..4 {
+            let canvas = render_with(&frame, &images);
+            while let Ok(job) = queue.try_recv() {
+                images.complete(job);
+            }
+            core.begin();
+            core.write_canvas(&canvas);
+            core.finish().unwrap();
+        }
+        let placed = crate::testing::Grid::from_canvas(&render_with(&frame, &images))
+            .rows()
+            .join("\n");
+        assert!(placed.contains(PLACEHOLDER), "{placed}");
+
+        written.lock().unwrap().clear();
+        core.set_text_fallback(true).unwrap();
+        let cleared = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        assert!(
+            cleared.contains("\x1bPtmux;\x1b\x1b_Ga=d,d=I,i=1,q=2\x1b\x1b\\\x1b\\"),
+            "tmux fallback clear must wrap owned image delete: {cleared:?}"
+        );
+        let narrow_rows = crate::testing::Grid::from_canvas(&render_with(&frame, &images)).rows();
+        assert!(
+            !narrow_rows.join("\n").contains(PLACEHOLDER),
+            "{narrow_rows:?}"
+        );
+        assert!(
+            narrow_rows[0].starts_with(" ▣ thu… "),
+            "narrow 6-col slice must fit fallback label inside its slice: {:?}",
+            narrow_rows[0]
+        );
+
+        core.set_text_fallback(false).unwrap();
+        for _ in 0..4 {
+            let canvas = render_with(&frame, &images);
+            while let Ok(job) = queue.try_recv() {
+                images.complete(job);
+            }
+            core.begin();
+            core.write_canvas(&canvas);
+            core.finish().unwrap();
+        }
+        core.graphics
+            .extend_from_slice(b"\x1b_Ga=d,d=i,i=7,p=1\x1b\\");
+        written.lock().unwrap().clear();
+        core.release();
+        let released = String::from_utf8_lossy(&written.lock().unwrap()).into_owned();
+        let owned_pos = released
+            .find("\x1bPtmux;\x1b\x1b_Ga=d,d=I,i=")
+            .unwrap_or_else(|| panic!("release must wrap owned image delete: {released:?}"));
+        let pending_pos = released
+            .find("\x1bPtmux;\x1b\x1b_Ga=d,d=i,i=7,p=1\x1b\x1b\\\x1b\\")
+            .unwrap_or_else(|| panic!("release must wrap queued graphics in tmux: {released:?}"));
+        let mouse_pos = released
+            .find(std::str::from_utf8(MOUSE_OFF).unwrap())
+            .unwrap_or_else(|| panic!("release must emit MOUSE_OFF: {released:?}"));
+        let modes_pos = released
+            .find(std::str::from_utf8(MODES_OFF).unwrap())
+            .unwrap_or_else(|| panic!("release must emit MODES_OFF: {released:?}"));
+        let leave_pos = released
+            .find(std::str::from_utf8(LEAVE).unwrap())
+            .unwrap_or_else(|| panic!("release must emit LEAVE: {released:?}"));
+        assert!(owned_pos < pending_pos);
+        assert!(pending_pos < mouse_pos);
+        assert!(mouse_pos < modes_pos);
+        assert!(modes_pos < leave_pos);
+        assert!(!released.contains("d=a") && !released.contains("d=A"));
+        assert!(!core.active);
         assert!(core.shown.is_none());
     }
 

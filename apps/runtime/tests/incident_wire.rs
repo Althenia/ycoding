@@ -1217,10 +1217,47 @@ async fn family_guardrail_status_preserves_reviewed_session_provenance_for_local
                 .field("reviewSessionID", child.as_str())
                 .field("requestID", "grq_provenance")
                 .field("reply", "once")
+                .field("decidedBy", "decision-model")
                 .field("choice", "approve")
                 .field("confidence", &0.91_f64)
                 .field("ruleIDs", &vec![LosslessString::from("custom.review")])
                 .field("source", &source)
+                .finish(),
+        ),
+        (
+            "decided_manual",
+            "session.guardrail.decided.1",
+            31,
+            ObjectEncoder::new()
+                .field("sessionID", root.as_str())
+                .field("reviewSessionID", root.as_str())
+                .field("requestID", "grq_manual")
+                .field("reply", "reject")
+                .field("decidedBy", "manual")
+                .finish(),
+        ),
+        (
+            "decided_legacy_coordinator",
+            "session.guardrail.decided.1",
+            32,
+            ObjectEncoder::new()
+                .field("sessionID", root.as_str())
+                .field("reviewSessionID", root.as_str())
+                .field("requestID", "grq_legacy_coord")
+                .field("reply", "once")
+                .field("actor", "coordinator")
+                .finish(),
+        ),
+        (
+            "decided_cancelled",
+            "session.guardrail.decided.1",
+            33,
+            ObjectEncoder::new()
+                .field("sessionID", root.as_str())
+                .field("reviewSessionID", root.as_str())
+                .field("requestID", "grq_cancelled")
+                .field("reply", "reject")
+                .field("reason", "cancelled")
                 .finish(),
         ),
     ] {
@@ -1261,7 +1298,7 @@ async fn family_guardrail_status_preserves_reviewed_session_provenance_for_local
             let dismissals = &result.data.dismissals.as_ref().unwrap().items;
             let decisions = &result.data.decisions.as_ref().unwrap().items;
             assert_eq!(dismissals.len(), 1);
-            assert_eq!(decisions.len(), 1);
+            assert_eq!(decisions.len(), 4);
             assert_eq!(units(&dismissals[0].session_id), child);
             assert_eq!(units(&decisions[0].session_id), child);
             assert_eq!(dismissals[0].created, 20);
@@ -1271,6 +1308,13 @@ async fn family_guardrail_status_preserves_reviewed_session_provenance_for_local
                 format!("evt_{root}_dismissed")
             );
             assert_eq!(units(&decisions[0].request_id), "grq_provenance");
+            assert_eq!(decisions[0].decided_by, Some(1));
+            assert_eq!(units(&decisions[1].request_id), "grq_manual");
+            assert_eq!(decisions[1].decided_by, Some(2));
+            assert_eq!(units(&decisions[2].request_id), "grq_legacy_coord");
+            assert_eq!(decisions[2].decided_by, Some(3));
+            assert_eq!(units(&decisions[3].request_id), "grq_cancelled");
+            assert_eq!(decisions[3].decided_by, None);
             assert_eq!(dismissals[0].source, decisions[0].source);
             let source = dismissals[0].source.as_ref().unwrap();
             assert_eq!(units(&source.message_id), "msg_provenance");
@@ -1288,7 +1332,13 @@ async fn family_guardrail_status_preserves_reviewed_session_provenance_for_local
                         .iter()
                         .filter(|item| units(&item.session_id) == *id)
                         .count(),
-                    usize::from(id == &child),
+                    if id == &child {
+                        1
+                    } else if id == root {
+                        3
+                    } else {
+                        0
+                    },
                 );
             }
             let history = (result.data.dismissals, result.data.decisions);

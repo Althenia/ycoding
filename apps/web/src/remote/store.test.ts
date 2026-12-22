@@ -4,19 +4,78 @@ import {
   MOQ_PUBLISH_DONE_INTERNAL_ERROR,
   MOQ_PUBLISH_DONE_TOO_FAR_BEHIND,
 } from "../../../shared/src/protocol/v5/moq"
+import { decodeCompatible, IndexNoticeKind, IndexNoticeSchema } from "../../../shared/src/protocol/v5/index"
 import { Connector_ErrorSchema, create, encodeStrict, ResultSchema, Settlement, TypedPayloadSchema, WireLimit, type Decision } from "@ycoding-ai/remote"
-import { writeWireMessage } from "./wire"
-import { fixtureSession, fixtureSnapshot, fixtureSourceEpoch, type BinarySocket } from "../../test/wire-peer"
+import { readWireMessage, writeWireMessage } from "./wire"
+import type { RemoteTransportHandlers } from "./transport"
+import { BinarySocket, fixtureSession, fixtureSnapshot, fixtureSourceEpoch } from "../../test/wire-peer"
 import { storeTracksFixture } from "../../test/tracks-store"
 import { evidencePrompt } from "@ycoding-ai/remote/atelier"
 import { promptReceipt } from "./view-model"
-import { createRemoteQueries } from "./queries"
+import { createRemoteQueries, remoteKeys } from "./queries"
 
 type Held = { readonly dispatch: Extract<Decision, { type: "dispatch" }>; readonly peer: BinarySocket }
 const permission = (id: string) => ({ data: [{ id, sessionID: "ses_a", action: "bash", resources: [`echo ${id}`] }] })
 
 const workspace = { id: "wsp_work", projectID: "prj_fixture", directory: "/work", name: "Work" }
 const sessionPage = (...ids: string[]) => ({ data: { data: ids.map(fixtureSession), cursor: {} } })
+const coordinationBoard = {
+  groupID: "cgrp_board",
+  nodes: [{ sessionID: "ses_a", role: "master", title: "Master", state: "idle" }],
+  tasks: [],
+  handoffs: [],
+  reviews: [],
+}
+
+function heldInventoryWithIndexNotices(hooks?: { holdGet?: (id: string) => boolean; holdSnapshot?: (id: string) => boolean }) {
+  const transportHandlers: RemoteTransportHandlers[] = []
+  const groups: Held[] = []
+  const pages: (Held & { workspace: string; search: unknown })[] = []
+  const gets: Held[] = []
+  const snapshots: Held[] = []
+  const f = storeTracksFixture({
+    onHandlers: (handlers) => { transportHandlers.push(handlers) },
+    respond(request, dispatch, peer) {
+      if (request.operation === "workspace.list" && request.input?.sessionsOnly === true) {
+        groups.push({ dispatch, peer })
+        return true
+      }
+      if (request.operation === "session.list") {
+        if (typeof request.input?.workspace !== "string") {
+          peer.result(dispatch, sessionPage())
+          return true
+        }
+        pages.push({ dispatch, peer, workspace: request.input.workspace, search: request.input.search })
+        return true
+      }
+      if (request.operation === "session.get" && request.sessionID && hooks?.holdGet?.(request.sessionID)) {
+        gets.push({ dispatch, peer })
+        return true
+      }
+      if (request.operation === "session.snapshot" && request.sessionID && hooks?.holdSnapshot?.(request.sessionID)) {
+        snapshots.push({ dispatch, peer })
+        return true
+      }
+      return false
+    },
+  })
+  const discover = async (...items: (typeof workspace)[]) => {
+    const read = groups.shift()!
+    read.peer.result(read.dispatch, { data: items })
+    await f.advance(0)
+  }
+  const list = async (group: typeof workspace, ...ids: string[]) => {
+    const entry = pages.shift()!
+    expect(entry.workspace).toBe(group.id)
+    entry.peer.result(entry.dispatch, sessionPage(...ids))
+    await f.advance(0)
+  }
+  const emitIndexNotice = (notice: Parameters<typeof create<typeof IndexNoticeSchema>>[1]) => {
+    const decoded = decodeCompatible(IndexNoticeSchema, encodeStrict(IndexNoticeSchema, create(IndexNoticeSchema, notice)))
+    transportHandlers.at(-1)?.onIndexNotices?.([readWireMessage(IndexNoticeSchema, decoded)])
+  }
+  return { ...f, groups, pages, gets, snapshots, discover, list, emitIndexNotice }
+}
 
 function activeInventory() {
   const data = { title: "Before", job: "sh_before" }
@@ -32,6 +91,11 @@ function activeInventory() {
     }
     if (request.operation === "coordination.settings") {
       peer.result(dispatch, { data: { enabled: false, categories: [], actions: [], resources: [] } })
+      return true
+    }
+    if (request.operation === "coordination.board") {
+      expect(request.input).toEqual({ groupID: "cgrp_board" })
+      peer.result(dispatch, { data: coordinationBoard })
       return true
     }
     if (request.operation === "usage.dashboard" && request.input?.refresh === false) {
@@ -117,12 +181,14 @@ test("a saturated Session inventory waits for returned RPC credit without report
     })
     socket.control({ case: "inventoryInvalidated", value: {} })
     const dashboard = f.queries.loadUsageDashboard(f.scope, {}, "publication")
+    const board = f.store.link.request(f.scope, "coordination.board", { input: { groupID: "cgrp_board" } })
     await f.advance(0)
     expect((await f.store.link.request(f.scope, "session.interrupt", { sessionID: "ses_a" })).status).toBe("ok")
     expect(socket.requests().slice(start).map(row => row.operation)).toEqual(["session.interrupt"])
     for (const [index, read] of f.held.entries()) read.peer.result(read.dispatch, { data: fixtureSession(`ses_busy_${index}`) })
     await Promise.all(busy)
     await dashboard
+    expect(await board).toEqual({ status: "ok", value: { data: coordinationBoard } })
     await f.advance(0)
     unsubscribe()
     expect(refused).toEqual([])
@@ -132,11 +198,66 @@ test("a saturated Session inventory waits for returned RPC credit without report
     expect(f.store.state().view?.review?.status).toBe("ready")
     expect(f.projects.getCurrentResult().isSuccess).toBe(true)
     expect(socket.requests().slice(start).filter(row => row.operation === "coordination.list")).toHaveLength(1)
+    const boardRequests = socket.requests().slice(start).filter(row => row.operation === "coordination.board")
+    expect(boardRequests).toHaveLength(1)
+    expect(boardRequests[0]?.input).toEqual({ groupID: "cgrp_board" })
     expect(socket.requests().slice(start).filter(row => row.operation === "usage.dashboard")).toHaveLength(1)
     expect(f.store.queryClient.getQueryData(f.queries.usageStage(f.scope).queryKey)).toMatchObject({ overview: { phase: "preparing" } })
     for (const operation of ["session.team.shell.list", "session.log.read", "session.review.list"]) {
       expect(socket.requests().slice(start).filter(row => row.operation === operation && row.sessionID === "ses_a")).toHaveLength(1)
     }
+    expect(socket.failures).toEqual([])
+  } finally { f.cleanup() }
+})
+
+test("provider.auth.list queues under the normal bounded read window without reporting in-flight-limit or delaying interrupt", async () => {
+  const held: Held[] = []
+  const f = storeTracksFixture({ respond(request, dispatch, peer) {
+    if (request.operation === "session.get" && request.sessionID?.startsWith("ses_busy_")) {
+      held.push({ dispatch, peer })
+      return true
+    }
+    if (request.operation === "provider.auth.list") {
+      peer.result(dispatch, {
+        data: [{
+          id: "llama",
+          name: "Local llama-server",
+          providers: ["llama"],
+          profiles: [],
+          methods: [{ type: "key", label: "API key", available: true }],
+        }],
+      })
+      return true
+    }
+    return false
+  } })
+  const scope = { deviceID: f.store.state().activeDeviceID!, generation: f.store.state().generation }
+  try {
+    await f.advance(0)
+    await f.advance(0)
+    const capacity = WireLimit.PENDING_REQUESTS - 2 * Math.floor(WireLimit.PENDING_REQUESTS / 8)
+    const busy = Array.from({ length: capacity }, (_, index) => f.store.link.request(scope, "session.get", { sessionID: `ses_busy_${index}` }))
+    expect(held).toHaveLength(capacity)
+    const socket = f.sockets[0]!
+    const start = socket.dispatches.length
+    const authList = f.store.link.request(scope, "provider.auth.list", { input: { target: { workspace: workspace.id } } })
+    await f.advance(0)
+    expect((await f.store.link.request(scope, "session.interrupt", { sessionID: "ses_a" })).status).toBe("ok")
+    expect(socket.requests().slice(start).map(row => row.operation)).toEqual(["session.interrupt"])
+    for (const [index, read] of held.entries()) read.peer.result(read.dispatch, { data: fixtureSession(`ses_busy_${index}`) })
+    await Promise.all(busy)
+    expect(await authList).toEqual({
+      status: "ok",
+      value: {
+        data: [{
+          id: "llama",
+          name: "Local llama-server",
+          providers: ["llama"],
+          profiles: [],
+          methods: [{ type: "key", label: "API key", available: true }],
+        }],
+      },
+    })
     expect(socket.failures).toEqual([])
   } finally { f.cleanup() }
 })
@@ -384,6 +505,310 @@ test("a confirmed archive survives status publication and an open-root refresh u
   } finally { f.cleanup() }
 })
 
+test("second-client live session.archived hides an open root immediately, invalidates cached workspace queries, and never resurrects across stale retries", async () => {
+  const f = heldInventory()
+  try {
+    await f.advance(0)
+    await f.discover(workspace)
+    await f.list(workspace, "ses_b")
+    await f.store.selectSession("ses_b")
+    await f.flushMicrotasks()
+    const scope = { deviceID: f.store.state().activeDeviceID!, generation: f.store.state().generation }
+    f.store.queryClient.setQueryData(remoteKeys.workspaces(scope), [workspace])
+    f.store.queryClient.setQueryData(remoteKeys.projectCandidates(scope, ""), [fixtureSession("ses_b")])
+    const visible = () => f.store.state().sessions.filter(row => !row.archived).map(row => row.id)
+    expect(visible()).toEqual(["ses_b"])
+
+    f.sockets[0]!.events("ses_b", [{
+      id: "evt_archive_removed",
+      type: "session.archived",
+      created: 20,
+      sourceEpoch: fixtureSourceEpoch,
+      durable: { aggregateID: "ses_b", seq: 2, version: 2 },
+      data: { sessionID: "ses_b", removed: true },
+    }])
+    await f.advance(0)
+    expect(visible()).toEqual([])
+    expect(f.store.state().selectedSessionInfo).toMatchObject({ id: "ses_b", archived: true, removed: true })
+    expect(f.store.state().view).toMatchObject({ id: "ses_b", archived: true, removed: true })
+    expect(f.store.queryClient.getQueryState(remoteKeys.workspaces(scope))?.isInvalidated).toBe(true)
+    expect(f.store.queryClient.getQueryState(remoteKeys.projectCandidates(scope, ""))?.isInvalidated).toBe(true)
+
+    f.sockets[0]!.events("ses_b", [{
+      id: "evt_archive_plain",
+      type: "session.archived",
+      created: 21,
+      sourceEpoch: fixtureSourceEpoch,
+      durable: { aggregateID: "ses_b", seq: 3, version: 2 },
+      data: { sessionID: "ses_b", removed: false },
+    }])
+    await f.advance(0)
+    expect(visible()).toEqual([])
+    expect(f.store.state().selectedSessionInfo).toMatchObject({ id: "ses_b", archived: true, removed: true })
+
+    f.sockets[0]!.control({ case: "status", value: { running: [], attention: [] } })
+    f.sockets[0]!.control({ case: "inventoryInvalidated", value: {} })
+    await f.advance(0)
+    await f.discover(workspace)
+    await f.list(workspace)
+    expect(visible()).toEqual([])
+
+    f.store.refreshSessions()
+    await f.advance(0)
+    await f.discover(workspace)
+    await f.list(workspace)
+    expect(visible()).toEqual([])
+
+    f.sockets[0]!.events("ses_b", [{
+      id: "evt_unarchive",
+      type: "session.unarchived",
+      created: 22,
+      sourceEpoch: fixtureSourceEpoch,
+      durable: { aggregateID: "ses_b", seq: 4, version: 2 },
+      data: { sessionID: "ses_b" },
+    }])
+    await f.advance(0)
+    expect(f.store.state().selectedSessionInfo).toMatchObject({ id: "ses_b", archived: false, removed: false })
+    expect(visible()).toEqual(["ses_b"])
+  } finally { f.cleanup() }
+})
+
+test("a stale session.list resolving after session.archived never resurrects ses_b", async () => {
+  const f = heldInventory()
+  try {
+    await f.advance(0)
+    await f.discover(workspace)
+    await f.list(workspace, "ses_a", "ses_b")
+    await f.store.selectSession("ses_b")
+    await f.flushMicrotasks()
+    const visible = () => f.store.state().sessions.filter(row => !row.archived).map(row => row.id)
+    expect(visible()).toEqual(["ses_a", "ses_b"])
+
+    f.store.refreshSessions()
+    await f.advance(0)
+    await f.discover(workspace)
+    expect(f.pages.length).toBe(1)
+    const staleList = f.pages.shift()!
+
+    f.sockets[0]!.events("ses_b", [{
+      id: "evt_archive_during_list",
+      type: "session.archived",
+      created: 30,
+      sourceEpoch: fixtureSourceEpoch,
+      durable: { aggregateID: "ses_b", seq: 2, version: 2 },
+      data: { sessionID: "ses_b", removed: false },
+    }])
+    await f.advance(0)
+    expect(visible()).toEqual(["ses_a"])
+
+    staleList.peer.result(staleList.dispatch, sessionPage("ses_a", "ses_b"))
+    await f.advance(0)
+    expect(visible()).toEqual(["ses_a"])
+    expect(f.store.state().selectedSessionInfo).toMatchObject({ id: "ses_b", archived: true })
+  } finally { f.cleanup() }
+})
+
+test("undoing an archive while an older session.get reconcile is pending keeps ses_b restored", async () => {
+  let holdGets = false
+  const f = heldInventoryWithIndexNotices({ holdGet: (id) => holdGets && id === "ses_b" })
+  try {
+    await f.advance(0)
+    await f.discover(workspace)
+    await f.list(workspace, "ses_a")
+    await f.store.selectSession("ses_b")
+    await f.advance(0)
+    holdGets = true
+    f.store.refreshSessions()
+    await f.advance(0)
+    await f.discover(workspace)
+    await f.list(workspace, "ses_a")
+    expect(f.gets.length).toBe(1)
+    const staleReconcile = f.gets.shift()!
+    expect((await f.store.archiveSession("ses_b", true)).status).toBe("ok")
+    await f.advance(0)
+    expect(staleReconcile.peer.cancelled.has(staleReconcile.dispatch.requestID)).toBe(true)
+    expect(f.store.state().selectedSessionInfo).toMatchObject({ id: "ses_b", archived: true })
+    expect(f.store.state().selectedSessionInfo?.removed).not.toBe(true)
+    await f.discover(workspace)
+    const stalePreUndoList = f.pages.shift()!
+    expect(stalePreUndoList.workspace).toBe(workspace.id)
+    expect((await f.store.restoreSession("ses_b")).status).toBe("ok")
+    await f.advance(0)
+    stalePreUndoList.peer.result(stalePreUndoList.dispatch, {
+      data: {
+        data: [fixtureSession("ses_a"), { ...fixtureSession("ses_b"), time: { ...fixtureSession("ses_b").time, archived: 20 } }],
+        cursor: {},
+      },
+    })
+    await f.advance(0)
+    expect(f.store.state().transport.kind).toBe("open")
+    expect(f.store.state().connection.kind).not.toBe("error")
+    expect(f.store.state().selectedSessionInfo).toMatchObject({ id: "ses_b", archived: false, removed: false })
+
+    f.store.refreshSessions()
+    await f.advance(0)
+    await f.discover(workspace)
+    const restoredList = f.pages.shift()!
+    expect(restoredList.workspace).toBe(workspace.id)
+    restoredList.peer.result(restoredList.dispatch, {
+      data: {
+        data: [fixtureSession("ses_a"), fixtureSession("ses_b")],
+        cursor: {},
+      },
+    })
+    await f.advance(0)
+    expect(f.store.state().transport.kind).toBe("open")
+    expect(f.store.state().connection.kind).not.toBe("error")
+    expect(f.store.state().selectedSessionInfo).toMatchObject({ id: "ses_b", archived: false })
+    expect(f.store.state().selectedSessionInfo?.removed).not.toBe(true)
+    expect(f.store.state().sessions.filter(row => !row.archived).map(row => row.id)).toEqual(["ses_a", "ses_b"])
+  } finally { f.cleanup() }
+})
+
+test("a buffered session.archived event arriving during session.snapshot is not reverted by stale headInfo", async () => {
+  const f = heldInventoryWithIndexNotices({ holdSnapshot: (id) => id === "ses_b" })
+  try {
+    await f.advance(0)
+    await f.discover(workspace)
+    await f.list(workspace, "ses_b")
+    const select = f.store.selectSession("ses_b")
+    await f.advance(0)
+    expect(f.snapshots).toHaveLength(1)
+    const pendingSnapshot = f.snapshots.shift()!
+    f.sockets[0]!.events("ses_b", [{
+      id: "evt_archive_during_snapshot",
+      type: "session.archived",
+      created: 40,
+      sourceEpoch: fixtureSourceEpoch,
+      durable: { aggregateID: "ses_b", seq: 2, version: 2 },
+      data: { sessionID: "ses_b", removed: true },
+    }])
+    await f.advance(0)
+    const baseSnapshot = fixtureSnapshot("ses_b")
+    pendingSnapshot.peer.result(pendingSnapshot.dispatch, {
+      data: {
+        ...baseSnapshot.data,
+        session: { ...baseSnapshot.data.session, archived: false, removed: false },
+      },
+    })
+    await select
+    await f.advance(0)
+    expect(f.store.state().selectedSessionInfo).toMatchObject({ id: "ses_b", archived: true, removed: true })
+    expect(f.store.state().view).toMatchObject({ id: "ses_b", archived: true, removed: true })
+    expect(f.store.state().sessions.filter(row => !row.archived).map(row => row.id)).toEqual([])
+  } finally { f.cleanup() }
+})
+
+test("second-client INDEX_NOTICE_SESSION_LIFECYCLE hides an archived session immediately without a live session event and restores on unarchive", async () => {
+  const f = heldInventoryWithIndexNotices()
+  try {
+    await f.advance(0)
+    await f.discover(workspace)
+    await f.list(workspace, "ses_a", "ses_b")
+    await f.store.selectSession("ses_b")
+    await f.flushMicrotasks()
+    const visible = () => f.store.state().sessions.filter(row => !row.archived).map(row => row.id)
+    expect(visible()).toEqual(["ses_a", "ses_b"])
+
+    f.emitIndexNotice({
+      kind: IndexNoticeKind.INDEX_NOTICE_SESSION_LIFECYCLE,
+      sessionId: "ses_b",
+      eventType: "session.archived.2",
+      updatedMs: 20n,
+    })
+    await f.advance(0)
+    expect(visible()).toEqual(["ses_a"])
+    expect(f.store.state().selectedSessionInfo).toMatchObject({ id: "ses_b", archived: true })
+    expect(f.store.state().view).toMatchObject({ id: "ses_b", archived: true })
+
+    f.sockets[0]!.control({ case: "status", value: { running: [], attention: [] } })
+    f.sockets[0]!.control({ case: "inventoryInvalidated", value: {} })
+    await f.advance(0)
+    await f.discover(workspace)
+    await f.list(workspace, "ses_a")
+    expect(visible()).toEqual(["ses_a"])
+
+    f.store.refreshSessions()
+    await f.advance(0)
+    await f.discover(workspace)
+    await f.list(workspace, "ses_a")
+    expect(visible()).toEqual(["ses_a"])
+
+    f.emitIndexNotice({
+      kind: IndexNoticeKind.INDEX_NOTICE_SESSION_LIFECYCLE,
+      sessionId: "ses_b",
+      eventType: "session.unarchived.2",
+      updatedMs: 25n,
+    })
+    await f.advance(0)
+    expect(f.store.state().selectedSessionInfo).toMatchObject({ id: "ses_b", archived: false, removed: false })
+    await f.advance(750)
+    if (f.groups.length > 0) await f.discover(workspace)
+    if (f.pages.length > 0) await f.list(workspace, "ses_a", "ses_b")
+    expect(visible()).toEqual(["ses_a", "ses_b"])
+  } finally { f.cleanup() }
+})
+
+test("legacy inventory refresh reconciles an omitted open root via session.get without resurrecting archived sessions or dropping active paginated roots", async () => {
+  let archivedB = false
+  let omitA = false
+  const f = storeTracksFixture({
+    respond(request, dispatch, peer) {
+      if (request.operation === "workspace.list" && request.input?.sessionsOnly === true) {
+        peer.result(dispatch, { data: [workspace] })
+        return true
+      }
+      if (request.operation === "session.list" && request.input?.workspace === workspace.id) {
+        const ids = [
+          ...(omitA ? [] : ["ses_a"]),
+          ...(archivedB ? [] : ["ses_b"]),
+        ]
+        peer.result(dispatch, sessionPage(...ids))
+        return true
+      }
+      if (request.operation === "session.get" && request.sessionID === "ses_b") {
+        peer.result(dispatch, {
+          data: archivedB
+            ? { ...fixtureSession("ses_b"), time: { created: 1, updated: 30, archived: 30, removed: 30 } }
+            : fixtureSession("ses_b"),
+        })
+        return true
+      }
+      if (request.operation === "session.get" && request.sessionID === "ses_a") {
+        peer.result(dispatch, { data: fixtureSession("ses_a") })
+        return true
+      }
+      return false
+    },
+  })
+  try {
+    await f.advance(0)
+    const visible = () => f.store.state().sessions.filter(row => !row.archived).map(row => row.id)
+    expect(visible()).toEqual(["ses_a", "ses_b"])
+    await f.store.selectSession("ses_b")
+    await f.advance(0)
+
+    archivedB = true
+    f.sockets[0]!.control({ case: "inventoryInvalidated", value: {} })
+    await f.advance(0)
+    expect(visible()).toEqual(["ses_a"])
+    expect(f.store.state().selectedSessionInfo).toMatchObject({ id: "ses_b", archived: true, removed: true })
+
+    f.sockets[0]!.control({ case: "status", value: { running: [], attention: [] } })
+    f.store.refreshSessions()
+    await f.advance(0)
+    expect(visible()).toEqual(["ses_a"])
+
+    await f.store.selectSession("ses_a")
+    await f.advance(0)
+    omitA = true
+    f.store.refreshSessions()
+    await f.advance(0)
+    expect(visible()).toEqual(["ses_a"])
+    expect(f.sockets[0]!.failures).toEqual([])
+  } finally { f.cleanup() }
+})
+
 test("reviewed evidence holds an uncertain admission across recovery and refuses stale manual retry", async () => {
   const ref = { sessionID: "ses_a", messageID: "msg_test", eventID: "tool:check", label: "Tests", excerpt: "exit 1", source: "failed" }
   const text = (await evidencePrompt("ses_a", "Why?", [ref], [ref]))!
@@ -546,6 +971,93 @@ test("open-connection unknown prompt admission holds in admitting without auto-r
     await f.advance(0)
     expect(submitted).toEqual([id, id])
     expect(pending()).toBeUndefined()
+  } finally { f.cleanup() }
+})
+
+test("#134 loss before prompt send holds the message out of sending and never auto-sends on reconnect", async () => {
+  const submitted: string[] = []
+  const f = storeTracksFixture({ respond: (request, dispatch, peer) => {
+    if (request.operation !== "session.prompt") return false
+    submitted.push(String(request.input?.id))
+    peer.result(dispatch, { data: { id: request.input?.id } })
+    return true
+  } })
+  try {
+    await f.flushMicrotasks()
+    const selecting = f.store.selectSession("ses_a")
+    await f.advance(0)
+    await selecting
+    f.sockets[0]!.drop(1012, "EPOCH:agent-lost")
+    await f.advance(0)
+    expect(await f.store.sendPrompt({ text: "Lost before send", delivery: "steer" })).toBe(true)
+    await f.advance(0)
+    const id = f.store.state().mutations.find((entry) => entry.kind === "prompt")?.id
+    expect(id).toBeDefined()
+    const pending = () => f.store.state().mutations.find((entry) => entry.id === id)
+    expect(pending()?.state).toBe("failed")
+    expect(pending()?.phase).toBe("preparing")
+    expect(promptReceipt(undefined, "steer", pending()).state).toBe("failed")
+    expect(submitted).toEqual([])
+
+    await f.advance(100)
+    f.sockets[1]!.open()
+    await f.advance(5000)
+    expect(submitted).toEqual([])
+    expect(pending()?.state).toBe("failed")
+    expect(pending()?.phase).toBe("preparing")
+
+    await f.store.retryMutation(id!)
+    await f.advance(0)
+    expect(submitted).toEqual([id!])
+  } finally { f.cleanup() }
+})
+
+test("#134 loss during preparation holds the message out of sending and never auto-sends on reconnect", async () => {
+  const submitted: string[] = []
+  let agentCalls = 0
+  let dropOnAgent = true
+  const f = storeTracksFixture({ respond: (request, dispatch, peer) => {
+    if (request.operation === "session.switchAgent") {
+      agentCalls += 1
+      if (dropOnAgent) {
+        peer.drop(1012, "EPOCH:agent-lost")
+        return true
+      }
+      peer.result(dispatch, { data: { ok: true } })
+      return true
+    }
+    if (request.operation !== "session.prompt") return false
+    submitted.push(String(request.input?.id))
+    peer.result(dispatch, { data: { id: request.input?.id } })
+    return true
+  } })
+  try {
+    await f.flushMicrotasks()
+    const selecting = f.store.selectSession("ses_a")
+    await f.advance(0)
+    await selecting
+    expect(await f.store.sendPrompt({ text: "Lost during prep", delivery: "steer", agent: "build" })).toBe(true)
+    await f.advance(0)
+    expect(agentCalls).toBe(1)
+    expect(submitted).toEqual([])
+    const id = f.store.state().mutations.find((entry) => entry.kind === "prompt")?.id
+    expect(id).toBeDefined()
+    const pending = () => f.store.state().mutations.find((entry) => entry.id === id)
+    expect(pending()?.state).toMatch(/^(failed|unknown)$/)
+    expect(pending()?.phase).toBe("preparing")
+    expect(promptReceipt(undefined, "steer", pending()).state).toMatch(/^(failed|unknown)$/)
+
+    dropOnAgent = false
+    await f.advance(100)
+    f.sockets[1]!.open()
+    await f.advance(5000)
+    expect(agentCalls).toBe(1)
+    expect(submitted).toEqual([])
+
+    await f.store.retryMutation(id!)
+    await f.advance(0)
+    expect(agentCalls).toBe(2)
+    expect(submitted).toEqual([id!])
   } finally { f.cleanup() }
 })
 

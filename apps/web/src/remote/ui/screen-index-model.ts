@@ -410,6 +410,10 @@ export function isSurfaceScreenNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && ((value >= 81 && value <= 87) || value === 112 || value === 115 || value === 116)
 }
 
+export function isCoordinationSuiteScreenNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 81 && value <= 86
+}
+
 export function isFilesScreenNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 96 && value <= 100
 }
@@ -423,6 +427,9 @@ export function shouldShowOpsNav(state: {
   readonly settingsVisible: boolean
   readonly floorDesks: boolean
   readonly usageActive: boolean
+  readonly sessionsActive?: boolean
+  readonly workspacesActive?: boolean
+  readonly projectsActive?: boolean
   readonly reviewAt?: number
 }): boolean {
   return (
@@ -430,6 +437,11 @@ export function shouldShowOpsNav(state: {
     !state.settingsVisible &&
     !state.floorDesks &&
     !state.usageActive &&
+    !state.sessionsActive &&
+    !state.workspacesActive &&
+    !state.projectsActive &&
+    state.reviewAt !== 71 &&
+    !isCoordinationSuiteScreenNumber(state.reviewAt) &&
     !isFilesScreenNumber(state.reviewAt) &&
     !isUsageReportScreenNumber(state.reviewAt)
   )

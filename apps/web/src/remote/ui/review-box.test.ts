@@ -44,3 +44,23 @@ test("review-box.tsx exposes View diff, Escape back, list Arrow/Home/End navigat
   expect(source).not.toContain('items().find((item) => item.itemID === id)!')
   expect(source).toContain("inFlight")
 })
+
+test("filterDecisionHistory separates verified manual and decision-model records and excludes coordinator, unrecorded and closed rows", async () => {
+  const { filterDecisionHistory } = await import("./review-box")
+  const entries = [
+    { sessionID: "ses_1", requestID: "req_auto", created: 100, reply: "once" as const, decidedBy: "decision-model" as const },
+    { sessionID: "ses_1", requestID: "req_manual", created: 150, reply: "once" as const, decidedBy: "manual" as const },
+    { sessionID: "ses_1", requestID: "req_coord", created: 200, reply: "always" as const, decidedBy: "coordinator" as const },
+    { sessionID: "ses_1", requestID: "req_unrecorded", created: 300, reply: "reject" as const },
+    { sessionID: "ses_1", requestID: "req_expired", created: 400, reply: "reject" as const, closed: "expired" as const },
+    { sessionID: "ses_1", requestID: "req_cancelled", created: 500, reply: "reject" as const, closed: "cancelled" as const, decidedBy: "manual" as const },
+  ]
+  expect(filterDecisionHistory(entries, "all").map((entry) => entry.requestID)).toEqual(["req_auto", "req_manual", "req_coord", "req_unrecorded", "req_expired", "req_cancelled"])
+  expect(filterDecisionHistory(entries, "automatic").map((entry) => entry.requestID)).toEqual(["req_auto"])
+  expect(filterDecisionHistory(entries, "manual").map((entry) => entry.requestID)).toEqual(["req_manual"])
+})
+
+test("standalone team-review surface declares the team-panel container so responsive split and back button rules apply", () => {
+  const css = readFileSync(join(import.meta.dir, "team-view.css"), "utf8")
+  expect(css).toMatch(/\.review-box\[data-suite-surface="team-review"\]\s*\{[^}]*container:\s*team-panel\s*\/\s*inline-size/)
+})

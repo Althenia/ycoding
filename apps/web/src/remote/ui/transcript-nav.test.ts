@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { declarationsWhere, readStylesheet } from "../../styles/css-rules"
-import { estimateRowHeight, rowKey } from "./transcript-nav"
+import { estimateRowHeight, isProgrammaticScrollEcho, nextRestoreSettle, rowKey } from "./transcript-nav"
 import { folioSummary, followState, navigationTargets, pillClearance, promptPreview, promptTicks, promptsInView, sameSet } from "./transcript-rail"
 
 test("Atelier Focus map gains a quiet sheet edge and emphasizes the current prompt without recoloring it on hover", async () => {
@@ -115,4 +115,18 @@ test("lifts the jump pill above the nearest overlapping control and leaves it in
   expect(pillClearance(pill, [{ left: 0, right: 600, top: 480, bottom: 520 }])).toBe(0)
   expect(pillClearance(pill, [{ left: 650, right: 720, top: 480, bottom: 520 }])).toBe(28)
   expect(pillClearance(pill, [{ left: 650, right: 720, top: 600, bottom: 640 }])).toBe(0)
+})
+
+test("nextRestoreSettle writes when drift exceeds 1px, waits for two settled frames, and stops at the frame budget", () => {
+  expect(nextRestoreSettle({ drift: 76, stable: 1, frames: 8 })).toEqual({ write: true, stable: 0, done: false })
+  expect(nextRestoreSettle({ drift: 0.5, stable: 0, frames: 7 })).toEqual({ write: false, stable: 1, done: false })
+  expect(nextRestoreSettle({ drift: -1, stable: 1, frames: 6 })).toEqual({ write: false, stable: 2, done: true })
+  expect(nextRestoreSettle({ drift: 76, stable: 0, frames: 1 })).toEqual({ write: true, stable: 0, done: true })
+})
+
+test("isProgrammaticScrollEcho ignores delayed native scroll events at the restored offset so clamped restores stay unpinned", () => {
+  expect(isProgrammaticScrollEcho(724, 724)).toBe(true)
+  expect(isProgrammaticScrollEcho(724.4, 724)).toBe(true)
+  expect(isProgrammaticScrollEcho(725, 724)).toBe(false)
+  expect(isProgrammaticScrollEcho(724, undefined)).toBe(false)
 })

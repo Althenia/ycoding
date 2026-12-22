@@ -25,6 +25,7 @@ pub(crate) enum Command {
     ApprovalAuto,
     Approval,
     Reviews,
+    DecisionHistory,
     Pending,
     RetrySend,
     DiscardSend,
@@ -1022,6 +1023,17 @@ const ENTRIES: &[Entry] = &[
         &[],
         "⌃x r",
         Scope::Session,
+    ),
+    described(
+        entry(
+            Command::DecisionHistory,
+            "Decision history",
+            "Session",
+            &["decision-history"],
+            "",
+            Scope::Session,
+        ),
+        "Inspect immutable decision outcomes, sources, timestamps and scope",
     ),
     entry(
         Command::Approval,

@@ -60,11 +60,15 @@
 .mg-note code { font:450 12px/1.4 var(--yc-font-mono); }
 .mg-actions { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
 .mg-empty { margin:0; padding:20px 0; color:var(--pref-soft); font:440 14px/1.5 var(--yc-font-sans); }
+.mg-chart { inline-size:100%; block-size:64px; display:block; }
+.mg-chart polyline { fill:none; stroke:var(--yc-accent-graphic); stroke-width:2; stroke-linecap:round; stroke-linejoin:round; vector-effect:non-scaling-stroke; }
 @media (hover: hover) {
   .mg-card:hover, .mg-row:hover, .mg-filters button:hover { background:var(--pref-rule); }
 }
 @media (max-width: 760px) {
   .mg-row { flex-wrap:wrap; }
+  .mg-row:not(.mg-row--roomy) > .mg-row__copy { flex:1 1 calc(100% - 46px); }
+  .mg-row:not(.mg-row--roomy) > .mg-row__meta { inline-size:100%; text-align:start; }
   .mg-detail dl { grid-template-columns:minmax(0, 1fr); gap:2px; }
   .mg-detail dt { margin-block-start:8px; }
 }

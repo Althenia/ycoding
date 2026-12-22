@@ -1,5 +1,7 @@
 .quick-dock.companion { display:flex; flex-direction:column; min-inline-size:0; padding:0; gap:0; color:var(--yc-ink); background:var(--yc-plane-sheet); }
 .quick-dock > header, .quick-dock > nav, .quick-dock__session, .quick-dock__row { display:flex; align-items:center; justify-content:space-between; gap:var(--yc-space-2); }
+.quick-dock__tools { display:flex; align-items:center; gap:var(--yc-space-1); }
+.quick-dock__status { position:absolute; inline-size:1px; block-size:1px; margin:-1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
 .quick-dock > header { padding-inline:var(--yc-space-5); min-block-size:70px; }
 .quick-dock h2, .quick-dock h3 { margin:0; font-size:var(--yc-size-lg); font-weight:600; }
 .quick-dock h3 { margin-block:var(--yc-space-6) var(--yc-space-2); font-size:var(--yc-size-md); }

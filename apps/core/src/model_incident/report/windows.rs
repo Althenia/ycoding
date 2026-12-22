@@ -295,6 +295,71 @@ mod tests {
     }
 
     #[compio::test]
+    async fn isolation_incident_report_retries_when_superseded_before_deadline() {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([66; 16], 1),
+        )
+        .unwrap();
+        store
+            .submit(|tx| {
+                PointTable::put(
+                    tx,
+                    &Point {
+                        time_created: 2,
+                        id: "inc_initial".into(),
+                        kind: KIND_FALLBACK,
+                        provider_id: "provider".into(),
+                        model_id: "model".into(),
+                        agent: "agent".into(),
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let service = Service::new(store.client());
+        let prior = service.reports.ready().await.unwrap();
+        let input = ReportInput {
+            group: ycoding_schema::model_incident::Group("agent".into()),
+            from: Some(1),
+            to: Some(4),
+            offset: None,
+            limit: None,
+        };
+        let mut report = std::pin::pin!(service.report(input));
+        service.reports.with_updates_held(|| {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(report.as_mut().poll(&mut cx).is_pending());
+            store
+                .submit(|tx| {
+                    PointTable::put(
+                        tx,
+                        &Point {
+                            time_created: 3,
+                            id: "inc_concurrent".into(),
+                            kind: KIND_FALLBACK,
+                            provider_id: "provider".into(),
+                            model_id: "model".into(),
+                            agent: "agent".into(),
+                        },
+                    )
+                })
+                .unwrap()
+                .wait()
+                .unwrap();
+        });
+        let next = service.reports.ready().await.unwrap();
+        assert!(!Arc::ptr_eq(&prior, &next));
+        let result = report
+            .await
+            .expect("superseded report should retry with next ready index");
+        assert_eq!(result.groups.get(), 1);
+        assert_eq!(result.rows[0].fallbacks.get(), 2);
+    }
+
+    #[compio::test]
     async fn isolation_incident_deep_all_time_page_does_not_copy_the_ranking() {
         let store = Store::disposable(
             Options::core(),

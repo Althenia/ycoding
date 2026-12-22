@@ -307,6 +307,19 @@ pub(super) async fn run(
                 room.phase = "left".into();
                 room.partial_transcript = None;
                 room.speaking_enabled = false;
+                let meeting_id = room.meeting_id.clone().unwrap_or_default();
+                let session_id = room.session_id.clone();
+                let title = room.title.clone().unwrap_or_else(|| "Meeting recap".into());
+                live.meeting.selected_recent = Some(crate::meeting::Recent {
+                    meeting_id,
+                    session_id,
+                    title,
+                    status: "stopped".into(),
+                    created_at: "Today".into(),
+                    updated_at: "Now".into(),
+                    elapsed_ms: Some(32_000),
+                });
+                live.meeting.recent_notes = live.meeting.notes.clone();
                 refresh(cx, live.clone())?;
                 if probe("meeting-leave").is_some() {
                     return Err("Leave did not settle".into());
@@ -328,17 +341,57 @@ pub(super) async fn run(
             }
             anchor = input;
         }
-        if anchor.is_none()
-            || anchor != probe("composer-input")
-            || !handle
-                .update(cx, |root, _, _| {
-                    let desktop = root.0.as_ref().unwrap();
-                    desktop.composer.text() == DRAFT
-                        && desktop.state.meeting.session()
-                            == desktop.state.chat.selected_session.as_deref()
-                })
-                .map_err(|e| e.to_string())?
-        {
+        let private_ok = handle
+            .update(cx, |root, _, _| {
+                let desktop = root.0.as_ref().unwrap();
+                desktop.composer.text() == DRAFT
+                    && desktop.state.meeting.session()
+                        == desktop.state.chat.selected_session.as_deref()
+            })
+            .map_err(|e| e.to_string())?;
+        if id == "leave" {
+            if probe("meeting-recap-summary").is_none() {
+                return Err("Leave did not open centered recap".into());
+            }
+            let summary = probe("meeting-recap-summary").unwrap();
+            let notes =
+                probe("meeting-notes-pane").ok_or("Leave recap missing meeting-notes-pane")?;
+            let ask = probe("meeting-recap-ask-bar")
+                .ok_or("Leave recap missing meeting-recap-ask-bar")?;
+            if ask[0] < notes[0] - 1. || ask[0] + ask[2] > notes[0] + notes[2] + 1. {
+                return Err(format!(
+                    "Recap ask bar not contained in right notes pane: ask={ask:?} notes={notes:?}"
+                ));
+            }
+            if notes[0] >= summary[0] + summary[2] - 1. {
+                let gap = notes[0] - (summary[0] + summary[2]);
+                if (gap - 46.).abs() > 2. {
+                    return Err(format!("Recap wide column gap expected 46px, got {gap}"));
+                }
+                if summary[2] <= notes[2] {
+                    return Err(format!(
+                        "Recap wide summary column should exceed right notes column: summary={} notes={}",
+                        summary[2], notes[2]
+                    ));
+                }
+            }
+            for forbidden in [
+                "meeting-open-recap",
+                "meeting-transcript",
+                "meeting-speak",
+                "meeting-voice-tab",
+                "meeting-another",
+                "meeting-join",
+                "meeting-url",
+            ] {
+                if probe(forbidden).is_some() {
+                    return Err(format!("Leave exposed {forbidden}"));
+                }
+            }
+            if !private_ok {
+                return Err(format!("Private work changed at {id}"));
+            }
+        } else if anchor.is_none() || anchor != probe("composer-input") || !private_ok {
             return Err(format!("Private work changed at {id}"));
         }
     }

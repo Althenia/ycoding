@@ -2,7 +2,7 @@ use ycoding_store::{
     Catalog, Metadata, Options, Store, TableDeclaration, analytics, project, session,
 };
 
-const CATALOG: Catalog = Catalog::new(
+pub const CATALOG: Catalog = Catalog::new(
     1,
     &[
         TableDeclaration::of::<project::ProjectTable>(),
@@ -83,32 +83,30 @@ const CATALOG: Catalog = Catalog::new(
 mod record;
 pub use record::record;
 
+pub fn seed(tx: &mut ycoding_store::Write<'_>) -> Result<(), ycoding_store::Error> {
+    project::ProjectTable::insert(
+        tx,
+        &project::Project {
+            id: "prj_one".into(),
+            worktree: "/project".into(),
+            vcs: None,
+            name: None,
+            icon_url: None,
+            icon_url_override: None,
+            icon_color: None,
+            time_created: 1,
+            time_updated: 1,
+            time_initialized: None,
+            sandboxes: vec![],
+            commands: None,
+        },
+    )?;
+    session::SessionTable::insert(tx, &record("ses_one"))?;
+    session::SessionTable::insert(tx, &record("ses_two"))
+}
+
 pub fn store() -> Store {
     let store = Store::disposable(Options::core(), CATALOG, Metadata::new([7; 16], 1)).unwrap();
-    store
-        .submit(|tx| {
-            project::ProjectTable::insert(
-                tx,
-                &project::Project {
-                    id: "prj_one".into(),
-                    worktree: "/project".into(),
-                    vcs: None,
-                    name: None,
-                    icon_url: None,
-                    icon_url_override: None,
-                    icon_color: None,
-                    time_created: 1,
-                    time_updated: 1,
-                    time_initialized: None,
-                    sandboxes: vec![],
-                    commands: None,
-                },
-            )?;
-            session::SessionTable::insert(tx, &record("ses_one"))?;
-            session::SessionTable::insert(tx, &record("ses_two"))
-        })
-        .unwrap()
-        .wait()
-        .unwrap();
+    store.submit(seed).unwrap().wait().unwrap();
     store
 }

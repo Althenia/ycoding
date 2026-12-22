@@ -74,6 +74,17 @@ function microphoneMessage(cause: unknown) {
   return "Cannot open the microphone. Check your device, then try again."
 }
 
+export function playVoiceTransitionCue(
+  kind: VoiceSessionState["kind"],
+  previous: VoiceSessionState["kind"] | undefined,
+  cue: "glass" | "felt" | "off",
+  play: (cue: "glass" | "felt" | "off", moment: "listen" | "done") => void,
+): void {
+  if (cue === "off" || previous === undefined) return
+  if (kind === "live" && previous === "connecting") play(cue, "listen")
+  if (kind === "idle" && previous === "live") play(cue, "done")
+}
+
 export function createVoiceSession(options: Options) {
   let state: VoiceSessionState = { kind: "idle" }
   let active: VoiceAttempt | undefined

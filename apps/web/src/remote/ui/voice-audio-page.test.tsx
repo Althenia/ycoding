@@ -345,3 +345,56 @@ test("both provider tabs show only advertised accounts and never their route tok
   expect(html).not.toContain(other.token)
   expect(html).toContain("Choose an account")
 })
+
+test("VoiceAudioPage provides independent Glass and Felt cue previews and disables all cue previews when Off is selected", async () => {
+  const page = await import("./voice-audio-page")
+  const preference = await import("../voice-preference")
+  const settings = await import("./voice-audio-settings")
+  const glassHtml = renderToString(() => page.VoiceAudioPage({
+    screen: 30,
+    initial: { ...preference.defaultVoicePreferences, cue: "glass" },
+  }))
+  expect(glassHtml).toContain('aria-label="Preview Glass cue"')
+  expect(glassHtml).toContain('aria-label="Preview Felt cue"')
+  expect(glassHtml).not.toContain('aria-label="Preview Glass cue" disabled')
+  expect(glassHtml).not.toContain('aria-label="Preview Felt cue" disabled')
+
+  const offHtml = renderToString(() => page.VoiceAudioPage({
+    screen: 30,
+    initial: { ...preference.defaultVoicePreferences, cue: "off" },
+  }))
+  expect(offHtml).toMatch(/aria-label="Preview Glass cue"[^>]*disabled/)
+  expect(offHtml).toMatch(/aria-label="Preview Felt cue"[^>]*disabled/)
+  expect(offHtml).toMatch(/aria-label="Preview Listen cue"[^>]*disabled/)
+  expect(offHtml).toMatch(/aria-label="Preview Pause cue"[^>]*disabled/)
+  expect(offHtml).toMatch(/aria-label="Preview Done cue"[^>]*disabled/)
+
+  expect(settings.buildCueRequest({ ...preference.defaultVoicePreferences, cue: "off" }, "cue:glass:listen", { cue: "glass", moment: "listen" })).toBeUndefined()
+  expect(settings.buildCueRequest({ ...preference.defaultVoicePreferences, cue: "off" }, "cue:felt:done", { cue: "felt", moment: "done" })).toBeUndefined()
+  expect(settings.buildCueRequest({ ...preference.defaultVoicePreferences, cue: "glass" }, "cue:felt:done", { cue: "felt", moment: "done" })).toEqual({
+    key: "cue:felt:done",
+    route: "cue",
+    cue: "felt",
+    moment: "done",
+  })
+})
+
+test("voicePreferences persists all three personas and all three sound cues including Off", async () => {
+  const preference = await import("../voice-preference")
+  const values = new Map<string, string>()
+  const storage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => { values.set(key, value) },
+    removeItem: (key: string) => { values.delete(key) },
+  }
+  for (const persona of ["direct", "guide", "coach"] as const) {
+    for (const cue of ["glass", "felt", "off"] as const) {
+      const next = { ...preference.defaultVoicePreferences, persona, cue }
+      expect(preference.saveVoicePreferences(storage, next, "rt-30")).toBe(true)
+      const restored = preference.readVoicePreferences(storage, "rt-30")
+      expect(restored.persona).toBe(persona)
+      expect(restored.cue).toBe(cue)
+    }
+  }
+  expect(preference.voiceSummaries({ ...preference.defaultVoicePreferences, cue: "off" }).live).toBe("Sounds off")
+})

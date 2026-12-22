@@ -2,7 +2,7 @@ use super::{
     autonomy,
     context_manifest::{ProtectedStateEntry, ProtectedStateSource},
     key,
-    orchestration::{self, Rendered, TEAM_VIEW_BYTES},
+    orchestration::{self, Rendered, TEAM_OBSERVATION_BYTES},
     prompt_cache::{canonical_json, sha256},
 };
 use std::ops::Bound;
@@ -229,7 +229,11 @@ fn render(
     .collect::<Vec<_>>()
     .join("\n\n");
     let team_view = (!tasks.is_empty() || shell_jobs.is_some()).then(|| {
-        orchestration::render_team_observation_with_shells(tasks, TEAM_VIEW_BYTES, shell_jobs)
+        orchestration::render_team_observation_with_shells(
+            tasks,
+            TEAM_OBSERVATION_BYTES,
+            shell_jobs,
+        )
     });
     let mut rendered = Message::system(text.as_str());
     rendered.volatile = true;

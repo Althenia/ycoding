@@ -73,7 +73,7 @@ fn shown(prefix: &str) -> Option<String> {
     })
 }
 
-fn visible(desktop: &Desktop, name: &str) -> Result<Option<[f32; 4]>, String> {
+pub(super) fn visible(desktop: &Desktop, name: &str) -> Result<Option<[f32; 4]>, String> {
     let rect = probe(name).ok_or_else(|| format!("Missing {name}"))?;
     if name.starts_with("board-scope-") {
         return Ok(Some(rect));

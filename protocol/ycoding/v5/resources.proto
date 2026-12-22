@@ -2381,6 +2381,7 @@ message Project_InventoryEntry {
   required uint64 sessions = 6 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/project.ts#Project.InventoryEntry" integer_min: "0" integer_max: "9007199254740991" }];
   required uint64 timeActive = 7 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/project.ts#Project.InventoryEntry" integer_min: "0" integer_max: "9007199254740991" }];
   required bool available = 8;
+  optional LosslessString branch = 9 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/project.ts#Project.InventoryEntry" utf16_min: 1 utf16_max: 255 }];
 }
 
 message ProjectInventoryResponse_cursor {

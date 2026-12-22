@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { compensatesSizeChange, sameKeys, selectionRowIndexes, withPinnedIndex, withPinnedIndexes } from "./virtual-rows"
+import { compensatesSizeChange, resolveRenderedKeys, sameKeys, selectionRowIndexes, withPinnedIndex, withPinnedIndexes } from "./virtual-rows"
 
 test("compares row keys by order and value", () => {
   expect(sameKeys(["a", "b"], ["a", "b"])).toBe(true)
@@ -161,4 +161,26 @@ test("selectionRowIndexes ignores unrelated and collapsed selections without rea
   } finally {
     f.restore()
   }
+})
+
+test("resolveRenderedKeys advances the active window while keeping a pinned anchor mounted in document order", () => {
+  const indexByKey = new Map(["m0", "m1", "m2", "m3", "m4", "m5"].map((key, index) => [key, index]))
+  expect(resolveRenderedKeys({
+    previous: ["m0", "m1", "m2"],
+    items: ["m3", "m4", "m5"],
+    indexByKey,
+    retain: false,
+    extras: [undefined, "m1"],
+  })).toEqual(["m1", "m3", "m4", "m5"])
+})
+
+test("resolveRenderedKeys retains the previous window while inactive and drops removed keys", () => {
+  const indexByKey = new Map(["m0", "m2", "m3", "m4"].map((key, index) => [key, index]))
+  expect(resolveRenderedKeys({
+    previous: ["m0", "m1", "m2"],
+    items: ["m3", "m4"],
+    indexByKey,
+    retain: true,
+    extras: ["m4", "m4", "missing"],
+  })).toEqual(["m0", "m2", "m4"])
 })

@@ -52,8 +52,10 @@ export function Tooltips(): JSX.Element {
       if (bubble?.contains(event.target)) { cancel(); return }
       const owner = event.target.closest<HTMLElement>("[data-tooltip]") ?? undefined
       const opening = event.type === "focusin" ? event.target.closest("dialog[data-modal-opening]") : null
-      if (event.type === "pointerover") hovered = owner
-      else {
+      if (event.type === "pointerover") {
+        hovered = owner
+        if (owner === dismissed) dismissed = undefined
+      } else {
         focused = owner
         if (opening && hovered && !opening.contains(hovered)) hovered = undefined
       }
@@ -74,8 +76,25 @@ export function Tooltips(): JSX.Element {
       leave()
     }
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || target() === undefined) return
-      dismissed = target()
+      const owner = target()
+      if (event.key !== "Escape" || owner === undefined) return
+      if (!owner.isConnected) {
+        close()
+        return
+      }
+      const ownerDialog = owner.closest("dialog[open]")
+      const source = event.target instanceof Element
+        ? event.target
+        : document.activeElement instanceof Element
+          ? document.activeElement
+          : null
+      const activeDialog = source?.closest("dialog[open]") ?? null
+      if (activeDialog !== ownerDialog) {
+        dismissed = owner
+        close()
+        return
+      }
+      dismissed = owner
       close()
       event.preventDefault()
       event.stopImmediatePropagation()

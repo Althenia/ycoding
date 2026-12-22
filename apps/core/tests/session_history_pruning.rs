@@ -1684,6 +1684,9 @@ async fn mandatory_recompaction_uses_the_same_checkpoint_after_prune_and_reopen(
         job: &anticipated,
         policy: &policy,
         helper_context_window: None,
+        context_window: 0,
+        token_ratio: 1.0,
+        overhead_tokens: 0,
         generate: None,
         live_state: Arc::new(|_| Ok(LiveState::default())),
     })
@@ -1726,6 +1729,9 @@ async fn mandatory_recompaction_uses_the_same_checkpoint_after_prune_and_reopen(
         job: &job,
         policy: &policy,
         helper_context_window: None,
+        context_window: 0,
+        token_ratio: 1.0,
+        overhead_tokens: 0,
         generate: None,
         live_state: Arc::new(|_| Ok(LiveState::default())),
     })

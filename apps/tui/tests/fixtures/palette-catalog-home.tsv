@@ -31,6 +31,7 @@ Integration	Refresh models and providers
 System	Open settings			/settings
 System	Telemetry: off	Toggle telemetry on this machine		
 System	View status		⌃x s	/status /monitor
+System	Plugins	Inspect installed plugins and supplied tools (read-only)		/plugins
 System	Pair device			/pair
 System	View debug info			/debug
 System	Switch theme		⌃x t	/themes

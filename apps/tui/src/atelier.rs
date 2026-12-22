@@ -409,7 +409,7 @@ pub(crate) fn top_bar(
             2 => {
                 let over =
                     (measure(&left) + measure(&tabs) + measure(&right) + 6).saturating_sub(width);
-                title_room = title_room.saturating_sub(over).max(12);
+                title_room = title_room.saturating_sub(over).max(1);
             }
             3 => show_cost = false,
             4 => {
@@ -785,6 +785,38 @@ fn status_keys(app: &App) -> Vec<Vec<Seg>> {
     items
 }
 
+fn compact_model(left: &mut [Vec<Seg>], over: usize) -> bool {
+    let Some(item) = left.iter_mut().find(|item| {
+        item.first()
+            .is_some_and(|seg| seg.intent == Some(Intent::Run(Command::Models)))
+            && item.len() >= 2
+    }) else {
+        return false;
+    };
+    if let Some((_, tail)) = item[1].text.trim_start_matches(' ').split_once('/')
+        && !tail.is_empty()
+    {
+        let shortened = format!(" {tail}");
+        item[1].text = shortened;
+        return true;
+    }
+    if item.len() > 2 {
+        item.pop();
+        return true;
+    }
+    let name = item[1].text.trim_start_matches(' ');
+    let have = terminal::cell_width(name);
+    let target = have.saturating_sub(over).max(6);
+    if target < have {
+        let trimmed = format!(" {}", terminal::trim_cells(name, target));
+        if terminal::cell_width(&trimmed) < terminal::cell_width(&item[1].text) {
+            item[1].text = trimmed;
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn footer(
     app: &App,
     (width, height): (usize, usize),
@@ -833,41 +865,165 @@ pub(crate) fn footer(
         );
     }
     let mut right = status_keys(app);
-    let span = |items: &[Vec<Seg>]| {
-        items.iter().map(|item| measure(item)).sum::<usize>()
-            + items.len().saturating_sub(1) * GAP.len()
+    let span = |items: &[Vec<Seg>], gap: usize| {
+        items.iter().map(|item| measure(item)).sum::<usize>() + items.len().saturating_sub(1) * gap
     };
-    let total = |left: &[Vec<Seg>], right: &[Vec<Seg>]| {
-        2 + span(left) + span(right) + usize::from(!left.is_empty() && !right.is_empty()) * 3
+    let total = |left: &[Vec<Seg>], right: &[Vec<Seg>], gap: usize| {
+        2 + span(left, gap)
+            + span(right, gap)
+            + usize::from(!left.is_empty() && !right.is_empty()) * gap
     };
     let full_access = chrome::execution_mode(app.approval()) == "full_access";
     let idle = |item: &Vec<Seg>| {
         item.first().is_some_and(|seg| {
-            matches!(seg.text.as_str(), "Goal off" | "Goal ?" | "defer off")
-                || (!full_access && seg.intent == Some(Intent::Run(Command::Sandbox)))
+            matches!(
+                seg.text.as_str(),
+                "Goal off" | "Goal ?" | "defer off" | "Approval: Always Ask" | "Approval: ?"
+            ) || (!full_access && seg.intent == Some(Intent::Run(Command::Sandbox)))
         })
     };
-    while total(&left, &right) > width {
-        if left.len() > 1 && !menu {
-            let at = left.iter().rposition(idle).unwrap_or_else(|| {
-                let last = left.len() - 1;
-                if full_access && left[last][0].intent == Some(Intent::Run(Command::Sandbox)) {
-                    last - 1
-                } else {
-                    last
-                }
-            });
-            left.remove(at);
-        } else if !menu
-            && !left.is_empty()
-            && matches!(right.as_slice(), [item] if matches!(item[0].intent, Some(Intent::Run(Command::Update))))
-        {
-            left.pop();
-        } else if !right.is_empty() {
-            right.remove(0);
-        } else if left.pop().is_none() {
+    let mandatory_safety = |item: &Vec<Seg>| {
+        item.first().is_some_and(|seg| {
+            (full_access && seg.intent == Some(Intent::Run(Command::Sandbox)))
+                || (seg.intent == Some(Intent::Run(Command::Approval)) && !idle(item))
+                || matches!(
+                    seg.intent,
+                    Some(Intent::Run(
+                        Command::Meetings | Command::Voice | Command::Interaction
+                    ))
+                )
+        })
+    };
+    let is_update = |item: &Vec<Seg>| {
+        item.first()
+            .is_some_and(|seg| seg.intent == Some(Intent::Run(Command::Update)))
+    };
+    let mut gap = GAP.len();
+    if width >= 140 && !menu && total(&left, &right, gap) > width {
+        gap = 1;
+        loop {
+            let used = total(&left, &right, gap);
+            if used <= width || !compact_model(&mut left, used - width) {
+                break;
+            }
+        }
+    }
+    loop {
+        let used = total(&left, &right, gap);
+        if used <= width {
             break;
         }
+        let over = used - width;
+        if left.len() > 1
+            && !menu
+            && let Some(at) = left.iter().rposition(idle)
+        {
+            left.remove(at);
+            continue;
+        }
+        if !menu
+            && width < 100
+            && let Some(at) = right.iter().position(|item| {
+                item.first()
+                    .is_some_and(|seg| seg.intent == Some(Intent::ToggleGraphics))
+            })
+        {
+            right.remove(at);
+            continue;
+        }
+        if !menu && gap > 1 && left.len() + right.len() > 1 {
+            gap = 1;
+            continue;
+        }
+        if !menu && compact_model(&mut left, over) {
+            continue;
+        }
+        if !menu
+            && let Some(at) = right
+                .iter()
+                .position(|item| item.get(1).is_some_and(|seg| seg.text == " usage"))
+        {
+            right.remove(at);
+            continue;
+        }
+        if left.len() > 1
+            && !menu
+            && let Some(at) = left.iter().rposition(|item| {
+                item.first()
+                    .is_some_and(|seg| seg.intent == Some(Intent::Run(Command::Agents)))
+            })
+        {
+            left.remove(at);
+            continue;
+        }
+        if left.len() > 1
+            && !menu
+            && let Some(at) = left.iter().rposition(|item| !mandatory_safety(item))
+        {
+            left.remove(at);
+            continue;
+        }
+        if !menu
+            && let Some(at) = right.iter().position(|item| {
+                item.first()
+                    .is_some_and(|seg| seg.intent == Some(Intent::ToggleGraphics))
+            })
+        {
+            right.remove(at);
+            continue;
+        }
+        if !menu
+            && let Some(at) = right.iter().rposition(|item| {
+                item.first().is_some_and(|seg| {
+                    seg.text.starts_with("cache ") || seg.text.starts_with("ctx ")
+                })
+            })
+        {
+            right.remove(at);
+            continue;
+        }
+        if !menu && !left.is_empty() && matches!(right.as_slice(), [item] if is_update(item)) {
+            left.pop();
+            continue;
+        }
+        if !menu
+            && let Some(at) = right.iter().position(|item| {
+                !is_update(item)
+                    && !item
+                        .first()
+                        .is_some_and(|seg| seg.intent == Some(Intent::KeysPane))
+            })
+        {
+            right.remove(at);
+            continue;
+        }
+        if !menu
+            && let Some(at) = right.iter().position(|item| {
+                item.first()
+                    .is_some_and(|seg| seg.intent == Some(Intent::KeysPane))
+            })
+        {
+            right.remove(at);
+            continue;
+        }
+        if !right.is_empty() {
+            right.remove(0);
+            continue;
+        }
+        if !left.is_empty() {
+            let last = left.len() - 1;
+            let at = if full_access
+                && left.len() > 1
+                && left[last][0].intent == Some(Intent::Run(Command::Sandbox))
+            {
+                last - 1
+            } else {
+                last
+            };
+            left.remove(at);
+            continue;
+        }
+        break;
     }
     if width >= 120 && !menu {
         let controls = left
@@ -892,11 +1048,12 @@ pub(crate) fn footer(
         work.extend(right);
         right = work;
     }
+    let sep = if gap == GAP.len() { GAP } else { " " };
     let join = |items: Vec<Vec<Seg>>| {
         let mut segs = Vec::new();
         for (index, item) in items.into_iter().enumerate() {
             if index > 0 {
-                segs.push(seg(GAP, ink(TEXT), None));
+                segs.push(seg(sep, ink(TEXT), None));
             }
             segs.extend(item);
         }
@@ -1116,4 +1273,47 @@ pub(crate) fn max_text_rows(height: usize) -> usize {
     (height * 2 / 5)
         .saturating_sub(CARD_ROWS)
         .max(MIN_TEXT_ROWS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn app_with_title(title: &str, fresh: bool) -> App {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/tmp/ycoding/header-test".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses-73".into()),
+        );
+        app.online = true;
+        app.id = Some("ses-73".into());
+        app.fresh = fresh;
+        app.sheets.view = View::Focus;
+        app.transcript.info = json!({ "title": title });
+        app
+    }
+
+    #[test]
+    fn narrow_header_shortens_the_title_before_the_wordmark_and_keeps_tabs_and_mode() {
+        let ready = app_with_title("FixtureRenameCheck", true);
+        let (lines_80, _) = top_bar(&ready, (80, 24), 0, None);
+        let row_80 = lines_80[0].text.as_str();
+        assert!(row_80.contains("BOARD"), "{row_80:?}");
+        assert!(row_80.contains("FOCUS"), "{row_80:?}");
+        assert!(row_80.contains("TIMELINE"), "{row_80:?}");
+        assert!(row_80.contains("SANDBOXED"), "{row_80:?}");
+        assert!(row_80.starts_with(" YCoding   Fixtu…"), "{row_80:?}");
+
+        let syncing = app_with_title("FixtureRenameCheck", false);
+        let (lines_100, _) = top_bar(&syncing, (100, 30), 0, None);
+        let row_100 = lines_100[0].text.as_str();
+        assert!(row_100.contains("BOARD"), "{row_100:?}");
+        assert!(row_100.contains("FOCUS"), "{row_100:?}");
+        assert!(row_100.contains("TIMELINE"), "{row_100:?}");
+        assert!(row_100.contains("SANDBOXED"), "{row_100:?}");
+        assert!(row_100.contains("Synchronizing session…"), "{row_100:?}");
+    }
 }

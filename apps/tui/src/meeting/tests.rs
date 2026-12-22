@@ -276,7 +276,9 @@ fn room_notes_and_transcript_render_host_evidence_without_speaker_inference_or_f
     app.press(Key::Home, SIZE);
     let before = frame(&app);
     assert!(
-        before.contains("First\\u{1b}[0m") && !before.contains("microphone"),
+        before.contains("First\\u{1b}[0m")
+            && before.contains("You / microphone · a")
+            && !before.contains("Speaker"),
         "{before}"
     );
     let now = refresh_at(&app).unwrap();
@@ -333,7 +335,10 @@ fn changing_rooms_cannot_transfer_a_public_draft() {
     assert!(due(&mut app, Instant::now()).is_none());
     open(&mut app);
     let snapshot = take(&mut app, "meeting.snapshot");
-    assert_eq!(snapshot.call.request, json!({"query":{}}));
+    assert_eq!(
+        snapshot.call.request,
+        json!({"include_transcript_channels":true,"query":{}})
+    );
     let mut new = room("listening", 3);
     new["meeting_id"] = json!("meet_2");
     reply(&mut app, snapshot, new);
@@ -518,7 +523,10 @@ async fn lost_start() {
         let (result, (name, body)) =
             futures_util::join!(read.perform(&client), peer.answer(response));
         assert_eq!(name, "meeting.snapshot");
-        let mut expected = json!({"query":location_query()});
+        let mut expected = json!({
+            "include_transcript_channels": true,
+            "query": location_query(),
+        });
         if index > 0 {
             expected["meeting_id"] = json!("meet_1");
         }
@@ -1018,9 +1026,10 @@ fn transcript_channels_retain_provenance_only_for_same_segment_and_source() {
         }),
     );
 
-    press(&mut app, Item::Refresh);
-    let _snap = take(&mut app, "meeting.snapshot");
-    reply(&mut app, _snap, room("listening", 2));
+    let now = refresh_at(&app).unwrap();
+    let snap = due(&mut app, now).unwrap();
+    assert_eq!(snap.call.operation, "meeting.snapshot");
+    reply(&mut app, snap, room("listening", 2));
     let same = take(&mut app, "meeting.intelligence");
     reply(
         &mut app,

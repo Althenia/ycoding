@@ -305,6 +305,14 @@ pub fn guardrail_reply(reply: guardrail::Reply) -> i32 {
     }
 }
 
+pub fn guardrail_decided_by(decided_by: guardrail::DecidedBy) -> i32 {
+    match decided_by {
+        guardrail::DecidedBy::DecisionModel => 1,
+        guardrail::DecidedBy::Manual => 2,
+        guardrail::DecidedBy::Coordinator => 3,
+    }
+}
+
 pub fn guardrail_source(source: &guardrail::Source) -> v5::GuardrailSource {
     let (message_id, call_id) = source.identity();
     v5::GuardrailSource {

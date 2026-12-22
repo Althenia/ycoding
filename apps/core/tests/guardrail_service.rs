@@ -644,7 +644,7 @@ async fn an_approved_shell_review_waits_for_a_slot_and_cancelling_it_leaves_no_w
 }
 
 #[compio::test]
-async fn ordinary_reviews_carry_no_model_escalation_decision_attribution_or_status_history() {
+async fn ordinary_manual_replies_are_listed_as_manual_decisions_without_model_attribution() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
     let service = Guardrails::new(fixture.authority(), settings(), fixture.publisher());
@@ -681,10 +681,71 @@ async fn ordinary_reviews_carry_no_model_escalation_decision_attribution_or_stat
             replied.confidence,
             replied.grades
         ),
-        (None, None, None, None)
+        (Some(guardrail::DecidedBy::Manual), None, None, None)
     );
     let status = service.status(&root).unwrap();
-    assert_eq!((status.dismissals, status.decisions), (None, None));
+    assert_eq!(status.dismissals, None);
+    assert_eq!(
+        status
+            .decisions
+            .unwrap()
+            .iter()
+            .map(|decision| (decision.reply, decision.decided_by, decision.choice))
+            .collect::<Vec<_>>(),
+        vec![(
+            guardrail::Reply::Once,
+            Some(guardrail::DecidedBy::Manual),
+            None
+        )]
+    );
+}
+
+#[compio::test]
+async fn fresh_and_disabled_status_report_empty_decisions_cold_and_cached() {
+    let fixture = Fixture::default();
+    let root = fixture.session("ses_root", None, 0, false, None);
+    let enabled = Guardrails::new(fixture.authority(), settings(), fixture.publisher());
+    let cold = enabled.status(&root).unwrap();
+    assert_eq!((cold.dismissals, cold.decisions), (None, Some(vec![])));
+    let cached = enabled.status(&root).unwrap();
+    assert_eq!((cached.dismissals, cached.decisions), (None, Some(vec![])));
+
+    let disabled = Guardrails::new(
+        fixture.authority(),
+        Settings {
+            enabled: false,
+            ..settings()
+        },
+        fixture.publisher(),
+    );
+    let disabled_cold = disabled.status(&root).unwrap();
+    assert_eq!(
+        (disabled_cold.dismissals, disabled_cold.decisions),
+        (None, Some(vec![]))
+    );
+    let disabled_cached = disabled.status(&root).unwrap();
+    assert_eq!(
+        (disabled_cached.dismissals, disabled_cached.decisions),
+        (None, Some(vec![]))
+    );
+
+    let admission = enabled.assert(input(&root, "touch /other/file")).unwrap();
+    let request = admission.request.clone().unwrap();
+    enabled.cancel_request(&root, &request.id).unwrap();
+    assert!(matches!(
+        admission.wait.unwrap().await.unwrap(),
+        Err(Error::Corrected(_))
+    ));
+    let populated_cold = Guardrails::new(fixture.authority(), settings(), fixture.publisher())
+        .status(&root)
+        .unwrap();
+    assert_eq!(populated_cold.decisions.as_ref().unwrap().len(), 1);
+    assert_eq!(
+        populated_cold.decisions.as_ref().unwrap()[0].reason,
+        Some(guardrail::ClosedReason::Cancelled)
+    );
+    let populated_cached = enabled.status(&root).unwrap();
+    assert_eq!(populated_cached.decisions, populated_cold.decisions);
 }
 
 fn set_execution(

@@ -79,13 +79,15 @@ describe("fs.browse and workspace.open wire parsers", () => {
 })
 
 describe("Responsive Atelier contracts for Workspaces and Path Picker", () => {
-  test("Workspaces uses two-pane master-detail on tablet/desktop and gates bottom sheets to phoneLayout", async () => {
+  test("Workspaces uses single-column register with accessible detail disclosure and gates bottom sheets to phoneLayout", async () => {
     const [css, tsx] = await Promise.all([
       Bun.file(new URL("./workspaces.css", import.meta.url)).text(),
       Bun.file(new URL("./workspaces.tsx", import.meta.url)).text(),
     ])
-    expect(css).toMatch(/@media \(min-width: 768px\) \{[^@]*\.workspaces-shell \{[^}]*grid-template-columns: 15\.5rem minmax\(0, 1fr\)/)
-    expect(css).toMatch(/@media \(min-width: 1024px\) \{[^@]*\.workspaces-shell \{[^}]*grid-template-columns: 18\.75rem minmax\(0, 1fr\)/)
+    expect(css).toContain("block-size: 154px")
+    expect(css).toContain("inline-size: 462px")
+    expect(css).not.toMatch(/grid-template-columns:\s*(15\.5rem|18\.75rem)/)
+    expect(tsx).toMatch(/<details\b[^>]*class="workspaces-disclosure"[^>]*open=\{detailOpen\(\)\}/)
     expect(tsx).toContain("when={props.phoneLayout && sheetWorkspace()")
     expect(tsx).toContain("<InlineDirectoryExplorer")
     expect(tsx).toContain("<RemotePathPicker")

@@ -5810,6 +5810,58 @@ fn timeline_80x24_keeps_sandboxed_label_visible_alongside_panels() {
 }
 
 #[test]
+fn top_bar_80x24_follows_design_drop_order_with_flexible_title() {
+    let mut app = fixture();
+    app.transcript.info["title"] = json!("Acceptance workspace");
+    app.autonomy = json!({
+        "revision": 1,
+        "permissions": "manual",
+        "guardrails": "manual",
+        "answers": "manual",
+        "effective": {
+            "permissions": "manual",
+            "guardrails": "manual",
+            "answers": "manual",
+            "execution": "sandboxed"
+        }
+    });
+    app.sheets.view = View::Timeline;
+    let sandboxed = crate::testing::grid(&view::frame(&app, (80, 24))).rows()[0].clone();
+    assert!(terminal::cell_width(&sandboxed) <= 80, "{sandboxed:?}");
+    assert!(
+        sandboxed.starts_with(" YCoding   ")
+            && sandboxed.contains("Accep…")
+            && sandboxed.contains("TIMELINE")
+            && sandboxed.contains("● ready")
+            && sandboxed.contains("● SANDBOXED")
+            && sandboxed.contains("Panels ▾"),
+        "80x24 Timeline dropped wordmark, title, or mode: {sandboxed:?}"
+    );
+
+    app.autonomy["effective"]["execution"] = json!("full_access");
+    app.sheets.view = View::Focus;
+    let full_access = crate::testing::grid(&view::frame(&app, (80, 24))).rows()[0].clone();
+    assert!(terminal::cell_width(&full_access) <= 80, "{full_access:?}");
+    assert!(
+        full_access.starts_with(" YCoding   ")
+            && full_access.contains("FOCUS")
+            && full_access.contains("● ready")
+            && full_access.contains("● FULL ACCESS")
+            && full_access.contains("Panels ▾"),
+        "80x24 Focus Full Access dropped wordmark or mode: {full_access:?}"
+    );
+
+    app.autonomy["effective"]["execution"] = json!("sandboxed");
+    app.transcript.info["title"] = json!("FixtureRenameCheck");
+    let tall = crate::testing::grid(&view::frame(&app, (80, 32))).rows();
+    assert!(
+        tall[3].contains("FixtureRenameCheck"),
+        "80x32 Session strip truncated title: {:?}",
+        tall[3]
+    );
+}
+
+#[test]
 fn board_ignores_unfocused_slash_focus_until_compose_mode_or_view_key() {
     let size = (80, 24);
     let mut app = fixture();
@@ -5821,7 +5873,7 @@ fn board_ignores_unfocused_slash_focus_until_compose_mode_or_view_key() {
     for ch in "/focus".chars() {
         let _ = app.edit(Key::Char(ch), size);
     }
-    let _ = app.edit(Key::Enter, size);
+    assert!(app.slash.is_none());
     assert_eq!(app.sheets.view, View::Board);
     assert!(
         app.draft.text().is_empty(),

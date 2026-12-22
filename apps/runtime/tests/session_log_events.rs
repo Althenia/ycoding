@@ -778,7 +778,7 @@ async fn reviewed_child_provenance_keeps_root_identity_and_independent_replay_cu
             "session.guardrail.decided.1",
             30,
             format!(
-                r#"{{"sessionID":"{root}","reviewSessionID":"{child}","requestID":"grq_provenance","reply":"once","choice":"approve","confidence":0.91,"ruleIDs":["custom.review"],"source":{{"messageID":"msg_provenance","callID":"call_provenance"}}}}"#
+                r#"{{"sessionID":"{root}","reviewSessionID":"{child}","requestID":"grq_provenance","reply":"once","decidedBy":"decision-model","choice":"approve","confidence":0.91,"ruleIDs":["custom.review"],"source":{{"messageID":"msg_provenance","callID":"call_provenance"}}}}"#
             ),
         ),
     ] {
@@ -833,6 +833,7 @@ async fn reviewed_child_provenance_keeps_root_identity_and_independent_replay_cu
                 assert_eq!(units(&event.data.session_id), root);
                 assert_eq!(units(&event.data.review_session_id), child);
                 assert_eq!(event.data.choice, Some(2));
+                assert_eq!(event.data.decided_by, Some(1));
             }
             _ => panic!("unexpected provenance branch"),
         }
@@ -1924,5 +1925,106 @@ fn session_archived_log_record_preserves_optional_removed_from_canonical_encoder
         .data
         .0
         .insert("removed".into(), JsonValue::String("yes".into()));
+    assert!(log::record(&entry, &id, &epoch).is_err());
+}
+
+#[test]
+fn guardrail_decided_log_record_preserves_optional_decided_by_from_canonical_encoder() {
+    use ycoding_core::ycoding_schema::{ObjectEncoder, guardrail};
+
+    let id = session::Id::new(SESSION).unwrap();
+    let epoch = LosslessString::from("source-epoch-test");
+    for (seq, event_id, decided_by, expected) in [
+        (1, "evt_wire_grq_none", None, None),
+        (
+            2,
+            "evt_wire_grq_model",
+            Some(guardrail::DecidedBy::DecisionModel),
+            Some(1),
+        ),
+        (
+            3,
+            "evt_wire_grq_manual",
+            Some(guardrail::DecidedBy::Manual),
+            Some(2),
+        ),
+        (
+            4,
+            "evt_wire_grq_coord",
+            Some(guardrail::DecidedBy::Coordinator),
+            Some(3),
+        ),
+    ] {
+        let data = ObjectEncoder::new()
+            .field("sessionID", &id)
+            .field("reviewSessionID", &id)
+            .field("requestID", "grq_canonical")
+            .field("reply", &guardrail::Reply::Once)
+            .optional("decidedBy", &decided_by)
+            .finish();
+        let envelope = ObjectEncoder::new()
+            .field("id", event_id)
+            .field("created", &42_f64)
+            .field("sourceEpoch", &epoch)
+            .field("type", "session.guardrail.decided")
+            .field(
+                "durable",
+                &ObjectEncoder::new()
+                    .field("aggregateID", &id)
+                    .field("seq", &(seq as f64))
+                    .field("version", &1_f64)
+                    .finish(),
+            )
+            .field("data", &data)
+            .finish();
+        let event = session_event::DurableEvent::decode(&envelope).unwrap();
+        let entry = Entry {
+            seq,
+            version: 1,
+            event,
+        };
+        let record = log::record(&entry, &id, &epoch).unwrap();
+        let bytes = record.item.encode_to_vec();
+        let decoded = decode_strict::<v5::SessionLogItem>(&bytes).unwrap();
+        assert_eq!(decoded, record.item);
+        let Some(v5::session_log_item::Kind::Value55(item)) = decoded.kind else {
+            panic!("expected session.guardrail.decided log item");
+        };
+        assert_eq!(units(&item.data.session_id), SESSION);
+        assert_eq!(item.data.decided_by, expected);
+    }
+
+    let data = ObjectEncoder::new()
+        .field("sessionID", &id)
+        .field("reviewSessionID", &id)
+        .field("requestID", "grq_canonical_bad")
+        .field("reply", &guardrail::Reply::Once)
+        .finish();
+    let envelope = ObjectEncoder::new()
+        .field("id", "evt_wire_grq_bad")
+        .field("created", &42_f64)
+        .field("sourceEpoch", &epoch)
+        .field("type", "session.guardrail.decided")
+        .field(
+            "durable",
+            &ObjectEncoder::new()
+                .field("aggregateID", &id)
+                .field("seq", &5_f64)
+                .field("version", &1_f64)
+                .finish(),
+        )
+        .field("data", &data)
+        .finish();
+    let mut entry = Entry {
+        seq: 5,
+        version: 1,
+        event: session_event::DurableEvent::decode(&envelope).unwrap(),
+    };
+    entry
+        .event
+        .0
+        .data
+        .0
+        .insert("decidedBy".into(), JsonValue::String("unknown".into()));
     assert!(log::record(&entry, &id, &epoch).is_err());
 }

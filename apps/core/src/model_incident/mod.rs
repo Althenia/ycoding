@@ -113,10 +113,20 @@ impl Service {
             by_agent,
         };
         let deadline = std::time::Instant::now() + report::RANK_TIMEOUT;
-        let index = self.reports.ready_by(deadline).await?;
-        let (total, rows) = index
-            .page_until(&self.client, window, offset, limit, deadline)
-            .await?;
+        let (total, rows) = loop {
+            let index = self.reports.ready_by(deadline).await?;
+            match index
+                .page_until(&self.client, window, offset, limit, deadline)
+                .await
+            {
+                Ok(page) => break page,
+                Err(Error::Store(error))
+                    if std::time::Instant::now() < deadline
+                        && !index.current(&self.client)
+                        && crate::session::index::is_recovering(&error) => {}
+                Err(error) => return Err(error),
+            }
+        };
         let groups = number(total as i64)?;
         let rows = rows
             .into_iter()

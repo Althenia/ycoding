@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { LANDING_SUGGESTIONS, formatElapsed, landingActiveRows, landingEmptyState, landingFocusSummary, landingGreeting, livingCanvasLive, recentSessionCards, relativeTime } from "./landing-model"
+import { LANDING_SUGGESTIONS, applyNewSessionFocusSuggestion, applySelectedFocusSuggestion, contextualFocusSuggestions, fillEmptyFocusDraft, formatElapsed, formatLiveElapsed, landingActiveRows, landingEmptyState, landingFocusSummary, landingGreeting, livingCanvasLive, recentSessionCards, relativeTime } from "./landing-model"
 
 const now = Date.UTC(2026, 11, 11, 12, 0, 0)
 
@@ -171,4 +171,184 @@ test("Focus landing replaces LivingCanvas and centered greeting with pixel scene
   expect(css).toMatch(/\.landing__dock\s*\{[^}]*margin-block-start:\s*auto/)
   expect(css).not.toMatch(/\.landing__dock\s*\{[^}]*position:\s*sticky/)
   expect(css).not.toContain(".living-canvas")
+})
+
+test("landingActiveRows resolves factual owners for subagents, shells and running sessions and rejects removed or unreported timestamps", () => {
+  const rows = landingActiveRows({
+    tasks: [
+      { sessionID: "child_lead", parentID: "ses_root", description: "Coordinate audit", agent: "architech", state: "supervising", startedAt: now - 90_000, updatedAt: now - 5_000, machineName: "Mac", branch: "main" },
+      { sessionID: "child_worker", parentID: "child_lead", description: "Check routes", agent: "zeus", state: "running", startedAt: now - 30_000, updatedAt: now - 2_000, machineName: "Mac", branch: "feat/focus" },
+      { sessionID: "child_wait", parentID: "ses_root", description: "Wait on review", agent: "omoikane", state: "waiting", startedAt: 0, updatedAt: 0 },
+    ],
+    shells: [
+      { id: "sh_from_task", ownerID: "child_worker", command: "cargo test", status: "running", startedAt: now - 15_000, cwd: "/work/app", machineName: "Mac" },
+      { id: "sh_titled", ownerID: "ses_root", ownerTitle: "Build runner", ownerAgent: "architech", command: "bun run lint", status: "running", startedAt: now - 8_000, cwd: "/work/app", machineName: "Mac" },
+      { id: "sh_no_stamp", ownerID: "ses_unlisted", command: "watch", status: "running", startedAt: 0 },
+    ],
+    sessions: [
+      session("ses_root", { title: "Release audit", agent: "architech", running: false, activeAt: now - 60_000, directory: "/work/app" }),
+      session("ses_removed", { running: true, removed: true, activeAt: now - 10_000 }),
+      session("ses_zero", { running: true, updatedAt: 0 }),
+    ],
+    activeRunningSessionID: "ses_root",
+    activeRunningStartedAt: now - 18_000,
+    workspaceLabel: (item) => item.directory === "/work/app" ? "app" : "No workspace",
+  })
+  expect(rows.map((row) => ({ group: row.group, id: row.id, title: row.title, owner: row.owner, meta: row.meta, running: row.running, startedAt: row.startedAt }))).toEqual([
+    { group: "Subagent", id: "child_lead", title: "architech", owner: "architech", meta: "Mac / main", running: true, startedAt: now - 90_000 },
+    { group: "Subagent", id: "child_worker", title: "zeus", owner: "architech", meta: "Mac / feat/focus / architech", running: true, startedAt: now - 30_000 },
+    { group: "Subagent", id: "child_wait", title: "omoikane", owner: "architech", meta: "architech", running: false, startedAt: undefined },
+    { group: "Shell", id: "sh_from_task", title: "zeus", owner: "zeus", meta: "/work/app / Mac", running: true, startedAt: now - 15_000 },
+    { group: "Shell", id: "sh_titled", title: "Build runner", owner: "Build runner", meta: "/work/app / Mac / architech", running: true, startedAt: now - 8_000 },
+    { group: "Shell", id: "sh_no_stamp", title: "Shell", owner: undefined, meta: "", running: true, startedAt: undefined },
+    { group: "Session", id: "ses_root", title: "Release audit", owner: "architech", meta: "app / architech", running: true, startedAt: now - 18_000 },
+    { group: "Session", id: "ses_zero", title: "Session ses_zero", owner: undefined, meta: "", running: true, startedAt: undefined },
+  ])
+})
+
+test("formatLiveElapsed renders ticking durations only for running rows with valid start timestamps", () => {
+  expect(formatLiveElapsed({ running: true, startedAt: now - 42_000, statusLabel: "Running" }, now)).toBe("42s")
+  expect(formatLiveElapsed({ running: true, startedAt: now - 42_000, statusLabel: "Running" }, now + 3_000)).toBe("45s")
+  expect(formatLiveElapsed({ running: false, startedAt: now - 42_000, statusLabel: "Waiting" }, now)).toBe("Waiting")
+  expect(formatLiveElapsed({ running: true, startedAt: undefined, statusLabel: "Running" }, now)).toBe("Running")
+  expect(formatLiveElapsed({ running: true, startedAt: 0, statusLabel: "Running" }, now)).toBe("Running")
+})
+
+test("contextualFocusSuggestions distinguishes true empty, workspace ready, running work, and selected empty sessions", () => {
+  const trueEmpty = contextualFocusSuggestions({ selected: false, activeCount: 0, hasWorkspace: false })
+  const workspaceReady = contextualFocusSuggestions({ selected: false, activeCount: 0, hasWorkspace: true })
+  const landingRunning = contextualFocusSuggestions({ selected: false, activeCount: 2, hasWorkspace: true })
+  const selectedEmptyStandalone = contextualFocusSuggestions({ selected: true, activeCount: 0, hasWorkspace: false })
+  const selectedEmptyBound = contextualFocusSuggestions({ selected: true, activeCount: 0, hasWorkspace: true })
+  const selectedEmptyRunning = contextualFocusSuggestions({ selected: true, activeCount: 1, hasWorkspace: true })
+
+  for (const list of [trueEmpty, workspaceReady, landingRunning, selectedEmptyStandalone, selectedEmptyBound, selectedEmptyRunning]) {
+    expect(list.length).toBe(4)
+    expect(new Set(list.map((item) => item.title)).size).toBe(4)
+    expect(new Set(list.map((item) => item.kind)).size).toBe(4)
+    expect(list.every((item) => item.title.trim() !== "" && item.hint.trim() !== "" && !item.hint.includes("\n"))).toBe(true)
+    expect(list.some((item) => item.title.includes("Meeting") || item.title.includes("bicycle"))).toBe(false)
+  }
+
+  expect(workspaceReady).toEqual(LANDING_SUGGESTIONS)
+  expect(trueEmpty).not.toEqual(workspaceReady)
+  expect(trueEmpty[0]?.title).toBe("Plan a new task")
+  expect(landingRunning[0]?.title).toBe("Summarize active tasks")
+  expect(selectedEmptyBound).toEqual(LANDING_SUGGESTIONS)
+  expect(selectedEmptyStandalone).not.toEqual(selectedEmptyBound)
+  expect(selectedEmptyStandalone).not.toEqual(trueEmpty)
+  expect(selectedEmptyRunning[0]?.title).toBe("Summarize active tasks")
+})
+
+test("fillEmptyFocusDraft fills only empty drafts and never overwrites typed text or whitespace", () => {
+  expect(fillEmptyFocusDraft(undefined, "Explain this repository")).toEqual({ filled: true, text: "Explain this repository" })
+  expect(fillEmptyFocusDraft("", "Explain this repository")).toEqual({ filled: true, text: "Explain this repository" })
+  expect(fillEmptyFocusDraft("Already typed", "Explain this repository")).toEqual({ filled: false, text: "Already typed" })
+  expect(fillEmptyFocusDraft(" ", "Explain this repository")).toEqual({ filled: false, text: " " })
+  expect(fillEmptyFocusDraft("  \n\t", "Explain this repository")).toEqual({ filled: false, text: "  \n\t" })
+  expect(fillEmptyFocusDraft("", "")).toEqual({ filled: false, text: "" })
+})
+
+test("applySelectedFocusSuggestion is fill-only for the intended session and preserves existing drafts including whitespace", () => {
+  const drafts: Record<string, string> = { ses_other: "keep other" }
+  const writes: { readonly sessionID: string; readonly text: string }[] = []
+  const setDraft = (sessionID: string, text: string) => {
+    writes.push({ sessionID, text })
+    drafts[sessionID] = text
+  }
+
+  expect(applySelectedFocusSuggestion({
+    targetSessionID: "ses_target",
+    activeSessionID: "ses_target",
+    composerSessionID: "ses_target",
+    viewSessionID: "ses_target",
+    managedChild: false,
+    readDraft: (id) => drafts[id],
+    suggestion: "Outline the approach",
+    setDraft,
+  })).toBe(true)
+  expect(writes).toEqual([{ sessionID: "ses_target", text: "Outline the approach" }])
+  expect(drafts).toEqual({ ses_other: "keep other", ses_target: "Outline the approach" })
+
+  expect(applySelectedFocusSuggestion({
+    targetSessionID: "ses_target",
+    activeSessionID: "ses_target",
+    composerSessionID: "ses_target",
+    viewSessionID: "ses_target",
+    managedChild: false,
+    readDraft: (id) => drafts[id],
+    suggestion: "Debug an issue",
+    setDraft,
+  })).toBe(false)
+  expect(writes).toHaveLength(1)
+  expect(drafts.ses_target).toBe("Outline the approach")
+
+  drafts.ses_space = "   "
+  expect(applySelectedFocusSuggestion({
+    targetSessionID: "ses_space",
+    activeSessionID: "ses_space",
+    composerSessionID: "ses_space",
+    viewSessionID: "ses_space",
+    managedChild: false,
+    readDraft: (id) => drafts[id],
+    suggestion: "Review a draft",
+    setDraft,
+  })).toBe(false)
+  expect(writes).toHaveLength(1)
+  expect(drafts.ses_space).toBe("   ")
+
+  expect(applySelectedFocusSuggestion({
+    targetSessionID: "ses_stale",
+    activeSessionID: "ses_current",
+    composerSessionID: "ses_current",
+    viewSessionID: "ses_current",
+    managedChild: false,
+    readDraft: (id) => drafts[id],
+    suggestion: "Design test cases",
+    setDraft,
+  })).toBe(false)
+
+  expect(applySelectedFocusSuggestion({
+    targetSessionID: "ses_child",
+    activeSessionID: "ses_child",
+    composerSessionID: "ses_parent",
+    viewSessionID: "ses_child",
+    managedChild: true,
+    readDraft: (id) => drafts[id],
+    suggestion: "Design test cases",
+    setDraft,
+  })).toBe(false)
+
+  expect(applySelectedFocusSuggestion({
+    targetSessionID: "ses_target_mismatch",
+    activeSessionID: "ses_target_mismatch",
+    composerSessionID: "ses_target_mismatch",
+    viewSessionID: "ses_other",
+    managedChild: false,
+    readDraft: (id) => drafts[id],
+    suggestion: "Design test cases",
+    setDraft,
+  })).toBe(false)
+
+  expect(writes).toHaveLength(1)
+  expect(drafts.ses_other).toBe("keep other")
+})
+
+test("applyNewSessionFocusSuggestion checks current draft at mutation boundary and never overwrites typed text or whitespace", () => {
+  let draft = ""
+  const updateDraft = (updater: (current: string) => string) => { draft = updater(draft) }
+
+  expect(applyNewSessionFocusSuggestion({ creating: false, suggestion: "Plan a new task", updateDraft })).toBe(true)
+  expect(draft).toBe("Plan a new task")
+
+  expect(applyNewSessionFocusSuggestion({ creating: false, suggestion: "Debug an error", updateDraft })).toBe(false)
+  expect(draft).toBe("Plan a new task")
+
+  draft = " \n"
+  expect(applyNewSessionFocusSuggestion({ creating: false, suggestion: "Review a change", updateDraft })).toBe(false)
+  expect(draft).toBe(" \n")
+
+  draft = ""
+  expect(applyNewSessionFocusSuggestion({ creating: true, suggestion: "Draft test cases", updateDraft })).toBe(false)
+  expect(draft).toBe("")
 })

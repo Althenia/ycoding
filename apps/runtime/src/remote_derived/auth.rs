@@ -168,12 +168,7 @@ async fn list(
                         .connections
                         .iter()
                         .filter_map(|connection| match connection {
-                            connection::Info::Credential(info) => {
-                                Some(v5::ConnectorAuthInfoProfilesItem {
-                                    name: convert::wire(&info.label),
-                                    active: info.active,
-                                })
-                            }
+                            connection::Info::Credential(info) => Some(profile(info)),
                             _ => None,
                         })
                         .collect(),
@@ -192,6 +187,34 @@ async fn list(
     Ok(v5::ProviderAuthListResult {
         data: v5::ProviderAuthListResultData { items },
     })
+}
+
+fn profile(info: &connection::CredentialInfo) -> v5::ConnectorAuthInfoProfilesItem {
+    let message = match (info.status, info.message.as_ref()) {
+        (Some(connection::CredentialStatus::RefreshFailed), Some(message)) => {
+            let sanitized = bounded_message(message);
+            sanitized
+                .code_units()
+                .next()
+                .is_some()
+                .then(|| convert::wire(&sanitized))
+        }
+        _ => None,
+    };
+    v5::ConnectorAuthInfoProfilesItem {
+        name: convert::wire(&info.label),
+        active: info.active,
+        kind: info.kind.map(|kind| match kind {
+            connection::CredentialKind::Oauth => 1,
+            connection::CredentialKind::Key => 2,
+        }),
+        status: info.status.map(|status| match status {
+            connection::CredentialStatus::Connected => 1,
+            connection::CredentialStatus::Expired => 2,
+            connection::CredentialStatus::RefreshFailed => 3,
+        }),
+        message,
+    }
 }
 
 fn method(method: &integration::Method) -> Result<v5::ConnectorAuthInfoMethodsItem, Failure> {
@@ -772,4 +795,101 @@ async fn cancel(
     Ok(v5::ProviderAuthCancelResult {
         data: v5::ProviderAuthCancelResultData { status: 1 },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ycoding_core::ycoding_schema::credential;
+
+    fn credential_info(
+        label: &str,
+        active: bool,
+        kind: Option<connection::CredentialKind>,
+        status: Option<connection::CredentialStatus>,
+        message: Option<&str>,
+    ) -> connection::CredentialInfo {
+        connection::CredentialInfo {
+            id: credential::Id("crd_synthetic".into()),
+            label: label.into(),
+            active,
+            kind,
+            status,
+            message: message.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn profile_omits_unknown_kind_and_status_without_guessing() {
+        let projected = profile(&credential_info(
+            "Unknown",
+            false,
+            None,
+            None,
+            Some("local diagnostic"),
+        ));
+        assert_eq!(
+            convert::readable(&convert::domain(&projected.name).unwrap()),
+            "Unknown"
+        );
+        assert!(!projected.active);
+        assert_eq!(projected.kind, None);
+        assert_eq!(projected.status, None);
+        assert_eq!(projected.message, None);
+    }
+
+    #[test]
+    fn profile_excludes_non_refresh_diagnostics_and_bounds_refresh_messages() {
+        let connected = profile(&credential_info(
+            "KeyWork",
+            true,
+            Some(connection::CredentialKind::Key),
+            Some(connection::CredentialStatus::Connected),
+            Some("claude cli stderr: /private/account/source"),
+        ));
+        assert_eq!(connected.kind, Some(2));
+        assert_eq!(connected.status, Some(1));
+        assert_eq!(connected.message, None);
+
+        let expired = profile(&credential_info(
+            "OAuthExpired",
+            false,
+            Some(connection::CredentialKind::Oauth),
+            Some(connection::CredentialStatus::Expired),
+            Some("private local detail"),
+        ));
+        assert_eq!(expired.kind, Some(1));
+        assert_eq!(expired.status, Some(2));
+        assert_eq!(expired.message, None);
+
+        let raw = format!("  token\r\nrevoked\x00\x1b {}", "x".repeat(2200));
+        let failed = profile(&credential_info(
+            "OAuthFailed",
+            false,
+            Some(connection::CredentialKind::Oauth),
+            Some(connection::CredentialStatus::RefreshFailed),
+            Some(&raw),
+        ));
+        assert_eq!(failed.kind, Some(1));
+        assert_eq!(failed.status, Some(3));
+        let message = convert::domain(failed.message.as_ref().unwrap()).unwrap();
+        assert_eq!(message.code_units().count(), 2048);
+        assert!(
+            !message
+                .code_units()
+                .any(|unit| unit <= 0x1f || (0x7f..=0x9f).contains(&unit))
+        );
+        assert!(convert::readable(&message).starts_with("token revoked "));
+
+        let blank = profile(&credential_info(
+            "OAuthBlank",
+            false,
+            Some(connection::CredentialKind::Oauth),
+            Some(connection::CredentialStatus::RefreshFailed),
+            Some(" \r\n\t\x00\x1b "),
+        ));
+        assert_eq!(blank.kind, Some(1));
+        assert_eq!(blank.status, Some(3));
+        assert_eq!(blank.message, None);
+    }
 }

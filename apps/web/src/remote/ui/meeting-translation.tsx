@@ -198,6 +198,7 @@ export type MeetingEmptyStateProps = {
   readonly elapsedMs?: bigint | number
   readonly notes?: MeetingIntelligence
   readonly ended?: boolean
+  readonly interrupted?: boolean
   readonly onOpenTranscript?: () => void
   readonly onNewMeeting?: () => void
   readonly onAudioSources?: () => void
@@ -217,13 +218,17 @@ export function MeetingEmptyState(props: MeetingEmptyStateProps) {
   return (
     <section class="meeting-empty-view" aria-label="Meeting without speech">
       <div class="meeting-empty-band">
-        <span class="meeting-meta meeting-empty-band__eyebrow">{isEnded() ? "MEETING ENDED" : "MEETING IN PROGRESS"} · {formatElapsedClock(props.elapsedMs)}</span>
-        <h1>{speech() ? "Speech captured" : isEnded() ? "No speech detected" : "No speech captured yet"}</h1>
+        <span class="meeting-meta meeting-empty-band__eyebrow">{props.interrupted ? "FINALIZATION INTERRUPTED" : isEnded() ? "MEETING ENDED" : "MEETING IN PROGRESS"} · {formatElapsedClock(props.elapsedMs)}</span>
+        <h1>{props.interrupted ? "Finalization interrupted" : speech() ? "Speech captured" : isEnded() ? "No speech detected" : "No speech captured yet"}</h1>
       </div>
       <p class="meeting-empty">
-        {retained().length ? "Recorded entries are preserved below." : isEnded()
-          ? "No transcript was created. Check the audio source before the next call."
-          : "No finalized transcript lines yet. Check the audio source or wait for speech."}
+        {props.interrupted
+          ? retained().length || hasNotes()
+            ? "Retained entries and notes are preserved below. Check the audio source before starting again."
+            : "Finalization was interrupted before transcript text arrived. Check the audio source before starting again."
+          : retained().length ? "Recorded entries are preserved below." : isEnded()
+            ? "No transcript was created. Check the audio source before the next call."
+            : "No finalized transcript lines yet. Check the audio source or wait for speech."}
       </p>
       <For each={retained()}>{segment => (
         <article class="meeting-note-card">

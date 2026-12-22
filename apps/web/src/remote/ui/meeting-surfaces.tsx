@@ -1012,10 +1012,19 @@ export function MeetingSurface(props: MeetingSurfaceProps) {
     <Show when={!notesUnavailable() || hasRecapContent(activeNotes())} fallback={
       <section class="meeting-empty-view" aria-label="Meeting notes unavailable">
         <p class="meeting-empty">{interrupted() ? "Finalization was interrupted. Check the source before starting again." : "Meeting notes could not be loaded. Refresh to retry without losing retained evidence."}</p>
+        <div class="meeting-empty-actions">
+          <button type="button" class="button button--primary" onClick={() => setScreen("home")}>
+            New meeting
+          </button>
+          <button type="button" class="button button--secondary" onClick={() => { setScreen("sources"); setSourceMenuOpen(true) }}>
+            Audio sources
+          </button>
+        </div>
       </section>
     }>
       <MeetingEmptyState
         ended={!live()}
+        interrupted={interrupted()}
         elapsedMs={displayElapsedMs()}
         notes={activeNotes()}
         onOpenTranscript={openTranscript ? () => setScreen(live() ? "live" : "recap") : undefined}

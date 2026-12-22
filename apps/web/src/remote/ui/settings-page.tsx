@@ -810,6 +810,8 @@ export function SettingsPage(props: SettingsProps) {
     window.addEventListener("ycoding-screen", jump)
     window.addEventListener("hashchange", hash)
     document.addEventListener("keydown", key, true)
+    const mountedPage = fromHash()
+    if (mountedPage && mountedPage.id !== current().id) open(mountedPage, false, { resetOrigin: true, screen: parseScreenHash(location.hash) })
     onCleanup(() => {
       narrowQuery.removeEventListener("change", syncNarrow)
       window.removeEventListener("ycoding-screen", jump)

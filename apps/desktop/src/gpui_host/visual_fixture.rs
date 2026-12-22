@@ -198,6 +198,7 @@ enum Scene {
     AtelierCompanionWindow,
     MeetingSetup,
     MeetingJourney,
+    MeetingRecapSync,
     MeetingReady,
     MeetingReview,
     MeetingLive,
@@ -381,6 +382,7 @@ impl Scene {
             "atelier-processing-board" => Ok(Self::AtelierProcessingBoard),
             "meeting-setup" => Ok(Self::MeetingSetup),
             "meeting-journey" => Ok(Self::MeetingJourney),
+            "meeting-recap-sync" => Ok(Self::MeetingRecapSync),
             "meeting-ready" => Ok(Self::MeetingReady),
             "meeting-review" => Ok(Self::MeetingReview),
             "meeting-live" => Ok(Self::MeetingLive),
@@ -437,7 +439,7 @@ impl Scene {
 
     fn state(self) -> State {
         match self {
-            Self::MeetingJourney => return Self::MeetingReady.state(),
+            Self::MeetingJourney | Self::MeetingRecapSync => return Self::MeetingReady.state(),
             Self::MeetingChat => {
                 let mut state = Self::AtelierFocus.state();
                 let result = serde_json::json!({
@@ -1693,14 +1695,17 @@ pub fn capture(scene_name: &str, output: PathBuf, viewport: Option<&str>) -> Res
     capture_frames(scene_name, output, viewport, None)
 }
 
-fn scene_window(bounds: Bounds<gpui::Pixels>) -> WindowOptions {
+pub(super) fn scene_window(bounds: Bounds<gpui::Pixels>) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         ..offscreen::options()
     }
 }
 
-fn draw_scene(handle: gpui::AnyWindowHandle, cx: &mut gpui::AsyncApp) -> Result<(), String> {
+pub(super) fn draw_scene(
+    handle: gpui::AnyWindowHandle,
+    cx: &mut gpui::AsyncApp,
+) -> Result<(), String> {
     cx.update_window(handle, |_, window, cx| {
         window.simulate_next_frame(cx);
         window.refresh();
@@ -1755,7 +1760,7 @@ pub fn capture_frames(
     offscreen::run(outcome.clone(), move |cx| {
         GEOMETRY.with(|geometry| *geometry.borrow_mut() = Some(BTreeMap::new()));
         MIRROR_COMPOSER.set(true);
-        if reduced || scene == Scene::MeetingJourney {
+        if reduced || matches!(scene, Scene::MeetingJourney | Scene::MeetingRecapSync) {
             cx.set_reduce_motion(true);
         }
         shell::fix_clock(HOME_HOUR, HOME_NOW);
@@ -1965,6 +1970,13 @@ pub fn capture_frames(
                 .await;
             if scene == Scene::MeetingJourney
                 && let Err(error) = meeting_journey::run(cx, window, source, &output).await
+            {
+                *result.borrow_mut() = Err(error);
+                cx.update(|cx| cx.quit());
+                return;
+            }
+            if scene == Scene::MeetingRecapSync
+                && let Err(error) = meeting::verify_stopped_recap_sync(cx, &output)
             {
                 *result.borrow_mut() = Err(error);
                 cx.update(|cx| cx.quit());
@@ -3542,7 +3554,7 @@ pub fn composer_paste(viewport: Option<&str>) -> Result<(), String> {
     )
 }
 
-fn probe(name: &str) -> Option<[f32; 4]> {
+pub(super) fn probe(name: &str) -> Option<[f32; 4]> {
     GEOMETRY.with(|geometry| geometry.borrow().as_ref()?.get(name).copied())
 }
 

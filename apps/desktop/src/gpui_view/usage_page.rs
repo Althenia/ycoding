@@ -755,6 +755,7 @@ struct LedgerCard<'a> {
     ledger: Option<&'a Ledger>,
     range: LedgerRange,
     metric: LedgerMetric,
+    window_label: Option<String>,
     selected_bar: Option<usize>,
     on_select_bar: Option<SelectBar>,
     quotas_open: bool,
@@ -771,6 +772,7 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
         ledger,
         range,
         metric,
+        window_label,
         selected_bar,
         on_select_bar,
         quotas_open,
@@ -781,10 +783,10 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
     } = card;
     let days = ledger.map_or(&[][..], |ledger| ledger.days.as_slice());
     let series = build_ledger_bars(days, range, metric);
-    let window_label = match range {
-        LedgerRange::Days7 => "Last 7 days",
-        LedgerRange::Weeks4 => "Last 4 weeks",
-    };
+    let window_label = window_label.unwrap_or_else(|| match range {
+        LedgerRange::Days7 => "Last 7 days".into(),
+        LedgerRange::Weeks4 => "Last 4 weeks".into(),
+    });
     let chart_title = match metric {
         LedgerMetric::Tokens => match range {
             LedgerRange::Days7 => "Tokens by day",
@@ -1108,7 +1110,7 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
         .child(ledger_figure(
             "usage-ledger-window",
             "Window",
-            Some(window_label.into()),
+            Some(window_label.clone()),
             "",
             colors,
         ))
@@ -1225,6 +1227,7 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
             format!("{} · No token counts · {cost_text}", bar.label)
         }
     });
+    let restore_select = on_select_bar.clone();
     desk::sheet_card(colors)
         .id("usage-ledger")
         .debug_selector(|| "usage-ledger".into())
@@ -1289,10 +1292,24 @@ fn ledger_card(card: LedgerCard<'_>) -> Stateful<Div> {
                             .id("usage-ledger-detail")
                             .debug_selector(|| "usage-ledger-detail".into())
                             .role(Role::Status)
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
                             .font_family(MONO)
                             .text_size(px(12.))
                             .text_color(rgb(colors.ink))
-                            .child(text),
+                            .child(text)
+                            .when_some(restore_select, |row, select| {
+                                row.child(action_button_with_context(
+                                    "usage-ledger-restore-totals".into(),
+                                    "Restore totals",
+                                    "Restore totals".into(),
+                                    None,
+                                    Rc::new(move |cx| select(None, cx)),
+                                ))
+                            }),
                     )
                 })
                 .when(metric == LedgerMetric::Tokens && has_tokens, |section| {
@@ -1434,8 +1451,8 @@ fn kpi_card(
             desk::tabular(
                 div()
                     .font_family(MONO)
-                    .text_size(px(30.))
-                    .line_height(px(36.))
+                    .text_size(px(36.))
+                    .line_height(px(41.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(colors.ink)),
             )
@@ -1620,6 +1637,7 @@ fn source_button(
     group: Option<&str>,
     key: &str,
     revision: Option<u64>,
+    projects: Option<&[crate::ui::ProjectGroup]>,
     submit: &Rc<dyn Fn(Intent)>,
 ) -> Option<Stateful<Div>> {
     let revision = revision?;
@@ -1632,11 +1650,27 @@ fn source_button(
                 session_id: key.to_owned(),
             },
         ),
-        "project" if !key.trim().is_empty() && key != "global" => (
-            "project",
-            "Open projects",
-            Intent::Show(crate::ui::Page::Projects),
-        ),
+        "project" if !key.trim().is_empty() && key != "global" => {
+            if let Some(matched) = projects.and_then(|groups| {
+                groups.iter().find(|project| {
+                    project.id == key
+                        || project.master.directory == key
+                        || project.members.iter().any(|member| member.directory == key)
+                })
+            }) {
+                (
+                    "project",
+                    "Open project",
+                    Intent::SelectProject(matched.id.clone()),
+                )
+            } else {
+                (
+                    "project",
+                    "Open projects",
+                    Intent::Show(crate::ui::Page::Projects),
+                )
+            }
+        }
         _ => return None,
     };
     let submit = submit.clone();
@@ -1651,7 +1685,7 @@ fn source_button(
 }
 
 fn supports_report_chart(view: View) -> bool {
-    !matches!(view, View::Overview | View::Usage | View::Stats)
+    !matches!(view, View::Overview | View::Usage)
 }
 
 fn empty_report_chart(view: View, colors: crate::presentation::ShellPalette) -> Stateful<Div> {
@@ -1718,6 +1752,7 @@ struct ReportChart<'a> {
     selected_bar: gpui::Entity<Option<BarSelection>>,
     group: Option<&'static str>,
     revision: Option<u64>,
+    projects: Option<&'a [crate::ui::ProjectGroup]>,
     submit: &'a Rc<dyn Fn(Intent)>,
     colors: crate::presentation::ShellPalette,
 }
@@ -1731,6 +1766,7 @@ fn report_chart(chart: ReportChart<'_>, cx: &App) -> Stateful<Div> {
         selected_bar,
         group,
         revision,
+        projects,
         submit,
         colors,
     } = chart;
@@ -1796,6 +1832,9 @@ fn report_chart(chart: ReportChart<'_>, cx: &App) -> Stateful<Div> {
                 let in_h = (total_h - out_h).max(if bar.input_tokens > 0 { 2. } else { 0. });
                 div()
                     .w_full()
+                    .max_w(px(48.))
+                    .mx_auto()
+                    .when(!is_selected, |el| el.opacity(0.77))
                     .flex()
                     .flex_col()
                     .justify_end()
@@ -1821,6 +1860,9 @@ fn report_chart(chart: ReportChart<'_>, cx: &App) -> Stateful<Div> {
             }
             (_, Some(height)) => div()
                 .w_full()
+                .max_w(px(48.))
+                .mx_auto()
+                .when(!is_selected, |el| el.opacity(0.77))
                 .h(px(height))
                 .rounded_t(px(6.))
                 .bg(rgb(if is_selected {
@@ -1831,6 +1873,8 @@ fn report_chart(chart: ReportChart<'_>, cx: &App) -> Stateful<Div> {
                 .into_any_element(),
             (_, None) => div()
                 .w_full()
+                .max_w(px(48.))
+                .mx_auto()
                 .h(px(2.))
                 .rounded(px(1.))
                 .bg(rgb(colors.subtle))
@@ -1941,7 +1985,7 @@ fn report_chart(chart: ReportChart<'_>, cx: &App) -> Stateful<Div> {
             "session" | "prompt" | "task" => bar.session_id.as_deref()?,
             _ => return None,
         };
-        source_button("usage-chart", group, key, revision, submit)
+        source_button("usage-chart", group, key, revision, projects, submit)
     });
 
     let chart_heading = match view {
@@ -1949,6 +1993,50 @@ fn report_chart(chart: ReportChart<'_>, cx: &App) -> Stateful<Div> {
         View::Monthly => "Last six months",
         _ => "Activity",
     };
+    let token_legend = (effective_metric == ReportMetric::Tokens
+        && bars
+            .iter()
+            .any(|bar| bar.tokens_reported && bar.total_tokens > 0))
+    .then(|| {
+        div()
+            .id("usage-report-chart-legend")
+            .debug_selector(|| "usage-report-chart-legend".into())
+            .role(Role::Group)
+            .aria_label("Token breakdown legend")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_4()
+            .font_family(MONO)
+            .text_size(px(12.))
+            .text_color(rgb(colors.secondary_ink))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size(px(8.))
+                            .rounded(px(2.))
+                            .bg(rgb(colors.accent_graphic)),
+                    )
+                    .child("Input tokens"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size(px(8.))
+                            .rounded(px(2.))
+                            .bg(rgb(colors.note_graphic)),
+                    )
+                    .child("Output tokens"),
+            )
+    });
 
     desk::sheet_card(colors)
         .id("usage-report-chart")
@@ -1973,6 +2061,7 @@ fn report_chart(chart: ReportChart<'_>, cx: &App) -> Stateful<Div> {
                 .children(metric_switcher),
         )
         .child(div().flex().items_end().gap_2().children(columns))
+        .children(token_legend)
         .children(detail_row)
 }
 
@@ -2054,6 +2143,7 @@ fn render(
     let sample = crate::view::displayable_at(&state.usage, &state.connection);
     let report = sample.map(|(report, _)| report);
     let revision = sample.and_then(|(_, revision)| revision);
+    let projects = crate::view::displayable(&state.projects, &state.connection).map(Vec::as_slice);
     let selected_detail = window.use_keyed_state(
         SharedString::from(format!("usage-retained-detail-{query:?}")),
         cx,
@@ -2383,6 +2473,7 @@ fn render(
                         selected_bar,
                         group: query.group_key(),
                         revision,
+                        projects,
                         submit: &submit,
                         colors,
                     },
@@ -2408,8 +2499,14 @@ fn render(
         }
         if let Some((label, detail)) = shown_detail {
             let selection = selected_detail.clone();
-            let drilldown_button =
-                source_button("usage", query.group_key(), &detail.key, revision, &submit);
+            let drilldown_button = source_button(
+                "usage",
+                query.group_key(),
+                &detail.key,
+                revision,
+                projects,
+                &submit,
+            );
             body = body.child(
                 div()
                     .id("usage-retained-details")
@@ -2579,6 +2676,7 @@ fn render(
                 ledger: report.ledger.as_ref(),
                 range: query.ledger_range,
                 metric: query.ledger_metric,
+                window_label: Some(query.period_label(now_ms())),
                 selected_bar,
                 on_select_bar: Some(on_select_bar),
                 quotas_open: query.ledger_quotas_open,
@@ -2773,6 +2871,7 @@ fn render(
                 ledger: None,
                 range: query.ledger_range,
                 metric: query.ledger_metric,
+                window_label: Some(query.period_label(now_ms())),
                 selected_bar: None,
                 on_select_bar: None,
                 quotas_open: query.ledger_quotas_open,
@@ -3068,6 +3167,7 @@ mod tests {
                     ledger: Some(&ledger),
                     range: LedgerRange::Days7,
                     metric: self.0,
+                    window_label: None,
                     selected_bar: Some(0),
                     on_select_bar: None,
                     quotas_open: false,
@@ -3099,6 +3199,7 @@ mod tests {
                     ledger: None,
                     range: LedgerRange::Days7,
                     metric: LedgerMetric::Tokens,
+                    window_label: None,
                     selected_bar: None,
                     on_select_bar: None,
                     quotas_open: false,
@@ -3805,5 +3906,252 @@ mod tests {
             cx.debug_bounds("usage-report-bar-0").is_none(),
             "empty report must not fabricate bars"
         );
+    }
+
+    #[gpui::test]
+    fn project_drilldown_selects_matching_project_family_and_falls_back_to_projects_page(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::ui::{Participant, ProjectGroup};
+        use crate::usage::{Report, Row, RowDetail};
+
+        struct ProjectDrillPage {
+            state: State,
+            actions: Rc<RefCell<Vec<Intent>>>,
+        }
+
+        impl Render for ProjectDrillPage {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let actions = self.actions.clone();
+                div()
+                    .w(px(1000.))
+                    .h(px(760.))
+                    .flex()
+                    .flex_col()
+                    .child(render(
+                        &self.state,
+                        Rc::new(move |intent| actions.borrow_mut().push(intent)),
+                        crate::presentation::shell_palette("dark", false),
+                        px(960.),
+                        false,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let observe = actions.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| {
+            let mut state = State {
+                page: crate::ui::Page::Usage,
+                ..Default::default()
+            };
+            state.usage_query.view = View::Projects;
+            state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                revision: 4,
+                version: "synthetic".into(),
+                pid: 1,
+            };
+            state.projects = Read::Ready(crate::ui::AtRevision {
+                revision: 4,
+                value: vec![ProjectGroup {
+                    id: "grp_alpha".into(),
+                    name: "Alpha".into(),
+                    outcome: None,
+                    revision: 1,
+                    active: true,
+                    master: Participant {
+                        session_id: "ses_master".into(),
+                        title: "Alpha master".into(),
+                        directory: "/tmp/proj-alpha".into(),
+                        state: "active".into(),
+                    },
+                    members: Vec::new(),
+                }],
+            });
+            state.usage = Read::Ready(crate::ui::AtRevision {
+                revision: 4,
+                value: Report {
+                    rows: vec![Row {
+                        label: "Alpha".into(),
+                        lines: vec![],
+                        incident: None,
+                        quota: None,
+                        accounting: None,
+                        detail: Some(RowDetail {
+                            key: "/tmp/proj-alpha".into(),
+                            lines: vec!["Workspace /tmp/proj-alpha".into()],
+                        }),
+                    }],
+                    ..Default::default()
+                },
+            });
+            ProjectDrillPage {
+                state,
+                actions: observe,
+            }
+        });
+        let row = cx.debug_bounds("usage-retained-details-0").unwrap();
+        cx.simulate_click(row.center(), Default::default());
+        let open = cx
+            .debug_bounds("usage-open-project")
+            .expect("project drilldown action button");
+        cx.simulate_click(open.center(), Default::default());
+        assert_eq!(
+            *actions.borrow(),
+            vec![Intent::SelectProject("grp_alpha".into())]
+        );
+    }
+
+    #[gpui::test]
+    fn ledger_card_exposes_restore_totals_control_when_bar_is_selected(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::usage::{Ledger, Report, SpendDay};
+
+        struct OverviewPage {
+            state: State,
+        }
+
+        impl Render for OverviewPage {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .w(px(1100.))
+                    .h(px(860.))
+                    .flex()
+                    .flex_col()
+                    .child(render(
+                        &self.state,
+                        Rc::new(|_| {}),
+                        crate::presentation::shell_palette("dark", false),
+                        px(1080.),
+                        false,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut state = State {
+                page: crate::ui::Page::Usage,
+                ..Default::default()
+            };
+            state.usage_query.view = View::Overview;
+            state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                revision: 4,
+                version: "synthetic".into(),
+                pid: 1,
+            };
+            state.usage = Read::Ready(crate::ui::AtRevision {
+                revision: 4,
+                value: Report {
+                    ledger: Some(Ledger {
+                        steps: Some(4),
+                        tokens: Some("2.0k input · 500 output".into()),
+                        cost: Spend::Priced(1.25),
+                        coverage: None,
+                        days: vec![SpendDay {
+                            date: "2026-12-21".into(),
+                            weekday: "Mon",
+                            spend: Some(Spend::Priced(1.25)),
+                            input_tokens: Some(2_000),
+                            output_tokens: Some(500),
+                        }],
+                        models: Vec::new(),
+                    }),
+                    ..Default::default()
+                },
+            });
+            OverviewPage { state }
+        });
+        assert!(cx.debug_bounds("usage-ledger-detail").is_none());
+        let bar = cx
+            .debug_bounds("usage-day-track-0")
+            .expect("first ledger bar");
+        cx.simulate_click(bar.center(), Default::default());
+        assert!(cx.debug_bounds("usage-ledger-detail").is_some());
+        let restore = cx
+            .debug_bounds("usage-ledger-restore-totals")
+            .expect("Restore totals control when a bar is selected");
+        cx.simulate_click(restore.center(), Default::default());
+        assert!(cx.debug_bounds("usage-ledger-detail").is_none());
+    }
+
+    #[gpui::test]
+    fn performance_stats_renders_v3_activity_chart_from_reported_bars(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::usage::{Report, ReportBar};
+
+        struct StatsPage {
+            state: State,
+        }
+
+        impl Render for StatsPage {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .w(px(1100.))
+                    .h(px(800.))
+                    .flex()
+                    .flex_col()
+                    .child(render(
+                        &self.state,
+                        Rc::new(|_| {}),
+                        crate::presentation::shell_palette("dark", false),
+                        px(1080.),
+                        false,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| {
+            let mut state = State {
+                page: crate::ui::Page::Usage,
+                ..Default::default()
+            };
+            state.usage_query.view = View::Stats;
+            state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                revision: 4,
+                version: "synthetic".into(),
+                pid: 1,
+            };
+            state.usage = Read::Ready(crate::ui::AtRevision {
+                revision: 4,
+                value: Report {
+                    bars: vec![ReportBar {
+                        label: "12-21".into(),
+                        input_tokens: 12_000,
+                        output_tokens: 3_000,
+                        total_tokens: 15_000,
+                        tokens_reported: true,
+                        cost: Spend::Priced(2.4),
+                        requests: 8,
+                        key: Some("2026-12-21".into()),
+                        workspace: None,
+                        session_id: None,
+                    }],
+                    ..Default::default()
+                },
+            });
+            StatsPage { state }
+        });
+        assert!(cx.debug_bounds("usage-report-chart").is_some());
+        assert!(cx.debug_bounds("usage-report-bar-0").is_some());
     }
 }

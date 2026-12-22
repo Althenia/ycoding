@@ -2326,12 +2326,12 @@ fn status_items(app: &App) -> Vec<Item> {
             } else if unreported {
                 if tool_count > 0 {
                     format!(
-                        "{} loaded · {}+ tools (incomplete)",
+                        "{} loaded · {}+ tools (some not listed)",
                         plugins.len(),
                         tool_count
                     )
                 } else {
-                    format!("{} loaded · tools unreported", plugins.len())
+                    format!("{} loaded · tools not listed", plugins.len())
                 }
             } else {
                 format!(
@@ -2912,7 +2912,7 @@ fn plugins_ordered(plugins: &[PluginEntry]) -> Vec<PluginEntry> {
 
 fn plugin_tools_summary(tools: Option<&[String]>) -> String {
     match tools {
-        None => "tools unreported".into(),
+        None => "tools not listed".into(),
         Some([]) => "0 tools".into(),
         Some([_]) => "1 tool".into(),
         Some(list) => format!("{} tools", list.len()),
@@ -3067,7 +3067,7 @@ fn plugin_detail_rows(plugin: &PluginEntry, room: usize) -> Vec<dialog::PaneRow>
     ];
     match &plugin.tools {
         None => {
-            rows.push(vec![(0, "Unreported".into(), style(SUBDUED, PANEL, false))]);
+            rows.push(vec![(0, "Not listed".into(), style(SUBDUED, PANEL, false))]);
         }
         Some(tools) if tools.is_empty() => {
             rows.push(vec![(0, "None".into(), style(SUBDUED, PANEL, false))]);
@@ -3114,7 +3114,7 @@ fn plugin_detail_panel(detail: &PluginDetail, size: (usize, usize)) -> Panel {
         ),
     ];
     match &plugin.tools {
-        None => body.push(("  Unreported".to_owned(), subdued)),
+        None => body.push(("  Not listed".to_owned(), subdued)),
         Some(tools) if tools.is_empty() => body.push(("  None".to_owned(), subdued)),
         Some(tools) => {
             body.extend(tools.iter().map(|tool| (format!("  {tool}"), plain)));
@@ -3192,7 +3192,12 @@ fn plugins_panel(app: &App, state: &PluginsDialog, size: (usize, usize)) -> Pane
         }
     };
     let ordered = plugins_ordered(plugins);
-    let options = plugin_options(&ordered);
+    let mut options = plugin_options(&ordered);
+    if dialog::pane(dialog::page_geometry(size).2).is_some() {
+        for option in &mut options {
+            option.footer.clear();
+        }
+    }
     let view = dialog::View::new(&options, &state.select.filter.text());
     let mut panel = dialog::select_panel(
         "Plugins",
@@ -6407,7 +6412,7 @@ mod tests {
                 "live": {
                     "observedAtMs": 200,
                     "roundTripMs": 44.0,
-                    "rssMb": 384.0,
+                    "rssBytes": 402_653_184,
                     "cpuPct": 6.8
                 }
             }),
@@ -6966,7 +6971,7 @@ mod tests {
         assert!(wide.contains("ycoding.scrap"), "{wide}");
         assert!(wide.contains("acme.deploy"), "{wide}");
         assert!(wide.contains("acme.unreported"), "{wide}");
-        assert!(wide.contains("tools unreported"), "{wide}");
+        assert!(wide.contains("tools not listed"), "{wide}");
         assert!(wide.contains("acme.empty"), "{wide}");
         assert!(wide.contains("0 tools"), "{wide}");
         assert!(wide.contains("Built-in"), "{wide}");
@@ -6980,7 +6985,7 @@ mod tests {
             ));
         }
         let unreported_wide = render(&app, wide_size);
-        assert!(unreported_wide.contains("Unreported"), "{unreported_wide}");
+        assert!(unreported_wide.contains("Not listed"), "{unreported_wide}");
         assert!(
             !unreported_wide.contains("Supplied tools (0)"),
             "{unreported_wide}"

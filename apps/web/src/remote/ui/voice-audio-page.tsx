@@ -108,6 +108,7 @@ export function VoiceAudioPage(props: {
   const [deviceVoices, setDeviceVoices] = createSignal<readonly SpeechSynthesisVoice[]>([])
   const [notice, setNotice] = createSignal("")
   const [cueMode, setCueMode] = createSignal(false)
+  let draftDirty = false
   let personaRef: HTMLDivElement | undefined
   let recoveryRef: HTMLDivElement | undefined
 
@@ -118,9 +119,14 @@ export function VoiceAudioPage(props: {
     isCueMode: cueMode,
     onCueMode: setCueMode,
   })
-  createEffect(on(() => voiceConnection()?.runtime, () => {
+  createEffect(on(() => voiceConnection()?.runtime, (runtime, previousRuntime) => {
     preview.cancel()
     preview.resetVisuals()
+    if (previousRuntime === undefined && runtime !== undefined && draftDirty) {
+      setDraft((previous) => clampVoicePreferences(previous, serverReadiness()))
+      return
+    }
+    draftDirty = false
     setNotice("")
     setDraft(initialDraft(props.initial, currentTarget(), serverReadiness()))
   }, { defer: true }))
@@ -191,6 +197,7 @@ export function VoiceAudioPage(props: {
   onCleanup(() => preview.cancel())
 
   const update = (change: Partial<VoicePreferences>) => {
+    draftDirty = true
     preview.resetVisuals()
     setNotice("")
     setDraft((current) => ({ ...current, ...change }))
@@ -255,12 +262,13 @@ export function VoiceAudioPage(props: {
   }
 
   const loadCueLevels = (cue: VoicePreferences["cue"], selectedMoment: CueMoment) => {
-    preview.loadCueLevels(cue, selectedMoment, () => cueMode() && draft().cue === cue && moment() === selectedMoment)
+    preview.loadCueLevels(cue, selectedMoment, () => cueMode() && draft().cue !== "off" && moment() === selectedMoment)
   }
 
   const canSave = () => speaks() && (draft().source === "device" || !(serverReadiness()?.voiceRoutes || draft().routeToken) || !!voiceAccount(serverReadiness(), draft().source, draft().routeToken))
   const save = () => {
     if (!canSave()) return
+    draftDirty = false
     const result = preview.save(chooseVoicePreferences, true, "save")
     if (voiceBusy()) {
       setNotice("Saved for the next voice chat. End the current call to try the new voice.")
@@ -674,6 +682,29 @@ export function VoiceAudioPage(props: {
               </div>
             </div>
             <div class="voice-page__auditions">
+              <For each={cues.filter((cue) => cue.id !== "off")}>{(cue) => {
+                const key = () => `cue:${cue.id}:${moment()}`
+                const playing = () => playingKey() === key()
+                return (
+                  <button
+                    type="button"
+                    class="voice-page__btn"
+                    aria-label={`Preview ${cue.label} cue`}
+                    disabled={draft().cue === "off"}
+                    onClick={() => {
+                      if (draft().cue === "off") return
+                      setCueMode(true)
+                      preview.previewCueRow(cue.id, moment())
+                      loadCueLevels(cue.id, moment())
+                    }}
+                  >
+                    <Icon name={playing() ? "stop" : "play"} size={12} />
+                    {cue.label}
+                  </button>
+                )
+              }}</For>
+            </div>
+            <div class="voice-page__auditions">
               <For each={moments}>{(item) => {
                 const key = () => `cue:${draft().cue}:${item.id}`
                 const playing = () => playingKey() === key()
@@ -685,6 +716,7 @@ export function VoiceAudioPage(props: {
                     aria-pressed={moment() === item.id}
                     disabled={draft().cue === "off"}
                     onClick={() => {
+                      if (draft().cue === "off") return
                       setMoment(item.id)
                       setCueMode(true)
                       preview.previewCueRow(draft().cue, item.id)
@@ -745,6 +777,7 @@ export function VoiceAudioPage(props: {
               type="button"
               class="voice-page__btn voice-page__btn--ghost"
               onClick={() => {
+                draftDirty = false
                 preview.cancel()
                 preview.resetVisuals()
                 setCueMode(false)

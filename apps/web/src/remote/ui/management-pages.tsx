@@ -1,15 +1,19 @@
-import { createEffect, createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch, type JSX } from "solid-js"
+import type { ProviderAuthOperation } from "@ycoding-ai/remote"
+import { createEffect, createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch, untrack, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
 import { pwaInstall } from "../../pwa/install"
+import { appUpdate, type createAppUpdate } from "../../pwa/update"
 import { Icon } from "../../ui/icon"
 import { catalogKey, type CatalogTarget, type CatalogView, type PluginKind, type SkillScopeKind, type SkillSource } from "../catalog"
 import { useRemote } from "../context"
 import { dotsClient } from "../dots"
+import type { LatencySample } from "../latency"
 import { createProviderAuth, type ProviderAuthState } from "../provider-auth"
-import { remoteKeys, usageRead } from "../queries"
+import { remoteKeys, usageRead, type QueryScope } from "../queries"
 import { createRemoteQuery } from "../query"
 import type { SkillScope } from "../store"
-import { dotsConnectionView, summarizeConnection } from "../view-model"
+import type { RemoteRequestOutcome, RemoteTransportStatus } from "../transport"
+import { dotsConnectionView, summarizeConnection, type RemoteConnectionState } from "../view-model"
 import { navigateWorkspace } from "./composer-shortcuts"
 import {
   browserTargetSummary,
@@ -57,68 +61,132 @@ export type ManagementPageProps = {
   readonly dots: (returnFocus: HTMLElement) => void
   readonly onOpenPage: (page: SettingsPageInfo, source: HTMLElement) => void
   readonly onOpenSession?: (sessionID: string) => void
+  readonly update?: ReturnType<typeof createAppUpdate>
 }
 
-function useReadOnlyProviderAuth(target: () => CatalogTarget | undefined) {
-  const remote = useRemote()
-  const [state, setState] = createSignal<ProviderAuthState>({ phase: "loading", integrations: [] })
+function readOnlyProviderAuthKey(
+  connectionKind: RemoteConnectionState["kind"],
+  transportKind: RemoteTransportStatus["kind"],
+  scope: QueryScope | undefined,
+  target: CatalogTarget | undefined,
+): string {
+  if (transportKind === "open" && connectionKind === "connected" && scope) {
+    return target
+      ? JSON.stringify(["ready", scope.deviceID, scope.generation, catalogKey(target)])
+      : "no-target"
+  }
+  return connectionKind === "loading" || connectionKind === "connecting" || transportKind === "connecting" || transportKind === "reconnecting"
+    ? "connecting"
+    : "offline"
+}
+
+export function createReadOnlyProviderAuthController(options: {
+  readonly scope: () => QueryScope | undefined
+  readonly connectionKind: () => RemoteConnectionState["kind"]
+  readonly transportKind: () => RemoteTransportStatus["kind"]
+  readonly target: () => CatalogTarget | undefined
+  readonly request: (scope: QueryScope, operation: ProviderAuthOperation, input: Readonly<Record<string, unknown>>) => Promise<RemoteRequestOutcome>
+  readonly changed: (state: ProviderAuthState) => void
+}) {
   let activeAuth: ReturnType<typeof createProviderAuth> | undefined
-  const scope = () => remote.state().transport.kind === "open" ? remote.scope() : undefined
-  const load = () => {
-    const owner = scope()
-    const currentTarget = target()
+  let loadToken = 0
+  let lastKey: string | undefined
+  const readyScope = () =>
+    options.transportKind() === "open" && options.connectionKind() === "connected" ? options.scope() : undefined
+  const connecting = () => {
+    const connection = options.connectionKind()
+    const transport = options.transportKind()
+    return connection === "loading" || connection === "connecting" || transport === "connecting" || transport === "reconnecting"
+  }
+  const load = (force: boolean) => {
+    const owner = readyScope()
+    const currentTarget = options.target()
+    const nextKey = readOnlyProviderAuthKey(options.connectionKind(), options.transportKind(), owner, currentTarget)
+    if (!force && nextKey === lastKey) return
+    lastKey = nextKey
+    const token = ++loadToken
     activeAuth?.dispose()
     activeAuth = undefined
-    if (!owner || !currentTarget) {
-      setState({
+    if (!owner) {
+      options.changed(connecting()
+        ? { phase: "loading", integrations: [] }
+        : { phase: "failed", integrations: [], message: "Reconnect to the machine to load providers." })
+      return
+    }
+    if (!currentTarget) {
+      options.changed({
         phase: "failed",
         integrations: [],
-        message: !owner ? "Reconnect to the machine to load providers." : "Select a workspace or Session to inspect provider integrations.",
+        message: "Select a workspace or Session to inspect provider integrations.",
       })
       return
     }
     const auth = createProviderAuth({
       scope: owner,
       target: currentTarget,
-      current: () => remote.scope()?.deviceID === owner.deviceID && remote.scope()?.generation === owner.generation && remote.state().transport.kind === "open",
-      request: (operation, input) => remote.store.link.request(owner, operation, { input }),
-      changed: setState,
+      current: () =>
+        token === loadToken &&
+        options.scope()?.deviceID === owner.deviceID &&
+        options.scope()?.generation === owner.generation &&
+        options.transportKind() === "open" &&
+        options.connectionKind() === "connected",
+      request: (operation, input) => options.request(owner, operation, input),
+      changed: (next) => { if (token === loadToken) options.changed(next) },
     })
     activeAuth = auth
     void auth.load()
   }
-  createEffect(() => {
-    scope()?.deviceID
-    scope()?.generation
-    const t = target()
-    if (t) catalogKey(t)
-    load()
-    onCleanup(() => {
-      activeAuth?.dispose()
-      activeAuth = undefined
-    })
-  })
   const refreshProfile = (integrationID: string, profileName: string) => {
     if (!activeAuth) return
     void activeAuth.refresh(integrationID, profileName)
   }
-  return { state, reload: load, refreshProfile }
+  const dispose = () => {
+    loadToken += 1
+    lastKey = undefined
+    activeAuth?.dispose()
+    activeAuth = undefined
+  }
+  return { sync: () => load(false), reload: () => load(true), refreshProfile, dispose }
+}
+
+function useReadOnlyProviderAuth(target: () => CatalogTarget | undefined) {
+  const remote = useRemote()
+  const [state, setState] = createSignal<ProviderAuthState>({ phase: "loading", integrations: [] })
+  const connectionKind = remote.select((current) => current.connection.kind)
+  const transportKind = remote.select((current) => current.transport.kind)
+  const readiness = createMemo(() => readOnlyProviderAuthKey(connectionKind(), transportKind(), remote.scope(), target()))
+  const controller = createReadOnlyProviderAuthController({
+    scope: () => remote.scope(),
+    connectionKind,
+    transportKind,
+    target,
+    request: (owner, operation, input) => remote.store.link.request(owner, operation, { input }),
+    changed: setState,
+  })
+  createEffect(() => {
+    readiness()
+    untrack(() => controller.sync())
+  })
+  onCleanup(() => controller.dispose())
+  return { state, reload: controller.reload, refreshProfile: controller.refreshProfile }
 }
 
 function useCatalogData(target: () => CatalogTarget | undefined) {
   const remote = useRemote()
+  const ready = remote.select((current) => current.transport.kind === "open" && current.connection.kind === "connected")
   const catalog = (): CatalogView | undefined => {
     const current = target()
     return current ? remote.state().catalogs[catalogKey(current)] : undefined
   }
   createEffect(() => {
     const current = target()
-    if (!current || remote.state().transport.kind !== "open") return
-    if (!catalog()) void remote.store.loadCatalog(current)
+    if (!current || !ready()) return
+    const key = catalogKey(current)
+    if (!untrack(() => remote.state().catalogs[key])) untrack(() => void remote.store.loadCatalog(current))
   })
   const refresh = () => {
     const current = target()
-    if (!current || remote.state().transport.kind !== "open") return
+    if (!current || !ready()) return
     void remote.store.loadCatalog(current, { refresh: true })
   }
   return { catalog, refresh }
@@ -413,14 +481,14 @@ function SkillsPage(props: ManagementPageProps): JSX.Element {
   const selected = createMemo(() => items().find((item) => item.id === props.navigation.state.skill) ?? items()[0])
   const sessionStateText = (active: boolean, conflict: boolean, conflictingWith: readonly string[]) => {
     if (!controller.scope()) return "No active Session"
-    if (controller.sessionSkillsError()) return "Unavailable"
+    if (controller.sessionSkillsError()) return "Could not read Session skills"
     if (!controller.sessionSkills()) return "Checking…"
     if (conflict) return `Active (conflicts with ${conflictingWith.join(", ")})`
     return active ? "Active in Session" : "Inactive"
   }
   const conflictStateText = (conflict: boolean, conflictingWith: readonly string[]) => {
     if (!controller.scope()) return "No active Session"
-    if (controller.sessionSkillsError()) return "Unavailable"
+    if (controller.sessionSkillsError()) return "Could not check Session conflicts"
     if (!controller.sessionSkills()) return "Checking…"
     return conflict ? `Active Session conflict with ${conflictingWith.join(", ")}` : "None reported"
   }
@@ -515,7 +583,7 @@ function pluginKindLabel(kind: PluginKind | undefined): string | undefined {
 }
 
 function pluginToolsSummary(tools: readonly string[] | undefined): string {
-  if (tools === undefined) return "Tools unreported"
+  if (tools === undefined) return "Tools not advertised"
   if (tools.length === 0) return "No tools"
   return tools.length === 1 ? "1 tool" : `${tools.length} tools`
 }
@@ -574,9 +642,9 @@ function PluginsPage(props: ManagementPageProps): JSX.Element {
             <h2>{item().id}</h2>
             <dl>
               <dt>Plugin ID</dt><dd><code>{item().id}</code></dd>
-              <dt>Kind</dt><dd>{pluginKindLabel(item().kind) ?? "Not reported"}</dd>
+              <dt>Kind</dt><dd>{pluginKindLabel(item().kind) ?? "Not advertised"}</dd>
               <dt>Mode</dt><dd>Read-only (managed on connected machine)</dd>
-              <dt>Tools</dt><dd>{item().tools === undefined ? "Not reported" : item().tools!.length > 0 ? item().tools!.join(", ") : "None (0 tools)"}</dd>
+              <dt>Tools</dt><dd>{item().tools === undefined ? "Tools not advertised" : item().tools!.length > 0 ? item().tools!.join(", ") : "None (0 tools)"}</dd>
             </dl>
           </section>
         )}
@@ -776,6 +844,48 @@ function MachineManagerPage(props: ManagementPageProps): JSX.Element {
   )
 }
 
+export function formatMemoryBytes(bytes: number | undefined): string {
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return "Unreported"
+  if (bytes < 1024) return `${Math.round(bytes)} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`
+}
+
+export function formatCpuPercent(pct: number | undefined): string {
+  if (pct === undefined || !Number.isFinite(pct) || pct < 0) return "Unreported"
+  return `${pct.toFixed(1)}%`
+}
+
+export function roundTripSeries(samples: readonly LatencySample[], nowMs: number): {
+  readonly points: readonly { readonly x: number; readonly y: number; readonly ms: number }[]
+  readonly latestMs: number | undefined
+  readonly maxMs: number
+} {
+  const windowMs = 60_000
+  const cutoff = nowMs - windowMs
+  const recent = samples
+    .flatMap((sample) => {
+      if (sample.kind !== "request") return []
+      const atMs = Date.parse(sample.at)
+      if (!Number.isFinite(atMs) || atMs < cutoff || atMs > nowMs || !Number.isFinite(sample.totalMs) || sample.totalMs < 0) return []
+      return [{ atMs, ms: sample.totalMs }]
+    })
+    .sort((a, b) => a.atMs - b.atMs)
+  if (recent.length === 0) return { points: [], latestMs: undefined, maxMs: 0 }
+  const maxMs = Math.max(...recent.map((item) => item.ms), 0)
+  const scale = maxMs > 0 ? maxMs : 1
+  return {
+    points: recent.map((item) => ({
+      x: ((item.atMs - cutoff) / windowMs) * 100,
+      y: 100 - (item.ms / scale) * 100,
+      ms: item.ms,
+    })),
+    latestMs: recent.at(-1)?.ms,
+    maxMs,
+  }
+}
+
 function RuntimeDiagnosticsPage(): JSX.Element {
   const remote = useRemote()
   const reachable = () => remote.state().activeDeviceID !== undefined && remote.state().transport.kind === "open" && remote.state().connection.kind === "connected"
@@ -797,6 +907,8 @@ function RuntimeDiagnosticsPage(): JSX.Element {
     })
   })
   const latest = () => snapshot().samples.at(-1)
+  const chart = () => roundTripSeries(snapshot().samples, nowMs())
+  const polylinePoints = () => chart().points.map((point) => `${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(" ")
   const freshness = () => {
     const sample = latest()
     const parsed = sample ? Date.parse(sample.at) : Number.NaN
@@ -812,6 +924,17 @@ function RuntimeDiagnosticsPage(): JSX.Element {
   const drop = () => remote.state().lastRelayDrop
   return (
     <div class="mg-stack" data-management-page="110">
+      <section class="mg-detail" aria-label="Round-trip latency">
+        <div class="mg-toolbar">
+          <h2>Round-trip latency</h2>
+          <span class="mg-row__meta">{chart().latestMs !== undefined ? `${Math.round(chart().latestMs!)} ms latest · peak ${Math.round(chart().maxMs)} ms` : "Last 60s"}</span>
+        </div>
+        <Show when={chart().points.length > 0} fallback={<p class="mg-empty">No round-trip samples in the last 60 seconds.</p>}>
+          <svg class="mg-chart" viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="Round-trip latency in the last 60 seconds">
+            <polyline points={polylinePoints()} />
+          </svg>
+        </Show>
+      </section>
       <div class="mg-stats">
         <div class="mg-stat"><span class="mg-stat__label">Transport</span><span class="mg-stat__value">{remote.state().transport.kind}</span></div>
         <div class="mg-stat"><span class="mg-stat__label">Latest sample</span><span class="mg-stat__value">{latestTotal()}</span></div>
@@ -828,7 +951,7 @@ function RuntimeDiagnosticsPage(): JSX.Element {
       </Show>
       <section class="mg-detail" aria-label="Runtime monitoring">
         <div class="mg-toolbar">
-          <h2>Machine monitoring (3058 monitoring.get)</h2>
+          <h2>Machine monitoring</h2>
           <button type="button" class="button button--secondary button--small" disabled={!reachable() || monitoring().fetchStatus === "fetching"} onClick={() => void monitoring().refetch()}>Refresh monitoring</button>
         </div>
         <Show when={reachable() && monitor().data} fallback={<p class="mg-empty" role="status">{!reachable() ? "Reconnect to read machine monitoring." : monitor().status === "unsupported" ? "Monitoring is unsupported on this machine." : monitor().status === "error" ? monitor().message : "Loading monitoring…"}</p>}>
@@ -836,6 +959,8 @@ function RuntimeDiagnosticsPage(): JSX.Element {
             <dl>
               <dt>Live state</dt><dd>{data().live.state}</dd>
               <dt>Observed</dt><dd>{new Date(data().live.observedAtMs).toLocaleString()}</dd>
+              <dt>Memory</dt><dd>{formatMemoryBytes(data().live.rssBytes)}</dd>
+              <dt>CPU</dt><dd>{formatCpuPercent(data().live.cpuPct)}</dd>
               <Show when={data().tasks}>{(tasks) => <><dt>Managed tasks</dt><dd>{tasks().availability}{tasks().nonterminal !== undefined ? ` · ${tasks().nonterminal} nonterminal` : ""}</dd></>}</Show>
               <Show when={data().provider}>{(provider) => <><dt>Provider P95</dt><dd>{provider().totalP95Ms !== undefined ? `${provider().totalP95Ms} ms` : "No timing sample"}</dd></>}</Show>
               <dt>Historical rows</dt><dd>{data().historical.rows.length} rows · {data().historical.incidents.length} incident groups</dd>
@@ -845,7 +970,7 @@ function RuntimeDiagnosticsPage(): JSX.Element {
       </section>
       <section class="mg-detail" aria-label="Model incident summary">
         <div class="mg-toolbar">
-          <h2>Model incidents (2064 incident.report)</h2>
+          <h2>Model incidents</h2>
           <button type="button" class="button button--secondary button--small" disabled={!reachable() || incidents().fetchStatus === "fetching"} onClick={() => void incidents().refetch()}>Refresh incidents</button>
         </div>
         <Show when={reachable() && incidentData().data} fallback={<p class="mg-empty" role="status">{!reachable() ? "Reconnect to read model incidents." : incidentData().status === "unsupported" ? "Incident reporting is unsupported on this machine." : incidentData().status === "error" ? incidentData().message : "Loading incident report…"}</p>}>
@@ -890,14 +1015,48 @@ function RuntimeDiagnosticsPage(): JSX.Element {
   )
 }
 
-function UpdatesPage(): JSX.Element {
+function UpdatesPage(props: { readonly update?: ReturnType<typeof createAppUpdate> }): JSX.Element {
+  const currentUpdate = () => props.update ?? appUpdate
+  const statusLabel = () => {
+    if (currentUpdate().applying()) return "Updating…"
+    if (currentUpdate().pending() && currentUpdate().blocked()) return "Waiting on unsent work"
+    if (currentUpdate().pending() && currentUpdate().dismissed()) return "Update waiting"
+    if (currentUpdate().pending()) return "Update ready"
+    return "No update waiting"
+  }
+  const statusDetail = () => {
+    if (currentUpdate().applying()) return "Reloading this page when the update is ready."
+    if (currentUpdate().pending() && currentUpdate().blocked()) return "Send or clear your unsent work, then update."
+    if (currentUpdate().pending() && currentUpdate().dismissed()) return "Banner deferred. Apply it here when ready."
+    if (currentUpdate().pending()) return "Reloads this page. Connected machines keep running."
+    return "No newer Web client build is waiting in this tab."
+  }
   return (
     <div class="mg-stack" data-management-page="111">
       <div class="mg-band">
         <span class="mg-band__kicker">Web client</span>
         <h2 class="mg-band__title">{pwaInstall.isInstalled() ? "Installed app" : "Browser"}</h2>
-        <span class="mg-band__meta">For Desktop updates and installation progress, open Updates on the connected machine.</span>
+        <span class="mg-band__meta">Check Desktop versions, progress, and restart on the connected machine.</span>
       </div>
+      <section class="mg-detail" aria-label="Web client update status">
+        <h2>Web client update</h2>
+        <dl>
+          <dt>Status</dt>
+          <dd role="status">{statusLabel()}</dd>
+          <dt>Details</dt>
+          <dd>{statusDetail()}</dd>
+          <dt>Desktop</dt>
+          <dd>Managed on the connected machine.</dd>
+        </dl>
+        <Show when={currentUpdate().pending()}>
+          <div class="mg-actions">
+            <Show when={!currentUpdate().applying() && !currentUpdate().dismissed()}>
+              <button type="button" class="button button--secondary button--small" onClick={() => currentUpdate().dismiss()}>Later</button>
+            </Show>
+            <button type="button" class="button button--primary button--small" disabled={currentUpdate().applying()} onClick={() => currentUpdate().apply()}>{currentUpdate().applying() ? "Updating…" : "Update"}</button>
+          </div>
+        </Show>
+      </section>
       <AppSettings />
     </div>
   )
@@ -916,7 +1075,7 @@ export function ManagementPage(props: ManagementPageProps): JSX.Element {
       <Match when={props.pageID === 108}><BrowserTargetsPage /></Match>
       <Match when={props.pageID === 109}><MachineManagerPage {...props} /></Match>
       <Match when={props.pageID === 110}><RuntimeDiagnosticsPage /></Match>
-      <Match when={props.pageID === 111}><UpdatesPage /></Match>
+      <Match when={props.pageID === 111}><UpdatesPage update={props.update} /></Match>
     </Switch>
   )
 }

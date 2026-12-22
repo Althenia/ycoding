@@ -858,6 +858,54 @@ describe("Projects reads and changes", () => {
     expect(client.getQueryState(queries.coordination(next, true).queryKey)?.isInvalidated).toBe(false)
     expect(queries.coordination(scope, true).queryKey).not.toEqual(queries.coordination(next, true).queryKey)
   })
+
+  test("swarmBoard forwards AbortSignal so exact invalidation aborts a pending refresh and renders replacement data", async () => {
+    const board = (title: string) => ({
+      groupID: "cgrp_1",
+      nodes: [{ sessionID: "ses_m1", role: "master" as const, title, state: "idle" as const }],
+      tasks: [],
+      handoffs: [],
+      reviews: [],
+    })
+    let callCount = 0
+    let refreshSignal: AbortSignal | undefined
+    let refreshAborted = false
+    let releaseReplacement: ((outcome: RemoteRequestOutcome) => void) | undefined
+    const { calls, client, queries } = incidents((operation, request) => {
+      if (operation !== "coordination.board") throw new Error(`unexpected operation: ${operation}`)
+      expect(request?.input).toEqual({ groupID: "cgrp_1" })
+      expect(request?.timeoutMs).toBe(10_000)
+      callCount += 1
+      if (callCount === 1) return { status: "ok", value: { data: board("initial") } }
+      if (callCount === 2) {
+        refreshSignal = request?.signal
+        refreshSignal?.addEventListener("abort", () => { refreshAborted = true }, { once: true })
+        return new Promise(() => {})
+      }
+      if (callCount === 3) return new Promise((resolve) => { releaseReplacement = resolve })
+      throw new Error(`unexpected coordination.board call #${callCount}`)
+    })
+    const options = queries.swarmBoard(scope, true, "ses_m1", "cgrp_1")
+    const observer = new QueryObserver(client, options)
+    const close = observer.subscribe(() => {})
+    try {
+      await client.fetchQuery(options)
+      expect(observer.getCurrentResult().data).toEqual(board("initial"))
+      const pendingRefresh = observer.refetch()
+      expect(calls).toHaveLength(2)
+      expect(refreshSignal).toBeDefined()
+      expect(refreshSignal?.aborted).toBe(false)
+      const invalidation = client.invalidateQueries({ queryKey: options.queryKey, exact: true })
+      expect(refreshAborted).toBe(true)
+      expect(calls).toHaveLength(3)
+      expect(calls.every((call) => call.operation === "coordination.board" && call.scope === scope)).toBe(true)
+      releaseReplacement?.({ status: "ok", value: { data: board("replacement") } })
+      await Promise.allSettled([pendingRefresh, invalidation])
+      expect(observer.getCurrentResult().data).toEqual(board("replacement"))
+    } finally {
+      close()
+    }
+  })
 })
 
 describe("usage dashboard staging", () => {

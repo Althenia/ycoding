@@ -14,8 +14,9 @@ use ycoding_core::{
         autonomy::{Goal, Service as Autonomy},
         lifecycle::Change,
         orchestration::{
-            Error, Execution, Launch, LaunchInput, Prepared, Service, Settlement, TEAM_VIEW_BYTES,
-            ToolCall, render_team_view, reserve,
+            Error, Execution, Launch, LaunchInput, Prepared, Service, Settlement,
+            TEAM_OBSERVATION_BYTES, TEAM_VIEW_BYTES, ToolCall, render_team_observation,
+            render_team_view, reserve,
         },
         run_coordinator::{Outcome, RunFuture},
         runner::mcp_notifier,
@@ -30,7 +31,7 @@ use ycoding_core::{
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue, LosslessString, model, parse_json, permission, session,
     session_message,
-    session_orchestration::{NotificationType, QuestionId, State},
+    session_orchestration::{NotificationType, QuestionId, State, Task},
 };
 use ycoding_store::{
     KeyPart, Store,
@@ -3849,4 +3850,109 @@ async fn coordination_notice_resume_tolerates_concurrent_revival_of_supervising_
             .woken()
             .contains(&owner.as_lossless().to_utf8().unwrap())
     );
+}
+
+fn synthetic_task(index: usize, state: &str, updated: i64, description: &str) -> Task {
+    let json = format!(
+        r#"{{"sessionID":"ses_child_{index:03}","parentID":"ses_parent","description":{desc},"agent":"zeus","model":{{"providerID":"test","id":"m"}},"background":true,"state":"{state}","progress":{{"text":"progress text {index}","time":{updated}}},"question":{{"id":"qst_{index:03}","text":"question text {index}","time":{updated}}},"revision":1,"time":{{"created":1,"updated":{updated}}}}}"#,
+        desc = ycoding_schema::stringify_json(&JsonValue::String(description.into())),
+    );
+    Task::decode(&parse_json(&json).unwrap()).unwrap()
+}
+
+#[test]
+fn automatic_team_view_observation_keeps_active_full_and_bounds_terminal_to_eight_within_8kib() {
+    let long_desc = "d".repeat(200);
+    let mut tasks = Vec::new();
+    for index in 0..3 {
+        tasks.push(synthetic_task(
+            index,
+            "running",
+            1000 + index as i64,
+            "active worker",
+        ));
+    }
+    let states = ["completed", "failed", "cancelled", "lost"];
+    for index in 0..80 {
+        tasks.push(synthetic_task(
+            100 + index,
+            states[index % states.len()],
+            200 + index as i64,
+            &long_desc,
+        ));
+    }
+    let observed = render_team_observation(&tasks, TEAM_OBSERVATION_BYTES);
+    assert!(observed.text.len() <= TEAM_OBSERVATION_BYTES);
+    assert!(observed.text.contains("subagent_control list returns them"));
+    let JsonValue::Object(fields) = &observed.view else {
+        panic!("expected object");
+    };
+    let JsonValue::Array(children) = fields.get(&"children".into()).unwrap() else {
+        panic!("expected children array");
+    };
+    assert_eq!(children.len(), 11);
+    for child in &children[..3] {
+        let JsonValue::Object(child_fields) = child else {
+            panic!();
+        };
+        assert_eq!(
+            child_fields.get(&"state".into()),
+            Some(&JsonValue::String("running".into()))
+        );
+        assert!(child_fields.get(&"progress".into()).is_some());
+        assert!(child_fields.get(&"question".into()).is_some());
+    }
+    for (offset, child) in children[3..].iter().enumerate() {
+        let JsonValue::Object(child_fields) = child else {
+            panic!();
+        };
+        let expected_id = format!("ses_child_{:03}", 179 - offset);
+        assert_eq!(
+            child_fields.get(&"sessionID".into()),
+            Some(&JsonValue::String(expected_id.into()))
+        );
+        let Some(JsonValue::String(description)) = child_fields.get(&"description".into()) else {
+            panic!("expected description");
+        };
+        assert!(description.as_str().unwrap().chars().count() <= 120);
+        assert!(child_fields.get(&"agent".into()).is_some());
+        assert!(child_fields.get(&"model".into()).is_some());
+        assert!(child_fields.get(&"state".into()).is_some());
+        assert!(child_fields.get(&"progress".into()).is_none());
+        assert!(child_fields.get(&"question".into()).is_none());
+    }
+    assert_eq!(
+        fields.get(&"omitted".into()),
+        Some(&JsonValue::Number(72.0))
+    );
+    let JsonValue::Object(by_state) = fields.get(&"omittedByState".into()).unwrap() else {
+        panic!("expected omittedByState");
+    };
+    for state in states {
+        assert_eq!(by_state.get(&state.into()), Some(&JsonValue::Number(18.0)));
+    }
+    let repeated = render_team_observation(&tasks, TEAM_OBSERVATION_BYTES);
+    assert_eq!(observed.text, repeated.text);
+    assert_eq!(observed.view, repeated.view);
+
+    let explicit = render_team_view(&tasks, TEAM_VIEW_BYTES).unwrap();
+    assert!(explicit.text.len() <= TEAM_VIEW_BYTES);
+    let JsonValue::Object(explicit_fields) = &explicit.view else {
+        panic!();
+    };
+    let JsonValue::Array(explicit_children) = explicit_fields.get(&"children".into()).unwrap()
+    else {
+        panic!();
+    };
+    let terminal_explicit = explicit_children
+        .iter()
+        .find(|child| {
+            matches!(child, JsonValue::Object(f) if f.get(&"sessionID".into()) == Some(&JsonValue::String("ses_child_179".into())))
+        })
+        .expect("explicit team_view keeps terminal child");
+    let JsonValue::Object(terminal_fields) = terminal_explicit else {
+        panic!();
+    };
+    assert!(terminal_fields.get(&"progress".into()).is_some());
+    assert!(terminal_fields.get(&"question".into()).is_some());
 }

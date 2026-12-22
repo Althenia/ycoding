@@ -157,3 +157,66 @@ fn anthropic_and_minimax_routes_map_each_server_tool_error() {
         }
     }
 }
+
+#[test]
+fn google_interactions_emits_tool_input_error_for_malformed_tool_json() {
+    let route = ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
+        access_token: Credential::value("fixture"),
+        identity: ycoding_ai::google_interactions::Identity {
+            user_agent: "fixture".into(),
+            google_api_client: "fixture".into(),
+        },
+        defaults: Default::default(),
+    });
+    let request = Request::new(route.model("fixture"));
+    for status in ["requires_action", "incomplete"] {
+        let mut parser = request.model.route.protocol.parser(&request);
+        let frames = [
+            r#"{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call_1","name":"read_file"}}"#,
+            r#"{"event_type":"step.delta","index":0,"delta":{"arguments":"{bad"}}"#,
+            r#"{"event_type":"step.stop","index":0}"#,
+            &format!(
+                r#"{{"event_type":"interaction.completed","interaction":{{"status":"{status}"}}}}"#
+            ),
+        ];
+        let mut events = Vec::new();
+        for frame in frames {
+            events.extend(parser.push(&parse_json(frame).unwrap()).unwrap());
+        }
+        events.extend(parser.finish().unwrap());
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                Event::ToolInputError { id, name, raw }
+                    if id.as_str() == Some("call_1")
+                        && name.as_str() == Some("read_file")
+                        && raw.as_str() == Some("{bad")
+            )),
+            "expected ToolInputError for status {status}, got {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::ToolCall(_))),
+            "malformed tool call must never emit ToolCall for status {status}"
+        );
+    }
+    let mut parser = request.model.route.protocol.parser(&request);
+    let frames = [
+        r#"{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"call_2","name":"read_file"}}"#,
+        r#"{"event_type":"step.delta","index":0,"delta":{"arguments":"{bad"}}"#,
+        r#"{"event_type":"step.stop","index":0}"#,
+        r#"{"event_type":"interaction.completed","interaction":{"status":"completed"}}"#,
+    ];
+    let mut events = Vec::new();
+    for frame in frames {
+        events.extend(parser.push(&parse_json(frame).unwrap()).unwrap());
+    }
+    events.extend(parser.finish().unwrap());
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::ToolCall(_) | Event::ToolInputError { .. })),
+        "completed status must drop pending tool events"
+    );
+}

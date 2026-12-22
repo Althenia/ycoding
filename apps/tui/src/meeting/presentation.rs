@@ -337,7 +337,7 @@ fn segment_channels(
     }
 }
 
-pub(super) fn segment_meta(segment: &serde_json::Value) -> Option<String> {
+fn segment_meta_parts(segment: &serde_json::Value) -> Vec<String> {
     let mut parts = Vec::new();
     if let Some(source) = source_label(field(segment, "source")) {
         parts.push(source.to_owned());
@@ -351,7 +351,43 @@ pub(super) fn segment_meta(segment: &serde_json::Value) -> Option<String> {
     if let Some(lang) = field(segment, "target_language").filter(|l| !l.trim().is_empty()) {
         parts.push(lang.to_owned());
     }
-    (!parts.is_empty()).then(|| parts.join(" · "))
+    parts
+}
+
+fn segment_meta_lines(segment: &serde_json::Value, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut used = 0;
+    for part in segment_meta_parts(segment) {
+        let part_lines = terminal::wrap(&part, width);
+        if part_lines.len() > 1 {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            lines.extend(part_lines);
+            continue;
+        }
+        let piece = &part_lines[0];
+        let piece_width = cell_width(piece);
+        if current.is_empty() {
+            current.push_str(piece);
+            used = piece_width;
+        } else if used + 3 + piece_width <= width {
+            current.push_str(" · ");
+            current.push_str(piece);
+            used += 3 + piece_width;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(piece);
+            used = piece_width;
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
 }
 
 pub(super) fn segment_lines(
@@ -364,7 +400,7 @@ pub(super) fn segment_lines(
     if original.is_none() && translated.is_none() {
         return 0;
     }
-    let meta = segment_meta(segment).map_or(0, |meta| terminal::wrap(&meta, width).len());
+    let meta = segment_meta_lines(segment, width).len();
     let both = original.is_some() && translated.is_some();
     let orig_lines = original.map_or(0, |text| {
         if both {
@@ -493,7 +529,7 @@ fn body(app: &App, width: usize) -> Vec<(String, Color, bool)> {
             let (original, translated) =
                 segment_channels(segment, live_translate, state.transcript_view);
             if original.is_some() || translated.is_some() {
-                if let Some(meta) = segment_meta(segment) {
+                for meta in segment_meta_lines(segment, width.saturating_sub(6)) {
                     add(&meta, SUBDUED, false);
                 }
                 let both = original.is_some() && translated.is_some();

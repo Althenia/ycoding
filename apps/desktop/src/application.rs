@@ -4496,14 +4496,20 @@ async fn window_loop(
                                         Some(
                                             "session.autonomy.updated"
                                                 | "session.autonomy.updated.1"
+                                                | "guardrail.replied"
+                                                | "guardrail.cancelled"
+                                                | "guardrail.expired"
+                                                | "session.guardrail.decided"
+                                                | "session.guardrail.decided.1"
                                         )
                                     )
                                 }) {
                                     let mut state = lock(&snapshot);
                                     let data = snapshot.edit(&mut state).companion.as_mut();
                                     data.and_then(|data| {
-                                        data.observe_autonomy(value.as_ref())
-                                            .then(|| data.owner.clone())
+                                        (data.observe_autonomy(value.as_ref())
+                                            || data.observe_guardrail(value.as_ref()))
+                                        .then(|| data.owner.clone())
                                     })
                                 } else {
                                     None
@@ -11378,9 +11384,27 @@ async fn plain_rows(
     match page {
         ui::Page::Workspaces => {
             let result = workspace.all_repositories().await?;
-            let rows = result.value.into_iter().map(|entry| {
-                row(entry.name.unwrap_or_else(|| entry.directory.clone()), json!({"projectID":entry.project_id,"directory":entry.directory,"worktree":entry.worktree,"available":entry.available,"sessions":entry.sessions}), None)
-            }).collect();
+            let rows = result
+                .value
+                .into_iter()
+                .map(|entry| {
+                    let mut fields = json!({
+                        "projectID": entry.project_id,
+                        "directory": entry.directory,
+                        "worktree": entry.worktree,
+                        "available": entry.available,
+                        "sessions": entry.sessions,
+                    });
+                    if let Some(branch) = entry.branch {
+                        fields["branch"] = Value::String(branch);
+                    }
+                    row(
+                        entry.name.unwrap_or_else(|| entry.directory.clone()),
+                        fields,
+                        None,
+                    )
+                })
+                .collect();
             Ok(workspace::AtRevision {
                 revision: result.revision,
                 value: rows,
@@ -20866,7 +20890,10 @@ mod workspace_page_tests {
                 );
                 Ok(workspace_support::success(
                     request,
-                    json!({"data":{"data":[{"projectID":"prj_example","projectWorktree":"/synthetic","directory":"/synthetic","projectName":"Example","sessions":2,"timeActive":0,"available":true}],"cursor":{}}}),
+                    json!({"data":{"data":[
+                        {"projectID":"prj_example","projectWorktree":"/synthetic","directory":"/synthetic","projectName":"Example","sessions":2,"timeActive":0,"available":true,"branch":"experience-parity"},
+                        {"projectID":"prj_example","projectWorktree":"/synthetic","directory":"/synthetic-plain","projectName":"Plain","sessions":0,"timeActive":0,"available":true}
+                    ],"cursor":{}}}),
                 ))
             })
         });
@@ -20875,7 +20902,7 @@ mod workspace_page_tests {
         let page = workspace_rows(&workspace, ui::Page::Workspaces, None)
             .await
             .unwrap();
-        assert_eq!(page.value.rows.len(), 1);
+        assert_eq!(page.value.rows.len(), 2);
         assert_eq!(page.value.rows[0].title, "Example");
         let ui::DisplayValue::Fields(fields) = &page.value.rows[0].details else {
             panic!("expected workspace details");
@@ -20885,6 +20912,15 @@ mod workspace_page_tests {
             ui::DisplayValue::Text("/synthetic".into())
         );
         assert_eq!(fields["available"], ui::DisplayValue::Flag(true));
+        assert_eq!(
+            fields.get("branch"),
+            Some(&ui::DisplayValue::Text("experience-parity".into()))
+        );
+        assert_eq!(page.value.rows[1].title, "Plain");
+        let ui::DisplayValue::Fields(plain_fields) = &page.value.rows[1].details else {
+            panic!("expected workspace details");
+        };
+        assert!(!plain_fields.contains_key("branch"));
         assert_eq!(client.calls().len(), 1);
     }
 

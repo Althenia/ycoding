@@ -238,6 +238,7 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
     if (request.operation === "session.status") return { ok: true, value: { running: [], attention: [] } }
     if (request.operation === "session.scenario.list") return { ok: true, value: { data: { blocks: [], truncated: false } } }
     if (request.operation === "keepAwake.get") return { ok: true, value: { data: { state: "unsupported" } } }
+    if (request.operation === "coordination.settings") return { ok: true, value: { data: { enabled: false, categories: [] } } }
     if (request.operation === "catalog.get")
       return {
         ok: true,

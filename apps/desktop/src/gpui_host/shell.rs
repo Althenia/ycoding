@@ -402,7 +402,7 @@ pub(super) fn wordmark(palette: ShellPalette) -> Stateful<Div> {
         .child(div().flex_none().whitespace_nowrap().child(WORDMARK))
 }
 
-fn wordmark_for(palette: ShellPalette, width: f32) -> Stateful<Div> {
+pub(super) fn wordmark_for(palette: ShellPalette, width: f32) -> Stateful<Div> {
     if width >= 1100. {
         brand_lockup(palette, 35.)
             .text_size(px(20.))
@@ -811,7 +811,10 @@ pub(super) fn shows_ops_nav_for(
         && !chrome_proposal
         && !management_open
         && !system_open
-        && !matches!(page, Page::Settings | Page::Usage | Page::Sessions)
+        && !matches!(
+            page,
+            Page::Settings | Page::Usage | Page::Sessions | Page::Workspaces
+        )
 }
 
 pub(super) fn shows_view_tabs(tabs_fit: bool, chat: bool, has_dot_thread: bool) -> bool {
@@ -1276,7 +1279,7 @@ impl Desktop {
         } else {
             (palette.warning_tonal, palette.warning_graphic)
         });
-        let compact_bell = tight || (!wide_shortcuts && connected && !attention);
+        let compact_bell = tight || (!wide_shortcuts && connected);
         let bell = gpui_view::action_button_with_body(
             "atelier-bell".into(),
             div()
@@ -2314,9 +2317,17 @@ impl Desktop {
             .when(narrow, |bar| bar.grid().grid_cols(4).py(px(4.)))
             .when(hide_icons && !narrow, |bar| bar.justify_evenly())
             .gap(px(gap))
+            .relative()
             .bg(rgb(palette.chrome))
-            .border_b_1()
-            .border_color(rgb(palette.divider));
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(rgb(palette.divider)),
+            );
 
         for target in OpsNavTarget::ALL {
             if target == OpsNavTarget::Context && !hide_icons {
@@ -2755,13 +2766,18 @@ mod brand_tests {
 
     #[test]
     fn ops_nav_hides_on_usage_settings_and_session_library_while_keeping_projects_and_home() {
-        for hidden in [Page::Settings, Page::Usage, Page::Sessions] {
+        for hidden in [
+            Page::Settings,
+            Page::Usage,
+            Page::Sessions,
+            Page::Workspaces,
+        ] {
             assert!(
                 !shows_ops_nav_for(false, false, false, false, hidden),
                 "{hidden:?} must hide ops-nav"
             );
         }
-        for visible in [Page::Chat, Page::Projects, Page::Team, Page::Workspaces] {
+        for visible in [Page::Chat, Page::Projects, Page::Team] {
             assert!(
                 shows_ops_nav_for(false, false, false, false, visible),
                 "{visible:?} must keep ops-nav"

@@ -146,6 +146,7 @@ pub struct Publisher {
     pub continuation: bool,
     pub reject_local_tools: bool,
     pub rejected_local_tool: bool,
+    pub tool_input_error: bool,
 }
 
 impl Publisher {
@@ -182,6 +183,7 @@ impl Publisher {
             continuation: false,
             reject_local_tools: false,
             rejected_local_tool: false,
+            tool_input_error: false,
         }
     }
     pub(super) fn with_live_draft(mut self, live_draft: draft::LiveDraft) -> Self {
@@ -665,6 +667,7 @@ impl Publisher {
                     .get_mut(&id)
                     .expect("started tool exists")
                     .settled = true;
+                self.tool_input_error = true;
                 self.continuation |= !self.reject_local_tools;
                 self.enqueue("session.tool.failed", ObjectEncoder::new().field("callID", &id).field("executed", &false).field("error", &ycoding_schema::session_error::Error { r#type: "tool.input-json".into(), message: "Tool call arguments were malformed JSON and were not executed. Retry with valid JSON.".into() }).finish(), now).await?;
             }

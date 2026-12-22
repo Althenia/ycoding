@@ -47,6 +47,7 @@ pub(super) enum Action {
     FullChanges,
     Disclosure(&'static str),
     GuardrailDetails(HistoryKey),
+    GuardrailFilter(crate::companion::GuardrailDecisionFilter),
     ChangePolicy(Owner, ui::SessionManage),
     ResetGoalDraft,
     StageAutonomy(Owner, usize, ui::Autonomy),
@@ -152,6 +153,7 @@ pub(super) struct Panel {
     tab_menu: bool,
     pub(super) expanded: Vec<&'static str>,
     guardrail_details: Vec<HistoryKey>,
+    guardrail_filter: crate::companion::GuardrailDecisionFilter,
     goal_baseline: Option<(String, String)>,
     goal_revision: Option<u64>,
     pub(super) pending_goal: Option<(Owner, String)>,
@@ -197,6 +199,7 @@ impl Panel {
             tab_menu: false,
             expanded: Vec::new(),
             guardrail_details: Vec::new(),
+            guardrail_filter: crate::companion::GuardrailDecisionFilter::All,
             goal_baseline: None,
             goal_revision: None,
             pending_goal: None,
@@ -685,6 +688,7 @@ impl Desktop {
                 self.companion.patch_layout = None;
                 self.companion.expanded.clear();
                 self.companion.guardrail_details.clear();
+                self.companion.guardrail_filter = crate::companion::GuardrailDecisionFilter::All;
             }
             self.read_companion_tab(same_session && self.companion.owner.is_some());
         } else if entering {
@@ -1155,6 +1159,12 @@ impl Desktop {
                 }
                 None
             }
+            Action::GuardrailFilter(filter) => {
+                if was_open && previous == Tab::Context {
+                    self.companion.guardrail_filter = filter;
+                }
+                None
+            }
         };
         if let Some(change) = change {
             self.handle(super::Action::Presentation(change), window, cx);
@@ -1505,7 +1515,13 @@ impl Desktop {
                         super::Action::Intent(Intent::Show(Page::Sessions)),
                     ))
             } else {
-                column().child(tab.new_chat_text())
+                let empty_probe = match tab {
+                    Tab::Activity | Tab::Running => "companion-activity-empty",
+                    Tab::Review => "companion-review-empty",
+                    Tab::Changes => "companion-changes-empty",
+                    Tab::Context => "companion-context-empty",
+                };
+                column().scene_probe(empty_probe).child(tab.new_chat_text())
             }
         } else if self.companion.owner.is_none() && data.is_none() {
             column().child(status(
@@ -3701,11 +3717,53 @@ impl Desktop {
         match &history.decisions {
             None => body = body.child(status("Decision history is not reported.", false)),
             Some(rows) => {
-                body = body.child(format!("{} recorded events", rows.len()));
+                use crate::companion::GuardrailDecisionFilter;
+                let active_filter = self.companion.guardrail_filter;
+                let mut filters = div()
+                    .id("companion-guardrail-filters")
+                    .role(Role::Group)
+                    .aria_label("Filter guardrail decisions")
+                    .flex()
+                    .flex_wrap()
+                    .gap_1();
+                for filter in GuardrailDecisionFilter::ALL {
+                    let count = rows.iter().filter(|row| filter.matches(row)).count();
+                    let id = match filter {
+                        GuardrailDecisionFilter::All => "companion-guardrail-filter-all",
+                        GuardrailDecisionFilter::Manual => "companion-guardrail-filter-manual",
+                        GuardrailDecisionFilter::DecisionModel => {
+                            "companion-guardrail-filter-decision-model"
+                        }
+                        GuardrailDecisionFilter::Coordinator => {
+                            "companion-guardrail-filter-coordinator"
+                        }
+                        GuardrailDecisionFilter::Unknown => "companion-guardrail-filter-unknown",
+                    };
+                    filters = filters.child(self.companion_button(
+                        id,
+                        format!("{} ({count})", filter.label()),
+                        Some(active_filter == filter),
+                        Action::GuardrailFilter(filter),
+                    ));
+                }
+                body = body.child(filters);
+                let visible: Vec<_> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| active_filter.matches(row))
+                    .collect();
+                let summary = if active_filter == GuardrailDecisionFilter::All {
+                    format!("{} recorded events", rows.len())
+                } else {
+                    format!("{} of {} recorded events", visible.len(), rows.len())
+                };
+                body = body.child(summary);
                 if rows.is_empty() {
                     body = body.child("No recorded guardrail decisions.");
+                } else if visible.is_empty() {
+                    body = body.child("No guardrail decisions match this filter.");
                 }
-                for (index, row) in rows.iter().enumerate() {
+                for (index, row) in visible {
                     let key = HistoryKey {
                         session: row.session.clone(),
                         request: row.request.clone(),
@@ -3717,6 +3775,11 @@ impl Desktop {
                         column()
                             .gap_1()
                             .child(title(row.outcome))
+                            .child(guardrail_field(
+                                "Decided by",
+                                row.decided_by_label(),
+                                "Decision maker unrecorded",
+                            ))
                             .child(row.created.map_or_else(
                                 || "Time unrecorded".into(),
                                 crate::usage::utc_timestamp,

@@ -139,6 +139,8 @@ enum PublicEvent_guardrail_replied_type {
 
 enum PublicEvent_guardrail_replied_data_decidedBy {
   PUBLICEVENT_GUARDRAIL_REPLIED_DATA_DECIDEDBY_DECISION_MODEL = 1 [(ycoding.v5.domain_label) = "decision-model"];
+  PUBLICEVENT_GUARDRAIL_REPLIED_DATA_DECIDEDBY_MANUAL = 2 [(ycoding.v5.domain_label) = "manual"];
+  PUBLICEVENT_GUARDRAIL_REPLIED_DATA_DECIDEDBY_COORDINATOR = 3 [(ycoding.v5.domain_label) = "coordinator"];
 }
 
 enum PublicEvent_guardrail_decided_type {

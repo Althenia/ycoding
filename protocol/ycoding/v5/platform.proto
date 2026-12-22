@@ -2321,6 +2321,8 @@ enum Monitoring_Availability { MONITORING_AVAILABILITY_UNAVAILABLE = 1 [(ycoding
 message Monitoring_Live {
   required Monitoring_State state = 1;
   required uint64 observedAtMs = 2 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional uint64 rssBytes = 3 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
+  optional double cpuPct = 4;
 }
 
 message Monitoring_Row {

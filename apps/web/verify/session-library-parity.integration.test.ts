@@ -160,9 +160,33 @@ const decodeRowMeta = decodeArray((value: unknown) => {
     projectID: decodeString(row["projectID"]),
     openLabel: decodeString(row["openLabel"]),
     openCueVisible: decodeBoolean(row["openCueVisible"]),
+    openCueText: decodeString(row["openCueText"]),
     manageVisible: decodeBoolean(row["manageVisible"]),
+    manageText: decodeString(row["manageText"]),
+    manageClippedX: decodeBoolean(row["manageClippedX"]),
+    rowLeft: decodeNumber(row["rowLeft"]),
+    rowRight: decodeNumber(row["rowRight"]),
+    actions: decodeActionMetrics(row["actions"]),
   }
 })
+
+const decodeNumber = (value: unknown): number => {
+  if (typeof value !== "number" || !Number.isFinite(value)) throw new Error(`Expected finite number, got ${typeof value}`)
+  return value
+}
+
+const decodeActionMetrics = (value: unknown) => {
+  if (!Array.isArray(value)) throw new Error("Expected action metrics array")
+  return value.map((entry) => {
+    const item = decodeRecord(entry)
+    return {
+      left: decodeNumber(item["left"]),
+      right: decodeNumber(item["right"]),
+      width: decodeNumber(item["width"]),
+      height: decodeNumber(item["height"]),
+    }
+  })
+}
 
 const decodeLibrarySnapshot = (value: unknown) => {
   const row = decodeRecord(value)
@@ -186,6 +210,16 @@ const decodeLibrarySnapshot = (value: unknown) => {
     statusRunningPressed: decodeString(row["statusRunningPressed"]),
     statusWaitingPressed: decodeString(row["statusWaitingPressed"]),
     statusIdlePressed: decodeString(row["statusIdlePressed"]),
+    opsNavVisible: decodeBoolean(row["opsNavVisible"]),
+    checkBarBorderMatchesDivider: decodeBoolean(row["checkBarBorderMatchesDivider"]),
+    checkBarBgMatchesSheet: decodeBoolean(row["checkBarBgMatchesSheet"]),
+    headingInViewport: decodeBoolean(row["headingInViewport"]),
+    newChatInViewport: decodeBoolean(row["newChatInViewport"]),
+    allPagesVisible: decodeBoolean(row["allPagesVisible"]),
+    lifecycleSegmented: decodeBoolean(row["lifecycleSegmented"]),
+    trackMaxWidth: decodeString(row["trackMaxWidth"]),
+    viewportWidth: decodeNumber(row["viewportWidth"]),
+    overflowX: decodeBoolean(row["overflowX"]),
   }
 }
 
@@ -198,6 +232,11 @@ const snapshotScript = `(() => {
     const openBtn = el.querySelector('button.sessions-table__select')
     const openCue = el.querySelector('.sessions-table__open-cue')
     const manageBtn = el.querySelector('button[data-tooltip="Manage session"]')
+    const rowRect = el.getBoundingClientRect()
+    const actions = [...el.querySelectorAll('.sessions-table__pin button')].map((btn) => {
+      const br = btn.getBoundingClientRect()
+      return { left: br.left, right: br.right, width: br.width, height: br.height }
+    })
     return {
       sessionID: el.getAttribute('data-session-id') ?? '',
       deviceID: el.getAttribute('data-device-id') ?? '',
@@ -205,7 +244,13 @@ const snapshotScript = `(() => {
       projectID: el.getAttribute('data-project-id') ?? '',
       openLabel: openBtn?.getAttribute('aria-label') ?? '',
       openCueVisible: visible(openCue),
+      openCueText: openCue?.textContent?.trim() ?? '',
       manageVisible: visible(manageBtn),
+      manageText: manageBtn?.textContent?.trim() ?? '',
+      manageClippedX: Boolean(manageBtn && manageBtn.scrollWidth > manageBtn.clientWidth + 1),
+      rowLeft: rowRect.left,
+      rowRight: rowRect.right,
+      actions,
     }
   })
   const pageText = document.querySelector('.sessions-page')?.textContent ?? ''
@@ -229,6 +274,52 @@ const snapshotScript = `(() => {
     statusRunningPressed: findPressed(statusButtons, /^Running\\b/i),
     statusWaitingPressed: findPressed(statusButtons, /^Waiting\\b/i),
     statusIdlePressed: findPressed(statusButtons, /^Idle\\b/i),
+    opsNavVisible: visible(document.querySelector('#opsNav')),
+    checkBarBorderMatchesDivider: (() => {
+      const bar = document.querySelector('#checkBar')
+      if (!bar) return false
+      const probe = document.createElement('div')
+      probe.style.borderTop = '1px solid var(--yc-line-review)'
+      document.body.appendChild(probe)
+      const expected = getComputedStyle(probe).borderTopColor
+      probe.remove()
+      return getComputedStyle(bar).borderTopColor === expected
+    })(),
+    checkBarBgMatchesSheet: (() => {
+      const bar = document.querySelector('#checkBar')
+      if (!bar) return false
+      const probe = document.createElement('div')
+      probe.style.backgroundColor = 'var(--yc-plane-review)'
+      document.body.appendChild(probe)
+      const expected = getComputedStyle(probe).backgroundColor
+      probe.remove()
+      return getComputedStyle(bar).backgroundColor === expected
+    })(),
+    headingInViewport: (() => {
+      const h1 = document.querySelector('h1.page-head__title')
+      if (!h1 || !visible(h1)) return false
+      const r = h1.getBoundingClientRect()
+      return r.top >= 0 && r.bottom <= window.innerHeight
+    })(),
+    newChatInViewport: (() => {
+      const btn = [...document.querySelectorAll('.sessions-page .page-head button')].find((el) => /New chat/i.test(el.textContent?.trim() ?? ''))
+      if (!btn || !visible(btn)) return false
+      const r = btn.getBoundingClientRect()
+      return r.top >= 0 && r.bottom <= window.innerHeight
+    })(),
+    allPagesVisible: visible(document.querySelector('.suite-page nav[aria-label="All pages"]')) || visible(document.querySelector('.suite-page button.preferences__back[aria-label="All pages"]')),
+    lifecycleSegmented: (() => {
+      const group = document.querySelector('.session-filters__lifecycle[role="group"][aria-label="Lifecycle"]')
+      if (!group) return false
+      const labels = [...group.querySelectorAll('button.session-filters__option')].map((el) => (el.textContent ?? '').trim())
+      return labels.some((t) => /^Recent\\b/.test(t)) && labels.some((t) => /^Archived\\b/.test(t)) && labels.some((t) => /^Removed\\b/.test(t))
+    })(),
+    trackMaxWidth: (() => {
+      const inner = document.querySelector('.suite-page--wide > .preferences__body > .preferences__inner')
+      return inner ? getComputedStyle(inner).maxWidth : ''
+    })(),
+    viewportWidth: window.innerWidth,
+    overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
   }
 })()`
 
@@ -270,17 +361,33 @@ const decodeDockState = (value: unknown) => {
   return {
     checkBar: decodeString(row["checkBar"]),
     dockVisible: decodeBoolean(row["dockVisible"]),
+    opsNavVisible: decodeBoolean(row["opsNavVisible"]),
     libraryHeadingVisible: decodeBoolean(row["libraryHeadingVisible"]),
+    checkBarBorderMatchesDivider: decodeBoolean(row["checkBarBorderMatchesDivider"]),
+    checkBarBgMatchesSheet: decodeBoolean(row["checkBarBgMatchesSheet"]),
   }
 }
 
 const dockStateScript = `(() => {
   const visible = (el) => Boolean(el && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0 && getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden')
   const h1 = document.querySelector('h1.page-head__title')
+  const bar = document.querySelector('#checkBar')
+  const matchToken = (prop, value) => {
+    if (!bar) return false
+    const probe = document.createElement('div')
+    probe.style.setProperty(prop, value)
+    document.body.appendChild(probe)
+    const expected = getComputedStyle(probe).getPropertyValue(prop)
+    probe.remove()
+    return getComputedStyle(bar).getPropertyValue(prop) === expected
+  }
   return {
-    checkBar: document.querySelector('#checkBar')?.textContent?.trim() ?? '',
+    checkBar: bar?.textContent?.trim() ?? '',
     dockVisible: visible(document.querySelector('#session-companion-panel')),
+    opsNavVisible: visible(document.querySelector('#opsNav')),
     libraryHeadingVisible: Boolean(h1 && visible(h1) && h1.textContent?.trim() === 'Session library'),
+    checkBarBorderMatchesDivider: matchToken('border-top-color', 'var(--yc-line-review)'),
+    checkBarBgMatchesSheet: matchToken('background-color', 'var(--yc-plane-review)'),
   }
 })()`
 
@@ -298,7 +405,10 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
       )
       const dock = await page.evaluate(dockStateScript, decodeDockState)
       expect(dock.dockVisible).toBe(true)
+      expect(dock.opsNavVisible).toBe(true)
       expect(dock.checkBar).toContain("4 / 135")
+      expect(dock.checkBarBorderMatchesDivider).toBe(true)
+      expect(dock.checkBarBgMatchesSheet).toBe(true)
       expect(dock.libraryHeadingVisible).toBe(false)
 
       await page.navigate(
@@ -309,6 +419,10 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
         `document.querySelector('h1.page-head__title')?.textContent?.trim() === 'Session library' && /\\b71\\s*\\/\\s*135(?!\\d)/.test(document.querySelector('#checkBar')?.textContent ?? '')`,
         "#71 Session library and 71 / 135 review bar",
       )
+      const libraryDock = await page.evaluate(dockStateScript, decodeDockState)
+      expect(libraryDock.opsNavVisible).toBe(false)
+      expect(libraryDock.checkBarBorderMatchesDivider).toBe(true)
+      expect(libraryDock.checkBarBgMatchesSheet).toBe(true)
 
       await page.navigate(
         `http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&sessionView=focus&details=folded`,
@@ -342,6 +456,15 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
       const initial = await page.evaluate(snapshotScript, decodeLibrarySnapshot)
       expect(initial.h1).toBe("Session library")
       expect(initial.checkBar).toContain("71 / 135")
+      expect(initial.opsNavVisible).toBe(false)
+      expect(initial.checkBarBorderMatchesDivider).toBe(true)
+      expect(initial.checkBarBgMatchesSheet).toBe(true)
+      expect(initial.headingInViewport).toBe(true)
+      expect(initial.newChatInViewport).toBe(true)
+      expect(initial.allPagesVisible).toBe(true)
+      expect(initial.lifecycleSegmented).toBe(true)
+      expect(initial.trackMaxWidth).toBe("945px")
+      expect(initial.overflowX).toBe(false)
       expect(initial.carouselCount).toBe("0")
       expect(initial.suiteRailVisible).toBe(true)
       expect(initial.suiteCurrent).toBe("Session library")
@@ -361,7 +484,9 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
         expect(row.projectID).toBe(libraryProjectID)
         expect(row.openLabel).toMatch(/^Open\s+.+/)
         expect(row.openCueVisible).toBe(true)
+        expect(row.openCueText).toBe("Open")
         expect(row.manageVisible).toBe(true)
+        expect(row.manageText).toBe("Manage")
       }
 
       await page.setViewport(950, 800)
@@ -370,6 +495,36 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
         `Math.round(document.querySelector('.suite-page .preferences__rail')?.getBoundingClientRect().width ?? 0) === 240`,
         "240px suite rail at 950px",
       )
+      const tablet = await page.evaluate(snapshotScript, decodeLibrarySnapshot)
+      expect(tablet.opsNavVisible).toBe(false)
+      expect(tablet.headingInViewport).toBe(true)
+      expect(tablet.newChatInViewport).toBe(true)
+      expect(tablet.allPagesVisible).toBe(true)
+      expect(tablet.overflowX).toBe(false)
+      await page.setViewport(950, 816)
+      await waitForExpression(
+        page,
+        `Math.round(document.querySelector('.suite-page .preferences__rail')?.getBoundingClientRect().width ?? 0) === 240`,
+        "240px suite rail at 950x816",
+      )
+      const tabletTall = await page.evaluate(snapshotScript, decodeLibrarySnapshot)
+      expect(tabletTall.opsNavVisible).toBe(false)
+      expect(tabletTall.headingInViewport).toBe(true)
+      expect(tabletTall.newChatInViewport).toBe(true)
+      expect(tabletTall.allPagesVisible).toBe(true)
+      expect(tabletTall.overflowX).toBe(false)
+      await page.setViewport(375, 812)
+      await waitForExpression(
+        page,
+        `document.querySelector('.suite-page button.preferences__back[aria-label="All pages"]') !== null`,
+        "All pages toggle at 375px",
+      )
+      const phone = await page.evaluate(snapshotScript, decodeLibrarySnapshot)
+      expect(phone.opsNavVisible).toBe(false)
+      expect(phone.headingInViewport).toBe(true)
+      expect(phone.newChatInViewport).toBe(true)
+      expect(phone.allPagesVisible).toBe(true)
+      expect(phone.overflowX).toBe(false)
       await page.setViewport(1363, 936)
 
       await page.evaluate(clickStatusButton("^Recent\\b"))
@@ -507,6 +662,24 @@ describe("Session library (#71) rendered parity and #04 separation", () => {
         expect(row.openLabel).toMatch(/^Open\s+.+/)
         expect(row.openCueVisible).toBe(true)
         expect(row.manageVisible).toBe(true)
+      }
+      expect(mobile.overflowX).toBe(false)
+      expect(mobile.rows.length).toBe(4)
+      expect(new Set(mobile.rows.map((row) => row.sessionID).filter(Boolean)).size).toBe(4)
+      for (const row of mobile.rows) {
+        expect(row.manageText).toBe("Manage")
+        expect(row.manageClippedX).toBe(false)
+        expect(row.actions.length).toBe(3)
+        for (const [index, btn] of row.actions.entries()) {
+          expect(btn.width).toBeGreaterThanOrEqual(44)
+          expect(btn.height).toBeGreaterThanOrEqual(44)
+          expect(btn.left).toBeGreaterThanOrEqual(row.rowLeft - 1)
+          expect(btn.right).toBeLessThanOrEqual(row.rowRight + 1)
+          expect(btn.left).toBeGreaterThanOrEqual(-1)
+          expect(btn.right).toBeLessThanOrEqual(mobile.viewportWidth + 1)
+          const next = row.actions[index + 1]
+          if (next) expect(btn.right).toBeLessThanOrEqual(next.left + 1)
+        }
       }
     } finally {
       await page.close()

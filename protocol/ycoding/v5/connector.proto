@@ -119,6 +119,17 @@ message session_file_open_Result {
   required bool started = 1;
 }
 
+enum Connector_AuthInfo_profilesItem_kind {
+  CONNECTOR_AUTHINFO_PROFILESITEM_KIND_OAUTH = 1 [(ycoding.v5.domain_label) = "oauth"];
+  CONNECTOR_AUTHINFO_PROFILESITEM_KIND_KEY = 2 [(ycoding.v5.domain_label) = "key"];
+}
+
+enum Connector_AuthInfo_profilesItem_status {
+  CONNECTOR_AUTHINFO_PROFILESITEM_STATUS_CONNECTED = 1 [(ycoding.v5.domain_label) = "connected"];
+  CONNECTOR_AUTHINFO_PROFILESITEM_STATUS_EXPIRED = 2 [(ycoding.v5.domain_label) = "expired"];
+  CONNECTOR_AUTHINFO_PROFILESITEM_STATUS_REFRESH_FAILED = 3 [(ycoding.v5.domain_label) = "refresh_failed"];
+}
+
 enum Connector_AuthInfo_methodsItem_type {
   CONNECTOR_AUTHINFO_METHODSITEM_TYPE_KEY = 1 [(ycoding.v5.domain_label) = "key"];
   CONNECTOR_AUTHINFO_METHODSITEM_TYPE_OAUTH = 2 [(ycoding.v5.domain_label) = "oauth"];
@@ -280,6 +291,9 @@ message Connector_AuthInfo_profiles {
 message Connector_AuthInfo_profilesItem {
   required LosslessString name = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/cli/src/remote-operations.ts#run" utf16_min: 0 utf16_max: 9007199254740991 }];
   required bool active = 2;
+  optional Connector_AuthInfo_profilesItem_kind kind = 3;
+  optional Connector_AuthInfo_profilesItem_status status = 4;
+  optional LosslessString message = 5 [(ycoding.v5.constraints) = { domain_obligations: "packages/cli/src/remote-operations.ts#run" utf16_min: 0 utf16_max: 2048 }];
 }
 
 message Connector_AuthInfo_methods {
@@ -518,6 +532,7 @@ message Connector_Workspace {
   required LosslessString directory = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/cli/src/remote-operations.ts#run" utf16_min: 0 utf16_max: 9007199254740991 }];
   optional LosslessString workspaceID = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/cli/src/remote-operations.ts#run" utf16_min: 0 utf16_max: 9007199254740991 }];
   optional LosslessString name = 5 [(ycoding.v5.constraints) = { domain_obligations: "packages/cli/src/remote-operations.ts#run" utf16_min: 0 utf16_max: 9007199254740991 }];
+  optional LosslessString branch = 6 [(ycoding.v5.constraints) = { domain_obligations: "packages/cli/src/remote-operations.ts#run" utf16_min: 1 utf16_max: 255 }];
 }
 
 enum Connector_FsBrowseEntryType {

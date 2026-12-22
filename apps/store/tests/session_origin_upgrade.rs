@@ -271,6 +271,9 @@ fn legacy_layout(path: &Path) {
             .collect::<Vec<_>>();
         for (key, value) in rows {
             let mut value = common::unwrap_framed(&value);
+            assert_eq!(value[0], 2);
+            value[0] = 1;
+            assert_eq!(value.pop(), Some(0));
             assert!(value.ends_with(BOUND));
             value.truncate(value.len() - BOUND.len());
             assert_eq!(value.pop(), Some(0));
@@ -287,7 +290,8 @@ fn origin_suffix(origin: &str) -> Vec<u8> {
     let mut tagged = session_row("ses_suffix", "suffix");
     tagged.origin = Some(s(origin));
     let tagged = common::unwrap_framed(&session::SessionTable::encode(&tagged).unwrap());
-    tagged[plain.len() - 1 - BOUND.len()..tagged.len() - BOUND.len()].to_vec()
+    let tail = BOUND.len() + 1;
+    tagged[plain.len() - 1 - tail..tagged.len() - tail].to_vec()
 }
 
 fn expected_origin(id: &str) -> &'static str {
@@ -314,11 +318,12 @@ fn with_origin(rows: &[(Vec<u8>, Vec<u8>)], mapped: &[&str]) -> Vec<(Vec<u8>, Ve
                 .iter()
                 .find(|(mapped_key, _)| mapped_key == key)
                 .map_or(&[0], |(_, suffix)| suffix.as_slice());
-            let raw = [value.as_slice(), suffix, BOUND].concat();
-            let (&version, body) = raw.split_first().expect("session record version");
+            let (version, body) = ycoding_store::compression::decode_framed(value).unwrap();
+            assert_eq!(version, 1);
+            let body = [body.as_ref(), suffix, BOUND, &[0]].concat();
             (
                 key.clone(),
-                ycoding_store::compression::encode_framed(version, body),
+                ycoding_store::compression::encode_framed(2, &body),
             )
         })
         .collect()
@@ -467,16 +472,17 @@ fn a_session_that_already_carries_an_origin_keeps_it_and_new_records_round_trip(
     let mut row = session_row("ses_new", "New");
     row.origin = Some(s("dots-executor"));
     let bytes = session::SessionTable::encode(&row).unwrap();
-    assert_eq!(bytes[0] & !0x80, 1);
+    assert_eq!(bytes[0] & !0x80, 2);
     assert_eq!(session::SessionTable::decode(&bytes).unwrap(), row);
     let raw = common::unwrap_framed(&bytes);
     let mut plain = row.clone();
     plain.origin = None;
     let plain_bytes = common::unwrap_framed(&session::SessionTable::encode(&plain).unwrap());
-    assert!(plain_bytes.ends_with(&[[0].as_slice(), BOUND].concat()));
-    let prefix = plain_bytes.len() - 1 - BOUND.len();
+    let tail = [BOUND, [0].as_slice()].concat();
+    assert!(plain_bytes.ends_with(&[[0].as_slice(), tail.as_slice()].concat()));
+    let prefix = plain_bytes.len() - 1 - tail.len();
     assert_eq!(&raw[..prefix], &plain_bytes[..prefix]);
-    assert!(raw.ends_with(BOUND));
+    assert!(raw.ends_with(&tail));
     assert!(session::SessionTable::decode(&plain_bytes[..prefix]).is_err());
 
     let mut invalid = row;

@@ -1145,6 +1145,8 @@ impl RenderOnce for TranscriptText {
             .when(cell.is_some(), |cell| cell.min_w_0().max_w_full())
             .debug_selector(|| self.id.to_string())
             .id(self.id)
+            .role(Role::Label)
+            .aria_value(self.text.clone())
             .track_focus(&focus)
             .when(pointer_over_link, |element| element.cursor_pointer())
             .when(!pointer_over_link, |element| element.cursor_text())
@@ -1506,5 +1508,49 @@ mod tests {
         assert!(edge_velocity(viewport, px(390.)) > 0.);
         assert!(edge_velocity(viewport, px(60.)) < edge_velocity(viewport, px(110.)));
         assert!(edge_velocity(viewport, px(450.)) > edge_velocity(viewport, px(390.)));
+    }
+
+    #[gpui::test]
+    fn transcript_text_exposes_label_role_for_assistive_technology(cx: &mut gpui::TestAppContext) {
+        struct Probe {
+            text: SharedString,
+            role: Rc<RefCell<Option<Role>>>,
+        }
+        impl Render for Probe {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let element = TranscriptText {
+                    id: "transcript-msg-0".into(),
+                    text: self.text.clone(),
+                    markdown: Vec::new(),
+                    links: Vec::new(),
+                    scope: None,
+                }
+                .render(window, cx)
+                .into_element();
+                *self.role.borrow_mut() = element.a11y_role();
+                element
+            }
+        }
+        let role = Rc::new(RefCell::new(None));
+        let observed = role.clone();
+        let window = cx.add_window(move |_, _| Probe {
+            text: "Reply with five words.".into(),
+            role: observed,
+        });
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        assert_eq!(*role.borrow(), Some(Role::Label));
+        window
+            .update(cx, |probe, _, cx| {
+                probe.text = "Reply with five words. Updated.".into();
+                cx.notify();
+            })
+            .unwrap();
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        assert_eq!(*role.borrow(), Some(Role::Label));
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
     }
 }

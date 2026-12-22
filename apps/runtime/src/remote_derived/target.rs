@@ -489,7 +489,7 @@ fn placement(view: View) -> Workspace {
     }
 }
 
-fn wire(view: &View) -> v5::ConnectorWorkspace {
+fn wire(view: &View, branch: Option<LosslessString>) -> v5::ConnectorWorkspace {
     let encode = |value: &LosslessString| {
         value
             .as_str()
@@ -502,6 +502,7 @@ fn wire(view: &View) -> v5::ConnectorWorkspace {
         directory: encode(&view.directory),
         workspace_id: view.workspace_id.as_ref().map(encode),
         name: view.name.as_ref().map(encode),
+        branch: branch.as_ref().map(encode),
     }
 }
 
@@ -578,6 +579,11 @@ async fn inventory(
         return Ok(Vec::new());
     }
     let state = core.state.clone();
+    let branches = (!sessions_only)
+        .then(|| core.sessions.directory_branches_snapshot())
+        .transpose()
+        .ok()
+        .flatten();
     spawn_read_blocking(move || {
         let Ok(root) = crate::session_placement::standalone_root(&state) else {
             return Vec::new();
@@ -593,7 +599,12 @@ async fn inventory(
                 let permitted = *allowed
                     .entry(directory)
                     .or_insert_with(|| permitted_in(&state, &root, &view.directory, sessions_only));
-                permitted.then(|| wire(view))
+                permitted.then(|| {
+                    let branch = branches
+                        .as_ref()
+                        .and_then(|branches| branches.get(&view.directory));
+                    wire(view, branch)
+                })
             })
             .collect()
     })
@@ -760,4 +771,26 @@ pub async fn list(
     Ok(v5::WorkspaceListResult {
         data: v5::WorkspaceListResultData { items },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_maps_optional_staged_branch() {
+        let view = View {
+            id: LosslessString::from("wsp_1"),
+            project_id: LosslessString::from("prj_1"),
+            directory: LosslessString::from("/repo"),
+            workspace_id: None,
+            name: Some(LosslessString::from("repo")),
+            sessions: 1,
+            declared: 0,
+        };
+        let with_branch = wire(&view, Some(LosslessString::from("feat/shared")));
+        assert_eq!(with_branch.branch, Some(convert::text("feat/shared")));
+        let without_branch = wire(&view, None);
+        assert_eq!(without_branch.branch, None);
+    }
 }

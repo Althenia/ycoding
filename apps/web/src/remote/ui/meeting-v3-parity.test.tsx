@@ -124,4 +124,42 @@ describe("Web meetings #23–27, #113–114 v3 parity (compare150)", () => {
     expect(empty).toContain("meeting-empty-band__eyebrow")
     expect(empty).toContain("MEETING ENDED · 00:04")
   })
+
+  test("preserves interrupted status, retained notes, and audio sources route in empty/unavailable states", () => {
+    const desk = createMeetingWorkspace({ request: async () => ({ status: "ok", value: listeningSnapshot }) }, () => scope)
+    const chatOnly = writeWireMessage(MeetingIntelligenceSchema, {
+      meeting_id: "meet_v3",
+      summary: "Kept partial summary",
+      segments: [{ id: "chat-1", text: "Agenda link posted", source: "chat", start_ms: 12_000 }],
+      findings: [],
+      proposals: [],
+    })
+    const emptyInterrupted = renderToString(() => (
+      <MeetingEmptyState ended interrupted elapsedMs={12_000} notes={chatOnly} onAudioSources={() => {}} onNewMeeting={() => {}} />
+    ))
+    expect(emptyInterrupted).toContain("Finalization interrupted")
+    expect(emptyInterrupted).toContain("Kept partial summary")
+    expect(emptyInterrupted).toContain("Agenda link posted")
+    expect(emptyInterrupted).toContain("Audio sources")
+    expect(emptyInterrupted).toContain("New meeting")
+
+    const unavailable = renderToString(() => (
+      <MeetingSurface
+        meeting={desk}
+        connected
+        generation={1}
+        initialScreen="empty"
+        snapshot={writeWireMessage(MeetingSnapshotSchema, { ...rawListeningSnapshot, phase: "interrupted" })}
+      />
+    ))
+    expect(unavailable).toContain("Audio sources")
+    expect(unavailable).toContain("New meeting")
+  })
+
+  test("meeting.css guards narrow viewports against dangling dividers and note overflow", async () => {
+    const css = await Bun.file(new URL("./meeting.css", import.meta.url)).text()
+    expect(css).toContain(".meeting-empty-notes, .meeting-empty-view .meeting-note-card, .meeting-empty-view .meeting-fact { min-inline-size:0; overflow-wrap:anywhere; }")
+    expect(css).toContain(".meeting-home .meeting-source-row .meeting-divider { display:none; }")
+    expect(css).toContain(".meeting-empty-actions .button { flex:1 1 auto; }")
+  })
 })

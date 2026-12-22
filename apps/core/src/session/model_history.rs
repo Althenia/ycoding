@@ -115,6 +115,40 @@ pub fn select(snapshot: &Snapshot, id: &session::Id) -> Result<Vec<Entry>, Error
     plan.apply(history::entries_after(snapshot, id, plan.floor())?)
 }
 
+pub(crate) fn is_team_view(message: &session_message::Info) -> bool {
+    matches!(
+        message,
+        session_message::Info::Synthetic(synthetic)
+            if synthetic
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get(&"contextSource".into()))
+                == Some(&JsonValue::String("team-view".into()))
+                && synthetic
+                    .description
+                    .as_ref()
+                    .and_then(|description| description.as_str())
+                    == Some("TeamView update")
+    )
+}
+
+pub(crate) fn drop_superseded_team_views(entries: Vec<Entry>, through_seq: i64) -> Vec<Entry> {
+    let newest = entries
+        .iter()
+        .filter(|entry| entry.seq <= through_seq && is_team_view(&entry.message))
+        .map(|entry| entry.seq)
+        .max();
+    let Some(newest) = newest else {
+        return entries;
+    };
+    entries
+        .into_iter()
+        .filter(|entry| {
+            entry.seq > through_seq || !is_team_view(&entry.message) || entry.seq == newest
+        })
+        .collect()
+}
+
 pub(crate) fn is_checkpoint(message: &session_message::Info) -> bool {
     matches!(message, session_message::Info::Synthetic(checkpoint) if checkpoint.metadata.as_ref().is_some_and(|metadata| {
         matches!(metadata.get(&"compactionCheckpoint".into()), Some(JsonValue::Object(_)))
@@ -266,6 +300,7 @@ impl Plan {
         let Some(exclusions) = &self.exclusions else {
             return entries;
         };
+        let entries = drop_superseded_team_views(entries, exclusions.through);
         if exclusions.by_message.is_empty() {
             return entries;
         }

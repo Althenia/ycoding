@@ -77,6 +77,7 @@ pub struct InventoryEntry {
     pub sessions: crate::schema::NonNegativeInt,
     pub time_active: crate::schema::NonNegativeInt,
     pub available: bool,
+    pub branch: Option<LosslessString>,
 }
 impl DomainDecode for InventoryEntry {
     fn decode_at(v: &JsonValue, p: &JsonPath) -> Result<Self, DecodeError> {
@@ -90,6 +91,7 @@ impl DomainDecode for InventoryEntry {
             sessions: o.field("sessions")?,
             time_active: o.field("timeActive")?,
             available: o.field("available")?,
+            branch: o.optional("branch")?,
         })
     }
 }
@@ -104,6 +106,7 @@ impl DomainEncode for InventoryEntry {
             .field("sessions", &self.sessions)
             .field("timeActive", &self.time_active)
             .field("available", &self.available)
+            .optional("branch", &self.branch)
             .finish()
     }
 }

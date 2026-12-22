@@ -2755,6 +2755,347 @@ async fn provider_auth_refresh_crosses_the_real_connector_and_reports_the_refres
 }
 
 #[compio::test]
+async fn provider_auth_list_reports_exact_profile_kinds_statuses_and_bounded_refresh_messages_without_leaks()
+ {
+    use ycoding_core::{
+        resources::{
+            auth::integration::{Authorization, OAuthImplementation},
+            credential,
+        },
+        ycoding_schema::{
+            credential as credential_schema, integration as integration_schema,
+            schema::NonNegativeInt,
+        },
+        ycoding_store::resources::Secret,
+    };
+    use ycoding_protocol::domain_json::{self, Domain};
+
+    const RAW_FAILURE: &str = concat!(
+        "  token\r\nrevoked\x00by\x1bissuer ",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    );
+    fn field<'a>(entries: &'a [(Vec<u16>, Domain)], name: &str) -> Option<&'a Domain> {
+        let key: Vec<u16> = name.encode_utf16().collect();
+        entries
+            .iter()
+            .find(|(candidate, _)| *candidate == key)
+            .map(|(_, value)| value)
+    }
+    fn domain_text(value: &Domain) -> String {
+        match value {
+            Domain::Text(units) => String::from_utf16(units).unwrap(),
+            other => panic!("expected domain text, got {other:?}"),
+        }
+    }
+
+    let mut fixture = Fixture::new().await;
+    let register_oauth =
+        |fixture: &mut Fixture, method: &str, expires: i64, failure: Option<&'static str>| {
+            let method_id = method.to_owned();
+            let mut implementation = OAuthImplementation {
+                integration: fixture.integration.clone().into(),
+                method: integration_schema::OAuthMethod {
+                    id: integration_schema::MethodId::new(method).unwrap(),
+                    label: method.into(),
+                    prompts: None,
+                    remote: Some(true),
+                },
+                authorize: Arc::new(move |_, _| {
+                    let method = method_id.clone();
+                    Box::pin(async move {
+                        Ok(Authorization::code(
+                            "https://auth.invalid/authorize".into(),
+                            "Use the provider link".into(),
+                            Arc::new(move |code| {
+                                assert_eq!(code, "finish");
+                                let method = method.clone();
+                                Box::pin(async move {
+                                    Ok(Secret::new(
+                                        credential_schema::Value::OAuth(credential_schema::OAuth {
+                                            method_id: integration_schema::MethodId::new(method)
+                                                .unwrap(),
+                                            access: "synthetic-access-secret".into(),
+                                            refresh: "synthetic-refresh-secret".into(),
+                                            expires: NonNegativeInt::new(expires).unwrap(),
+                                            metadata: None,
+                                        })
+                                        .encode(),
+                                    )
+                                    .unwrap())
+                                })
+                            }),
+                        ))
+                    })
+                }),
+                refresh: None,
+                label: None,
+            };
+            if let Some(message) = failure {
+                implementation.refresh = Some(Arc::new(move |_| {
+                    Box::pin(async move { Err(credential::Error::ClaudeAgent(message)) })
+                }));
+            }
+            fixture.registrations.push(
+                fixture
+                    .registry
+                    .transform(move |draft| draft.oauth(implementation.clone()))
+                    .unwrap(),
+            );
+        };
+    register_oauth(&mut fixture, "expired-oauth", 1, None);
+    register_oauth(
+        &mut fixture,
+        "refresh-fail-oauth",
+        9_000_000_000_000,
+        Some(RAW_FAILURE),
+    );
+    register_oauth(
+        &mut fixture,
+        "blank-fail-oauth",
+        9_000_000_000_000,
+        Some(" \r\n\t\x00\x1b "),
+    );
+
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    let stored: v5::ProviderAuthKeyResult = harness
+        .ask(
+            NAMES[1],
+            global(),
+            v5::ProviderAuthKeyRequest {
+                payload: v5::ProviderAuthKeyRequestPayload {
+                    target: target(&fixture.root),
+                    integration_id: text(&fixture.integration),
+                    label: text("KeyWork"),
+                    key: text("synthetic-key-secret"),
+                },
+            },
+        )
+        .await;
+    assert_eq!(stored.data.status, 1);
+
+    for (method, label) in [
+        ("code", "OAuthLive"),
+        ("expired-oauth", "OAuthExpired"),
+        ("refresh-fail-oauth", "OAuthRefreshFail"),
+        ("blank-fail-oauth", "OAuthBlankFail"),
+    ] {
+        let begin: v5::ProviderAuthBeginResult = harness
+            .ask(
+                NAMES[2],
+                global(),
+                v5::ProviderAuthBeginRequest {
+                    payload: v5::ProviderAuthBeginRequestPayload {
+                        target: target(&fixture.root),
+                        integration_id: text(&fixture.integration),
+                        method_id: text(method),
+                        label: text(label),
+                        inputs: v5::ProviderAuthBeginRequestPayloadInputs { entries: vec![] },
+                    },
+                },
+            )
+            .await;
+        let complete: v5::ProviderAuthCompleteResult = harness
+            .ask(
+                NAMES[4],
+                global(),
+                v5::ProviderAuthCompleteRequest {
+                    payload: v5::ProviderAuthCompleteRequestPayload {
+                        target: target(&fixture.root),
+                        integration_id: text(&fixture.integration),
+                        attempt_id: begin.data.attempt_id,
+                        code: text("finish"),
+                    },
+                },
+            )
+            .await;
+        assert_eq!(complete.data.status, 1);
+    }
+
+    let expected_message = format!("token revoked by issuer {}", "x".repeat(2024));
+    assert_eq!(expected_message.encode_utf16().count(), 2048);
+
+    let failed_refresh: v5::ProviderAuthRefreshResult = harness
+        .ask(
+            "provider.auth.refresh",
+            global(),
+            v5::ProviderAuthRefreshRequest {
+                payload: v5::ProviderAuthRefreshRequestPayload {
+                    target: target(&fixture.root),
+                    integration_id: text(&fixture.integration),
+                    label: text("OAuthRefreshFail"),
+                },
+            },
+        )
+        .await;
+    let Some(v5::provider_auth_refresh_result_data::Kind::Value2(failed)) =
+        &failed_refresh.data.kind
+    else {
+        panic!("expected failed refresh for OAuthRefreshFail");
+    };
+    assert_eq!(units(&failed.message), expected_message);
+
+    let blank_refresh: v5::ProviderAuthRefreshResult = harness
+        .ask(
+            "provider.auth.refresh",
+            global(),
+            v5::ProviderAuthRefreshRequest {
+                payload: v5::ProviderAuthRefreshRequestPayload {
+                    target: target(&fixture.root),
+                    integration_id: text(&fixture.integration),
+                    label: text("OAuthBlankFail"),
+                },
+            },
+        )
+        .await;
+    assert!(matches!(
+        blank_refresh.data.kind,
+        Some(v5::provider_auth_refresh_result_data::Kind::Value2(_))
+    ));
+
+    let listed: v5::ProviderAuthListResult = harness
+        .ask(
+            NAMES[0],
+            global(),
+            v5::ProviderAuthListRequest {
+                payload: v5::ProviderAuthListRequestPayload {
+                    target: target(&fixture.root),
+                },
+            },
+        )
+        .await;
+    let bytes = listed.encode_to_vec();
+    no_private(&bytes);
+    assert!(!bytes.windows(4).any(|window| window == b"crd_"));
+    assert!(!bytes.windows(9).any(|window| window == b"SYNTH_KEY"));
+
+    let domain = domain_json::decode(&v5::ProviderAuthListResult::full_name(), &bytes).unwrap();
+    let Domain::Object(root) = &domain else {
+        panic!("expected result object");
+    };
+    let Some(Domain::List(integrations)) = field(root, "data") else {
+        panic!("expected data list");
+    };
+    assert_eq!(integrations.len(), 1);
+    let Domain::Object(item) = &integrations[0] else {
+        panic!("expected integration object");
+    };
+    let Some(Domain::List(profiles)) = field(item, "profiles") else {
+        panic!("expected profiles list");
+    };
+    assert_eq!(profiles.len(), 5);
+
+    let allowed_keys: BTreeSet<&str> = ["name", "active", "kind", "status", "message"]
+        .into_iter()
+        .collect();
+    let mut observed = std::collections::BTreeMap::new();
+    for profile in profiles {
+        let Domain::Object(entries) = profile else {
+            panic!("expected profile object");
+        };
+        for (raw_key, _) in entries {
+            let key = String::from_utf16(raw_key).unwrap();
+            assert!(
+                allowed_keys.contains(key.as_str()),
+                "unexpected profile key: {key}"
+            );
+        }
+        let name = domain_text(field(entries, "name").expect("profile.name"));
+        let active = match field(entries, "active") {
+            Some(Domain::Bool(active)) => *active,
+            other => panic!("expected bool active for {name}, got {other:?}"),
+        };
+        let kind = field(entries, "kind").map(domain_text);
+        let status = field(entries, "status").map(domain_text);
+        let message = field(entries, "message").map(domain_text);
+        if let Some(message) = &message {
+            assert!(message.encode_utf16().count() <= 2048);
+            assert!(
+                !message
+                    .encode_utf16()
+                    .any(|unit| unit <= 0x1f || (0x7f..=0x9f).contains(&unit))
+            );
+        }
+        observed.insert(name, (active, kind, status, message));
+    }
+
+    assert_eq!(
+        observed.get("KeyWork"),
+        Some(&(
+            false,
+            Some("key".to_owned()),
+            Some("connected".to_owned()),
+            None,
+        ))
+    );
+    assert_eq!(
+        observed.get("OAuthLive"),
+        Some(&(
+            false,
+            Some("oauth".to_owned()),
+            Some("connected".to_owned()),
+            None,
+        ))
+    );
+    assert_eq!(
+        observed.get("OAuthExpired"),
+        Some(&(
+            false,
+            Some("oauth".to_owned()),
+            Some("expired".to_owned()),
+            None,
+        ))
+    );
+    assert_eq!(
+        observed.get("OAuthRefreshFail"),
+        Some(&(
+            false,
+            Some("oauth".to_owned()),
+            Some("refresh_failed".to_owned()),
+            Some(expected_message),
+        ))
+    );
+    assert_eq!(
+        observed.get("OAuthBlankFail"),
+        Some(&(
+            true,
+            Some("oauth".to_owned()),
+            Some("refresh_failed".to_owned()),
+            None,
+        ))
+    );
+
+    harness.close().await;
+    fixture.close().await;
+}
+
+#[compio::test]
 async fn dots_computer_operations_are_served_to_relay_callers_and_reach_the_service_boundary() {
     let fixture = Fixture::new().await;
     let mut harness = Harness::new(fixture.environment(true)).await;

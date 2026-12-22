@@ -212,3 +212,155 @@ test("retained local files survive closing and reopening the panel within the sa
     await page.close()
   }
 }, 30_000)
+
+async function clickAt(page: Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>, x: number, y: number) {
+  await page.mouse("mouseMoved", x, y)
+  await page.mouse("mousePressed", x, y)
+  await page.mouse("mouseReleased", x, y)
+}
+
+async function centerOf(page: Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>, elementExpr: string) {
+  const point = await page.evaluate(`(() => {
+    const el = ${elementExpr};
+    if (!(el instanceof HTMLElement)) return null;
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`) as { x: number; y: number } | null
+  expect(point).not.toBeNull()
+  return point!
+}
+
+test("auto-opened local preview restores focus to its exact row button on Escape", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/artifact-dock-fixture.html`)
+    await waitFor(page, `document.querySelector('.artifact-dock input[type="file"]') !== null`)
+
+    await page.evaluate(`(() => {
+      const input = document.querySelector('.artifact-dock input[type="file"]');
+      if (!(input instanceof HTMLInputElement)) throw new Error('File input missing');
+      const transfer = new DataTransfer();
+      transfer.items.add(new File(['Isolated task report output'], 'report.txt', { type: 'text/plain' }));
+      transfer.items.add(new File(['# Artifact Notes\\n\\n- Verified'], 'notes.md', { type: 'text/markdown' }));
+      input.files = transfer.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`)
+    await waitFor(page, `document.querySelector('.artifact-dock__viewer[aria-label="Preview report.txt"] pre') !== null`)
+
+    await page.pressEscape()
+    await waitFor(page, `document.querySelector('.artifact-dock__viewer') === null`)
+    const focusedReportRow = await page.evaluate(`(() => {
+      const active = document.activeElement;
+      const row = Array.from(document.querySelectorAll('.artifact-dock button.artifact-dock__row'))
+        .find((el) => el.getAttribute('title') === 'report.txt');
+      return active instanceof HTMLButtonElement && active === row;
+    })()`)
+    expect(focusedReportRow).toBe(true)
+  } finally {
+    await page.close()
+  }
+}, 30_000)
+
+test("active #checkBar keeps Source and Rendered clickable via CDP pointer while absent #checkBar keeps full inset", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/artifact-dock-fixture.html`)
+    await waitFor(page, `document.querySelector('.artifact-dock input[type="file"]') !== null`)
+
+    await page.evaluate(`document.querySelector('[data-fixture-toggle-review-bar]').click()`)
+    await waitFor(page, `document.getElementById('checkBar') !== null`)
+
+    await pickLocalFile(page, `new File(['# Artifact Notes\\n\\n- Verified'], 'notes.md', { type: 'text/markdown' })`)
+    await waitFor(page, `document.querySelector('.artifact-dock__viewer[aria-label="Preview notes.md"] .artifact-dock__viewer-actions button') !== null`)
+
+    const inspectActionButton = (label: string) => `(() => {
+      const viewer = document.querySelector('section.artifact-dock__viewer[aria-label="Preview notes.md"]');
+      const bar = document.getElementById('checkBar');
+      if (!(viewer instanceof HTMLElement) || !(bar instanceof HTMLElement)) return null;
+      const btn = Array.from(viewer.querySelectorAll('.artifact-dock__viewer-actions button'))
+        .find((el) => el.textContent?.trim() === ${JSON.stringify(label)});
+      if (!(btn instanceof HTMLButtonElement)) return null;
+      const r = btn.getBoundingClientRect();
+      const b = bar.getBoundingClientRect();
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const hitBtn = document.elementFromPoint(cx, cy);
+      const hitBar = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+      return {
+        x: cx,
+        y: cy,
+        aboveBar: r.bottom <= b.top,
+        hitIsButton: hitBtn === btn || btn.contains(hitBtn),
+        barUnmasked: hitBar === bar || bar.contains(hitBar),
+      };
+    })()`
+
+    const sourceState = await page.evaluate(inspectActionButton("Source")) as {
+      x: number
+      y: number
+      aboveBar: boolean
+      hitIsButton: boolean
+      barUnmasked: boolean
+    } | null
+    expect(sourceState).not.toBeNull()
+    expect({ aboveBar: sourceState!.aboveBar, hitIsButton: sourceState!.hitIsButton, barUnmasked: sourceState!.barUnmasked }).toEqual({
+      aboveBar: true,
+      hitIsButton: true,
+      barUnmasked: true,
+    })
+
+    await clickAt(page, sourceState!.x, sourceState!.y)
+    await waitFor(page, `document.querySelector('section.artifact-dock__viewer[aria-label="Preview notes.md"] pre')?.textContent?.includes('# Artifact Notes') ?? false`)
+
+    const expandExpr = `document.querySelector('section.artifact-dock__viewer[aria-label="Preview notes.md"] [aria-label="Full window"]')`
+    const expandPoint = await centerOf(page, expandExpr)
+    await clickAt(page, expandPoint.x, expandPoint.y)
+    await waitFor(page, `document.querySelector('section.artifact-dock__viewer[aria-label="Preview notes.md"]')?.getAttribute('data-expanded') === 'true'`)
+
+    const renderedState = await page.evaluate(inspectActionButton("Rendered")) as {
+      x: number
+      y: number
+      aboveBar: boolean
+      hitIsButton: boolean
+      barUnmasked: boolean
+    } | null
+    expect(renderedState).not.toBeNull()
+    expect({ aboveBar: renderedState!.aboveBar, hitIsButton: renderedState!.hitIsButton, barUnmasked: renderedState!.barUnmasked }).toEqual({
+      aboveBar: true,
+      hitIsButton: true,
+      barUnmasked: true,
+    })
+
+    await clickAt(page, renderedState!.x, renderedState!.y)
+    await waitFor(page, `document.querySelector('section.artifact-dock__viewer[aria-label="Preview notes.md"] pre') === null`)
+
+    await page.pressEscape()
+    await waitFor(page, `document.querySelector('.artifact-dock__viewer') === null`)
+
+    await page.evaluate(`document.querySelector('[data-fixture-toggle-review-bar]').click()`)
+    await waitFor(page, `document.getElementById('checkBar') === null`)
+
+    const notesRowExpr = `Array.from(document.querySelectorAll('.artifact-dock button.artifact-dock__row')).find((el) => el.getAttribute('title') === 'notes.md')`
+    const notesPointNoBar = await centerOf(page, notesRowExpr)
+    await clickAt(page, notesPointNoBar.x, notesPointNoBar.y)
+    await waitFor(page, `document.querySelector('section.artifact-dock__viewer[aria-label="Preview notes.md"]') !== null`)
+    const absentBarDefaultGap = await page.evaluate(`(() => {
+      const viewer = document.querySelector('section.artifact-dock__viewer[aria-label="Preview notes.md"]');
+      if (!(viewer instanceof HTMLElement)) return -1;
+      return Math.round(window.innerHeight - viewer.getBoundingClientRect().bottom);
+    })()`)
+    expect(absentBarDefaultGap).toBe(12)
+
+    const expandPointNoBar = await centerOf(page, expandExpr)
+    await clickAt(page, expandPointNoBar.x, expandPointNoBar.y)
+    await waitFor(page, `document.querySelector('section.artifact-dock__viewer[aria-label="Preview notes.md"]')?.getAttribute('data-expanded') === 'true'`)
+    const absentBarExpandedGap = await page.evaluate(`(() => {
+      const viewer = document.querySelector('section.artifact-dock__viewer[aria-label="Preview notes.md"]');
+      if (!(viewer instanceof HTMLElement)) return -1;
+      return Math.round(window.innerHeight - viewer.getBoundingClientRect().bottom);
+    })()`)
+    expect(absentBarExpandedGap).toBe(0)
+  } finally {
+    await page.close()
+  }
+}, 30_000)

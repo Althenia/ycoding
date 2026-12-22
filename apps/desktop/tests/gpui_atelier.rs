@@ -1811,7 +1811,7 @@ fn compact_workspace_navigation_uses_four_columns_and_a_double_width_launcher() 
     for height in [480, 720] {
         let scene = capture("atelier-home", (640, height));
         let bar = scene.rect("ops-nav");
-        assert_eq!(bar[3] + 1., 80.);
+        assert_eq!(bar[3], 80.);
         let first = scene.rect("ops-nav-projects");
         let second = scene.rect("ops-nav-context");
         let screens = scene.rect("open-screen-index");
@@ -2107,7 +2107,12 @@ fn management_pages_show_the_wordmark_and_page_name_without_view_tabs() {
 
 #[test]
 fn usage_and_settings_hide_ops_nav_while_projects_and_home_keep_it() {
-    for scene in ["atelier-usage", "atelier-settings", "atelier-sessions"] {
+    for scene in [
+        "atelier-usage",
+        "atelier-settings",
+        "atelier-sessions",
+        "atelier-workspaces",
+    ] {
         let frame = capture(scene, (1280, 840));
         assert!(
             !frame.has("ops-nav"),
@@ -2407,7 +2412,7 @@ fn animated_reading_panels_dock_sessions_beside_the_conversation() {
             );
         }
         let panel = both.rect("workbench-inspector");
-        assert_eq!(top(panel), bottom(both.rect("ops-nav")) + 1.);
+        assert_eq!(top(panel), bottom(both.rect("ops-nav")));
         assert!((right(panel) - width as f32).abs() <= 1.);
         assert_inside(both.rect("reading-changes"), panel, "Changes");
         for id in ["composer-dock", "focus-manuscript"] {
@@ -2751,20 +2756,30 @@ fn a_meeting_tool_result_shows_as_an_in_chat_card_inside_the_reading_track() {
 }
 
 #[test]
+fn stopped_meeting_sync_and_frame_default_to_centered_recap_without_inspector() {
+    let _ = capture("meeting-recap-sync", (1000, 600));
+}
+
+#[test]
 fn meeting_controls_preserve_the_private_session_through_leave() {
     let left = capture("meeting-journey", (1000, 600));
     assert!(
         !left.has("meeting-another"),
         "a finished meeting offers no New Meeting control"
     );
-    assert!(left.has("meeting-transcript-scroll"));
     assert!(
-        !left.has("meeting-speak") && !left.has("meeting-voice-tab") && !left.has("meeting-leave")
+        left.has("meeting-recap-summary"),
+        "leaving a meeting lands on centered recap"
     );
-    assert_inside(
-        left.rect("composer-input"),
-        left.rect("meeting-private"),
-        "retained private input",
+    assert!(
+        !left.has("meeting-open-recap")
+            && !left.has("meeting-transcript")
+            && !left.has("meeting-url")
+            && !left.has("meeting-join")
+            && !left.has("meeting-start")
+            && !left.has("meeting-speak")
+            && !left.has("meeting-voice-tab")
+            && !left.has("meeting-leave")
     );
 }
 

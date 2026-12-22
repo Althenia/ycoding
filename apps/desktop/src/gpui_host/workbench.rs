@@ -258,7 +258,7 @@ impl Desktop {
             && self.chrome_proposal.is_none()
             && self.system.is_none();
         let in_meeting = self.meeting.is_some();
-        let room_open = in_meeting && self.state.meeting.room.is_some();
+        let room_open = in_meeting && self.meeting_shows_room();
         self.workbench_frames(
             window,
             chat && !in_meeting

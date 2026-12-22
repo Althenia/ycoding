@@ -353,7 +353,14 @@ test("VoiceAudioPanel never blocks Sounds tab local cue previews when cloud voic
       const controller = module.createVoicePreviewController({ draft, readiness, moment, isCueMode: () => false, engine })
 
       controller.previewCueRow("felt")
+      controller.previewCueRow("glass", "done")
+      controller.listen("other:cue", { key: "other:cue", route: "cue", cue: "felt", moment: "listen" })
+      expect(started).toHaveLength(0)
+
+      setDraft({ ...preference.defaultVoicePreferences, cue: "glass" })
+      controller.previewCueRow("felt")
       expect(started.at(-1)).toEqual({ key: "cue:felt:listen", route: "cue", cue: "felt", moment: "listen" })
+      expect(draft().cue).toBe("glass")
       expect(controller.audition().kind).toBe("playing")
       controller.previewCueRow("felt")
       expect(controller.audition().kind).toBe("idle")

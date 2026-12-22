@@ -26,6 +26,7 @@ pub use transcript_selection::TranscriptUi;
 use transcript_selection::{
     Queued, Scope, Scoper, TranscriptText, copy_button, feedback_view, queued_actions, tracker,
 };
+pub use workspace_page::WorkspaceActions;
 
 thread_local! {
     static FRAME: std::cell::Cell<Option<(crate::presentation::ShellPalette, bool)>> = const { std::cell::Cell::new(None) };
@@ -509,6 +510,21 @@ fn user_bubble_shell(id: &str, palette: crate::presentation::ShellPalette) -> Di
         .text_color(rgb(palette.ink))
 }
 
+pub fn workspace_catalog(
+    state: &ui::State,
+    submit: Rc<dyn Fn(Intent)>,
+    actions: WorkspaceActions,
+    palette: crate::presentation::ShellPalette,
+) -> AnyElement {
+    workspace_page::Catalog {
+        state: state.clone(),
+        submit,
+        actions,
+        palette,
+    }
+    .into_any_element()
+}
+
 pub fn workspace_rows(
     state: &ui::State,
     submit: Rc<dyn Fn(Intent)>,
@@ -552,12 +568,7 @@ pub fn workspace_rows(
             .into_any_element();
     }
     if state.page == ui::Page::Workspaces {
-        return workspace_page::Catalog {
-            state: state.clone(),
-            submit,
-            palette,
-        }
-        .into_any_element();
+        return workspace_catalog(state, submit, WorkspaceActions::default(), palette);
     }
     if state.page == ui::Page::Projects {
         return project_page::Page {

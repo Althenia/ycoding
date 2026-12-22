@@ -2500,11 +2500,11 @@ mod tests {
     #[test]
     fn apply_pending_edit_fences_stale_acknowledged_revisions_without_client_event() {
         let mut view = Transcript::default();
-        view.latest("ses_1", "epoch_1", snapshot("epoch_1", 1, None, &[]))
+        view.latest("ses_a", "epoch_1", snapshot("epoch_1", 1, None, &[]))
             .unwrap();
         view.record_pending(json!({
             "id": "msg_q1",
-            "sessionID": "ses_1",
+            "sessionID": "ses_a",
             "type": "user",
             "delivery": "queue",
             "editRevision": 0,
@@ -2517,14 +2517,14 @@ mod tests {
 
         assert!(matches!(
             view.event(
-                "ses_1",
+                "ses_a",
                 "epoch_1",
                 &json!({
                     "type": "session.input.edited",
                     "sourceEpoch": "epoch_1",
-                    "durable": {"aggregateID": "ses_1", "seq": 3},
+                    "durable": {"aggregateID": "ses_a", "seq": 3},
                     "data": {
-                        "sessionID": "ses_1",
+                        "sessionID": "ses_a",
                         "inputID": "msg_q1",
                         "text": "second",
                         "editRevision": 1

@@ -738,7 +738,8 @@ impl Service {
             .children(parent_id)
             .cloned()
             .collect::<Vec<_>>();
-        Ok((!tasks.is_empty()).then(|| view::render_team_observation(&tasks, TEAM_VIEW_BYTES)))
+        Ok((!tasks.is_empty())
+            .then(|| view::render_team_observation(&tasks, view::TEAM_OBSERVATION_BYTES)))
     }
 
     pub async fn launch(&self, input: LaunchInput) -> Result<Task, Error> {

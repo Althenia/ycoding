@@ -1797,6 +1797,7 @@ async fn bulk_bytes_cross_credit_windows_without_truncation_and_small_results_ma
                     directory: text("/recorded-fixture"),
                     workspace_id: None,
                     name: Some(text(&"x".repeat(800))),
+                    branch: None,
                 })
                 .collect(),
         },

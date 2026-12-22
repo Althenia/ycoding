@@ -688,6 +688,10 @@ const catalog = {
   skills: [
     { id: "frontend-workflow", name: "frontend-workflow", description: "Implement or review existing frontend UI", slash: true, source: "project", scope: "project", autoinvoke: true },
     { id: "git-commit-message", name: "git-commit-message", description: "Write commit messages from inspected changes", slash: false, source: "builtin", scope: "global", autoinvoke: false },
+    ...(accountParams.get("skillConflict") === "1" ? [
+      { id: "project:release", name: "Release workflow", description: "Run project release checklist and sign checksums.", slash: true, source: "project", scope: "project", autoinvoke: false },
+      { id: "global:release", name: "Release workflow", description: "Run personal release checklist without workspace gates.", slash: true, source: "global", scope: "global", autoinvoke: false },
+    ] : []),
   ],
   plugins: [
     { id: "core-fs", kind: "builtin", tools: ["read_file", "search_glob"] },
@@ -697,7 +701,55 @@ const catalog = {
   resources: [{ name: "Runbook", uri: "mcp://docs/runbook", description: "Operations runbook" }],
 }
 
+const teamShellStartedAt = ago(10)
+const parityShellOneStartedAt = ago(10)
+const parityShellTwoStartedAt = ago(20)
+const parityShellTwoCompletedAt = ago(19)
 const activeSessionSkills = new Map<string, Set<string>>()
+type FixtureConflictSkill = {
+  readonly state: "active"
+  readonly id: string
+  readonly name: string
+  readonly content: string
+  readonly activationMessageID: string
+  readonly conflicts: readonly { readonly type: "skill"; readonly id: string }[]
+}
+const defaultConflictPair = (): FixtureConflictSkill[] => [
+  {
+    state: "active",
+    id: "project:release",
+    name: "Release workflow",
+    content: "Run project release checklist and sign checksums.",
+    activationMessageID: "msg_skill_project_release",
+    conflicts: [{ type: "skill", id: "global:release" }],
+  },
+  {
+    state: "active",
+    id: "global:release",
+    name: "Release workflow",
+    content: "Run personal release checklist without workspace gates.",
+    activationMessageID: "msg_skill_global_release",
+    conflicts: [{ type: "skill", id: "project:release" }],
+  },
+]
+const sessionConflictSkills = new Map<string, FixtureConflictSkill[]>(
+  accountParams.get("skillConflict") === "1" ? [[sessionID, defaultConflictPair()]] : [],
+)
+let holdNextSkillResolve = false
+let releaseSkillResolve: (() => void) | undefined
+if (accountParams.get("skillConflict") === "1") {
+  Object.assign(window, {
+    remoteSkillConflictFixture: {
+      seed: (target = sessionID) => { sessionConflictSkills.set(target, defaultConflictPair()) },
+      holdResolve: () => { holdNextSkillResolve = true },
+      releaseResolve: () => {
+        const release = releaseSkillResolve
+        releaseSkillResolve = undefined
+        release?.()
+      },
+    },
+  })
+}
 
 const fixtureFiles = [
   { path: "apps/web/src/remote/store.ts", kind: "file" },
@@ -1729,17 +1781,49 @@ function createFixtureStore(): Fixture {
     }
     if (operation === "session.skills") {
       const activeIDs = activeSessionSkills.get(targetSessionID) ?? new Set<string>()
-      const data = catalog.skills
-        .filter((skill) => activeIDs.has(skill.id))
-        .map((skill) => ({
-          state: "active",
-          id: skill.id,
-          name: skill.name,
-          content: skill.description ?? "",
-          activationMessageID: `msg_skill_${skill.id}`,
-          conflicts: [],
-        }))
+      const conflictRows = sessionConflictSkills.get(targetSessionID) ?? []
+      const conflictIDs = new Set(conflictRows.map((entry) => entry.id))
+      const data = [
+        ...conflictRows,
+        ...catalog.skills
+          .filter((skill) => activeIDs.has(skill.id) && !conflictIDs.has(skill.id))
+          .map((skill) => ({
+            state: "active",
+            id: skill.id,
+            name: skill.name,
+            content: skill.description ?? "",
+            activationMessageID: `msg_skill_${skill.id}`,
+            conflicts: [],
+          })),
+      ]
       return { status: "ok", value: { data } }
+    }
+    if (operation === "session.resolveSkillConflict") {
+      const winner = typeof input?.winner === "string" ? input.winner.trim() : ""
+      const loser = typeof input?.loser === "string" ? input.loser.trim() : ""
+      mutationRequests.push({ operation, input: { sessionID: targetSessionID, winner, loser } })
+      const apply = (): RemoteRequestOutcome => {
+        const current = sessionConflictSkills.get(targetSessionID) ?? []
+        const hasWinner = current.some((entry) => entry.id === winner)
+        const hasLoser = current.some((entry) => entry.id === loser)
+        if (!winner || !loser || winner === loser || !hasWinner || !hasLoser) {
+          return { status: "failed", error: { code: "invalid_message", message: "Skill conflict is no longer active." } }
+        }
+        sessionConflictSkills.set(
+          targetSessionID,
+          current
+            .filter((entry) => entry.id !== loser)
+            .map((entry) => ({ ...entry, conflicts: entry.conflicts.filter((conflict) => conflict.id !== loser) })),
+        )
+        return { status: "ok", value: null }
+      }
+      if (holdNextSkillResolve) {
+        holdNextSkillResolve = false
+        return new Promise<RemoteRequestOutcome>((resolve) => {
+          releaseSkillResolve = () => resolve(apply())
+        })
+      }
+      return apply()
     }
     if (operation === "session.skill") {
       const skillID = typeof input?.skill === "string" ? input.skill.trim() : ""
@@ -1792,6 +1876,7 @@ function createFixtureStore(): Fixture {
       return { status: "ok", value: { data: { workspace: opened } } }
     }
     if (operation === "workspace.list") {
+      if (input?.sessionsOnly === true && accountParams.get("sessionGroups") === "empty") return { status: "ok", value: { data: [] } }
       if (accountParams.get("workspaces") === "overflow") return { status: "ok", value: { data: [
         ...workspaces,
         ...Array.from({ length: 20 }, (_, index) => ({ id: `workspace_more_${index}`, projectID: `project_more_${index}`, directory: `/workspace/example-${index}`, name: `Example ${index + 1}` })),
@@ -1802,6 +1887,10 @@ function createFixtureStore(): Fixture {
         { id: "workspace_worktree", projectID: "3e5803fe818b6335dfb7f71ec17671f3fa4cd538", directory: "/Users/me/.local/share/ycoding/worktrees/repo_abc/office", name: "office" },
         { id: "workspace_archive", projectID: "8139fb02d3972656a258b05074bf17af4f6a9a6a", directory: "/Users/me/Archive/ycoding", name: "ycoding" },
         { id: "workspace_proxy", projectID: "6c9b1273dcfa1c7614271448a568d2e27f6db3d3", directory: "/Users/me/Project/llama-cpp-proxy-with-a-long-repository-name", name: "llama-cpp-proxy-with-a-long-repository-name" },
+      ] } }
+      if (accountParams.get("workspaces") === "branch") return { status: "ok", value: { data: [
+        { id: "ws_alpha", projectID: "prj_alpha", directory: "/Users/dev/ycoding", name: "ycoding", branch: "feat/exact-branch" },
+        { id: "ws_beta", projectID: "prj_beta", directory: "/Users/dev/api-server", name: "api-server" },
       ] } }
       if (accountParams.get("workspaces") === "error" && input?.sessionsOnly !== true) return { status: "failed", error: { code: "internal_error", message: "Workspace inventory unavailable" } }
       if (input?.sessionsOnly === true && inventoryCount > 0) return { status: "ok", value: { data: workspaces } }
@@ -1963,10 +2052,10 @@ function createFixtureStore(): Fixture {
       return { status: "ok", value: { data: { sessionID: "ses_child", parentID: sessionID, description: "Fix flaky suite", agent: "general", model, background: true, state: "cancelling", revision: 2, time: { created: ago(30), updated: ago(1) } } } }
     }
     if (operation === "session.team.shell.list" && (parity === "project" || parity === "partial")) return { status: "ok", value: { truncated: parity === "partial", data: [
-      { id: "sh_one", ownerID: sessionID, command: "bun test test/session-page.test.ts", status: "running", startedAt: ago(10) },
-      { id: "sh_two", ownerID: sessionID, command: "finished-check", status: "exited", startedAt: ago(20), completedAt: ago(19) },
+      { id: "sh_one", ownerID: sessionID, command: "bun test test/session-page.test.ts", status: "running", startedAt: parityShellOneStartedAt },
+      { id: "sh_two", ownerID: sessionID, command: "finished-check", status: "exited", startedAt: parityShellTwoStartedAt, completedAt: parityShellTwoCompletedAt },
     ] } }
-    if (operation === "session.team.shell.list") return { status: "ok", value: { data: teamShellKilled || remoteScenarioData?.name === "reading-room" || remoteScenarioData?.name === "connected-evidence" ? [] : [{ id: "sh_team", ownerID: "ses_child", command: "bun test", status: "running", startedAt: ago(10) }] } }
+    if (operation === "session.team.shell.list") return { status: "ok", value: { data: teamShellKilled || remoteScenarioData?.name === "reading-room" || remoteScenarioData?.name === "connected-evidence" ? [] : [{ id: "sh_team", ownerID: "ses_child", command: "bun test", status: "running", startedAt: teamShellStartedAt }] } }
     if (operation === "session.team.shell.control") {
       if (targetSessionID !== sessionID || input?.shellID !== "sh_team" || input.action !== "stop") return { status: "failed", error: { code: "forbidden", message: "Shell is outside this family" } }
       return { status: "ok", value: {} }
@@ -2128,7 +2217,7 @@ function createFixtureStore(): Fixture {
     if (operation === "session.review.list") {
       if (failNextReview) { failNextReview = false; return { status: "failed", error: { code: "internal_error", message: "Review list unavailable" } } }
       if (accountParams.get("reviewList") === "error" && operationCounts.get(operation) === 1) return { status: "failed", error: { code: "internal_error", message: "Review list unavailable" } }
-      return { status: "ok", value: { data: structuredClone(reviewItems) } }
+      return { status: "ok", value: { data: structuredClone(reviewItems.filter((item) => item.rootSessionID === targetSessionID || item.sessionID === targetSessionID)) } }
     }
     if (operation === "session.review.decide") {
       if (accountParams.get("reviewDecide") === "unknown") return { status: "unknown", error: { code: "outcome_unknown", message: "Synthetic unknown review outcome" } }
@@ -2567,7 +2656,7 @@ Object.assign(window, { remoteComposerState: (mode: "prediction" | "upload" | "c
 Object.assign(window, { transcriptDelta: fixture.transcriptDelta, transcriptRefresh: fixture.transcriptRefresh, responseSnapshot: fixture.responseSnapshot, responseStatus: () => fixture.store.state().view?.status, remoteDisconnect: fixture.drop })
 Object.assign(window, { remoteReadingTail: fixture.readingTail, scriptReply: (text: string) => { scriptedReplies.push(text) } })
 Object.assign(window, { remoteQuestionAssessment: fixture.assessQuestion })
-Object.assign(window, { providerAuthState: () => fixture.store.state(), remoteConnect: (id: string) => fixture.store.connect(id) })
+Object.assign(window, { providerAuthState: () => fixture.store.state(), remoteConnect: (id: string) => fixture.store.connect(id), remoteDisconnectDevice: () => fixture.store.disconnect() })
 Object.assign(window, { remoteQuotaNotice: (frame: RemoteNoticeFrame) => fixture.noticeFrame(frame) })
 Object.assign(window, { remoteSetDefer: fixture.store.setDefer, remoteReloadMessages: fixture.store.reloadMessages })
 Object.assign(window, { remoteOfflineInventory: () => { sessionInventoryOffline = true; fixture.invalidateSessions() } })

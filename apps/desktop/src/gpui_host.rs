@@ -23,7 +23,7 @@ use crate::{
 use crate::gpui_view::SceneProbe as _;
 use composer::composer_frame;
 
-mod atelier;
+pub(crate) mod atelier;
 mod atelier_image;
 mod command_sheet;
 mod companion;
@@ -190,6 +190,8 @@ enum Action {
     ScreenIndex(screen_index::Action),
     Files(files::Action),
     SettingsPage(usize),
+    OpenScreen(usize),
+    WorkspaceNewChat(String),
     Office(office::OfficeAction),
     OpenOffice,
     Mention,
@@ -485,6 +487,21 @@ fn has_draft_content(draft: &DraftEditor) -> bool {
         || draft.locked()
         || draft.model.is_some()
         || draft.autonomy.is_some()
+}
+
+fn prefill_empty_draft(
+    draft: &mut DraftEditor,
+    caret: &mut usize,
+    draft_sync: &mut bool,
+    text: &str,
+) -> bool {
+    if draft.locked() || !draft.text().is_empty() {
+        return false;
+    }
+    *caret = text.encode_utf16().count();
+    draft.edit(text.into());
+    *draft_sync = true;
+    true
 }
 
 fn holds_work(draft: &DraftEditor) -> bool {
@@ -1542,7 +1559,9 @@ impl Desktop {
                         window.refresh();
                     });
                 });
-            } else if self.scroll.max_offset().y + self.scroll.offset().y <= px(24.)
+            } else if self.atelier_view == crate::atelier::View::Focus
+                && self.focus_jump.is_none()
+                && self.scroll.max_offset().y + self.scroll.offset().y <= px(24.)
                 && self.state.chat.transcript != snapshot.chat.transcript
                 && !latest_has_interactive(&snapshot)
             {
@@ -2515,6 +2534,13 @@ impl Desktop {
             Action::ScreenIndex(action) => self.screen_index_action(action, window, cx),
             Action::Files(action) => self.files_action(action),
             Action::SettingsPage(id) => self.open_settings_page(id, window, cx),
+            Action::OpenScreen(id) => self.open_screen_destination(id, window, cx),
+            Action::WorkspaceNewChat(directory) => {
+                self.dispatch(Intent::NewChat);
+                self.drafts.start_in(directory);
+                self.update_inputs();
+                cx.notify();
+            }
             Action::Office(action) => self.office_action(action, window, cx),
             Action::OpenOffice => {
                 self.management_console.open = None;
@@ -2549,10 +2575,8 @@ impl Desktop {
                 }
             }
             Action::Prefill(text) => {
-                if !self.draft.locked() {
-                    self.caret = text.encode_utf16().count();
-                    self.draft.edit(text.into());
-                    self.draft_sync = true;
+                if prefill_empty_draft(&mut self.draft, &mut self.caret, &mut self.draft_sync, text)
+                {
                     window.focus(&self.composer.focus_handle(cx), cx);
                 }
             }
@@ -4767,7 +4791,8 @@ impl Desktop {
         let docked = frames[1].is_some_and(|frame| frame.dock.is_some() && !frame.overlay);
         let bar_width = crate::workbench::center_width(width, &frames);
         let top_bar = if self.meeting.is_some() {
-            self.meeting_header(palette, animate).into_any_element()
+            self.meeting_header(palette, width, animate)
+                .into_any_element()
         } else {
             self.top_bar(&state, palette, width, animate)
                 .into_any_element()
@@ -4810,6 +4835,27 @@ impl Desktop {
                     self.dot_threads_panel(&state, window, cx, palette),
                 )
                 .into_any_element(),
+                Page::Workspaces => {
+                    let add_tx = self.sender.clone();
+                    let chat_tx = self.sender.clone();
+                    let screen_tx = self.sender.clone();
+                    gpui_view::workspace_catalog(
+                        &state,
+                        submit.clone(),
+                        gpui_view::WorkspaceActions {
+                            add_folder: Some(Rc::new(move || {
+                                let _ = add_tx.try_send(Action::ChooseFolder);
+                            })),
+                            new_chat: Some(Rc::new(move |directory| {
+                                let _ = chat_tx.try_send(Action::WorkspaceNewChat(directory));
+                            })),
+                            open_screen: Some(Rc::new(move |id| {
+                                let _ = screen_tx.try_send(Action::OpenScreen(id));
+                            })),
+                        },
+                        palette,
+                    )
+                }
                 _ => {
                     let composer =
                         (state.page == Page::Team && composer_on_page(&state)).then(|| {
@@ -7162,5 +7208,47 @@ mod tests {
         assert_eq!(draft.text(), "Second quick send");
         assert_eq!(recovered_second.notice.as_deref(), Some(view::STALE_ANSWER));
         assert_eq!(queued.deferred_len("ses_one"), 0);
+    }
+
+    #[test]
+    fn prefill_fills_empty_draft_once_and_preserves_existing_or_whitespace_text() {
+        let mut draft = DraftEditor::default();
+        let mut caret = 0;
+        let mut draft_sync = false;
+
+        assert!(prefill_empty_draft(
+            &mut draft,
+            &mut caret,
+            &mut draft_sync,
+            "Explain this repository",
+        ));
+        assert_eq!(draft.text(), "Explain this repository");
+        assert_eq!(caret, "Explain this repository".encode_utf16().count());
+        assert!(draft_sync);
+
+        draft_sync = false;
+        assert!(!prefill_empty_draft(
+            &mut draft,
+            &mut caret,
+            &mut draft_sync,
+            "Review my diff",
+        ));
+        assert_eq!(draft.text(), "Explain this repository");
+        assert_eq!(caret, "Explain this repository".encode_utf16().count());
+        assert!(!draft_sync);
+
+        let mut whitespace_draft = DraftEditor::default();
+        whitespace_draft.edit("   ".into());
+        let mut whitespace_caret = 3;
+        let mut whitespace_sync = false;
+        assert!(!prefill_empty_draft(
+            &mut whitespace_draft,
+            &mut whitespace_caret,
+            &mut whitespace_sync,
+            "Fix the failing test",
+        ));
+        assert_eq!(whitespace_draft.text(), "   ");
+        assert_eq!(whitespace_caret, 3);
+        assert!(!whitespace_sync);
     }
 }

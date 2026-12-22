@@ -3,6 +3,7 @@ import { Guardrail } from "./guardrail"
 export type GradeView = { readonly choice: string; readonly confidence: number; readonly evidence: string }
 export type EscalationReasonView = Guardrail.EscalationReason
 export type DecisionProvenanceView = { readonly authority?: Guardrail.Authority; readonly reason?: EscalationReasonView; readonly choice?: string; readonly confidence?: number; readonly grades?: readonly GradeView[] }
+export type DecisionMaker = "manual" | "decision-model" | "coordinator"
 export type GuardrailDecisionView = DecisionProvenanceView & {
   readonly sessionID: string
   readonly requestID: string
@@ -10,7 +11,7 @@ export type GuardrailDecisionView = DecisionProvenanceView & {
   readonly reply: "once" | "always" | "reject"
   readonly ruleIDs?: readonly string[]
   readonly closed?: "expired" | "cancelled"
-  readonly decidedBy?: "decision-model" | "coordinator"
+  readonly decidedBy?: DecisionMaker
   readonly source?: { readonly type: "tool"; readonly messageID: string; readonly callID: string } | { readonly type: "external"; readonly invocationID: string }
 }
 
@@ -81,16 +82,22 @@ function decisionSource(source: unknown): GuardrailDecisionView["source"] {
   return undefined
 }
 
+function readDecisionMaker(value: unknown): DecisionMaker | undefined {
+  return value === "manual" || value === "decision-model" || value === "coordinator" ? value : undefined
+}
+
 export function readGuardrailDecisions(value: unknown, sessionID: string): readonly GuardrailDecisionView[] | undefined {
   if (!record(value) || !record(value.data) || !Array.isArray(value.data.decisions)) return undefined
   return value.data.decisions.flatMap((item): readonly GuardrailDecisionView[] => {
     if (!record(item) || item.sessionID !== sessionID || typeof item.requestID !== "string" || typeof item.created !== "number" ||
       !Number.isFinite(item.created) || item.created < 0 || (item.reply !== "once" && item.reply !== "always" && item.reply !== "reject")) return []
     const source = decisionSource(item.source)
+    const closed = item.reason === "expired" || item.reason === "cancelled" ? item.reason : undefined
+    const decidedBy = closed ? undefined : readDecisionMaker(item.decidedBy) ?? (item.actor === "coordinator" ? "coordinator" : undefined)
     return [{ sessionID, requestID: item.requestID, created: item.created, reply: item.reply, ...readGuardrailProvenance(item),
       ...(source ? { source } : {}),
-      ...(item.reason === "expired" || item.reason === "cancelled" ? { closed: item.reason } : {}),
-      ...(item.actor === "coordinator" ? { decidedBy: "coordinator" } : item.decidedBy === "decision-model" ? { decidedBy: "decision-model" } : {}),
+      ...(closed ? { closed } : {}),
+      ...(decidedBy ? { decidedBy } : {}),
       ...(Array.isArray(item.ruleIDs) && item.ruleIDs.every((rule) => typeof rule === "string") ? { ruleIDs: item.ruleIDs } : {}),
     }]
   })
@@ -100,8 +107,18 @@ export function mergeGuardrailDecisions(prior: readonly GuardrailDecisionView[],
   const rows = new Map(prior.map(item => [item.requestID, item]))
   for (const item of incoming) {
     const previous = rows.get(item.requestID)
-    rows.set(item.requestID, previous?.sessionID === item.sessionID && previous.reply === item.reply
-      ? { ...previous, ...item, ...(previous.decidedBy === "coordinator" ? { decidedBy: previous.decidedBy } : {}) } : item)
+    const same = previous?.sessionID === item.sessionID && previous.reply === item.reply
+    const preserved = same && item.closed === undefined && item.decidedBy === undefined && previous.decidedBy !== undefined
+      ? { decidedBy: previous.decidedBy }
+      : {}
+    const merged: GuardrailDecisionView = same ? { ...previous, ...item, ...preserved } : item
+    if (merged.closed !== undefined && merged.decidedBy !== undefined) {
+      const next: GuardrailDecisionView = { ...merged }
+      Reflect.deleteProperty(next, "decidedBy")
+      rows.set(item.requestID, next)
+      continue
+    }
+    rows.set(item.requestID, merged)
   }
   return [...rows.values()]
     .sort((left, right) => left.created - right.created || left.requestID.localeCompare(right.requestID)).slice(-100)

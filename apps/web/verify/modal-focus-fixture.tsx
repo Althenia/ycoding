@@ -2,6 +2,7 @@ import { createSignal } from "solid-js"
 import { render } from "solid-js/web"
 import { CustomSelect } from "../src/ui/custom-select"
 import { Icon } from "../src/ui/icon"
+import { Tooltips } from "../src/ui/tooltip"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
 import "../src/styles/remote.css"
@@ -12,9 +13,39 @@ import "../src/remote/ui/transcript-nav.css"
 import "../src/remote/ui/composer.css"
 
 
-document.documentElement.dataset.theme = new URLSearchParams(location.search).get("theme") ?? "dark"
+const params = new URLSearchParams(location.search)
+document.documentElement.dataset.theme = params.get("theme") ?? "dark"
+
+function NestedTooltipFixture() {
+  let innerDialog: HTMLDialogElement | undefined
+  let outerDialog: HTMLDialogElement | undefined
+  let outerOpener: HTMLButtonElement | undefined
+  let innerInput: HTMLButtonElement | undefined
+  const openOuter = () => {
+    outerDialog?.showModal()
+    outerOpener?.focus()
+  }
+  const openInner = () => {
+    innerDialog?.showModal()
+    innerInput?.focus()
+  }
+  const onInnerClose = () => {
+    outerOpener?.focus()
+  }
+  return <main style={{ padding: "var(--yc-space-4)" }}>
+    <Tooltips />
+    <button type="button" data-action="open-outer" onClick={openOuter}>Open outer dialog</button>
+    <dialog ref={innerDialog} id="top-layer-dialog" aria-label="Top layer dialog" onClose={onInnerClose}>
+      <button ref={innerInput} type="button" data-action="inner-focus">Inside top dialog</button>
+    </dialog>
+    <dialog ref={outerDialog} id="outer-dialog" aria-label="Outer dialog">
+      <button ref={outerOpener} type="button" data-action="open-inner" data-tooltip="Open top dialog" onClick={openInner}>Open inner dialog</button>
+    </dialog>
+  </main>
+}
 
 render(() => {
+  if (params.get("nestedTooltip") === "1") return <NestedTooltipFixture />
   const [value, setValue] = createSignal("one")
   return <main style={{ padding: "var(--yc-space-4)" }}>
     <span hidden data-focus-role style={{ color: "var(--yc-focus)" }} />

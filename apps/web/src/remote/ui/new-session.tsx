@@ -2,7 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX 
 import { useRemote } from "../context"
 import { createRemoteQuery } from "../query"
 import { newSessionDisplayView, sessionProjectLabel, workspaceLabels } from "../view-model"
-import { LANDING_SUGGESTIONS, landingGreeting, recentSessionCards } from "./landing-model"
+import { applyNewSessionFocusSuggestion, contextualFocusSuggestions, landingActiveRows, landingGreeting, recentSessionCards } from "./landing-model"
 import { MiniComposer, type ComposerSubmission } from "./composer"
 import { ComposerPicker } from "./composer-picker"
 import { Icon } from "../../ui/icon"
@@ -106,9 +106,24 @@ export function NewSessionComposer(props: { readonly view?: "focus" | "board" | 
     return sessionID !== undefined
   }
   const recent = createMemo(() => recentSessionCards(state().sessions, sessionProjectLabel, Date.now()))
+  const activeCount = createMemo(() => landingActiveRows({
+    tasks: state().team?.tasks,
+    shells: state().team?.shells,
+    sessions: state().sessions,
+    activeRunningSessionID: state().view?.status === "running" ? state().view?.id : undefined,
+    activeRunningStartedAt: state().view?.status === "running" ? state().view?.executionStarted : undefined,
+    workspaceLabel: sessionProjectLabel,
+  }).length)
+  const hasWorkspace = () => workspace() !== undefined || workspaces().length > 0
+  const suggestions = createMemo(() => contextualFocusSuggestions({
+    selected: false,
+    activeCount: activeCount(),
+    hasWorkspace: hasWorkspace(),
+  }))
+  const suggestionContext = () => activeCount() > 0 ? "running" : hasWorkspace() ? "workspace" : "empty"
   const greeting = landingGreeting(new Date().getHours())
   const suggest = (suggestion: string) => {
-    setText(suggestion)
+    if (!applyNewSessionFocusSuggestion({ creating: !!creation(), suggestion, updateDraft: (updater) => { setText(updater) } })) return
     queueMicrotask(() => {
       const field = document.querySelector<HTMLTextAreaElement>(".new-session-composer .composer__input")
       field?.focus()
@@ -147,8 +162,8 @@ export function NewSessionComposer(props: { readonly view?: "focus" | "board" | 
       </Show>
     </div>
     <div class="landing__dock">
-      <ul class="landing-starters" role="group" aria-label="Starting points" onKeyDown={moveBetween} onFocusIn={revealFocused}>
-        <For each={LANDING_SUGGESTIONS}>{(suggestion) => <li><button type="button" class="landing-starter" data-tone={suggestion.tone} disabled={!!creation()} onClick={() => suggest(suggestion.title)}>
+      <ul class="landing-starters" data-context={suggestionContext()} role="group" aria-label="Starting points" onKeyDown={moveBetween} onFocusIn={revealFocused}>
+        <For each={suggestions()}>{(suggestion) => <li><button type="button" class="landing-starter" data-tone={suggestion.tone} disabled={!!creation()} onClick={() => suggest(suggestion.title)}>
           <span class="landing-starter__kind" aria-hidden="true"><Icon name={starterIcons[suggestion.kind]} size={14} /></span>
           <span class="landing-starter__title">{suggestion.title}</span>
         </button></li>}</For>

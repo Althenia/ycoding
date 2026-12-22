@@ -4,7 +4,7 @@ import { createRemoteStore, readSessionInfo } from "../src/remote/store"
 import { officeInputFromRemote } from "../src/remote/office/adapter"
 import { projectOffice } from "../src/remote/office/model"
 import { defaultOfficePreferences } from "../src/remote/office/preferences"
-import { createRemoteTransport } from "../src/remote/transport"
+import { createRemoteTransport, type RemoteTransportHandlers } from "../src/remote/transport"
 import { noResend } from "./transport-fence"
 import { pacedFlowTimeoutMs, startRelayDouble, waitFor, type RelayHandlerOutcome, type RelayHandlerResult } from "./relay-double"
 import { createRemoteStoreClock } from "./remote-store-clock"
@@ -23,9 +23,11 @@ async function setup(handler: (operation: string, sessionID?: string, cursor?: u
   const relay = await startRelayDouble({ handler: (request) => request.operation === "session.subagent.list"
     ? handler(request.operation, request.sessionID, request.input?.cursor) : other?.(request) ?? "default", snapshot })
   const sent: string[] = []
+  const transportHandlers: RemoteTransportHandlers[] = []
   const store = createRemoteStore({
     http: createRemoteHttp({ baseURL: relay.httpURL }),
     createTransport: (deviceID, handlers) => {
+      transportHandlers.push(handlers)
       const transport = createRemoteTransport({ ...noResend, url: relay.wsURL(deviceID), handlers, resetDelayMs: 10 })
       return { ...transport, request: (operation, request) => { sent.push(operation); return transport.request(operation, request) } }
     },
@@ -34,7 +36,7 @@ async function setup(handler: (operation: string, sessionID?: string, cursor?: u
   })
   await store.load()
   await waitFor(() => store.state().sessions.length > 0, 5_000)
-  return { store, relay, sent, stop: async () => { store.dispose(); await relay.stop() } }
+  return { store, relay, sent, transportHandlers, stop: async () => { store.dispose(); await relay.stop() } }
 }
 
 describe("remote team facts", () => {
@@ -1224,6 +1226,217 @@ describe("remote team facts", () => {
     } finally {
       gate.resolve("default")
       await test.stop()
+    }
+  })
+
+  test("INDEX_NOTICE_SHELL_CHANGED refreshes watched family shells without bumping inventoryRevision and mixed InventoryInvalidated refreshes a post-success change", async () => {
+    const clock = createRemoteStoreClock()
+    let shells: readonly Record<string, unknown>[] = []
+    const h = await setup(
+      () => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }),
+      undefined,
+      (request) => request.operation === "session.team.shell.list" ? { ok: true, value: { data: shells } } : "default",
+      clock,
+    )
+    const shellReads = () => h.relay.requests.filter((request) => request.operation === "session.team.shell.list").length
+    try {
+      h.store.watchTeam(true)
+      await h.store.selectSession("ses_a")
+      await waitFor(() => h.store.state().team?.shellStatus === "ready")
+      await clock.advanceBy(1_000)
+      expect(shellReads()).toBe(1)
+      const revisionBefore = h.store.state().inventoryRevision ?? 0
+
+      shells = [{ id: "sh_index_live", ownerID: "ses_a", command: "/bin/sleep 30", status: "running", startedAt: 10 }]
+      h.transportHandlers.at(-1)!.onIndexNotices?.([{ kind: "INDEX_NOTICE_SHELL_CHANGED", request_id: "sh_index_live" }])
+      await waitFor(() => h.store.state().team?.shells.some((shell) => shell.id === "sh_index_live" && shell.status === "running") === true)
+      expect(shellReads()).toBe(2)
+      expect(h.store.state().inventoryRevision ?? 0).toBe(revisionBefore)
+
+      await clock.advanceBy(250)
+      shells = [{ id: "sh_index_live", ownerID: "ses_a", command: "/bin/sleep 30", status: "exited", startedAt: 10, completedAt: 15 }]
+      h.relay.pushSessions([])
+      await waitFor(() => h.store.state().team?.shells[0]?.status === "exited")
+      expect(h.store.state().inventoryRevision ?? 0).toBeGreaterThan(revisionBefore)
+      expect(shellReads()).toBe(3)
+    } finally {
+      await h.stop()
+    }
+  })
+
+  test("mixed InventoryInvalidated recovers family shells after a failed INDEX_NOTICE_SHELL_CHANGED read within 1000ms", async () => {
+    const clock = createRemoteStoreClock()
+    let readCount = 0
+    let failNext = false
+    let shells: readonly Record<string, unknown>[] = []
+    const h = await setup(
+      () => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }),
+      undefined,
+      (request) => {
+        if (request.operation !== "session.team.shell.list") return "default"
+        readCount += 1
+        if (failNext) {
+          failNext = false
+          return { ok: false, code: "internal_error", message: "Shell list unavailable" }
+        }
+        return { ok: true, value: { data: shells } }
+      },
+      clock,
+    )
+    try {
+      h.store.watchTeam(true)
+      await h.store.selectSession("ses_a")
+      await waitFor(() => h.store.state().team?.shellStatus === "ready")
+      await clock.advanceBy(1_000)
+      expect(readCount).toBe(1)
+      const revisionBefore = h.store.state().inventoryRevision ?? 0
+
+      failNext = true
+      h.transportHandlers.at(-1)!.onIndexNotices?.([{ kind: "INDEX_NOTICE_SHELL_CHANGED", request_id: "sh_recover" }])
+      await waitFor(() => h.store.state().team?.shellStatus === "error")
+      expect(readCount).toBe(2)
+      expect(h.store.state().inventoryRevision ?? 0).toBe(revisionBefore)
+
+      await clock.advanceBy(250)
+      shells = [{ id: "sh_recover", ownerID: "ses_a", command: "/bin/sleep 20", status: "running", startedAt: 12 }]
+      h.relay.pushSessions([])
+      await waitFor(() => h.store.state().team?.shellStatus === "ready" && h.store.state().team?.shells[0]?.id === "sh_recover")
+      expect(readCount).toBe(3)
+    } finally {
+      await h.stop()
+    }
+  })
+
+  test("an in-flight shell refresh coalesces mixed INDEX_NOTICE_SHELL_CHANGED and InventoryInvalidated bursts into one bounded trailing read with final state", async () => {
+    const clock = createRemoteStoreClock()
+    const gate = Promise.withResolvers<RelayHandlerOutcome>()
+    let readCount = 0
+    let shells: readonly Record<string, unknown>[] = []
+    const h = await setup(
+      () => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }),
+      undefined,
+      (request) => {
+        if (request.operation !== "session.team.shell.list") return "default"
+        readCount += 1
+        if (readCount === 2) return gate.promise
+        return { ok: true, value: { data: shells } }
+      },
+      clock,
+    )
+    try {
+      h.store.watchTeam(true)
+      await h.store.selectSession("ses_a")
+      await waitFor(() => h.store.state().team?.shellStatus === "ready")
+      await clock.advanceBy(1_000)
+      expect(readCount).toBe(1)
+      const revisionBefore = h.store.state().inventoryRevision ?? 0
+
+      const handlers = h.transportHandlers.at(-1)!
+      handlers.onIndexNotices?.([{ kind: "INDEX_NOTICE_SHELL_CHANGED", request_id: "sh_burst" }])
+      await waitFor(() => readCount === 2)
+
+      shells = [
+        { id: "sh_burst", ownerID: "ses_a", command: "sleep 8", status: "exited", startedAt: 10, completedAt: 30 },
+        { id: "sh_burst_2", ownerID: "ses_a", command: "sleep 9", status: "running", startedAt: 31 },
+      ]
+      handlers.onIndexNotices?.([{ kind: "INDEX_NOTICE_SHELL_CHANGED", request_id: "sh_burst" }])
+      handlers.onIndexNotices?.([{ kind: "INDEX_NOTICE_SHELL_CHANGED", root_session_id: "ses_a", session_id: "ses_a" }])
+      await clock.advanceBy(250)
+      h.relay.pushSessions([])
+      await waitFor(() => (h.store.state().inventoryRevision ?? 0) > revisionBefore)
+      expect(readCount).toBe(2)
+
+      gate.resolve({
+        ok: true,
+        value: {
+          data: [{ id: "sh_burst", ownerID: "ses_a", command: "sleep 8", status: "running", startedAt: 10 }],
+        },
+      })
+      await waitFor(() =>
+        h.store.state().team?.shells.some((shell) => shell.id === "sh_burst_2" && shell.status === "running") === true &&
+        h.store.state().team?.shells.some((shell) => shell.id === "sh_burst" && shell.status === "exited") === true,
+      )
+      await Bun.sleep(20)
+      expect(readCount).toBe(3)
+    } finally {
+      gate.resolve("default")
+      await h.stop()
+    }
+  })
+
+  test("INDEX_NOTICE_SHELL_CHANGED ignores stale sessions without interfering with active family refreshes", async () => {
+    const clock = createRemoteStoreClock()
+    let shellsForB: readonly Record<string, unknown>[] = []
+    const h = await setup(
+      () => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }),
+      undefined,
+      (request) => request.operation === "session.team.shell.list"
+        ? { ok: true, value: { data: request.sessionID === "ses_b" ? shellsForB : [] } }
+        : "default",
+      clock,
+    )
+    const shellReads = () => h.relay.requests.filter((request) => request.operation === "session.team.shell.list").length
+    try {
+      h.store.watchTeam(true)
+      await h.store.selectSession("ses_a")
+      await waitFor(() => h.store.state().team?.rootID === "ses_a" && h.store.state().team?.shellStatus === "ready")
+      await h.store.selectSession("ses_b")
+      await waitFor(() => h.store.state().team?.rootID === "ses_b" && h.store.state().team?.shellStatus === "ready")
+      await clock.advanceBy(1_000)
+      const readsBefore = shellReads()
+
+      const handlers = h.transportHandlers.at(-1)!
+      handlers.onIndexNotices?.([
+        { kind: "INDEX_NOTICE_SHELL_CHANGED", root_session_id: "ses_a", session_id: "ses_a" },
+        { kind: "INDEX_NOTICE_SHELL_CHANGED", session_id: "ses_a" },
+        { kind: "INDEX_NOTICE_SHELL_CHANGED", root_session_id: "ses_other", session_id: "ses_b" },
+      ])
+      await Bun.sleep(20)
+      expect(shellReads()).toBe(readsBefore)
+
+      shellsForB = [{ id: "sh_b_live", ownerID: "ses_b", command: "/bin/sleep 30", status: "running", startedAt: 20 }]
+      h.relay.pushSessions([])
+      await waitFor(() => h.store.state().team?.shells.some((shell) => shell.id === "sh_b_live") === true)
+      expect(shellReads()).toBe(readsBefore + 1)
+
+      shellsForB = [{ id: "sh_b_live", ownerID: "ses_b", command: "/bin/sleep 30", status: "exited", startedAt: 20, completedAt: 25 }]
+      handlers.onIndexNotices?.([{ kind: "INDEX_NOTICE_SHELL_CHANGED", root_session_id: "ses_b", session_id: "ses_child_b" }])
+      await waitFor(() => h.store.state().team?.shells[0]?.status === "exited")
+      expect(shellReads()).toBe(readsBefore + 2)
+    } finally {
+      await h.stop()
+    }
+  })
+
+  test("legacy InventoryInvalidated-only delivery refreshes family shells across consecutive changes without index notices", async () => {
+    const clock = createRemoteStoreClock()
+    let shells: readonly Record<string, unknown>[] = []
+    const h = await setup(
+      () => ({ ok: true, value: { data: [], summary: { total: 0, active: 0, running: 0, waiting: 0 }, cursor: {} } }),
+      undefined,
+      (request) => request.operation === "session.team.shell.list" ? { ok: true, value: { data: shells } } : "default",
+      clock,
+    )
+    const shellReads = () => h.relay.requests.filter((request) => request.operation === "session.team.shell.list").length
+    try {
+      h.store.watchTeam(true)
+      await h.store.selectSession("ses_a")
+      await waitFor(() => h.store.state().team?.shellStatus === "ready")
+      await clock.advanceBy(1_000)
+      expect(shellReads()).toBe(1)
+
+      shells = [{ id: "sh_legacy", ownerID: "ses_a", command: "/bin/sleep 30", status: "running", startedAt: 20 }]
+      h.relay.pushSessions([])
+      await waitFor(() => h.store.state().team?.shells[0]?.id === "sh_legacy" && h.store.state().team?.shells[0]?.status === "running")
+      expect(shellReads()).toBe(2)
+
+      await clock.advanceBy(1_000)
+      shells = [{ id: "sh_legacy", ownerID: "ses_a", command: "/bin/sleep 30", status: "exited", startedAt: 20, completedAt: 40 }]
+      h.relay.pushSessions([])
+      await waitFor(() => h.store.state().team?.shells[0]?.status === "exited")
+      expect(shellReads()).toBe(3)
+    } finally {
+      await h.stop()
     }
   })
 })

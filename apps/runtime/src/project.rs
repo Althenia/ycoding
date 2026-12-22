@@ -179,6 +179,7 @@ pub async fn inventory(
                         sessions: entry.sessions.get() as u64,
                         time_active: entry.time_active.get() as u64,
                         available: entry.available,
+                        branch: entry.branch.as_ref().map(convert::wire),
                     })
                     .collect(),
             },

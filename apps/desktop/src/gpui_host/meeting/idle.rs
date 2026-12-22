@@ -52,27 +52,13 @@ fn meta_dot(p: ShellPalette) -> Div {
 fn ask_entry_bar(id: &'static str, controls: &Controls<'_>) -> Stateful<Div> {
     let p = controls.palette;
     let tx = controls.tx.clone();
-    let sel = id.to_owned();
-    div()
-        .id(id)
-        .debug_selector(move || sel.clone())
-        .scene_probe(id)
+    let body = div()
         .flex()
-        .flex_none()
+        .flex_1()
         .items_center()
         .justify_between()
         .gap(px(8.))
-        .min_h(px(52.))
-        .mt(px(10.))
-        .pl(px(16.))
-        .pr(px(10.))
-        .py(px(8.))
-        .rounded(px(16.))
-        .border_1()
-        .border_color(rgb(p.divider))
-        .bg(rgb(p.recess))
-        .cursor_pointer()
-        .hover(move |style| style.border_color(rgb(p.accent_graphic)))
+        .w_full()
         .child(
             div()
                 .flex_1()
@@ -94,10 +80,31 @@ fn ask_entry_bar(id: &'static str, controls: &Controls<'_>) -> Stateful<Div> {
                 .text_size(px(14.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child("↑"),
-        )
-        .on_click(move |_, _, _| {
+        );
+    crate::gpui_view::action_button_with_body(
+        id.to_owned(),
+        body,
+        "Ask about this meeting".to_owned(),
+        None,
+        Rc::new(move || {
             let _ = tx.try_send(super::super::Action::Meeting(Action::OpenScreen(26)));
-        })
+        }),
+    )
+    .flex()
+    .flex_none()
+    .items_center()
+    .justify_between()
+    .gap(px(8.))
+    .min_h(px(52.))
+    .mt(px(10.))
+    .pl(px(16.))
+    .pr(px(10.))
+    .py(px(8.))
+    .rounded(px(16.))
+    .border_1()
+    .border_color(rgb(p.divider))
+    .bg(rgb(p.recess))
+    .hover(move |style| style.border_color(rgb(p.accent_graphic)))
 }
 
 pub(super) fn render_segment_row(
@@ -1384,7 +1391,7 @@ pub(super) fn render_recap_idle(
         return div()
             .flex()
             .flex_col()
-            .w_full()
+            .w(gpui::relative(0.9))
             .max_w(px(1140.))
             .mx_auto()
             .px(px(24.))
@@ -1543,7 +1550,11 @@ pub(super) fn render_recap_idle(
         .flex_col()
         .flex_1()
         .min_w(px(320.))
-        .gap(px(18.));
+        .gap(px(18.))
+        .map(|mut el| {
+            el.style().flex_grow = Some(1.43);
+            el
+        });
     if let Some(rename) = rename_field {
         summary_col = summary_col.child(
             div()
@@ -1681,9 +1692,9 @@ pub(super) fn render_recap_idle(
         .id("meeting-notes-pane")
         .debug_selector(|| "meeting-notes-pane".into())
         .scene_probe("meeting-notes-pane")
-        .w(px(420.))
+        .flex_1()
+        .min_w(px(355.))
         .max_w_full()
-        .flex_none()
         .child(
             div()
                 .flex()
@@ -1771,7 +1782,7 @@ pub(super) fn render_recap_idle(
     div()
         .flex()
         .flex_col()
-        .w_full()
+        .w(gpui::relative(0.9))
         .max_w(px(1140.))
         .mx_auto()
         .px(px(24.))
@@ -1782,11 +1793,14 @@ pub(super) fn render_recap_idle(
         .children(export_bar)
         .child(
             div()
+                .id("meeting-recap-grid")
+                .debug_selector(|| "meeting-recap-grid".into())
+                .scene_probe("meeting-recap-grid")
                 .flex()
                 .flex_wrap()
                 .items_start()
                 .w_full()
-                .gap(px(36.))
+                .gap(px(46.))
                 .child(summary_col)
                 .child(right_card),
         )

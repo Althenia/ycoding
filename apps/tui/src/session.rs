@@ -253,6 +253,7 @@ pub(crate) struct App {
     pub changes_status: String,
     pub pending_target: Option<String>,
     pub decisions: Vec<decision::Pending>,
+    pub(crate) decision_history: crate::decision_history::HistoryState,
     pub(crate) forms_fresh: bool,
     pub(crate) forms_error: Option<String>,
     decision_order: BTreeMap<decision::Identity, u64>,
@@ -356,6 +357,7 @@ pub(crate) enum Modal {
     Sessions(crate::dialog::Select),
     DotThreads(crate::dialog::Select),
     Decisions(usize),
+    DecisionHistory(usize),
     Decision,
     Pending(usize),
     PendingEdit,
@@ -965,6 +967,7 @@ enum Reply {
     SyncAutonomy(u64, io::Result<Value>),
     SyncControls(u64, io::Result<SessionControls>),
     Decisions(u64, decision::Kind, io::Result<Vec<decision::Pending>>),
+    DecisionHistory(u64, String, Result<Value, String>),
     Forms(u64, io::Result<Vec<decision::Pending>>),
     Older(u64, String, io::Result<Value>),
     List(u64, io::Result<Vec<Value>>),
@@ -1472,6 +1475,7 @@ enum Action {
     Models,
     Autonomy,
     Terminals,
+    DecisionHistory,
     Inspect(String),
     Shells,
     Output,
@@ -2681,6 +2685,7 @@ impl App {
             changes_status: String::new(),
             pending_target: None,
             decisions: Vec::new(),
+            decision_history: crate::decision_history::HistoryState::default(),
             forms_fresh: false,
             forms_error: None,
             decision_order: BTreeMap::new(),
@@ -3607,6 +3612,7 @@ impl App {
         self.pending_target = None;
         self.pending_edit = None;
         self.pending_edit_in_flight.clear();
+        self.decision_history = crate::decision_history::HistoryState::default();
         self.modal = Modal::None;
         self.decisions.retain(|request| request.location.is_some());
         self.decision_order
@@ -3629,6 +3635,7 @@ impl App {
         self.fresh = false;
         self.priority_controls.clear();
         self.session_sync_error = None;
+        crate::switcher::clear_active_close(self);
         self.pointer = None;
         self.text_selection = None;
         self.subagents = 0;
@@ -3697,6 +3704,27 @@ impl App {
             }
             Err(error) => self.list_failed(ListNotice::Shells, error),
         }
+    }
+
+    fn settle_session_ended(&mut self, session: &str, reason: &'static str) {
+        if crate::switcher::on_active_session_ended(self, session, reason) {
+            return;
+        }
+        self.session_sync_error = Some(format!("Session stream closed: {reason}"));
+    }
+
+    fn settle_decision_history(
+        &mut self,
+        reply_gen: u64,
+        session_gen: u64,
+        id: &str,
+        result: Result<Value, String>,
+    ) -> bool {
+        if reply_gen != session_gen || self.id.as_deref() != Some(id) {
+            return false;
+        }
+        self.decision_history.settle(result);
+        true
     }
 
     fn resubscribed(&mut self) {
@@ -6517,10 +6545,34 @@ impl App {
                             self.open_decision(request);
                         }
                     }
+                    Key::Char('h') => {
+                        self.decision_history.begin_load();
+                        self.modal = Modal::DecisionHistory(0);
+                        return Action::DecisionHistory;
+                    }
                     Key::Ctrl('r') if self.online && !self.forms_fresh => {
                         return Action::RefreshForms;
                     }
                     Key::Ctrl('r') => return Action::Refresh,
+                    _ => {}
+                }
+                return Action::None;
+            }
+            Modal::DecisionHistory(selected) => {
+                let count = self.decision_history.entries.len();
+                let max_index = count.saturating_sub(1);
+                match key {
+                    Key::Escape => self.modal = Modal::None,
+                    Key::Up => *selected = selected.saturating_sub(1),
+                    Key::Down => *selected = (*selected + 1).min(max_index),
+                    Key::PageUp => *selected = selected.saturating_sub(10),
+                    Key::PageDown => *selected = (*selected + 10).min(max_index),
+                    Key::Home => *selected = 0,
+                    Key::End => *selected = max_index,
+                    Key::Char('r') | Key::Ctrl('r') => {
+                        self.decision_history.begin_load();
+                        return Action::DecisionHistory;
+                    }
                     _ => {}
                 }
                 return Action::None;
@@ -7301,6 +7353,11 @@ impl App {
             Command::Reviews => {
                 self.modal = Modal::Decisions(0);
                 Action::None
+            }
+            Command::DecisionHistory => {
+                self.decision_history.begin_load();
+                self.modal = Modal::DecisionHistory(0);
+                Action::DecisionHistory
             }
             Command::RetryChanges => Action::Changes,
             Command::ClearEditorSelection => {
@@ -9246,6 +9303,7 @@ impl App {
             self.send_error = Some(error);
         }
         self.session_sync_error = None;
+        crate::switcher::clear_active_close(self);
         self.dock_live_decision();
         Ok(())
     }
@@ -10310,7 +10368,7 @@ fn next_visual(app: &App, size: (usize, usize), now: Instant) -> Option<Instant>
         }
         return next;
     }
-    if matches!(app.modal, Modal::Image(_) | Modal::Answer(_) | Modal::Scrap) {
+    if matches!(app.modal, Modal::Image(_) | Modal::Answer(_)) {
         return next;
     }
     if matches!(app.modal, Modal::None)
@@ -11686,6 +11744,58 @@ async fn apply_transition(
     }
 }
 
+impl LiveState {
+    fn initial(app: &App) -> Self {
+        Self {
+            session_gen: 0,
+            location_gen: 0,
+            bound_location: app.location.clone(),
+            frontend_specs: VecDeque::from(app.settings.frontend_manifest_specs()),
+            needs_sync: app.id.is_some(),
+            sync_serial: 0,
+            sync: None,
+            sync_retry: SyncRetry::default(),
+            decision_reads: decision::Kind::ALL.map(|kind| (kind, DecisionRead::default())),
+            buffered: Backlog::default(),
+            listing: false,
+            activity_reading: false,
+            activity_dirty: false,
+            loading_shell: None,
+            next_output: Instant::now(),
+            reading_changes: false,
+            changes_dirty: true,
+            needs_forms: true,
+            reading_forms: false,
+            needs_chrome: true,
+            reading_chrome: false,
+            accounting: AccountingRead::default(),
+            needs_mcp: true,
+            reading_mcp: false,
+            needs_capabilities: true,
+            reading_capabilities: false,
+            swarm_read: 0,
+            project_reads: 0,
+            project_read_active: false,
+            project_read_due: true,
+            project_snapshot: None,
+        }
+    }
+}
+
+fn awaiting_initial_session_snapshot(app: &App) -> bool {
+    app.id.is_some() && !app.transcript.info.is_object()
+}
+
+fn defer_background_reads(app: &App, state: &LiveState) -> bool {
+    app.id.is_some()
+        && (!app.transcript.info.is_object()
+            || !app.fresh
+            || state.reading_chrome
+            || state.needs_sync
+            || state.sync.is_some()
+            || app.has_unsent_submissions())
+}
+
 async fn connected(
     terminal: &mut Terminal,
     app: &mut App,
@@ -11705,41 +11815,7 @@ async fn connected(
     if let Some(swarm) = &mut app.rail_swarm {
         swarm.invalidate();
     }
-    let mut state = LiveState {
-        session_gen: 0,
-        location_gen: 0,
-        bound_location: app.location.clone(),
-        frontend_specs: VecDeque::from(app.settings.frontend_manifest_specs()),
-        needs_sync: app.id.is_some(),
-        sync_serial: 0,
-        sync: None,
-        sync_retry: SyncRetry::default(),
-        decision_reads: decision::Kind::ALL.map(|kind| (kind, DecisionRead::default())),
-        buffered: Backlog::default(),
-        listing: false,
-        activity_reading: false,
-        activity_dirty: false,
-        loading_shell: None,
-        next_output: Instant::now(),
-        reading_changes: false,
-        changes_dirty: true,
-        needs_forms: true,
-        reading_forms: false,
-        needs_chrome: true,
-        reading_chrome: false,
-        accounting: AccountingRead::default(),
-        needs_mcp: true,
-        reading_mcp: false,
-        needs_capabilities: true,
-        reading_capabilities: false,
-        swarm_read: 0,
-        project_reads: 0,
-        project_read_active: false,
-        project_read_due: app.inline_projects.is_some()
-            || app.rail_swarm.is_some()
-            || matches!(app.modal, Modal::Projects(_)),
-        project_snapshot: None,
-    };
+    let mut state = LiveState::initial(app);
     next_frontend_manifest(
         &mut jobs,
         client,
@@ -11838,7 +11914,14 @@ async fn connected(
             SyncSettle::Lost(reason) => return Ok(Flow::Lost(reason)),
         }
         app.dock_live_decision();
-        if state.project_read_due && !state.project_read_active {
+        let defer_cold_reads = awaiting_initial_session_snapshot(app);
+        let mut defer_background = defer_background_reads(app, &state);
+        if state.project_read_due
+            && !state.project_read_active
+            && (!defer_background
+                || matches!(app.modal, Modal::Projects(_))
+                || app.inline_projects.is_some())
+        {
             state.project_read_due = false;
             state.project_read_active = true;
             if let Modal::Projects(projects) = &mut app.modal {
@@ -12054,7 +12137,21 @@ async fn connected(
                 });
             }
         }
-        if state.needs_mcp && !state.reading_mcp {
+        if !defer_cold_reads && state.needs_chrome && !state.reading_chrome {
+            let client = client.clone();
+            let location = app.location.clone();
+            let location_gen = state.location_gen;
+            jobs.spawn(
+                async move { Reply::Chrome(location_gen, chrome(&client, &location).await) },
+            );
+            state.needs_chrome = false;
+            state.reading_chrome = true;
+            defer_background = defer_background_reads(app, &state);
+        }
+        if (!defer_background || matches!(app.modal, Modal::Mcp(_)))
+            && state.needs_mcp
+            && !state.reading_mcp
+        {
             let client = client.clone();
             let location = app.location.clone();
             let location_gen = state.location_gen;
@@ -12064,28 +12161,14 @@ async fn connected(
             state.needs_mcp = false;
             state.reading_mcp = true;
         }
-        if let Some(id) = app.id.as_ref()
-            && state.accounting.start()
+        if !defer_background || app.discovery.waiting.is_some() {
+            app.discovery
+                .start(&mut jobs, client, &app.location, state.location_gen);
+        }
+        if (!defer_background || matches!(app.modal, Modal::Meeting))
+            && state.needs_capabilities
+            && !state.reading_capabilities
         {
-            let client = client.clone();
-            let revision = app.diagnostics_revision;
-            let id = id.clone();
-            let session_gen = state.session_gen;
-            jobs.spawn(async move { accounting(&client, session_gen, id, revision).await });
-        }
-        app.discovery
-            .start(&mut jobs, client, &app.location, state.location_gen);
-        if state.needs_chrome && !state.reading_chrome {
-            let client = client.clone();
-            let location = app.location.clone();
-            let location_gen = state.location_gen;
-            jobs.spawn(
-                async move { Reply::Chrome(location_gen, chrome(&client, &location).await) },
-            );
-            state.needs_chrome = false;
-            state.reading_chrome = true;
-        }
-        if state.needs_capabilities && !state.reading_capabilities {
             let client = client.clone();
             let location = app.location.clone();
             let location_gen = state.location_gen;
@@ -12102,6 +12185,15 @@ async fn connected(
             });
             state.needs_capabilities = false;
             state.reading_capabilities = true;
+        }
+        if let Some(id) = app.id.as_ref()
+            && state.accounting.start()
+        {
+            let client = client.clone();
+            let revision = app.diagnostics_revision;
+            let id = id.clone();
+            let session_gen = state.session_gen;
+            jobs.spawn(async move { accounting(&client, session_gen, id, revision).await });
         }
         if let Some(completion) = &mut app.completion
             && completion.trigger.mode == crate::completion::Mode::Mention
@@ -12138,6 +12230,7 @@ async fn connected(
             state.loading_shell = Some(owner);
         }
         if app.fresh
+            && (!defer_background || matches!(app.modal, Modal::Changes { .. }))
             && state.changes_dirty
             && !state.reading_changes
             && let Some(id) = app.id.clone()
@@ -12176,7 +12269,11 @@ async fn connected(
                 Reply::Composer(session_gen, crate::composer::perform(&client, op).await)
             });
         }
-        if let Some((id, generation)) = app.due_shells() {
+        if (!defer_background
+            || matches!(app.modal, Modal::Shells(_) | Modal::ShellOutput { .. })
+            || crate::composer::visible(app) == Some(crate::composer::Tab::Shell))
+            && let Some((id, generation)) = app.due_shells()
+        {
             let client = client.clone();
             jobs.spawn(async move { Reply::Shells(generation, shell::list(&client, &id).await) });
         }
@@ -12192,37 +12289,6 @@ async fn connected(
             });
             state.reading_forms = true;
             state.needs_forms = false;
-        }
-        if let Some(id) = &app.id {
-            let session_gen = state.session_gen;
-            for (kind, read) in &mut state.decision_reads {
-                if feed.covers_session(id) && read.start() {
-                    let (client, id, kind) = (client.clone(), id.clone(), *kind);
-                    jobs.spawn(async move {
-                        Reply::Decisions(
-                            session_gen,
-                            kind,
-                            decision::read(&client, &id, kind).await,
-                        )
-                    });
-                }
-            }
-        }
-        if !state.needs_sync
-            && state.sync.is_none()
-            && let Some(id) = app.id.clone().filter(|id| feed.covers_session(id))
-            && let Some(cursor) = crate::find::page_cursor(app).map(str::to_owned)
-        {
-            let client = client.clone();
-            let cache = app.snapshot_cache.clone();
-            let session_gen = state.session_gen;
-            app.paging = true;
-            jobs.spawn(async move {
-                let result = read_snapshot(&client, &cache, &id, Some(&cursor), None)
-                    .await
-                    .map(|(page, _)| page);
-                Reply::Older(session_gen, cursor, result)
-            });
         }
         if state.needs_sync
             && state.sync.is_none()
@@ -12291,6 +12357,37 @@ async fn connected(
                 ..SessionSync::default()
             });
             app.fresh = false;
+        }
+        if let Some(id) = &app.id {
+            let session_gen = state.session_gen;
+            for (kind, read) in &mut state.decision_reads {
+                if feed.covers_session(id) && read.start() {
+                    let (client, id, kind) = (client.clone(), id.clone(), *kind);
+                    jobs.spawn(async move {
+                        Reply::Decisions(
+                            session_gen,
+                            kind,
+                            decision::read(&client, &id, kind).await,
+                        )
+                    });
+                }
+            }
+        }
+        if !state.needs_sync
+            && state.sync.is_none()
+            && let Some(id) = app.id.clone().filter(|id| feed.covers_session(id))
+            && let Some(cursor) = crate::find::page_cursor(app).map(str::to_owned)
+        {
+            let client = client.clone();
+            let cache = app.snapshot_cache.clone();
+            let session_gen = state.session_gen;
+            app.paging = true;
+            jobs.spawn(async move {
+                let result = read_snapshot(&client, &cache, &id, Some(&cursor), None)
+                    .await
+                    .map(|(page, _)| page);
+                Reply::Older(session_gen, cursor, result)
+            });
         }
         let dispatch_at = Instant::now();
         if let Some(job) = crate::meeting::due(app, dispatch_at) {
@@ -12504,6 +12601,7 @@ async fn connected(
                             }
                             Feed::SessionCovered(id) | Feed::SessionResubscribed(id) => {
                                 if app.id.as_deref() == Some(id.as_str()) {
+                                    crate::switcher::clear_active_close(app);
                                     app.resubscribed();
                                     if let Modal::Projects(projects) = &mut app.modal {
                                         projects.invalidate_home();
@@ -12533,6 +12631,7 @@ async fn connected(
                             }
                             Feed::SessionGap(id) => {
                                 if app.id.as_deref() == Some(id.as_str()) {
+                                    crate::switcher::clear_active_close(app);
                                     app.resubscribed();
                                     state.sync = None;
                                     state.sync_retry.reset();
@@ -12548,7 +12647,7 @@ async fn connected(
                                     state.sync_retry.reset();
                                     state.buffered = Backlog::default();
                                     state.needs_sync = false;
-                                    app.session_sync_error = Some(format!("Session stream closed: {reason}"));
+                                    app.settle_session_ended(&session, reason);
                                 }
                                 continue;
                             }
@@ -12667,7 +12766,7 @@ async fn connected(
                                     if state.sync.is_some() {
                                         state.buffered.hold(event);
                                     } else if app.transcript.event(&session, &app.epoch, &event) == Event::Applied
-                                        && !matches!(app.modal, Modal::Usage(_) | Modal::Image(_) | Modal::Scrap)
+                                        && !matches!(app.modal, Modal::Usage(_) | Modal::Image(_))
                                     {
                                         terminal.coalesce_stream();
                                     }
@@ -12858,6 +12957,21 @@ async fn connected(
                                 let location=app.location.clone();let client=client.clone();
                                 let session_gen=state.session_gen;
                                 jobs.spawn(async move {Reply::Terminals(session_gen,crate::inspector::list(&client,&owner,&location).await)});
+                            },
+                            Action::DecisionHistory=>if let Some(owner)=app.id.clone(){
+                                let client=client.clone();
+                                let session_gen=state.session_gen;
+                                jobs.spawn(async move {
+                                    let result = wire::read(
+                                        &client,
+                                        "session.guardrail.status",
+                                        Scope::Session(owner.clone()),
+                                        json!({"params":{"sessionID":owner}}),
+                                    )
+                                    .await
+                                    .map_err(|error| error.to_string());
+                                    Reply::DecisionHistory(session_gen, owner, result)
+                                });
                             },
                             Action::Inspect(pty)=>if let Some(owner)=app.id.clone(){
                                 let result = crate::inspector::run(terminal,client,&app.location,&owner,&pty).await;
@@ -13452,6 +13566,9 @@ async fn connected(
                         {
                             app.establish_decisions(kind, decisions);
                         }
+                    }
+                    Reply::DecisionHistory(session_gen,id,result)=>{
+                        app.settle_decision_history(session_gen, state.session_gen, &id, result);
                     }
                     Reply::Forms(location_gen,result)=>{
                         if location_gen != state.location_gen { continue; }
@@ -14185,6 +14302,8 @@ mod decision_dock_design_tests;
 
 #[cfg(test)]
 mod answer_tests;
+#[cfg(test)]
+mod decision_history_tests;
 #[cfg(test)]
 mod sheet_tests;
 #[cfg(test)]
@@ -17761,6 +17880,105 @@ mod tests {
     }
 
     #[test]
+    fn cold_connect_schedules_project_read_for_swarm_and_membership() {
+        let size = (80, 24);
+        let mut app = App::new(
+            Location {
+                directory: "/workspace".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_cold".into()),
+        );
+        app.online = true;
+        assert!(app.inline_projects.is_none());
+        assert!(app.rail_swarm.is_none());
+        assert!(matches!(app.modal, Modal::None));
+        assert!(!app.project_membership_read());
+        assert!(LiveState::initial(&app).project_read_due);
+
+        app.run(Command::Swarm);
+        let loading = swarm_lines(&app, size).join("\n");
+        assert!(loading.contains("Loading team…"), "{loading}");
+
+        apply_project_snapshot(
+            &mut app,
+            &crate::projects::Snapshot {
+                projects: Vec::new(),
+                global: None,
+                roots: Vec::new(),
+            },
+        );
+        assert!(app.project_membership_read());
+        let settled = swarm_lines(&app, size).join("\n");
+        assert!(settled.contains("No team yet"), "{settled}");
+        assert!(!settled.contains("Loading team…"), "{settled}");
+    }
+
+    #[test]
+    fn cold_start_gates_speculative_reads_only_until_selected_session_snapshot_arrives() {
+        let location = Location {
+            directory: "/workspace".into(),
+            workspace_id: None,
+        };
+        let home = App::new(location.clone(), Selection::Home);
+        assert!(!awaiting_initial_session_snapshot(&home));
+        assert!(LiveState::initial(&home).project_read_due);
+
+        let mut selected = App::new(location, Selection::Exact("ses_cold".into()));
+        assert!(awaiting_initial_session_snapshot(&selected));
+        assert!(LiveState::initial(&selected).project_read_due);
+
+        selected.transcript.info = json!({ "id": "ses_cold" });
+        assert!(!awaiting_initial_session_snapshot(&selected));
+
+        let mut state = LiveState::initial(&selected);
+        assert!(defer_background_reads(&selected, &state));
+        state.needs_sync = false;
+        assert!(defer_background_reads(&selected, &state));
+        selected.fresh = true;
+        assert!(!defer_background_reads(&selected, &state));
+
+        state.reading_chrome = true;
+        assert!(defer_background_reads(&selected, &state));
+        state.reading_chrome = false;
+        assert!(!defer_background_reads(&selected, &state));
+
+        state.needs_sync = true;
+        assert!(defer_background_reads(&selected, &state));
+        state.needs_sync = false;
+
+        selected.receipt = Some(Submission {
+            id: "msg_queued".into(),
+            prompt: Prompt {
+                text: "Queued while syncing".into(),
+                editor: Editor::default(),
+                delivery: Delivery::Steer,
+                command: None,
+                skill: None,
+                files: Arc::from([]),
+                mentions: Vec::new(),
+                uploaded: Vec::new(),
+                agents: Vec::new(),
+                skills: Vec::new(),
+                stage_files: false,
+                stage_text: false,
+                text_upload: None,
+                editor_done: false,
+            },
+            state: SendState::NeedWake,
+            epoch: selected.epoch.clone(),
+            admitted: Some(json!({"id":"msg_queued","admittedSeq":3,"timeCreated":100})),
+        });
+        assert!(defer_background_reads(&selected, &state));
+        selected.receipt.as_mut().unwrap().state = SendState::Sent;
+        assert!(!defer_background_reads(&selected, &state));
+
+        let mut home_state = LiveState::initial(&home);
+        home_state.reading_chrome = true;
+        assert!(!defer_background_reads(&home, &home_state));
+    }
+
+    #[test]
     fn swarm_spinners_step_on_the_motion_clock_and_settle_when_still() {
         let size = (120, 40);
         let mut app = swarm_app();
@@ -18379,6 +18597,86 @@ mod tests {
         ));
         assert!(matches!(app.run(Command::Exit), Action::Quit));
         assert!(matches!(app.edit(Key::Ctrl('d'), size), Action::Quit));
+    }
+
+    #[test]
+    fn session_ended_suppresses_expected_remove_and_preserves_real_fault() {
+        let mut app = image_app("");
+        let id = "ses_remove_73";
+        app.id = Some(id.into());
+        app.online = true;
+        app.transcript.info = json!({"id": id, "title": "FixtureRenameCheck"});
+
+        crate::switcher::begin_active_close(&mut app, id);
+        app.settle_session_ended(id, "track ended");
+        crate::switcher::apply(
+            &mut app,
+            crate::switcher::Outcome::Changed(
+                crate::switcher::Op::RemoveWorkspace(id.into()),
+                Ok(()),
+            ),
+        );
+        assert!(app.session_sync_error.is_none());
+        let expected_tall = crate::view::frame(&app, (80, 32))
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!expected_tall.contains("Session stream closed"));
+        assert!(expected_tall.contains("FixtureRenameCheck"));
+
+        let expected_compact = crate::view::frame(&app, (80, 24))
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!expected_compact.contains("Session stream closed"));
+        assert!(expected_compact.contains("Fixtu…"));
+
+        app.settle_session_ended(id, "track ended");
+        assert_eq!(
+            app.session_sync_error.as_deref(),
+            Some("Session stream closed: track ended")
+        );
+
+        app.session_sync_error = None;
+        crate::switcher::begin_active_close(&mut app, id);
+        crate::switcher::apply(
+            &mut app,
+            crate::switcher::Outcome::Changed(
+                crate::switcher::Op::RemoveWorkspace(id.into()),
+                Ok(()),
+            ),
+        );
+        app.settle_session_ended(id, "track ended");
+        assert!(app.session_sync_error.is_none());
+
+        crate::switcher::begin_active_close(&mut app, id);
+        app.settle_session_ended(id, "track ended");
+        crate::switcher::apply(
+            &mut app,
+            crate::switcher::Outcome::Changed(
+                crate::switcher::Op::RemoveWorkspace(id.into()),
+                Err("boom".into()),
+            ),
+        );
+        let failed_frame = crate::view::frame(&app, (80, 24))
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(failed_frame.contains("Session stream clos"));
+
+        app.session_sync_error = None;
+        crate::switcher::begin_active_close(&mut app, id);
+        app.settle_session_ended(id, "track unauthorized");
+        assert_eq!(
+            app.session_sync_error.as_deref(),
+            Some("Session stream closed: track unauthorized")
+        );
     }
 
     #[test]

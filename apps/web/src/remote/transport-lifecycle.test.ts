@@ -1,5 +1,13 @@
 import { expect, test } from "bun:test"
-import { Connection, decodeStrict, encodeStrict, FrameSchema, LedgerClass, PeerRole, remoteDescriptors, remoteEventTypes, WireLimit } from "@ycoding-ai/remote"
+import { Connection, create, decodeStrict, encodeStrict, EventBatchSchema, EventRecordSchema, FrameSchema, LedgerClass, PeerRole, remoteDescriptors, remoteEventTypes, ScopeSchema, WireLimit } from "@ycoding-ai/remote"
+import { IndexNoticeKind, IndexNoticeSchema } from "../../../shared/src/protocol/v5/index"
+import {
+  MOQ_PUBLISH_DONE_TOO_FAR_BEHIND,
+  MOQ_PUBLISH_DONE_UNAUTHORIZED,
+  MOQ_REQUEST_ERROR_DOES_NOT_EXIST,
+  MOQ_REQUEST_ERROR_NOT_SUPPORTED,
+  MOQ_REQUEST_ERROR_UNAUTHORIZED,
+} from "../../../shared/src/protocol/v5/moq"
 import {
   fillWindow,
   fixtureSnapshot,
@@ -295,7 +303,11 @@ test("a pending MoQ subscription does not borrow the sole RPC slot", async () =>
     expect(await pending).toEqual({ status: "unavailable", reason: "cancelled" })
     socket.result(socket.dispatches[0]!, { data: { data: [], cursor: {} } })
     expect((await read).status).toBe("ok")
-    expect(socket.trackEvents.map((event) => event.type)).toEqual(["subscribe", "unsubscribe"])
+    expect(socket.trackEvents.map((event) => [event.type, event.track])).toEqual([
+      ["subscribe", "index"],
+      ["subscribe", "session/ses_track/live"],
+      ["unsubscribe", "session/ses_track/live"],
+    ])
     expect(socket.closes).toEqual([])
   } finally { f.transport.close() }
 })
@@ -458,7 +470,7 @@ test("500 live track lifetimes with 200 overlapping Session switches retain only
     for (let i = 0; i < 500; i++) {
       const sessionID = `ses_switch_${i}`
       const selected = await subscribe(f, sessionID)
-      expect(socket.activeTracks.size).toBe(previous ? 2 : 1)
+      expect(socket.activeTracks.size).toBe(previous ? 3 : 2)
       if (previous) expect((await f.transport.request("event.unsubscribe", previous)).status).toBe("ok")
       const event = {
         id: `evt_${i}`,
@@ -473,7 +485,7 @@ test("500 live track lifetimes with 200 overlapping Session switches retain only
       expect(f.batches.at(-1)).toMatchObject({ sessionID, events: [event] })
       previous = i < 200 ? selected : undefined
       if (!previous) expect((await f.transport.request("event.unsubscribe", selected)).status).toBe("ok")
-      expect(socket.activeTracks.size).toBe(previous ? 1 : 0)
+      expect(socket.activeTracks.size).toBe(previous ? 2 : 1)
       f.advance(150)
     }
     expect(f.batches).toHaveLength(500)
@@ -541,7 +553,7 @@ test.each(["legacy", "tracks"] as const)(
       socket.result(socket.dispatches.at(-1)!, fixtureSnapshot(sessionID))
       expect((await snapshot).status).toBe("ok")
       if (mode === "legacy") socket.result(socket.dispatches[0]!, { subscription_id: "live" })
-      const track = socket.trackEvents.find((item) => item.type === "subscribe")
+      const track = socket.trackEvents.find((item) => item.type === "subscribe" && item.track === `session/${sessionID}/live`)
       if (track) socket.acceptTrackSubscribe(track.requestID, track.track)
       await pending
       const result = log(f, sessionID)
@@ -586,7 +598,8 @@ test.each(["legacy", "tracks"] as const)("%s charges one slot for a log from adm
   const socket = f.sockets[0]!
   const overflow = () => f.transport.request("event.subscribe", { sessionID: "ses_overflow" })
   try {
-    for (let i = 0; i < WireLimit.SUBSCRIPTIONS - 2; i++) await subscribe(f, `ses_${i}`)
+    const reserved = mode === "tracks" ? 1 : 0
+    for (let i = 0; i < WireLimit.SUBSCRIPTIONS - 2 - reserved; i++) await subscribe(f, `ses_${i}`)
     const controller = new AbortController()
     const pending = f.transport.request("session.log", {
       sessionID: "ses_log", input: { after: 3, follow: false }, signal: controller.signal,
@@ -659,7 +672,7 @@ test("a delayed track acceptance cannot outrun its expired caller", async () => 
   const socket = f.sockets[0]!
   try {
     const pending = f.transport.request("event.subscribe", { sessionID: "ses_late", timeoutMs: 100 })
-    const track = socket.trackEvents.find((event) => event.type === "subscribe")!
+    const track = socket.trackEvents.find((event) => event.type === "subscribe" && event.track === "session/ses_late/live")!
     f.clock.now = 101
     socket.acceptTrackSubscribe(track.requestID, track.track)
     expect((await pending).status).toBe("unknown")
@@ -825,7 +838,7 @@ test("the live subscription budget rejects excess tracks without breaking existi
   const f = transportFixture({ mode: "tracks" })
   try {
     const first = await subscribe(f, "ses_0")
-    for (let i = WireLimit.SUBSCRIPTIONS - 1; i > 0; i--) await subscribe(f, `ses_${i}`)
+    for (let i = WireLimit.SUBSCRIPTIONS - 2; i > 0; i--) await subscribe(f, `ses_${i}`)
     const overflow = await f.transport.request("event.subscribe", { sessionID: "ses_overflow" })
     expect(overflow).toEqual({ status: "unavailable", reason: "request-limit" })
     expect(f.sockets[0]!.activeTracks.size).toBe(WireLimit.SUBSCRIPTIONS)
@@ -1046,7 +1059,7 @@ test("a relay heartbeat timeout recovers the selected session once without repla
     expect(heads).toHaveLength(1)
     expect(await heads[0]).toMatchObject({ status: "ok" })
     expect(next.requests().map((request) => request.operation)).toEqual(["session.snapshot"])
-    expect(next.activeTracks.size).toBe(1)
+    expect(next.activeTracks.size).toBe(2)
     next.events(sessionID, [
       {
         id: "evt_recovered",
@@ -1411,6 +1424,299 @@ test.each([1, 32])("%i slots return to full capacity after 1000 log and withdraw
     expect((await Promise.all(requests)).every((result) => result.status === "ok")).toBe(true)
     expect(socket.failures).toEqual([])
     expect(socket.closes).toEqual([])
+  } finally { f.transport.close() }
+  expect(activeTimers(f)).toHaveLength(0)
+})
+
+function indexBatchFrame(
+  socket: BinarySocket,
+  ordinal: bigint,
+  payload: Uint8Array,
+  typeName = IndexNoticeSchema.typeName,
+) {
+  return encodeStrict(FrameSchema, create(FrameSchema, {
+    revision: WireLimit.REVISION,
+    connectionEpoch: socket.connection.connectionEpoch,
+    ledger: LedgerClass.EVENT,
+    deliveryOrdinal: ordinal,
+    body: {
+      case: "eventBatch",
+      value: create(EventBatchSchema, {
+        subscriptionId: "track:index",
+        sourceEpoch: fixtureSourceEpoch,
+        scope: create(ScopeSchema, { target: { case: "machine", value: {} } }),
+        events: [create(EventRecordSchema, {
+          eventId: `idx-${ordinal}`,
+          createdMs: 1n,
+          event: { typeName, payload },
+        })],
+      }),
+    },
+  }))
+}
+
+function lifecycleNoticePayload(sessionId: string) {
+  return encodeStrict(IndexNoticeSchema, create(IndexNoticeSchema, {
+    kind: IndexNoticeKind.INDEX_NOTICE_SESSION_LIFECYCLE,
+    sessionId,
+    eventType: "session.archived.2",
+  }))
+}
+
+test("tracks mode delivers index lifecycle notices to consumer while legacy mode never subscribes", async () => {
+  const received: unknown[][] = []
+  const tracks = transportFixture({
+    mode: "tracks",
+    handlers: { onIndexNotices: (notices) => received.push([...notices]) },
+  })
+  try {
+    const socket = tracks.sockets[0]!
+    const subs = socket.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")
+    expect(subs).toHaveLength(1)
+    socket.sendOnTrack(subs[0]!.requestID, indexBatchFrame(socket, 1n, lifecycleNoticePayload("ses_archived")))
+    expect(received).toHaveLength(1)
+    expect(received[0]).toEqual([expect.objectContaining({
+      kind: "INDEX_NOTICE_SESSION_LIFECYCLE",
+      session_id: "ses_archived",
+      event_type: "session.archived.2",
+    })])
+    expect(socket.closes).toEqual([])
+  } finally { tracks.transport.close() }
+
+  const legacy = transportFixture({ mode: "legacy" })
+  try {
+    const socket = legacy.sockets[0]!
+    expect(socket.trackEvents).toEqual([])
+    expect(socket.closes).toEqual([])
+  } finally { legacy.transport.close() }
+})
+
+test("index track faults resubscribe boundedly, reject stale IDs, and keep sibling tracks delivering", async () => {
+  const received: unknown[][] = []
+  let sessionResyncs = 0
+  const f = transportFixture({
+    mode: "tracks",
+    handlers: {
+      onIndexNotices: (notices) => received.push([...notices]),
+      onSessions: () => { sessionResyncs += 1 },
+    },
+    handler(request, dispatch, peer) {
+      if (request.operation === "session.snapshot" && request.sessionID) peer.result(dispatch, fixtureSnapshot(request.sessionID))
+    },
+  })
+  try {
+    const socket = f.sockets[0]!
+    const indexSub = (n: number) => socket.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")[n]!
+    const firstID = indexSub(0).requestID
+    const sibling = await subscribe(f, "ses_sibling")
+    expect((await f.transport.request("session.snapshot", { sessionID: sibling.sessionID })).status).toBe("ok")
+    expect(sessionResyncs).toBe(0)
+
+    socket.publishDone(firstID, MOQ_PUBLISH_DONE_TOO_FAR_BEHIND, "lag")
+    f.advance(20)
+    const secondID = indexSub(1).requestID
+    expect(secondID).not.toBe(firstID)
+    expect(sessionResyncs).toBe(1)
+
+    socket.sendOnTrack(firstID, indexBatchFrame(socket, 1n, lifecycleNoticePayload("ses_stale")))
+    socket.publishDone(firstID, MOQ_PUBLISH_DONE_UNAUTHORIZED, "stale-denied")
+    expect(received).toEqual([])
+    expect(sessionResyncs).toBe(1)
+
+    socket.sendOnTrack(secondID, indexBatchFrame(socket, 1n, new Uint8Array([0xff, 0xff, 0xff])))
+    f.advance(20)
+    const thirdID = indexSub(2).requestID
+    expect(thirdID).not.toBe(secondID)
+    expect(sessionResyncs).toBe(2)
+
+    socket.sendOnTrack(thirdID, indexBatchFrame(socket, 1n, lifecycleNoticePayload("ses_recovered")))
+    expect(received).toHaveLength(1)
+    expect(received[0]).toEqual([expect.objectContaining({
+      kind: "INDEX_NOTICE_SESSION_LIFECYCLE",
+      session_id: "ses_recovered",
+      event_type: "session.archived.2",
+    })])
+    expect(sessionResyncs).toBe(2)
+
+    socket.events(sibling.sessionID, [{
+      id: "evt_sibling_recovered",
+      type: "session.status",
+      created: 1,
+      sourceEpoch: fixtureSourceEpoch,
+      data: { sessionID: sibling.sessionID, status: { type: "busy" } },
+    }])
+    f.advance(50)
+    expect(f.batches.some((batch) => batch.sessionID === sibling.sessionID)).toBe(true)
+    expect(socket.closes).toEqual([])
+
+    socket.resetSubgroup(thirdID, 0)
+    f.advance(50)
+    expect(socket.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")).toHaveLength(4)
+    expect(sessionResyncs).toBe(3)
+    socket.publishDone(indexSub(3).requestID, MOQ_PUBLISH_DONE_TOO_FAR_BEHIND, "lag")
+    f.advance(100)
+    expect(socket.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")).toHaveLength(5)
+    expect(sessionResyncs).toBe(4)
+  } finally { f.transport.close() }
+  expect(activeTimers(f)).toHaveLength(0)
+})
+
+test("single index fault across a retryable subscribeError triggers one resync on recovery and ignores stale IDs", async () => {
+  const received: unknown[][] = []
+  let sessionResyncs = 0
+  const f = transportFixture({
+    mode: "tracks",
+    trackSubscribe: () => {},
+    handlers: {
+      onIndexNotices: (notices) => received.push([...notices]),
+      onSessions: () => { sessionResyncs += 1 },
+    },
+    handler(request, dispatch, peer) {
+      if (request.operation === "session.snapshot" && request.sessionID) peer.result(dispatch, fixtureSnapshot(request.sessionID))
+    },
+  })
+  try {
+    const socket = f.sockets[0]!
+    const indexSub = (n: number) => socket.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")[n]!
+    const siblingReq = f.transport.request("event.subscribe", { sessionID: "ses_sibling" })
+    const siblingSub = socket.trackEvents.find((event) => event.type === "subscribe" && event.track === "session/ses_sibling/live")!
+    socket.acceptTrackSubscribe(siblingSub.requestID, siblingSub.track)
+    expect((await siblingReq).status).toBe("ok")
+    expect((await f.transport.request("session.snapshot", { sessionID: "ses_sibling" })).status).toBe("ok")
+
+    const firstID = indexSub(0).requestID
+    socket.acceptTrackSubscribe(firstID, "index")
+    expect(sessionResyncs).toBe(0)
+
+    socket.publishDone(firstID, MOQ_PUBLISH_DONE_TOO_FAR_BEHIND, "lag")
+    f.advance(20)
+    const secondID = indexSub(1).requestID
+    expect(secondID).not.toBe(firstID)
+    expect(sessionResyncs).toBe(0)
+
+    socket.rejectTrackSubscribe(secondID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "agent-unavailable")
+    f.advance(50)
+    const thirdID = indexSub(2).requestID
+    expect(thirdID).not.toBe(secondID)
+    expect(sessionResyncs).toBe(0)
+
+    socket.acceptTrackSubscribe(thirdID, "index")
+    expect(sessionResyncs).toBe(1)
+
+    socket.sendOnTrack(firstID, indexBatchFrame(socket, 1n, lifecycleNoticePayload("ses_stale")))
+    socket.publishDone(secondID, MOQ_PUBLISH_DONE_UNAUTHORIZED, "stale-denied")
+    expect(received).toEqual([])
+    expect(sessionResyncs).toBe(1)
+
+    socket.sendOnTrack(thirdID, indexBatchFrame(socket, 1n, lifecycleNoticePayload("ses_single_recovery")))
+    expect(received).toHaveLength(1)
+    expect(received[0]).toEqual([expect.objectContaining({
+      kind: "INDEX_NOTICE_SESSION_LIFECYCLE",
+      session_id: "ses_single_recovery",
+      event_type: "session.archived.2",
+    })])
+    expect(sessionResyncs).toBe(1)
+
+    socket.events("ses_sibling", [{
+      id: "evt_sibling_single_fault",
+      type: "session.status",
+      created: 1,
+      sourceEpoch: fixtureSourceEpoch,
+      data: { sessionID: "ses_sibling", status: { type: "busy" } },
+    }])
+    f.advance(50)
+    expect(f.batches.some((batch) => batch.sessionID === "ses_sibling")).toBe(true)
+    expect(socket.closes).toEqual([])
+  } finally { f.transport.close() }
+  expect(activeTimers(f)).toHaveLength(0)
+})
+
+test("repeated subscribeOk followed by immediate publishDone or malformed frame still hits retry cap and resyncs without dropping sibling", async () => {
+  let sessionResyncs = 0
+  const f = transportFixture({
+    mode: "tracks",
+    trackSubscribe: () => {},
+    handlers: { onSessions: () => { sessionResyncs += 1 } },
+    handler(request, dispatch, peer) {
+      if (request.operation === "session.snapshot" && request.sessionID) peer.result(dispatch, fixtureSnapshot(request.sessionID))
+    },
+  })
+  try {
+    const socket = f.sockets[0]!
+    const indexSub = (n: number) => socket.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")[n]!
+    const siblingReq = f.transport.request("event.subscribe", { sessionID: "ses_sibling" })
+    const siblingSub = socket.trackEvents.find((event) => event.type === "subscribe" && event.track === "session/ses_sibling/live")!
+    socket.acceptTrackSubscribe(siblingSub.requestID, siblingSub.track)
+    expect((await siblingReq).status).toBe("ok")
+    expect((await f.transport.request("session.snapshot", { sessionID: "ses_sibling" })).status).toBe("ok")
+
+    socket.acceptTrackSubscribe(indexSub(0).requestID, "index")
+    expect(sessionResyncs).toBe(0)
+    socket.publishDone(indexSub(0).requestID, MOQ_PUBLISH_DONE_TOO_FAR_BEHIND, "lag")
+    f.advance(20)
+    expect(socket.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")).toHaveLength(2)
+
+    socket.acceptTrackSubscribe(indexSub(1).requestID, "index")
+    expect(sessionResyncs).toBe(1)
+    socket.sendOnTrack(indexSub(1).requestID, indexBatchFrame(socket, 1n, new Uint8Array([0xff, 0xff, 0xff])))
+    f.advance(20)
+    expect(socket.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")).toHaveLength(3)
+
+    socket.acceptTrackSubscribe(indexSub(2).requestID, "index")
+    expect(sessionResyncs).toBe(2)
+    socket.publishDone(indexSub(2).requestID, MOQ_PUBLISH_DONE_TOO_FAR_BEHIND, "lag")
+    f.advance(20)
+    expect(socket.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")).toHaveLength(4)
+
+    socket.acceptTrackSubscribe(indexSub(3).requestID, "index")
+    expect(sessionResyncs).toBe(3)
+    socket.publishDone(indexSub(3).requestID, MOQ_PUBLISH_DONE_TOO_FAR_BEHIND, "lag")
+    f.advance(200)
+    expect(socket.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")).toHaveLength(4)
+
+    socket.events("ses_sibling", [{
+      id: "evt_sibling_capped",
+      type: "session.status",
+      created: 1,
+      sourceEpoch: fixtureSourceEpoch,
+      data: { sessionID: "ses_sibling", status: { type: "busy" } },
+    }])
+    f.advance(50)
+    expect(f.batches.some((batch) => batch.sessionID === "ses_sibling")).toBe(true)
+    expect(socket.closes).toEqual([])
+  } finally { f.transport.close() }
+  expect(activeTimers(f)).toHaveLength(0)
+})
+
+test("index track stops without retrying on permanent rejection and reconnects without duplicate subscribe", () => {
+  const f = transportFixture({ mode: "tracks", trackSubscribe: () => {} })
+  try {
+    const first = f.sockets[0]!
+    const firstSub = first.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")
+    expect(firstSub).toHaveLength(1)
+    first.rejectTrackSubscribe(firstSub[0]!.requestID, MOQ_REQUEST_ERROR_UNAUTHORIZED, "unauthorized")
+    f.advance(1_000)
+    expect(first.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")).toHaveLength(1)
+
+    first.close(1006, "network")
+    f.advance(1_000)
+    const second = f.sockets[1]!
+    second.open()
+    const secondSub = second.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")
+    expect(secondSub).toHaveLength(1)
+    second.rejectTrackSubscribe(secondSub[0]!.requestID, MOQ_REQUEST_ERROR_NOT_SUPPORTED, "unsupported")
+    f.advance(1_000)
+    expect(second.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")).toHaveLength(1)
+
+    second.close(1006, "network")
+    f.advance(1_000)
+    const third = f.sockets[2]!
+    third.open()
+    const thirdSub = third.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")
+    expect(thirdSub).toHaveLength(1)
+    third.rejectTrackSubscribe(thirdSub[0]!.requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "not found")
+    f.advance(1_000)
+    expect(third.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")).toHaveLength(1)
   } finally { f.transport.close() }
   expect(activeTimers(f)).toHaveLength(0)
 })

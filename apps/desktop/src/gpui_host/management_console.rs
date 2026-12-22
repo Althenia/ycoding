@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, Div, FontWeight, ScrollHandle, Stateful, Window, div, prelude::*, px, rgb,
+    App, Context, Div, FontWeight, Role, ScrollHandle, Stateful, Window, div, prelude::*, px, rgb,
 };
 
 use super::{
@@ -601,7 +601,7 @@ fn skill_source_label(source: Option<&str>) -> &'static str {
         Some("global") => "Global",
         Some("directory") => "Directory",
         Some("url") => "URL",
-        _ => "Not reported",
+        _ => "Not provided",
     }
 }
 
@@ -609,7 +609,7 @@ fn skill_scope_label(scope: Option<&str>) -> &'static str {
     match scope {
         Some("project") => "Project",
         Some("global") => "Global",
-        _ => "Not reported",
+        _ => "Not provided",
     }
 }
 
@@ -620,7 +620,7 @@ fn skill_invocation_label(slash: Option<bool>, autoinvoke: Option<bool>) -> &'st
         (Some(true), None) => "Slash",
         (Some(false), Some(true)) | (None, Some(true)) => "Auto-invoke",
         (Some(false), Some(false)) | (None, Some(false)) => "Manual",
-        (Some(false), None) | (None, None) => "Not reported",
+        (Some(false), None) | (None, None) => "Not provided",
     }
 }
 
@@ -653,7 +653,7 @@ fn plugin_kind_label(kind: Option<&str>) -> &'static str {
     match kind {
         Some("builtin") => "Built-in",
         Some("extension") => "Extension",
-        _ => "Not reported",
+        _ => "Not provided",
     }
 }
 
@@ -1840,14 +1840,21 @@ impl Desktop {
         palette: ShellPalette,
     ) -> Div {
         let search = panels::field_frame(
-            self.field(
-                ACCOUNT_SEARCH,
-                "Search provider accounts",
-                "",
-                None,
-                window,
-                cx,
-            ),
+            div()
+                .id(ACCOUNT_SEARCH)
+                .role(Role::TextInput)
+                .aria_label("Search provider accounts")
+                .w_full()
+                .min_w_0()
+                .child(self.field(
+                    ACCOUNT_SEARCH,
+                    "Search provider accounts",
+                    "",
+                    None,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
             palette,
         );
         let query = self.field_text(ACCOUNT_SEARCH);
@@ -1991,14 +1998,21 @@ impl Desktop {
         palette: ShellPalette,
     ) -> Div {
         let search = panels::field_frame(
-            self.field(
-                MCP_SEARCH,
-                "Search MCP servers, resources, and templates",
-                "",
-                None,
-                window,
-                cx,
-            ),
+            div()
+                .id(MCP_SEARCH)
+                .role(Role::TextInput)
+                .aria_label("Search MCP servers, resources, and templates")
+                .w_full()
+                .min_w_0()
+                .child(self.field(
+                    MCP_SEARCH,
+                    "Search MCP servers, resources, and templates",
+                    "",
+                    None,
+                    window,
+                    cx,
+                ))
+                .into_any_element(),
             palette,
         );
         let query = self.field_text(MCP_SEARCH);
@@ -2111,7 +2125,14 @@ impl Desktop {
         palette: ShellPalette,
     ) -> Div {
         let search = panels::field_frame(
-            self.field(SKILL_SEARCH, "Search skills", "", None, window, cx),
+            div()
+                .id(SKILL_SEARCH)
+                .role(Role::TextInput)
+                .aria_label("Search skills")
+                .w_full()
+                .min_w_0()
+                .child(self.field(SKILL_SEARCH, "Search skills", "", None, window, cx))
+                .into_any_element(),
             palette,
         );
         let query = self.field_text(SKILL_SEARCH);
@@ -2325,7 +2346,14 @@ impl Desktop {
         palette: ShellPalette,
     ) -> Div {
         let search = panels::field_frame(
-            self.field(PLUGIN_SEARCH, "Search plugins", "", None, window, cx),
+            div()
+                .id(PLUGIN_SEARCH)
+                .role(Role::TextInput)
+                .aria_label("Search plugins")
+                .w_full()
+                .min_w_0()
+                .child(self.field(PLUGIN_SEARCH, "Search plugins", "", None, window, cx))
+                .into_any_element(),
             palette,
         );
         let query = self.field_text(PLUGIN_SEARCH);
@@ -2427,7 +2455,7 @@ impl Desktop {
                                 .map(|tool| view::safe_text(tool))
                                 .collect::<Vec<_>>()
                                 .join(", "),
-                            None => "Not reported".into(),
+                            None => "Not provided".into(),
                         };
                         section = section.child(
                             card(palette)

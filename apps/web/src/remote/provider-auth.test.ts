@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test"
 import { createProviderAuth, providerAuthPrompts, readProviderAuthList } from "./provider-auth"
-import type { ProviderAuthOperation } from "@ycoding-ai/remote"
+import { remotePayloadCodecs, type ProviderAuthInfo, type ProviderAuthOperation } from "@ycoding-ai/remote"
 import type { RemoteRequestOutcome } from "./transport"
+import { readWireMessage, writeWireMessage } from "./wire"
 
 test("conditional authentication fields follow their declared answers", () => {
   const prompts = [{ type: "text" as const, key: "host", message: "Host", when: { key: "kind", op: "eq" as const, value: "enterprise" } }]
@@ -191,4 +192,112 @@ test("replacing a key sends the label once and the synthetic key never enters st
   expect(JSON.stringify(auth.state())).not.toContain(synthetic)
   expect(states.join("")).not.toContain(synthetic)
   auth.dispose()
+})
+
+test("a failed provider list read surfaces the typed error message without suppressing it", async () => {
+  const auth = createProviderAuth({
+    scope: { deviceID: "dev_1", generation: 1 },
+    target,
+    current: () => true,
+    changed: () => {},
+    request: async () => ({ status: "failed", error: { code: "internal_error", message: "Integration registry unavailable" } }),
+  })
+  await auth.load()
+  expect(auth.state().phase).toBe("failed")
+  expect(auth.state().message).toBe("Provider authentication could not finish: Integration registry unavailable")
+  auth.dispose()
+})
+
+test("failed secret-bearing writes and status reads do not echo untrusted error messages into state", async () => {
+  const synthetic = "sk-synthetic-echoed-secret"
+  const states: string[] = []
+  const auth = createProviderAuth({
+    scope: { deviceID: "dev_1", generation: 1 },
+    target,
+    current: () => true,
+    changed: (state) => states.push(JSON.stringify(state)),
+    request: async (operation) => {
+      if (operation === "provider.auth.list") return listing([oauth, key])
+      return { status: "failed", error: { code: "invalid_message", message: `Rejected value ${synthetic}` } }
+    },
+  })
+  await auth.load()
+  await auth.key("openai", "keys", synthetic)
+  expect(auth.state().phase).toBe("failed")
+  expect(auth.state().message).toBe("Provider authentication could not finish. Check the machine connection and try again.")
+  expect(JSON.stringify(auth.state())).not.toContain(synthetic)
+  expect(states.join("")).not.toContain(synthetic)
+  await auth.begin("openai", "browser", "work", {})
+  expect(JSON.stringify(auth.state())).not.toContain(synthetic)
+  expect(states.join("")).not.toContain(synthetic)
+  auth.dispose()
+})
+
+test("an older provider list reply cannot overwrite a newer load result", async () => {
+  const replies: ((value: RemoteRequestOutcome) => void)[] = []
+  const auth = createProviderAuth({
+    scope: { deviceID: "dev_1", generation: 1 },
+    target,
+    current: () => true,
+    changed: () => {},
+    request: async () => new Promise((resolve) => replies.push(resolve)),
+  })
+  const first = auth.load()
+  const second = auth.load()
+  expect(replies).toHaveLength(2)
+  replies[1]!(listing([oauth]))
+  await second
+  expect(auth.state().phase).toBe("ready")
+  expect(auth.state().integrations[0]?.profiles).toEqual([oauth])
+  replies[0]!({ status: "failed", error: { code: "internal_error", message: "Stale load failure" } })
+  await first
+  expect(auth.state().phase).toBe("ready")
+  expect(auth.state().message).toBeUndefined()
+  expect(auth.state().integrations[0]?.profiles).toEqual([oauth])
+  auth.dispose()
+})
+
+test("unavailable outcomes distinguish each typed reason safely without leaking untrusted text", async () => {
+  const reasons = ["not-connected", "in-flight-limit", "request-limit", "cancelled", "connection-changed"] as const
+  const messages = new Set<string>()
+  for (const reason of reasons) {
+    const auth = createProviderAuth({
+      scope: { deviceID: "dev_1", generation: 1 },
+      target,
+      current: () => true,
+      changed: () => {},
+      request: async () => ({ status: "unavailable", reason }),
+    })
+    await auth.load()
+    expect(auth.state().phase).toBe("failed")
+    const message = auth.state().message
+    expect(typeof message).toBe("string")
+    expect(message!.length).toBeGreaterThan(0)
+    messages.add(message!)
+    auth.dispose()
+  }
+  expect(messages.size).toBe(reasons.length)
+})
+
+test("real v5 provider.auth.list codec decode-to-projection preserves strict profile kind, status, and optional message", () => {
+  const codec = remotePayloadCodecs.get("provider.auth.list")!.result
+  const expected: readonly ProviderAuthInfo[] = [
+    {
+      id: "openai",
+      name: "OpenAI",
+      providers: ["openai"],
+      profiles: [
+        { name: "work", active: true, kind: "oauth", status: "connected" },
+        { name: "backup", active: false, kind: "oauth", status: "refresh_failed", message: "Token expired" },
+        { name: "api", active: false, kind: "key", status: "connected" },
+      ],
+      methods: [
+        { type: "oauth", id: "browser", label: "ChatGPT", available: true },
+        { type: "key", label: "API key", available: true },
+      ],
+    },
+  ]
+  const encoded = codec.encode(writeWireMessage(codec.schema, { data: expected }))
+  const decoded = readWireMessage(codec.schema, codec.decode(encoded))
+  expect(readProviderAuthList(decoded)).toEqual(expected)
 })

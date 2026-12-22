@@ -776,29 +776,34 @@ fn projects_list_selects_a_project_into_the_detail_pane_by_click_and_arrow_keys(
 fn workspaces_list_selects_a_directory_and_shows_its_project_working_copies(
     cx: &mut TestAppContext,
 ) {
-    let entry = |name: &str, project: &str, directory: &str| ui::DisplayRow {
-        title: name.into(),
-        details: ui::DisplayValue::Fields(
-            [
-                ("projectID", ui::DisplayValue::Text(project.into())),
-                ("directory", ui::DisplayValue::Text(directory.into())),
-                (
-                    "worktree",
-                    ui::DisplayValue::Text("/synthetic/atlas".into()),
-                ),
-                ("available", ui::DisplayValue::Flag(true)),
-                ("sessions", ui::DisplayValue::Number(2.)),
-            ]
-            .into_iter()
-            .map(|(key, value)| (key.to_owned(), value))
-            .collect(),
-        ),
-        session_id: None,
+    let entry = |name: &str, project: &str, directory: &str, branch: Option<&str>| {
+        let mut fields: std::collections::BTreeMap<String, ui::DisplayValue> = [
+            ("projectID", ui::DisplayValue::Text(project.into())),
+            ("directory", ui::DisplayValue::Text(directory.into())),
+            (
+                "worktree",
+                ui::DisplayValue::Text("/synthetic/atlas".into()),
+            ),
+            ("available", ui::DisplayValue::Flag(true)),
+            ("sessions", ui::DisplayValue::Number(2.)),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+        if let Some(branch) = branch {
+            fields.insert("branch".to_owned(), ui::DisplayValue::Text(branch.into()));
+        }
+        ui::DisplayRow {
+            title: name.into(),
+            details: ui::DisplayValue::Fields(fields),
+            session_id: None,
+        }
     };
     let mut state = ui::State {
         page: ui::Page::Workspaces,
         ..Default::default()
     };
+    state.connection.mode = Some(ui::Mode::Own);
     state.connection.phase = ui::ConnectionPhase::Ready {
         revision: 5,
         version: "test".into(),
@@ -807,9 +812,19 @@ fn workspaces_list_selects_a_directory_and_shows_its_project_working_copies(
     state.workspace = ui::Read::Ready(ui::AtRevision {
         revision: 5,
         value: vec![
-            entry("Atlas", "prj_atlas", "/synthetic/atlas"),
-            entry("Guidebook", "prj_guide", "/synthetic/guidebook"),
-            entry("Atlas notes", "prj_atlas", "/synthetic/atlas-notes"),
+            entry(
+                "Atlas",
+                "prj_atlas",
+                "/synthetic/atlas",
+                Some("experience-parity"),
+            ),
+            entry("Guidebook", "prj_guide", "/synthetic/guidebook", None),
+            entry(
+                "Atlas notes",
+                "prj_atlas",
+                "/synthetic/atlas-notes",
+                Some(""),
+            ),
         ],
     });
     let actions = Rc::new(RefCell::new(Vec::new()));
@@ -819,27 +834,186 @@ fn workspaces_list_selects_a_directory_and_shows_its_project_working_copies(
         actions: output,
     });
     cx.simulate_resize(gpui::size(px(1280.), px(840.)));
+    let coord_nav = cx
+        .debug_bounds("workspace-coord-nav")
+        .expect("Project coordination left nav");
+    let hero = cx
+        .debug_bounds("workspace-hero")
+        .expect("Current workspace landscape hero card");
+    let register = cx
+        .debug_bounds("workspace-register")
+        .expect("Registered workspaces list");
     let list = cx.debug_bounds("workspace-row-0").unwrap();
+    let action_bar = cx
+        .debug_bounds("workspace-actions")
+        .expect("Workspace actions bar");
+    assert!(
+        hero.left() > coord_nav.right(),
+        "Project coordination nav sits left of the hero card"
+    );
+    assert!(
+        register.left() > coord_nav.right(),
+        "Project coordination nav sits left of the workspace list"
+    );
+    assert!(
+        register.top() >= hero.bottom(),
+        "the workspace list sits below the landscape hero card"
+    );
+    assert!(
+        action_bar.top() >= register.bottom(),
+        "Add folder / New chat / New project sit beneath the workspace list"
+    );
+    assert!(
+        cx.debug_bounds("workspace-detail-0").is_none(),
+        "details and tracked copies start collapsed"
+    );
+    assert!(cx.debug_bounds("workspace-add-folder").is_some());
+    assert!(cx.debug_bounds("workspace-new-chat").is_some());
+    assert!(cx.debug_bounds("workspace-new-project").is_some());
+    assert!(cx.debug_bounds("workspace-refresh").is_some());
+
+    let toggle = cx
+        .debug_bounds("workspace-details-toggle")
+        .expect("Workspace details disclosure toggle");
+    cx.simulate_click(toggle.center(), Default::default());
     let detail = cx.debug_bounds("workspace-detail-0").unwrap();
     assert!(
-        detail.left() > list.right(),
-        "the detail pane sits beside the list"
+        detail.top() >= list.bottom(),
+        "details sit below the single-column list rather than splitting beside it"
     );
     assert!(cx.debug_bounds("workspace-copy-0").is_some());
     assert!(cx.debug_bounds("workspace-copy-2").is_some());
     assert!(cx.debug_bounds("workspace-copy-1").is_none());
+    assert!(cx.debug_bounds("workspace-branch-0").is_some());
+    assert!(cx.debug_bounds("workspace-owner-0").is_some());
 
     let guide = cx.debug_bounds("workspace-row-1").unwrap();
     cx.simulate_click(guide.center(), Default::default());
     assert!(cx.debug_bounds("workspace-detail-1").is_some());
     assert!(cx.debug_bounds("workspace-copy-1").is_some());
     assert!(cx.debug_bounds("workspace-copy-0").is_none());
+    assert!(cx.debug_bounds("workspace-branch-1").is_none());
+    assert!(cx.debug_bounds("workspace-owner-1").is_some());
 
     cx.simulate_keystrokes("down");
     assert!(cx.debug_bounds("workspace-detail-2").is_some());
+    assert!(cx.debug_bounds("workspace-branch-2").is_none());
+    assert!(cx.debug_bounds("workspace-owner-2").is_some());
     cx.simulate_keystrokes("up up");
     assert!(cx.debug_bounds("workspace-detail-0").is_some());
     assert!(actions.borrow().is_empty(), "selection reads nothing");
+
+    cx.simulate_resize(gpui::size(px(950.), px(816.)));
+    let coord_nav_950 = cx.debug_bounds("workspace-coord-nav").unwrap();
+    let hero_950 = cx.debug_bounds("workspace-hero").unwrap();
+    assert!(hero_950.left() > coord_nav_950.right());
+    assert!(cx.debug_bounds("workspace-register").unwrap().top() >= hero_950.bottom());
+}
+
+#[gpui::test]
+fn workspaces_actions_invoke_add_folder_new_chat_new_project_and_refresh(cx: &mut TestAppContext) {
+    struct CatalogView {
+        state: ui::State,
+        intents: Rc<RefCell<Vec<Intent>>>,
+        add_folders: Rc<RefCell<usize>>,
+        new_chats: Rc<RefCell<Vec<String>>>,
+        screens: Rc<RefCell<Vec<usize>>>,
+    }
+    impl gpui::Render for CatalogView {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let intents = self.intents.clone();
+            let add_folders = self.add_folders.clone();
+            let new_chats = self.new_chats.clone();
+            let screens = self.screens.clone();
+            div().size_full().child(gpui_view::workspace_catalog(
+                &self.state,
+                Rc::new(move |intent| intents.borrow_mut().push(intent)),
+                gpui_view::WorkspaceActions {
+                    add_folder: Some(Rc::new(move || *add_folders.borrow_mut() += 1)),
+                    new_chat: Some(Rc::new(move |dir| new_chats.borrow_mut().push(dir))),
+                    open_screen: Some(Rc::new(move |id| screens.borrow_mut().push(id))),
+                },
+                ycoding_desktop::presentation::shell_palette("dark", true),
+            ))
+        }
+    }
+    let entry = |name: &str, directory: &str| ui::DisplayRow {
+        title: name.into(),
+        details: ui::DisplayValue::Fields(
+            [
+                ("projectID", ui::DisplayValue::Text("prj_atlas".into())),
+                ("directory", ui::DisplayValue::Text(directory.into())),
+                (
+                    "worktree",
+                    ui::DisplayValue::Text("/synthetic/atlas".into()),
+                ),
+                ("branch", ui::DisplayValue::Text("experience-parity".into())),
+                ("available", ui::DisplayValue::Flag(true)),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+        ),
+        session_id: None,
+    };
+    let mut state = ui::State {
+        page: ui::Page::Workspaces,
+        ..Default::default()
+    };
+    state.connection.mode = Some(ui::Mode::Own);
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 7,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.workspace = ui::Read::Ready(ui::AtRevision {
+        revision: 7,
+        value: vec![
+            entry("Atlas", "/synthetic/atlas"),
+            entry("Docs", "/synthetic/docs"),
+        ],
+    });
+    let intents = Rc::new(RefCell::new(Vec::new()));
+    let add_folders = Rc::new(RefCell::new(0usize));
+    let new_chats = Rc::new(RefCell::new(Vec::new()));
+    let screens = Rc::new(RefCell::new(Vec::new()));
+    let view_intents = intents.clone();
+    let view_add = add_folders.clone();
+    let view_chats = new_chats.clone();
+    let view_screens = screens.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| CatalogView {
+        state,
+        intents: view_intents,
+        add_folders: view_add,
+        new_chats: view_chats,
+        screens: view_screens,
+    });
+    cx.simulate_resize(gpui::size(px(1280.), px(840.)));
+    let row_1 = cx.debug_bounds("workspace-row-1").unwrap();
+    cx.simulate_click(row_1.center(), Default::default());
+
+    let add_folder = cx.debug_bounds("workspace-add-folder").unwrap().center();
+    cx.simulate_click(add_folder, Default::default());
+    let new_chat = cx.debug_bounds("workspace-new-chat").unwrap().center();
+    cx.simulate_click(new_chat, Default::default());
+    let new_project = cx.debug_bounds("workspace-new-project").unwrap().center();
+    cx.simulate_click(new_project, Default::default());
+    let coord_84 = cx.debug_bounds("workspace-coord-84").unwrap().center();
+    cx.simulate_click(coord_84, Default::default());
+    let refresh = cx.debug_bounds("workspace-refresh").unwrap().center();
+    cx.simulate_click(refresh, Default::default());
+
+    assert_eq!(*add_folders.borrow(), 1);
+    assert_eq!(
+        new_chats.borrow().as_slice(),
+        &["/synthetic/docs".to_owned()]
+    );
+    assert_eq!(screens.borrow().as_slice(), &[82, 84]);
+    assert_eq!(intents.borrow().as_slice(), &[Intent::Refresh]);
 }
 
 #[cfg(feature = "visual-fixture")]

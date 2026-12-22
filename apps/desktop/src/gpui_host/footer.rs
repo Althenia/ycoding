@@ -6,8 +6,25 @@ use crate::{companion::SessionPolicy, presentation::ShellPalette, ui::SpeedTier}
 const GAP: f32 = 20.;
 const GAP_COMPACT: f32 = 12.;
 const CHAR: f32 = 7.3;
+const COMPACT_AGENT_MAX: f32 = 64.;
+const COMPACT_MODEL_MAX: f32 = 96.;
 const INSET: f32 = 20.;
 const INSET_COMPACT: f32 = 12.;
+
+fn compact_footer(width: f32) -> bool {
+    width < 1100.
+}
+
+fn compact_item_max(id: &str, compact: bool) -> Option<f32> {
+    if !compact {
+        return None;
+    }
+    match id {
+        "composer-agent" => Some(COMPACT_AGENT_MAX),
+        "composer-model" => Some(COMPACT_MODEL_MAX),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct FooterMetrics {
@@ -16,7 +33,7 @@ pub(super) struct FooterMetrics {
 }
 
 pub(super) fn footer_metrics(width: f32) -> FooterMetrics {
-    if width < 1100. {
+    if compact_footer(width) {
         FooterMetrics {
             gap: GAP_COMPACT,
             inset: INSET_COMPACT,
@@ -300,15 +317,30 @@ fn connection_item_action(page: Page, tools_open: bool) -> Option<Action> {
     (!tools_open && page == Page::Chat).then_some(Action::ComposerMenu(44))
 }
 
-fn fit_with(mut left: Vec<Item>, right: &[Item], width: f32, gap: f32, inset: f32) -> Vec<Item> {
+fn fit_with_compact(
+    mut left: Vec<Item>,
+    right: &[Item],
+    width: f32,
+    gap: f32,
+    inset: f32,
+    compact: bool,
+) -> Vec<Item> {
+    let item_width = |item: &Item| {
+        compact_item_max(item.id, compact).map_or_else(|| item.width(), |max| item.width().min(max))
+    };
     let span = |items: &[Item]| {
-        items.iter().map(Item::width).sum::<f32>() + gap * items.len().saturating_sub(1) as f32
+        items.iter().map(item_width).sum::<f32>() + gap * items.len().saturating_sub(1) as f32
     };
     let budget = width - 2. * inset - span(right) - gap;
     while left.len() > 1 && span(&left) > budget {
         left.pop();
     }
     left
+}
+
+#[cfg(test)]
+fn fit_with(left: Vec<Item>, right: &[Item], width: f32, gap: f32, inset: f32) -> Vec<Item> {
+    fit_with_compact(left, right, width, gap, inset, false)
 }
 
 fn activity_facts(state: &State) -> Facts<'_> {
@@ -535,7 +567,7 @@ impl Desktop {
         })
     }
 
-    fn footer_item(&self, item: &Item, palette: ShellPalette) -> AnyElement {
+    fn footer_item(&self, item: &Item, palette: ShellPalette, compact: bool) -> AnyElement {
         let value_ink = match item.tone {
             Tone::Strong => palette.ink,
             Tone::Plain => palette.secondary_ink,
@@ -572,6 +604,10 @@ impl Desktop {
                         matches!(item.id, "footer-subagents" | "footer-shells"),
                         |value| value.scene_probe(&format!("{}-{}", item.id, item.value)),
                     )
+                    .when_some(compact_item_max(item.id, compact), |value, max| {
+                        let text_max = if item.bolt.is_some() { max - 18. } else { max };
+                        value.min_w_0().max_w(px(text_max)).truncate()
+                    })
                     .text_color(rgb(value_ink))
                     .when(strong, |value| value.font_weight(FontWeight::SEMIBOLD))
                     .child(item.value.clone()),
@@ -757,12 +793,14 @@ impl Desktop {
             .into_iter()
             .filter(|item| visible_for_width(item.id, width))
             .collect();
-        let left = fit_with(
+        let compact = compact_footer(width);
+        let left = fit_with_compact(
             left,
             &right,
             width - phase_width - conn_width - shortcuts.width() - metrics.gap,
             metrics.gap,
             metrics.inset,
+            compact,
         );
         div()
             .id("status-footer")
@@ -802,7 +840,10 @@ impl Desktop {
                         show_connection
                             .then(|| self.footer_connection(&conn_item, connected, palette)),
                     )
-                    .children(left.iter().map(|item| self.footer_item(item, palette))),
+                    .children(
+                        left.iter()
+                            .map(|item| self.footer_item(item, palette, compact)),
+                    ),
             )
             .child(
                 div()
@@ -810,8 +851,12 @@ impl Desktop {
                     .flex_none()
                     .items_center()
                     .gap(px(metrics.gap))
-                    .children(right.iter().map(|item| self.footer_item(item, palette)))
-                    .child(self.footer_item(&shortcuts, palette)),
+                    .children(
+                        right
+                            .iter()
+                            .map(|item| self.footer_item(item, palette, compact)),
+                    )
+                    .child(self.footer_item(&shortcuts, palette, compact)),
             )
     }
 
@@ -1344,35 +1389,55 @@ mod tests {
     #[test]
     fn focus_footer_keeps_security_controls_accessible_at_950() {
         let policy = policy(ui::ExecutionMode::Sandboxed, false);
-        let (mut left, mut right) = items(&Facts {
-            agent: Some("Default agent".into()),
-            model: Some("gpt-5.4-mini".into()),
-            policy: Some(&policy),
-            ..Facts::default()
-        });
-        let width = 950.;
-        let metrics = footer_metrics(width);
-        assert_eq!((metrics.gap, metrics.inset), (GAP_COMPACT, INSET_COMPACT));
-        left.retain(|item| visible_for_width(item.id, width));
-        right.retain(|item| visible_for_width(item.id, width));
-        let conn = connection_item(true, "Connected");
-        let conn_width = 17. + conn.width() + metrics.gap;
-        let shortcuts = Item::new("footer-shortcuts", None, SHORTCUTS, Tone::Strong);
-        let fitted = fit_with(
-            left,
-            &right,
-            width - conn_width - shortcuts.width() - metrics.gap,
-            metrics.gap,
-            metrics.inset,
-        );
-        let ids: Vec<&str> = fitted.iter().map(|item| item.id).collect();
-        assert!(
-            ids.contains(&"composer-approval"),
-            "Approval must stay accessible at 950px: {ids:?}"
-        );
-        assert!(
-            ids.contains(&"composer-execution"),
-            "Execution mode (Sandboxed) must stay accessible at 950px: {ids:?}"
-        );
+        for (agent, model, effort, activity_entry) in [
+            ("Default agent", "gpt-5.4-mini", None, false),
+            ("Default agent", "fixture/Fixture model", Some("high"), true),
+        ] {
+            let (mut left, mut right) = items(&Facts {
+                agent: Some(agent.into()),
+                model: Some(model.into()),
+                effort: effort.map(str::to_owned),
+                policy: Some(&policy),
+                activity_entry,
+                ..Facts::default()
+            });
+            let width = 950.;
+            let metrics = footer_metrics(width);
+            assert_eq!((metrics.gap, metrics.inset), (GAP_COMPACT, INSET_COMPACT));
+            left.retain(|item| visible_for_width(item.id, width));
+            right.retain(|item| visible_for_width(item.id, width));
+            let conn = connection_item(true, "Connected");
+            let conn_width = 17. + conn.width() + metrics.gap;
+            let shortcuts = Item::new("footer-shortcuts", None, SHORTCUTS, Tone::Strong);
+            let compact = compact_footer(width);
+            let fitted = fit_with_compact(
+                left,
+                &right,
+                width - conn_width - shortcuts.width() - metrics.gap,
+                metrics.gap,
+                metrics.inset,
+                compact,
+            );
+            let ids: Vec<&str> = fitted.iter().map(|item| item.id).collect();
+            let right_ids: Vec<&str> = right.iter().map(|item| item.id).collect();
+            if activity_entry {
+                assert!(
+                    right_ids.contains(&"footer-activity"),
+                    "D97 plain Activity must stay accessible on the right at 950px: {right_ids:?}"
+                );
+            }
+            assert!(
+                ids.contains(&"composer-model"),
+                "Model must stay accessible at 950px: {ids:?}"
+            );
+            assert!(
+                ids.contains(&"composer-approval"),
+                "Approval must stay accessible at 950px: {ids:?}"
+            );
+            assert!(
+                ids.contains(&"composer-execution"),
+                "Execution mode (Sandboxed) must stay accessible at 950px: {ids:?}"
+            );
+        }
     }
 }

@@ -181,7 +181,8 @@
 .artifact-dock__viewer {
   position: fixed;
   z-index: var(--yc-z-overlay);
-  inset-block: var(--yc-space-3);
+  inset-block-start: var(--yc-space-3);
+  inset-block-end: calc(var(--yc-review-bar-inset, 0px) + var(--yc-space-3));
   inset-inline-end: var(--yc-space-3);
   inline-size: min(52vw, 100%);
   display: flex;
@@ -197,6 +198,7 @@
 
 .artifact-dock__viewer[data-expanded="true"] {
   inset: 0;
+  inset-block-end: var(--yc-review-bar-inset, 0px);
   inline-size: 100%;
   border-radius: 0;
 }
@@ -331,6 +333,7 @@
 @media (max-width: 767px) {
   .artifact-dock__viewer {
     inset: 0;
+    inset-block-end: var(--yc-review-bar-inset, 0px);
     inline-size: 100%;
     border-radius: 0;
     padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom);

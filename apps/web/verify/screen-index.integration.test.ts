@@ -77,10 +77,10 @@ const until = async (page: Page, expression: string, label: string, attempts = 3
   throw new Error(`Timed out waiting for ${label}`)
 }
 
-const open = async (width = 1440, height = 900, hash = "") => {
+const open = async (width = 1440, height = 900, hash = "", query = "") => {
   const page = await browser.openPage()
   await page.setViewport(width, height)
-  await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&sessionView=focus&details=folded${hash}`)
+  await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&sessionView=focus&details=folded${query}${hash}`)
   const ready = hash
     ? `document.querySelector('#opsNav .index-launch, #checkBar [data-action="screens"]') !== null`
     : `document.querySelector('#opsNav .index-launch') !== null && document.querySelector('.conversation-pane') !== null`
@@ -293,13 +293,17 @@ test("direct #screen/N hash opens target route and review bar", async () => {
 test("file review opens in Changes while Team review remains separate", async () => {
   const page = await open()
   try {
-    for (const screen of [22, 88]) {
-      await page.evaluate(`document.querySelector('#opsNav .index-launch').click()`)
-      await until(page, `!!document.querySelector('.jump-to[data-screen="${screen}"]')`, "review destination")
-      await page.evaluate(`document.querySelector('.jump-to[data-screen="${screen}"]').click()`)
-      await until(page, `document.querySelector('#checkBar')?.textContent.includes('${screen} / 135') && !!document.querySelector('#session-companion-panel:not([inert])')`, "review dock")
-      expect(await page.evaluate(`!!document.querySelector('#companion-changes:not([hidden]) .focus-changes')?.getClientRects().length`)).toBe(screen === 22)
-    }
+    await page.evaluate(`document.querySelector('#opsNav .index-launch').click()`)
+    await until(page, `!!document.querySelector('.jump-to[data-screen="22"]')`, "file review destination")
+    await page.evaluate(`document.querySelector('.jump-to[data-screen="22"]').click()`)
+    await until(page, `document.querySelector('#checkBar')?.textContent.includes('22 / 135') && !!document.querySelector('#session-companion-panel:not([inert])')`, "file review dock")
+    expect(await page.evaluate(`!!document.querySelector('#companion-changes:not([hidden]) .focus-changes')?.getClientRects().length`)).toBe(true)
+
+    await page.evaluate(`document.querySelector('#checkBar [data-action="screens"]').click()`)
+    await until(page, `!!document.querySelector('#directory .jump-to[data-screen="88"]')`, "Team review destination")
+    await page.evaluate(`document.querySelector('#directory .jump-to[data-screen="88"]').click()`)
+    await until(page, `document.querySelector('#checkBar')?.textContent.includes('88 / 135') && !!document.querySelector('section.preferences[aria-label="Decisions & recovery"] [data-suite-surface="team-review"]')?.getClientRects().length`, "standalone Team review page")
+    expect(await page.evaluate(`document.querySelector('#opsNav') === null && !document.querySelector('#companion-changes:not([hidden]) .focus-changes')?.getClientRects().length`)).toBe(true)
   } finally { await page.close() }
 }, 30_000)
 
@@ -485,6 +489,19 @@ test("screens 81, 87, 112, 115 and team ops 8-13, 39 wire real routes and explic
     await until(page, `document.querySelector('.quick-dock nav [aria-current=page]')?.textContent === 'Running'`, "return to Running")
     await page.evaluate(`document.querySelector('.quick-dock [data-shell-id="sh_team"] button').click()`)
     await until(page, `!!document.querySelector('[data-ops-workspace="shells"] .team-ops__detail')`, "selected shell details")
+
+    await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-navigate', { detail: 5 }))`)
+    await until(page, `!!document.querySelector('.quick-dock__event')`, "Activity dock before same-task Running inspect")
+    expect(await page.evaluate(`(() => {
+      document.querySelector('.quick-dock nav button:nth-child(2)')?.click()
+      const shellButton = document.querySelector('.quick-dock [data-shell-id="sh_team"] button')
+      if (!shellButton) return false
+      shellButton.click()
+      return true
+    })()`)).toBe(true)
+    await until(page, `!!document.querySelector('[data-ops-workspace="shells"] .team-ops__detail')`, "same-task selected shell details")
+    await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))))`)
+    expect(await page.evaluate(`Boolean(document.querySelector('[data-ops-workspace="shells"] .team-ops__detail')?.getClientRects().length) && !document.querySelector('#session-companion-panel:not([inert])')?.getClientRects().length`)).toBe(true)
   } finally {
     await page.close()
   }
@@ -654,7 +671,7 @@ test("leaving meeting recap and source selection reveals the requested page with
   const page = await open(1363, 936)
   try {
     await page.evaluate(`window.reviewFailures = []; window.addEventListener('error', e => window.reviewFailures.push(e.message))`)
-    for (const [screen, selector] of [[27, '[data-meeting-screen="recap"]'], [28, '[data-voice-screen="28"]'], [29, '[data-voice-screen="29"]'], [42, '[data-meeting-screen="sources"]'], [67, '.settings .defs'], [68, '#machine-settings']] as const) {
+    for (const [screen, selector] of [[27, '[data-meeting-screen="recap"]'], [28, '[data-voice-screen="28"]'], [29, '[data-voice-screen="29"]'], [42, '[data-meeting-screen="sources"]'], [67, '.settings [data-pairing-card]'], [68, '#machine-settings']] as const) {
       await page.evaluate(`location.hash = '#screen/${screen}'`)
       await until(page, `!!document.querySelector('#checkBar [data-action=screens]')?.textContent.includes(' ${screen} / 135')`, `screen ${screen}`)
       await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`)
@@ -959,4 +976,410 @@ test("Files (#96-100) and Usage reports (#117-129) omit the 51px #opsNav bar whi
     await until(page, `!location.hash && !document.querySelector('#checkBar')`, "exit review clears checkBar")
     expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
   } finally { await page.close() }
+}, 45_000)
+
+test("renders #checkBar on #1c1c29 with #39394d border and keeps .app-header.top-bar opaque plane-chrome in dark mode", async () => {
+  const page = await open(1363, 936)
+  try {
+    await page.evaluate(`document.documentElement.dataset.theme = 'dark'; location.hash = '#screen/71'`)
+    await until(page, `document.querySelector('#checkBar')?.innerText.includes('71 / 135')`, "#71 review bar in dark mode")
+    const surfaces = await page.evaluate(`(() => {
+      const sample = (prop, value) => {
+        const probe = document.createElement('div')
+        probe.style.setProperty(prop, value)
+        document.body.appendChild(probe)
+        const resolved = getComputedStyle(probe).getPropertyValue(prop)
+        probe.remove()
+        return resolved
+      }
+      const bar = getComputedStyle(document.querySelector('#checkBar'))
+      const header = getComputedStyle(document.querySelector('.app-header.top-bar'))
+      return {
+        checkBarBg: bar.backgroundColor,
+        expectedCheckBarBg: sample('background-color', 'var(--yc-plane-review)'),
+        checkBarBorder: bar.borderTopColor,
+        expectedCheckBarBorder: sample('border-top-color', 'var(--yc-line-review)'),
+        headerBg: header.backgroundColor,
+        expectedHeaderBg: sample('background-color', 'var(--yc-plane-chrome)'),
+        canvasBg: sample('background-color', 'var(--yc-plane-canvas)'),
+        headerBlur: header.backdropFilter,
+      }
+    })()`, decodeRecord)
+    expect(surfaces["checkBarBg"]).toBe("rgb(28, 28, 41)")
+    expect(surfaces["checkBarBg"]).toBe(surfaces["expectedCheckBarBg"])
+    expect(surfaces["checkBarBorder"]).toBe("rgb(57, 57, 77)")
+    expect(surfaces["checkBarBorder"]).toBe(surfaces["expectedCheckBarBorder"])
+    expect(surfaces["headerBg"]).toBe(surfaces["expectedHeaderBg"])
+    expect(surfaces["headerBg"]).not.toBe(surfaces["canvasBg"])
+    expect(surfaces["headerBlur"]).toBe("none")
+    expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+  } finally { await page.close() }
+}, 45_000)
+
+const jumpViaScreenIndex = async (page: Page, screen: number) => {
+  await page.evaluate(`(document.querySelector('#opsNav .index-launch') ?? document.querySelector('#checkBar [data-action="screens"]')).click()`)
+  await until(
+    page,
+    `(() => { const d = document.querySelector('#directory'); return Boolean(d && d.open && d.matches(':modal') && d.querySelector('.jump-to[data-screen="${screen}"]')) })()`,
+    `ScreenIndexDialog for #${screen}`,
+    120,
+  )
+  await page.evaluate(`document.querySelector('#directory .jump-to[data-screen="${screen}"]').click()`)
+  await until(
+    page,
+    `document.querySelector('#directory') === null && location.hash === '#screen/${screen}' && Boolean(document.querySelector('#checkBar')?.textContent?.includes('${screen} / 135'))`,
+    `review bar at #${screen}`,
+    160,
+  )
+}
+
+const decodeStandaloneSuite = (value: unknown) => {
+  const row = decodeRecord(value)
+  return {
+    pageVisible: decodeBoolean(row.pageVisible),
+    surfaceVisible: decodeBoolean(row.surfaceVisible),
+    visibleSuites: decodeNumber(row.visibleSuites),
+    activeNav: decodeString(row.activeNav),
+    railVisible: decodeBoolean(row.railVisible),
+    backVisible: decodeBoolean(row.backVisible),
+    opsNavPresent: decodeBoolean(row.opsNavPresent),
+    conversationVisible: decodeBoolean(row.conversationVisible),
+    composerVisible: decodeBoolean(row.composerVisible),
+    companionVisible: decodeBoolean(row.companionVisible),
+    tabsVisible: decodeBoolean(row.tabsVisible),
+    overflowX: decodeBoolean(row.overflowX),
+    surfaceText: decodeString(row.surfaceText),
+  }
+}
+
+const measureStandaloneSuite = (page: Page, group: string, surface: string) => page.evaluate(`(() => {
+  const isVisible = (el) => Boolean(el && !el.closest('[hidden], [inert]') && el.getClientRects().length > 0)
+  const anyVisible = (selector) => [...document.querySelectorAll(selector)].some(isVisible)
+  const section = document.querySelector(${JSON.stringify(`section.preferences[aria-label="${group}"]`)})
+  const target = section?.querySelector(${JSON.stringify(`[data-suite-surface="${surface}"]`)}) ?? null
+  const activeNav = section?.querySelector('nav[aria-label="All pages"] button[aria-current="page"]')?.textContent?.replace(/\\s+/g, ' ').trim() ?? ''
+  return {
+    pageVisible: isVisible(section),
+    surfaceVisible: isVisible(target),
+    visibleSuites: [...document.querySelectorAll('section.preferences')].filter(isVisible).length,
+    activeNav,
+    railVisible: isVisible(section?.querySelector('aside.preferences__rail') ?? null) && (section?.querySelector('aside.preferences__rail')?.getBoundingClientRect().width ?? 0) > 0,
+    backVisible: isVisible(section?.querySelector('button.preferences__back[aria-label="All pages"]') ?? null),
+    opsNavPresent: document.querySelector('#opsNav') !== null,
+    conversationVisible: anyVisible('.conversation-pane'),
+    composerVisible: anyVisible('.composer-resident'),
+    companionVisible: anyVisible('#session-companion-panel'),
+    tabsVisible: anyVisible('.atelier-tabs'),
+    overflowX: document.documentElement.scrollWidth > innerWidth + 1,
+    surfaceText: target?.innerText?.replace(/\\s+/g, ' ').trim() ?? '',
+  }
+})()`, decodeStandaloneSuite)
+
+for (const [width, height, isPhone] of [[1363, 936, false], [375, 812, true]] as const) {
+  test(`screens #70, #88, #94 and #95 open standalone SuitePages with empty states, no duplicate chrome, return to Session and bell shortcut at ${width}px`, async () => {
+    const page = await open(width, height, "", "&gates=none")
+    try {
+      const targets = [
+        { screen: 70, group: "Access & navigation", title: "Notifications inbox", surface: "notifications-inbox", empty: "You're all caught up" },
+        { screen: 88, group: "Decisions & recovery", title: "Team review", surface: "team-review", empty: "Nothing waiting on you." },
+        { screen: 94, group: "Decisions & recovery", title: "Decision history", surface: "decision-history", empty: "No recorded guardrail decisions." },
+        { screen: 95, group: "Decisions & recovery", title: "Skill conflict", surface: "skill-conflict", empty: "No active skills conflict in this Session." },
+      ] as const
+
+      for (const item of targets) {
+        await jumpViaScreenIndex(page, item.screen)
+        await until(
+          page,
+          `Boolean(document.querySelector(${JSON.stringify(`section.preferences[aria-label="${item.group}"] [data-suite-surface="${item.surface}"]`)})?.getClientRects().length)`,
+          `standalone #${item.screen} surface`,
+          120,
+        )
+        const state = await measureStandaloneSuite(page, item.group, item.surface)
+        expect({
+          pageVisible: state.pageVisible,
+          surfaceVisible: state.surfaceVisible,
+          visibleSuites: state.visibleSuites,
+          activeNav: state.activeNav,
+          railVisible: state.railVisible,
+          backVisible: state.backVisible,
+          opsNavPresent: state.opsNavPresent,
+          conversationVisible: state.conversationVisible,
+          composerVisible: state.composerVisible,
+          companionVisible: state.companionVisible,
+          tabsVisible: state.tabsVisible,
+          overflowX: state.overflowX,
+        }).toEqual({
+          pageVisible: true,
+          surfaceVisible: true,
+          visibleSuites: 1,
+          activeNav: item.title,
+          railVisible: !isPhone,
+          backVisible: isPhone,
+          opsNavPresent: false,
+          conversationVisible: false,
+          composerVisible: false,
+          companionVisible: false,
+          tabsVisible: false,
+          overflowX: false,
+        })
+        expect(state.surfaceText).toContain(item.empty)
+        if (item.screen === 70) {
+          expect(await page.evaluate(`document.querySelectorAll('[data-suite-surface="notifications-inbox"] .yc-notification').length`, decodeNumber)).toBe(0)
+          expect(await page.evaluate(`[...document.querySelectorAll('[data-suite-surface="notifications-inbox"] button')].find(b => b.textContent?.trim() === 'Mark all read')?.disabled === true`)).toBe(true)
+        }
+        if (item.screen === 88) {
+          expect(await page.evaluate(`document.querySelectorAll('[data-suite-surface="team-review"] [data-review-row]').length`, decodeNumber)).toBe(0)
+        }
+        if (item.screen === 94) {
+          expect(await page.evaluate(`document.querySelectorAll('[data-suite-surface="decision-history"] [data-guardrail-request]').length`, decodeNumber)).toBe(0)
+        }
+        if (item.screen === 95) {
+          expect(await page.evaluate(`document.querySelectorAll('[data-suite-surface="skill-conflict"] article').length`, decodeNumber)).toBe(0)
+        }
+      }
+
+      await page.evaluate(`document.querySelector('#checkBar [data-action="exit"]').click()`)
+      await until(
+        page,
+        `!location.hash && document.querySelector('#checkBar') === null && document.querySelector('#opsNav') !== null && Boolean(document.querySelector('.conversation-pane')?.getClientRects().length) && Boolean(document.querySelector('.composer-resident')?.getClientRects().length)`,
+        "return to Session after exiting standalone SuitePages",
+        120,
+      )
+      expect(await page.evaluate(`[...document.querySelectorAll('section.preferences')].filter(el => !el.closest('[hidden], [inert]') && el.getClientRects().length > 0).length`, decodeNumber)).toBe(0)
+
+      await page.evaluate(`document.querySelector('.yc-notification-center__trigger').click()`)
+      await until(page, `document.querySelector('.yc-notification-panel') !== null && document.querySelector('.yc-notification-center__trigger')?.getAttribute('aria-expanded') === 'true'`, "bell popover shortcut")
+      expect(await page.evaluate(`Boolean(document.querySelector('.conversation-pane')?.getClientRects().length) && document.querySelector('[data-suite-surface="notifications-inbox"]') === null`)).toBe(true)
+      await page.pressEscape()
+      await until(page, `document.querySelector('.yc-notification-panel') === null`, "bell popover closes on Escape")
+      expect(await page.evaluate(`window.remoteMutationReport()`)).toEqual([])
+    } finally {
+      await page.close()
+    }
+  }, 60_000)
+
+  test(`screens #70, #88, #94 and #95 show live scoped data, return to Session, preserve Review/bell shortcuts and isolate other Sessions at ${width}px`, async () => {
+    const page = await browser.openPage()
+    try {
+      await page.setViewport(width, height)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&review=1&grades=1&skillConflict=1&sessionView=focus&details=folded`)
+      await until(
+        page,
+        `typeof window.remoteStatus === 'function' && document.querySelector('#opsNav .index-launch') !== null && document.querySelector('.top-bar__review[aria-label="Open Review"]') !== null`,
+        "live workspace with review and status controls",
+        320,
+      )
+
+      await page.evaluate(`window.remoteStatus([], ['ses_fixture'])`)
+      await until(page, `document.querySelector('.yc-notification-center__badge') !== null`, "live notification badge")
+
+      await jumpViaScreenIndex(page, 88)
+      await until(page, `document.querySelectorAll('[data-suite-surface="team-review"] [data-review-row]').length >= 5`, "live Team review rows")
+      const reviewPage = await measureStandaloneSuite(page, "Decisions & recovery", "team-review")
+      expect([reviewPage.pageVisible, reviewPage.surfaceVisible, reviewPage.opsNavPresent, reviewPage.conversationVisible, reviewPage.overflowX]).toEqual([true, true, false, false, false])
+      await page.evaluate(`document.querySelector('[data-suite-surface="team-review"] [data-review-row="rvw_delete"]').click()`)
+      await until(page, `Boolean(document.querySelector('[data-suite-surface="team-review"] [data-review-item="rvw_delete"]')?.getClientRects().length)`, "selected review item detail")
+
+      await jumpViaScreenIndex(page, 94)
+      await until(page, `document.querySelectorAll('[data-suite-surface="decision-history"] [data-guardrail-request]').length >= 2`, "live Decision history rows")
+      const historyPage = await measureStandaloneSuite(page, "Decisions & recovery", "decision-history")
+      expect([historyPage.pageVisible, historyPage.surfaceVisible, historyPage.opsNavPresent, historyPage.conversationVisible, historyPage.overflowX]).toEqual([true, true, false, false, false])
+      expect(await page.evaluate(`[...document.querySelectorAll('[data-suite-surface="decision-history"] [data-guardrail-request]')].map(el => el.getAttribute('data-guardrail-request'))`, decodeArray(decodeString))).toEqual(["grq_graded", "grq_legacy"])
+
+      await jumpViaScreenIndex(page, 95)
+      await until(page, `document.querySelectorAll('section.preferences[aria-label="Decisions & recovery"] [data-suite-surface="skill-conflict"] .skill-conflict__option').length === 2`, "live standalone Skill conflict pair")
+      const conflictPage = await measureStandaloneSuite(page, "Decisions & recovery", "skill-conflict")
+      expect([conflictPage.pageVisible, conflictPage.surfaceVisible, conflictPage.opsNavPresent, conflictPage.conversationVisible, conflictPage.companionVisible, conflictPage.overflowX]).toEqual([true, true, false, false, false, false])
+      expect(conflictPage.activeNav).toBe("Skill conflict")
+      expect(await page.evaluate(`[...document.querySelectorAll('[data-suite-surface="skill-conflict"] .skill-conflict__option')].map(el => ({
+        id: el.getAttribute('data-skill-id'),
+        sourceKind: el.querySelector('.skill-conflict__source')?.getAttribute('data-skill-source'),
+        sourceLabel: el.querySelector('.skill-conflict__source')?.textContent?.trim(),
+        instructions: el.querySelector('pre')?.textContent?.trim(),
+      }))`)).toEqual([
+        { id: "project:release", sourceKind: "project", sourceLabel: "Project", instructions: "Run project release checklist and sign checksums." },
+        { id: "global:release", sourceKind: "global", sourceLabel: "Global", instructions: "Run personal release checklist without workspace gates." },
+      ])
+
+      await page.evaluate(`[...document.querySelectorAll('[data-suite-surface="skill-conflict"] [data-skill-id="project:release"] button')].find(b => b.textContent?.trim() === 'Keep project:release').click()`)
+      await until(page, `Boolean(document.querySelector('[data-suite-surface="skill-conflict"]')?.innerText?.includes('Kept project:release for this Session.')) && Boolean(document.querySelector('[data-suite-surface="skill-conflict"]')?.innerText?.includes('No active skills conflict in this Session.'))`, "Skill conflict resolved via Keep")
+      expect(await page.evaluate(`window.remoteMutationReport().filter(item => item.operation === 'session.resolveSkillConflict')`)).toEqual([
+        { operation: "session.resolveSkillConflict", input: { sessionID: "ses_fixture", winner: "project:release", loser: "global:release" } },
+      ])
+      expect(await page.evaluate(`document.querySelectorAll('[data-suite-surface="skill-conflict"] article').length`, decodeNumber)).toBe(0)
+
+      await page.evaluate(`window.remoteSkillConflictFixture.seed('ses_fixture'); [...document.querySelectorAll('[data-suite-surface="skill-conflict"] button')].find(b => b.textContent?.trim() === 'Refresh skills').click()`)
+      await until(page, `document.querySelectorAll('[data-suite-surface="skill-conflict"] .skill-conflict__option').length === 2`, "reseeded Skill conflict pair for stale scope check")
+      await page.evaluate(`window.remoteSkillConflictFixture.holdResolve(); [...document.querySelectorAll('[data-suite-surface="skill-conflict"] [data-skill-id="project:release"] button')].find(b => b.textContent?.trim() === 'Keep project:release').click()`)
+      await until(page, `Boolean(document.querySelector('[data-suite-surface="skill-conflict"]')?.innerText?.includes('Saving choice…'))`, "in-flight Keep request held before scope switch")
+
+      await jumpViaScreenIndex(page, 70)
+      await until(page, `document.querySelectorAll('[data-suite-surface="notifications-inbox"] .yc-notification').length >= 2`, "live Notifications inbox rows")
+      const inboxPage = await measureStandaloneSuite(page, "Access & navigation", "notifications-inbox")
+      expect([inboxPage.pageVisible, inboxPage.surfaceVisible, inboxPage.opsNavPresent, inboxPage.conversationVisible, inboxPage.overflowX]).toEqual([true, true, false, false, false])
+      expect((await page.evaluate(`[...document.querySelectorAll('[data-suite-surface="notifications-inbox"] .yc-notification')].map(el => [el.getAttribute('data-alert-source'), el.getAttribute('data-request-id') ?? '', el.querySelector('.yc-notification__open strong')?.textContent?.trim() ?? '', el.querySelector('.yc-notification__open > span')?.textContent?.trim() ?? ''].join(' | '))`, decodeArray(decodeString))).toSorted()).toEqual([
+        "notice |  | Work finished | Verify provider auth fallback",
+        "request | frm_fixture | Needs your attention | Questions",
+        "request | per_fixture | Needs your attention | shell · bun test *",
+        "request | grq_fixture | Needs your attention | rm -rf build · build",
+        "review | rvw_question | Needs your attention | Which branch should ship?",
+        "review | rvw_delete | Needs your attention | shell · rm -rf <build>",
+        "review | rvw_hosts | Needs your attention | write · /etc/hosts",
+        "review | rvw_permission | Needs your attention | edit · src/remote.ts",
+        "review | rvw_child | Needs your attention | Which changelog section?",
+      ].toSorted())
+      expect(await page.evaluate(`(() => { return [...document.querySelectorAll('[data-suite-surface="notifications-inbox"] [data-session-group]')].every(group => { const times = [...group.querySelectorAll('time')].map(el => Date.parse(el.getAttribute('datetime'))); return times.every((at, index) => index === 0 || times[index - 1] >= at) }) })()`)).toBe(true)
+      expect((await page.evaluate(`[...document.querySelectorAll('[data-suite-surface="notifications-inbox"] [data-session-group]')].map(el => [el.closest('.yc-notification-group').getAttribute('aria-label') === 'Today' ? 'today' : 'earlier', el.getAttribute('data-session-group'), el.getAttribute('data-pending-count'), el.querySelector('.yc-notification-session-title')?.textContent?.trim(), [...el.querySelectorAll('[data-request-id]')].map(row => row.getAttribute('data-request-id')).sort().join(',')].join(' | '))`, decodeArray(decodeString))).toSorted()).toEqual([
+        "earlier | ses_child | 1 | Child | rvw_child",
+        "earlier | ses_fixture | 4 | Stream remote output safely | rvw_delete,rvw_hosts,rvw_permission,rvw_question",
+        "today | ses_fixture | 3 | Stream remote output safely | frm_fixture,grq_fixture,per_fixture",
+      ])
+      expect(await page.evaluate(`[...document.querySelectorAll('[data-suite-surface="notifications-inbox"] button')].find(b => b.textContent?.trim() === 'Mark all read')?.disabled === false`)).toBe(true)
+
+      await page.evaluate(`document.querySelector('[data-suite-surface="notifications-inbox"] [data-session-group="ses_fixture"] [data-request-id="per_fixture"] .yc-notification__open').click()`)
+      await until(
+        page,
+        `Boolean(document.querySelector('.conversation-pane')?.getClientRects().length) && document.querySelector('[data-suite-surface="notifications-inbox"]') === null && document.querySelector('.top-bar__title')?.textContent?.trim() === 'Stream remote output safely'`,
+        "return to Session from Notifications inbox row",
+        160,
+      )
+
+      await page.evaluate(`document.querySelector('.top-bar__review[aria-label="Open Review"]').click()`)
+      await until(page, `Boolean(document.querySelector('#session-companion-panel:not([inert])')?.getClientRects().length) && Boolean(document.querySelector('#session-companion-panel .review-box')?.getClientRects().length)`, "Review shortcut opens companion dock")
+      expect(await page.evaluate(`Boolean(document.querySelector('.conversation-pane')?.getClientRects().length) && document.querySelector('[data-suite-surface="team-review"]') === null`)).toBe(true)
+      await page.pressEscape()
+      await until(page, `!document.querySelector('#session-companion-panel:not([inert])')?.getClientRects().length`, "Review companion dock closes on Escape")
+
+      const bell = await page.evaluate(`(() => { const box = document.querySelector('.yc-notification-center__trigger').getBoundingClientRect(); return [box.left + box.width / 2, box.top + box.height / 2] })()`, decodeArray(decodeNumber))
+      await page.mouse("mouseMoved", bell[0]!, bell[1]!)
+      await page.mouse("mousePressed", bell[0]!, bell[1]!)
+      await page.mouse("mouseReleased", bell[0]!, bell[1]!)
+      await until(page, `document.querySelector('.yc-notification-panel') !== null && document.querySelector('.yc-notification-center__trigger')?.getAttribute('aria-expanded') === 'true'`, "bell shortcut opens popover")
+      await until(page, `document.querySelector('[role="tooltip"]') === null`, "pointer move to the bell dismisses the previous tooltip")
+      await page.pressEscape()
+      await until(page, `document.querySelector('.yc-notification-panel') === null`, "bell popover closes on Escape")
+
+      await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
+      await until(page, `document.querySelector('.overlay--sessions-sheet [data-session-id="ses_running"]') !== null`, "Sessions sheet with secondary Session")
+      await page.evaluate(`document.querySelector('.overlay--sessions-sheet [data-session-id="ses_running"]').click()`)
+      await until(page, `document.querySelector('.overlay--sessions-sheet') === null && document.querySelector('.top-bar__title')?.textContent?.trim() === 'Verify provider auth fallback'`, "switched to secondary Session")
+
+      await jumpViaScreenIndex(page, 88)
+      await until(page, `Boolean(document.querySelector('[data-suite-surface="team-review"]')?.innerText?.includes('Nothing waiting on you.'))`, "scoped empty Team review on secondary Session")
+      expect(await page.evaluate(`document.querySelectorAll('[data-suite-surface="team-review"] [data-review-row]').length`, decodeNumber)).toBe(0)
+
+      await jumpViaScreenIndex(page, 94)
+      await until(page, `Boolean(document.querySelector('[data-suite-surface="decision-history"]')?.innerText?.includes('No recorded guardrail decisions.'))`, "scoped empty Decision history on secondary Session")
+      expect(await page.evaluate(`document.querySelectorAll('[data-suite-surface="decision-history"] [data-guardrail-request]').length`, decodeNumber)).toBe(0)
+
+      await jumpViaScreenIndex(page, 95)
+      await until(page, `Boolean(document.querySelector('[data-suite-surface="skill-conflict"]')?.innerText?.includes('No active skills conflict in this Session.'))`, "scoped empty Skill conflict on secondary Session")
+      expect(await page.evaluate(`document.querySelectorAll('[data-suite-surface="skill-conflict"] article').length`, decodeNumber)).toBe(0)
+      await page.evaluate(`window.remoteSkillConflictFixture.releaseResolve()`)
+      await page.evaluate(`new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))`)
+      expect(await page.evaluate(`Boolean(document.querySelector('[data-suite-surface="skill-conflict"]')?.innerText?.includes('No active skills conflict in this Session.')) && !document.querySelector('[data-suite-surface="skill-conflict"]')?.innerText?.includes('Kept project:release for this Session.') && document.querySelectorAll('[data-suite-surface="skill-conflict"] article').length === 0`)).toBe(true)
+    } finally {
+      await page.close()
+    }
+  }, 60_000)
+}
+
+test("Office presentation switch renders only on wide Office sessions and hides over standalone SuitePages and on phone", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.setViewport(1440, 900)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&sessionView=focus&presentation=office`)
+    await until(page, `Boolean(document.querySelector('.app--office')) && Boolean(document.querySelector('.presentation-switch')?.getClientRects().length)`, "Office presentation switch visible at 1440px")
+
+    for (const [screen, surface] of [[70, "notifications-inbox"], [88, "team-review"], [94, "decision-history"]] as const) {
+      await jumpViaScreenIndex(page, screen)
+      await until(page, `Boolean(document.querySelector('[data-suite-surface="${surface}"]')?.getClientRects().length)`, `suite #${screen} mounted over Office`)
+      expect(await page.evaluate(`Boolean(document.querySelector('.presentation-switch')?.getClientRects().length)`)).toBe(false)
+    }
+
+    await page.evaluate(`document.querySelector('#checkBar [data-action="exit"]').click()`)
+    await until(page, `!location.hash && Boolean(document.querySelector('.presentation-switch')?.getClientRects().length)`, "Office presentation switch restored after exiting SuitePage")
+
+    await page.setViewport(375, 812)
+    await until(page, `!document.querySelector('.presentation-switch')?.getClientRects().length`, "Office presentation switch hidden on phone")
+
+    await page.setViewport(1440, 900)
+    await until(page, `Boolean(document.querySelector('.presentation-switch')?.getClientRects().length)`, "Office presentation switch visible again at 1440px")
+    await page.evaluate(`[...document.querySelectorAll('.presentation-switch button')].find(b => b.textContent?.trim() === 'Conversation')?.click()`)
+    await until(page, `!document.querySelector('.presentation-switch') && Boolean(document.querySelector('.atelier-tabs')?.getClientRects().length)`, "Conversation mode hides switch and restores tabs")
+  } finally {
+    await page.evaluate(`localStorage.removeItem('ycoding.remote.presentation')`)
+    await page.close()
+  }
+}, 45_000)
+
+test("explicit companion dismissal persists across reloads while internal Office/Session closes leave auto-open intact", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.setViewport(1440, 900)
+    const url = `http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&acceptedPreview=1&sessionView=focus&details=folded`
+    const reload = async (step: number) => {
+      await page.evaluate(`window.__companionReloadGuard = ${step}`)
+      await page.navigate(`${url}&reload=${step}`)
+      await until(page, `window.__companionReloadGuard !== ${step} && Boolean(document.querySelector('.conversation-pane')?.getClientRects().length)`, `reloaded conversation step ${step}`)
+    }
+    await page.navigate(url)
+    await page.evaluate(`sessionStorage.removeItem('ycoding.companion.closed.v1'); localStorage.removeItem('ycoding.workspace.display.v3')`)
+    await reload(1)
+    await until(page, `Boolean(document.querySelector('#session-companion-panel:not([inert])')?.getClientRects().length)`, "companion auto-opened at launch")
+
+    await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding-navigate', { detail: 87 }))`)
+    await until(page, `Boolean(document.querySelector('.app--office')) && !document.querySelector('#session-companion-panel:not([inert])')?.getClientRects().length`, "internal Office close hides companion")
+    expect(await page.evaluate(`sessionStorage.getItem('ycoding.companion.closed.v1')`)).toBeNull()
+
+    await reload(2)
+    await until(page, `Boolean(document.querySelector('#session-companion-panel:not([inert])')?.getClientRects().length)`, "companion still auto-opens after internal close")
+
+    await page.evaluate(`document.querySelector('#session-companion-panel [aria-label="Close Session companion"]').click()`)
+    await until(page, `!document.querySelector('#session-companion-panel:not([inert])')?.getClientRects().length`, "explicit companion dismiss closes panel")
+    expect(await page.evaluate(`sessionStorage.getItem('ycoding.companion.closed.v1') !== null`)).toBe(true)
+
+    await reload(3)
+    await Bun.sleep(150)
+    expect(await page.evaluate(`Boolean(document.querySelector('#session-companion-panel:not([inert])')?.getClientRects().length)`)).toBe(false)
+
+    await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding:open-companion', { detail: 'context' }))`)
+    await until(page, `Boolean(document.querySelector('#session-companion-panel:not([inert])')?.getClientRects().length)`, "reopening companion clears explicit dismiss")
+    await reload(4)
+    await until(page, `Boolean(document.querySelector('#session-companion-panel:not([inert])')?.getClientRects().length)`, "companion auto-opens again after reopen cleared close")
+  } finally {
+    await page.evaluate(`sessionStorage.removeItem('ycoding.companion.closed.v1'); localStorage.removeItem('ycoding.remote.presentation')`)
+    await page.close()
+  }
+}, 60_000)
+
+test("cold deep-link activation preserves the audio overlay while disconnect clears it and reconnect does not resurrect it", async () => {
+  const page = await open(1440, 900, "#screen/23")
+  try {
+    await until(
+      page,
+      `window.providerAuthState().activeDeviceID === 'dev_studio' && Boolean(document.querySelector('.meeting-home'))`,
+      "cold deep link overlay preserved after initial device activation",
+    )
+    expect(await page.evaluate(`Boolean(document.querySelector('#checkBar'))`)).toBe(true)
+
+    await page.evaluate(`window.remoteDisconnectDevice()`)
+    await until(
+      page,
+      `window.providerAuthState().activeDeviceID === undefined`,
+      "activeDeviceID cleared on disconnect",
+    )
+    expect(await page.evaluate(`document.querySelector('.meeting-home') === null`)).toBe(true)
+
+    await page.evaluate(`window.remoteConnect('dev_studio')`)
+    await until(
+      page,
+      `window.providerAuthState().activeDeviceID === 'dev_studio'`,
+      "device reconnected after disconnect",
+    )
+    await Bun.sleep(150)
+    expect(await page.evaluate(`document.querySelector('.meeting-home') === null`)).toBe(true)
+  } finally {
+    await page.close()
+  }
 }, 45_000)

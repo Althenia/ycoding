@@ -28,6 +28,13 @@ async fn machine_monitoring_requires_auth_and_rejects_session_scope() {
     assert_eq!(result.data.scope, v5::MonitoringScope::Machine as i32);
     assert!(matches!(result.data.live.state, 1 | 2));
     assert!(result.data.live.observed_at_ms > 0);
+    let later: v5::MonitoringGetResult =
+        success(client.call("monitoring.get", machine(), Vec::new()).await);
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        assert!(result.data.live.rss_bytes.unwrap() > 0);
+        let cpu = later.data.live.cpu_pct.unwrap();
+        assert!(cpu.is_finite() && cpu >= 0.0);
+    }
     assert_eq!(
         result.data.historical.availability,
         v5::MonitoringAvailability::Unavailable as i32

@@ -13,6 +13,7 @@ import {
   sessionChips,
   sessionNeedsAttention,
   sessionCompanionSummary,
+  shouldShowPresentationSwitch,
   remoteSurfaceComposition,
   summarizeSession,
 } from "./shell-model"
@@ -688,7 +689,11 @@ describe("Ledger rail, conversation header and companion wiring", () => {
     expect(bar).toContain('<span class="top-bar__title">{props.switcher.title}</span>')
     expect(bar).toContain("aria-label={`${props.switcher.repository ? `${props.switcher.repository} / ` : \"\"}${props.switcher.title}. Open Sessions and workspace menu")
     expect(source.match(/<PresentationSwitch /g)).toEqual(["<PresentationSwitch "])
-    expect(source).toContain('<Show when={!phoneLayout() && office.presentation() === "office"}><PresentationSwitch ')
+    expect(shouldShowPresentationSwitch({ sessionStatusShown: true, phoneLayout: false, presentation: "office", suitePageActive: false })).toBe(true)
+    expect(shouldShowPresentationSwitch({ sessionStatusShown: true, phoneLayout: false, presentation: "conversation", suitePageActive: false })).toBe(false)
+    expect(shouldShowPresentationSwitch({ sessionStatusShown: true, phoneLayout: true, presentation: "office", suitePageActive: false })).toBe(false)
+    expect(shouldShowPresentationSwitch({ sessionStatusShown: false, phoneLayout: false, presentation: "office", suitePageActive: false })).toBe(false)
+    expect(shouldShowPresentationSwitch({ sessionStatusShown: true, phoneLayout: false, presentation: "office", suitePageActive: true })).toBe(false)
     const css = parseStylesheet("top-bar.css", await Bun.file(new URL("./top-bar.css", import.meta.url)).text())
     expect(declared(css, ".top-bar__title")).toMatchObject({ overflow: "hidden", "text-overflow": "ellipsis" })
   })
@@ -702,7 +707,7 @@ describe("Ledger rail, conversation header and companion wiring", () => {
     expect(companion).toContain("stepDiagnostics={contextWindow()?.stepDiagnostics}")
     expect(companion).not.toContain("contextActions=")
     expect(companion).not.toContain('class="companion__close"')
-    expect(source).toContain('<CompanionPanel title={dockScreen() ? dockTitles[dockScreen()!] : undefined} room={reader} open={teamOpen()} class={teamClass()} ref={(element) => { teamLayer = element }} onClose={closeTeam} onDockSide={(side) => { if (workspaceDisplay().side !== side) updateWorkspaceDisplay({ side }) }}>{teamContent()}</CompanionPanel>')
+    expect(source).toContain('<CompanionPanel title={dockScreen() ? dockTitles[dockScreen()!] : undefined} heading={companionHeading()} room={reader} open={teamOpen()} class={teamClass()} ref={(element) => { teamLayer = element }} onClose={dismissCompanion} onDockSide={(side) => { if (workspaceDisplay().side !== side) updateWorkspaceDisplay({ side }) }}>{teamContent()}</CompanionPanel>')
     const css = await readStylesheet("remote.css")
     expect(declared(css, ".team-control__panel")["border-inline-start"]).toBe("1px solid var(--yc-line-subtle)")
   })

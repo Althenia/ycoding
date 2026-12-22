@@ -60,6 +60,36 @@ export function AtelierViewTabs(props: { readonly value: AtelierView; readonly o
 
 type BoardAnchor = { readonly id: string; readonly offset: number; readonly left: number }
 
+export function initialCanvasPlacement(input: {
+  readonly savedTop: number | undefined
+  readonly autoReveal: boolean
+  readonly hasAnchor: boolean
+  readonly hasQuery: boolean
+}): { readonly scrollTop?: number; readonly pinned: boolean } {
+  if (input.savedTop !== undefined) return { scrollTop: input.savedTop, pinned: false }
+  if (!input.autoReveal && !input.hasAnchor && !input.hasQuery) return { scrollTop: 0, pinned: false }
+  return { pinned: input.autoReveal && !input.hasAnchor && !input.hasQuery }
+}
+
+export function visibleCanvasAnchor<T>(input: {
+  readonly autoReveal: boolean
+  readonly scrollTop: number
+  readonly viewportTop: number
+  readonly viewportBottom: number
+  readonly scrollLeft: number
+  readonly groups: readonly T[]
+  readonly read: (group: T) => { readonly id: string; readonly top: number; readonly bottom: number }
+}): BoardAnchor | undefined {
+  if (!input.autoReveal && input.scrollTop <= 1) return undefined
+  for (const group of input.groups) {
+    const box = input.read(group)
+    if (box.bottom > input.viewportTop && box.top < input.viewportBottom) {
+      return { id: box.id, offset: box.top - input.viewportTop, left: input.scrollLeft }
+    }
+  }
+  return undefined
+}
+
 export function createBoardExplore(scope: () => string) {
   const source = createMemo(scope)
   const anchors = createMemo(on(source, (): { current?: BoardAnchor; unfiltered?: BoardAnchor } => ({})))
@@ -456,10 +486,20 @@ export function CanvasView(props: {
     const top = viewportTop()
     const bottom = target.getBoundingClientRect().bottom
     const groups = [...plane.querySelectorAll<HTMLElement>("[data-group-id]")]
-    const first = groups.find((element) => element.getBoundingClientRect().bottom > top)
     const newest = groups.at(-1)
     const newestBox = newest?.getBoundingClientRect()
-    anchor = first === undefined ? undefined : { id: first.dataset.groupId!, offset: first.getBoundingClientRect().top - top, left: stage?.scrollLeft ?? 0 }
+    anchor = visibleCanvasAnchor({
+      autoReveal: props.autoReveal ?? true,
+      scrollTop: target.scrollTop,
+      viewportTop: top,
+      viewportBottom: bottom,
+      scrollLeft: stage?.scrollLeft ?? 0,
+      groups,
+      read: (element) => {
+        const box = element.getBoundingClientRect()
+        return { id: element.dataset.groupId!, top: box.top, bottom: box.bottom }
+      },
+    })
     explore.remember(anchor)
     const origin = plane.getBoundingClientRect()
     const scale = origin.height / Math.max(1, plane.offsetHeight)
@@ -491,10 +531,15 @@ export function CanvasView(props: {
     if (!positioned) {
       positioned = true
       if (stage) stage.scrollLeft = anchor?.left ?? 0
-      const top = props.position()
+      const placement = initialCanvasPlacement({
+        savedTop: props.position(),
+        autoReveal: props.autoReveal ?? true,
+        hasAnchor: anchor !== undefined,
+        hasQuery: query().length > 0,
+      })
       const target = scroller()
-      if (top !== undefined && target) target.scrollTop = top
-      else pinned = (props.autoReveal ?? true) && !anchor && !query()
+      if (placement.scrollTop !== undefined && target) target.scrollTop = placement.scrollTop
+      pinned = placement.pinned
     }
     if (pinned) revealGroup(newestID())
     else hold()

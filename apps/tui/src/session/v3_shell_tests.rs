@@ -212,10 +212,14 @@ fn t05_scrap_edits_persists_per_workspace_and_returns_to_session() {
     app.apply_settings(Settings::read(Some(settings_file.clone())));
     app.draft.insert("active draft");
     let size = (100, 30);
+    let session_screen = render_text(&app, size);
 
     assert!(matches!(app.run(Command::Scrap), Action::None));
     assert!(matches!(app.modal, Modal::Scrap));
     let empty_screen = render_text(&app, size);
+    let top_bar = session_screen.lines().next().unwrap();
+    assert!(!top_bar.trim().is_empty());
+    assert_eq!(empty_screen.lines().next(), Some(top_bar));
     assert!(empty_screen.contains("Scrap"), "{empty_screen}");
     assert!(
         empty_screen.contains("/workspace/ycoding-v3"),
@@ -388,6 +392,62 @@ fn breakpoints_and_footer_expose_keys_context_and_graphics_toggle() {
 }
 
 #[test]
+fn narrow_footer_drops_idle_approval_before_keys_and_keeps_active_mixed_mode() {
+    let mut app = v3_session_app();
+    app.transcript.info["agent"] = json!("build");
+    app.transcript.info["model"] = json!({"providerID": "test", "id": "test-model"});
+    app.models = vec![json!({"providerID": "test", "id": "test-model", "name": "Test Model"})];
+    app.agents = vec![json!({"id": "build", "name": "Build", "mode": "primary", "hidden": false})];
+    app.autonomy = json!({
+        "revision": 1,
+        "permissions": "manual",
+        "guardrails": "manual",
+        "answers": "manual",
+        "effective": {
+            "permissions": "manual",
+            "guardrails": "manual",
+            "answers": "manual",
+            "execution": "sandboxed"
+        }
+    });
+    let (manual_lines, manual_spots) = atelier::footer(&app, (80, 24), None);
+    let manual_text = manual_lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        manual_spots
+            .iter()
+            .any(|spot| spot.intent == Intent::KeysPane),
+        "default manual 80x24 footer dropped KeysPane: {manual_text:?}"
+    );
+    assert!(
+        manual_spots
+            .iter()
+            .any(|spot| spot.intent == Intent::ToggleGraphics),
+        "default manual 80x24 footer dropped ToggleGraphics: {manual_text:?}"
+    );
+    assert!(
+        !manual_text.contains("Approval: Always Ask"),
+        "{manual_text:?}"
+    );
+
+    app.autonomy["permissions"] = json!("approve_for_me");
+    app.autonomy["effective"]["permissions"] = json!("approve_for_me");
+    let (mixed_lines, _) = atelier::footer(&app, (80, 24), None);
+    let mixed_text = mixed_lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        mixed_text.contains("Approval: Mixed"),
+        "active Mixed 80x24 footer dropped approval state: {mixed_text:?}"
+    );
+}
+
+#[test]
 fn board_lane_collapse_moves_focus_and_steps_only_visible_lanes() {
     let mut app = v3_session_app();
     app.sheets.view = View::Board;
@@ -454,5 +514,222 @@ fn keys_outcome_entries_and_saved_answers_wire_cleanly() {
         app.saved_answers
             .list("ses_v3_shell", "msg_a1", 0, "b1", 1)
             .is_empty()
+    );
+}
+
+fn saved_neon_session_app() -> App {
+    let mut app = v3_session_app();
+    app.transcript
+        .info
+        .as_object_mut()
+        .expect("session info object")
+        .remove("agent");
+    app.transcript.info["model"] = json!({
+        "providerID": "antigravity",
+        "id": "gemini-4-neon",
+        "variant": "low",
+    });
+    app.providers = vec![json!({
+        "id": "antigravity",
+        "name": "Antigravity",
+    })];
+    app.models = vec![json!({
+        "providerID": "antigravity",
+        "id": "gemini-4-neon",
+        "name": "Gemini 4 Neon",
+    })];
+    app.autonomy = json!({
+        "revision": 1,
+        "permissions": "auto",
+        "guardrails": "auto",
+        "answers": "auto",
+        "effective": {
+            "permissions": "auto",
+            "guardrails": "auto",
+            "answers": "auto",
+            "execution": "sandboxed",
+            "deferred": false,
+        }
+    });
+    app
+}
+
+#[test]
+fn dock_footer_preserves_defer_and_controls_for_long_saved_neon_model_at_140x40() {
+    let mut app = saved_neon_session_app();
+    let (lines, spots) = atelier::footer(&app, (140, 40), None);
+    let row = &lines[1].text;
+    assert_eq!(crate::terminal::cell_width(row), 140, "{row:?}");
+    for expected in [
+        "Default agent",
+        "Antigravity/Gemini 4 Neon low",
+        "Approval: Auto",
+        "Sandboxed",
+        "Goal off",
+        "defer off",
+        "gfx:kitty",
+        "usage",
+        "commands",
+        "F1 keys",
+    ] {
+        assert!(row.contains(expected), "missing {expected:?} in {row:?}");
+    }
+    for intent in [
+        Intent::Run(Command::Approval),
+        Intent::Run(Command::GoalToggle),
+        Intent::Run(Command::Defer),
+        Intent::ToggleGraphics,
+        Intent::KeysPane,
+    ] {
+        assert!(
+            spots.iter().any(|spot| spot.intent == intent),
+            "missing hotspot {intent:?} in {row:?}"
+        );
+    }
+
+    app.diagnostics = Some(json!({
+        "context": {"total": 66_000, "limit": 200_000, "percent": 33.0},
+        "cache": {"readReported": true, "hitRatio": 0.62},
+    }));
+    let (telem_lines, telem_spots) = atelier::footer(&app, (140, 40), None);
+    let telem_row = &telem_lines[1].text;
+    assert_eq!(crate::terminal::cell_width(telem_row), 140, "{telem_row:?}");
+    for expected in [
+        "Gemini 4 Neon",
+        "Approval: Auto",
+        "Sandboxed",
+        "ctx 33%",
+        "cache 62%",
+        "Goal off",
+        "defer off",
+        "gfx:kitty",
+        "commands",
+        "F1 keys",
+    ] {
+        assert!(
+            telem_row.contains(expected),
+            "missing {expected:?} in {telem_row:?}"
+        );
+    }
+    assert!(
+        telem_spots
+            .iter()
+            .any(|spot| spot.intent == Intent::Run(Command::Defer)),
+        "missing Defer hotspot with telemetry at 140x40: {telem_row:?}"
+    );
+    assert!(
+        telem_spots
+            .iter()
+            .any(|spot| spot.intent == Intent::KeysPane),
+        "missing KeysPane hotspot with telemetry at 140x40: {telem_row:?}"
+    );
+}
+
+#[test]
+fn compact_80x24_footer_preserves_keys_and_mandatory_safety_with_long_model_labels() {
+    let mut app = saved_neon_session_app();
+    let (auto_lines, auto_spots) = atelier::footer(&app, (80, 24), None);
+    let auto_row = &auto_lines[1].text;
+    assert_eq!(crate::terminal::cell_width(auto_row), 80, "{auto_row:?}");
+    assert!(auto_row.contains("Approval: Auto"), "{auto_row:?}");
+    assert!(auto_row.contains("commands"), "{auto_row:?}");
+    assert!(auto_row.contains("F1 keys"), "{auto_row:?}");
+    assert!(
+        auto_spots
+            .iter()
+            .any(|spot| spot.intent == Intent::KeysPane),
+        "missing KeysPane in 80x24 Auto Neon footer: {auto_row:?}"
+    );
+    assert!(
+        auto_spots
+            .iter()
+            .any(|spot| spot.intent == Intent::Run(Command::Models)),
+        "missing Models hotspot in 80x24 Auto Neon footer: {auto_row:?}"
+    );
+
+    app.autonomy["effective"]["execution"] = json!("full_access");
+    app.diagnostics = Some(json!({
+        "context": {"total": 24_000, "limit": 200_000, "percent": 12.0},
+    }));
+    let (full_lines, full_spots) = atelier::footer(&app, (80, 24), None);
+    let full_row = &full_lines[1].text;
+    assert_eq!(crate::terminal::cell_width(full_row), 80, "{full_row:?}");
+    for expected in [
+        "Approval: Auto",
+        "Full Access",
+        "ctx 12%",
+        "commands",
+        "F1 keys",
+    ] {
+        assert!(
+            full_row.contains(expected),
+            "missing {expected:?} in 80x24 Full Access footer: {full_row:?}"
+        );
+    }
+    for intent in [
+        Intent::Run(Command::Models),
+        Intent::Run(Command::Approval),
+        Intent::Run(Command::Sandbox),
+        Intent::Run(Command::Context),
+        Intent::KeysPane,
+    ] {
+        assert!(
+            full_spots.iter().any(|spot| spot.intent == intent),
+            "missing {intent:?} hotspot in 80x24 Full Access footer: {full_row:?}"
+        );
+    }
+
+    app.autonomy["permissions"] = json!("manual");
+    app.autonomy["effective"]["permissions"] = json!("manual");
+    app.autonomy["goal"] = json!({"status": "active"});
+    app.autonomy["effective"]["deferred"] = json!(true);
+    app.diagnostics = Some(json!({
+        "context": {"total": 170_000, "limit": 200_000, "percent": 85.0},
+    }));
+    let (mixed_lines, mixed_spots) = atelier::footer(&app, (80, 24), None);
+    let mixed_row = &mixed_lines[1].text;
+    assert_eq!(crate::terminal::cell_width(mixed_row), 80, "{mixed_row:?}");
+    for expected in ["Approval: Mixed", "Full Access", "commands", "F1 keys"] {
+        assert!(
+            mixed_row.contains(expected),
+            "missing {expected:?} in 80x24 Mixed Full Access footer: {mixed_row:?}"
+        );
+    }
+    assert!(
+        mixed_spots
+            .iter()
+            .any(|spot| spot.intent == Intent::KeysPane),
+        "missing KeysPane in 80x24 Mixed Full Access footer: {mixed_row:?}"
+    );
+
+    let (mid_lines, mid_spots) = atelier::footer(&app, (100, 30), None);
+    let mid_row = &mid_lines[1].text;
+    assert_eq!(crate::terminal::cell_width(mid_row), 100, "{mid_row:?}");
+    for expected in ["Approval: Mixed", "Full Access", "gfx:kitty", "F1 keys"] {
+        assert!(
+            mid_row.contains(expected),
+            "missing {expected:?} in 100x30 footer: {mid_row:?}"
+        );
+    }
+    assert!(
+        mid_spots
+            .iter()
+            .any(|spot| spot.intent == Intent::ToggleGraphics),
+        "missing ToggleGraphics in 100x30 footer: {mid_row:?}"
+    );
+    assert!(
+        mid_spots.iter().any(|spot| spot.intent == Intent::KeysPane),
+        "missing KeysPane in 100x30 footer: {mid_row:?}"
+    );
+
+    app.updates = crate::updates::Updates::Available("1.2.3".into());
+    let (update_lines, update_spots) = atelier::footer(&app, (32, 20), None);
+    let update_row = &update_lines[1].text;
+    assert!(update_row.contains("/update v1.2.3"), "{update_row:?}");
+    assert!(
+        update_spots
+            .iter()
+            .any(|spot| spot.intent == Intent::Run(Command::Update)),
+        "missing Update hotspot at 32x20: {update_row:?}"
     );
 }

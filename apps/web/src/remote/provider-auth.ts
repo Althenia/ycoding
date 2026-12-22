@@ -23,32 +23,43 @@ export function createProviderAuth(options: {
   const publish = (next: ProviderAuthState) => { if (!disposed && options.current()) { state = next; options.changed(next) } }
   const request = (operation: ProviderAuthOperation, input: Readonly<Record<string, unknown>> = {}) => options.current()
     ? options.request(operation, { target, ...input }) : Promise.resolve<RemoteRequestOutcome>({ status: "unavailable", reason: "not-connected" })
-  const failed = (outcome: RemoteRequestOutcome) => {
+  const failed = (outcome: RemoteRequestOutcome, includeDetail = false) => {
     const unsupported = outcome.status === "failed" && outcome.error.code === "unknown_operation"
     const unknown = outcome.status === "unknown" || outcome.status === "failed" && outcome.error.code === "outcome_unknown"
+    const detail = includeDetail && outcome.status === "failed" && text(outcome.error.message, 512)
+      ? outcome.error.message.trim().replace(/\s+/g, " ")
+      : undefined
+    const unavailable = outcome.status === "unavailable" ? unavailableMessage(outcome.reason) : undefined
     publish({ ...state, phase: state.attempt ? "unknown" : unsupported ? "unsupported" : unknown ? "unknown" : "failed", message: unsupported
       ? "Update YCoding on this machine to connect providers from the web."
       : unknown ? "The machine did not confirm the result. Check status or profiles before trying again; this action was not replayed."
-        : "Provider authentication could not finish. Check the machine connection and try again." })
+        : unavailable
+          ?? (detail ? `Provider authentication could not finish: ${detail}`
+            : "Provider authentication could not finish. Check the machine connection and try again.") })
   }
   const cancel = async (integrationID: string, attemptID: string) => {
-    revision += 1
+    const started = ++revision
     publish({ ...state, phase: "sending" })
     const outcome = await request("provider.auth.cancel", { integrationID, attemptID })
-    if (disposed || !options.current()) return
+    if (disposed || !options.current() || started !== revision) return
     if (outcome.status !== "ok") { failed(outcome); return }
     publish({ phase: "ready", integrations: state.integrations })
   }
   const mutate = async (operation: "provider.auth.key" | "provider.auth.begin" | "provider.auth.complete", input: Readonly<Record<string, unknown>>) => {
     if (disposed || !options.current() || state.phase === "sending" || operation !== "provider.auth.complete" && state.attempt) return
-    revision += 1
+    const started = ++revision
     publish({ ...state, phase: "sending", integrationID: typeof input.integrationID === "string" ? input.integrationID : state.integrationID, message: undefined })
     const outcome = await request(operation, input)
+    if (operation === "provider.auth.begin" && outcome.status === "ok" && disposed) {
+      const attempt = readProviderAuthAttempt(outcome.value)
+      if (attempt && typeof input.integrationID === "string") await cancel(input.integrationID, attempt.attemptID)
+      return
+    }
+    if (started !== revision) return
     if (outcome.status !== "ok") { failed(outcome); return }
     if (operation === "provider.auth.begin") {
       const attempt = readProviderAuthAttempt(outcome.value)
       if (!attempt) { publish({ ...state, phase: "unknown", message: "The machine returned an unreadable attempt. It may still be active; do not start another automatically." }); return }
-      if (disposed) { if (typeof input.integrationID === "string") await cancel(input.integrationID, attempt.attemptID); return }
       publish({ ...state, phase: "pending", attempt })
       return
     }
@@ -80,9 +91,11 @@ export function createProviderAuth(options: {
     load: async () => {
       if (disposed || !options.current() || state.phase === "sending") return
       if (state.attempt) return
+      const started = ++revision
       publish({ ...state, phase: "loading", message: undefined })
       const outcome = await request("provider.auth.list")
-      if (outcome.status !== "ok") { failed(outcome); return }
+      if (started !== revision) return
+      if (outcome.status !== "ok") { failed(outcome, true); return }
       const integrations = readProviderAuthList(outcome.value)
       if (!integrations) { publish({ ...state, phase: "failed", message: "The machine returned an unreadable provider list." }); return }
       publish({ ...state, phase: "ready", integrations, message: undefined })
@@ -102,8 +115,16 @@ export function createProviderAuth(options: {
       publish({ ...state, attempt: status.status === "pending" ? state.attempt : undefined, phase: status.status === "complete" ? "complete" : status.status === "pending" ? "pending" : "failed", message: status.status === "failed" ? status.message ? `Authentication failed: ${status.message}` : "Authentication failed. Try connecting again." : status.status === "expired" ? "Authentication expired. Connect again." : undefined })
     },
     cancel: () => state.attempt && state.integrationID ? cancel(state.integrationID, state.attempt.attemptID) : Promise.resolve(),
-    dispose: () => { disposed = true; if (state.attempt && state.integrationID && state.phase !== "complete") void cancel(state.integrationID, state.attempt.attemptID) },
+    dispose: () => { disposed = true; revision += 1; if (state.attempt && state.integrationID && state.phase !== "complete") void cancel(state.integrationID, state.attempt.attemptID) },
   }
+}
+
+function unavailableMessage(reason: Extract<RemoteRequestOutcome, { status: "unavailable" }>["reason"]): string {
+  if (reason === "in-flight-limit") return "The machine connection is busy with other requests. Try again in a moment."
+  if (reason === "request-limit") return "The machine connection reached its request limit. Try again in a moment."
+  if (reason === "connection-changed") return "The machine connection changed while reading provider authentication. Refresh to try again."
+  if (reason === "cancelled") return "The provider authentication request was cancelled before finishing."
+  return "Provider authentication could not finish because the machine is not connected. Reconnect and try again."
 }
 
 function record(value: unknown): value is Record<string, unknown> { return typeof value === "object" && value !== null && !Array.isArray(value) }

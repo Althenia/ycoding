@@ -149,6 +149,11 @@ export function ProjectHomeView(props: {
       <p>{inboxCurrent() && inbox().length > 0 ? "Review the pending requests in Inbox." : outcome() ? "Review acceptance in the Master conversation." : "Discuss the next outcome in the Master conversation."}</p>
       <div class="project-actions">
         <ProjectConversationAction data={data} project={props.project} />
+        <button type="button" class="button button--ghost button--small" onClick={(event) => {
+          const section = event.currentTarget.closest(".project-home")?.querySelector<HTMLElement>('[data-section="inbox"]')
+          section?.scrollIntoView({ block: "nearest" })
+          section?.querySelector<HTMLElement>("button, [tabindex]")?.focus({ preventScroll: true })
+        }}>Inbox</button>
         <Show when={props.onNavigateSection}>{(go) => <>
           <button type="button" class="button button--ghost button--small" onClick={() => go()("sessions")}>Members</button>
           <button type="button" class="button button--ghost button--small" onClick={() => go()("settings")}>Settings</button>
@@ -188,7 +193,7 @@ export function ProjectHomeView(props: {
         {(entry) => <><strong>{entry().key}</strong><p>{entry().value}</p><p class="project-home__meta">Revision {entry().revision}<Show when={entry().workID}>{(id) => <> · Work {id()}</>}</Show><Show when={entry().supersedes !== undefined}> · Supersedes revision {entry().supersedes}</Show></p></>}
       </HomeRows>
     </HomeSection>
-    <HomeSection title="Context" kind="context">
+    <HomeSection title="Project context" kind="context">
       <Show when={snapshot()}>{(entry) => <dl class="project-home__facts">
         <div><dt>Source</dt><dd>Runtime Project publication</dd></div>
         <Show when={props.deviceID}>{(id) => <div><dt>Machine</dt><dd>{id()}</dd></div>}</Show>

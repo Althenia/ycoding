@@ -20,7 +20,23 @@ beforeAll(async () => {
   for (let attempt = 0; attempt < 60 && !(await ready()); attempt += 1) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start the remote fixture server")
   browser = await launchBrowser(browserPath, 2048, 1366)
-})
+  const warm = await browser.openPage()
+  try {
+    await warm.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/machine`)
+    let warmed = false
+    for (let attempt = 0; attempt < 300; attempt += 1) {
+      warmed = await warm.evaluate(
+        "Boolean(document.querySelector('.app--settings .route-panel:not([inert]) .settings')) && document.body.innerText.includes('Keep machine awake')",
+        decodeBoolean,
+      ).catch(() => false)
+      if (warmed) break
+      await Bun.sleep(100)
+    }
+    if (!warmed) throw new Error("Timed out warming up the remote fixture server")
+  } finally {
+    await warm.close()
+  }
+}, 60_000)
 
 afterAll(async () => {
   await browser?.close()
@@ -452,21 +468,23 @@ describe("remote shell layout", () => {
         expect(await page.evaluate(`document.querySelector(${JSON.stringify(selector + ' .loading-placeholder--session')})?.getBoundingClientRect().height >= 64 && document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
         if (view === "sessions") expect(await page.evaluate(`(() => {
           const head = document.querySelector('.sessions-page .page-head')
+          const toolbar = document.querySelector('.sessions-page .sessions-page__toolbar')
           const skeleton = document.querySelector('.sessions-results .loading-placeholder__shape')
           const heading = document.querySelector('.sessions-page__title')
-          if (!(head instanceof HTMLElement) || !(skeleton instanceof HTMLElement) || !(heading instanceof HTMLElement)) return false
+          if (!(head instanceof HTMLElement) || !(toolbar instanceof HTMLElement) || !(skeleton instanceof HTMLElement) || !(heading instanceof HTMLElement)) return false
           const headBox = head.getBoundingClientRect()
+          const toolbarBox = toolbar.getBoundingClientRect()
           const skeletonBox = skeleton.getBoundingClientRect()
           const headingBox = heading.getBoundingClientRect()
           const between = [...document.querySelectorAll('.sessions-page *')].some((node) => {
-            if (!(node instanceof HTMLElement) || node === head || head.contains(node) || node.contains(skeleton)) return false
+            if (!(node instanceof HTMLElement) || node === head || head.contains(node) || node.contains(skeleton) || node.matches('input,select,textarea,.sessions-page__toolbar button.new-session__trigger[aria-label]')) return false
             const box = node.getBoundingClientRect()
             if (box.height < 24 || box.bottom <= headBox.bottom + 1 || box.top >= skeletonBox.top - 1) return false
             const style = getComputedStyle(node)
             const bordered = [style.borderTopWidth, style.borderRightWidth, style.borderBottomWidth, style.borderLeftWidth].some((width, index) => parseFloat(width) > 0 && [style.borderTopStyle, style.borderRightStyle, style.borderBottomStyle, style.borderLeftStyle][index] !== 'none')
             return bordered && !(node.innerText || '').trim()
           })
-          return !between && headingBox.top >= headBox.bottom - 1 && skeletonBox.top >= headingBox.bottom - 1
+          return !between && toolbar.contains(heading) && toolbarBox.top >= headBox.bottom - 1 && headingBox.top >= headBox.bottom - 1 && skeletonBox.top >= toolbarBox.bottom - 1 && skeletonBox.top >= headingBox.bottom - 1
         })()`), "Sessions header sits cleanly above the workspace heading and loading skeleton").toBe(true)
         for (let attempt = 0; attempt < 20 && await page.evaluate(`Number(getComputedStyle(document.querySelector(${JSON.stringify(selector + ' .loading-placeholder__shape')})).opacity)`, decodeNumber) < 0.9; attempt += 1) await Bun.sleep(25)
         await Bun.write(new URL(`../../../.cache/tmp/shell-loading-${view}-${width}x${height}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))

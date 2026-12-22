@@ -1,8 +1,25 @@
 import { describe, expect, test } from "bun:test"
 import { declarationsWhere, readStylesheet } from "../../styles/css-rules"
 import { NOTICE_WINDOW } from "../notifications"
-import { enqueueToasts, groupActionableAlertsBySession, groupNotifications, isNotificationResolved, isNotificationUnread, noticeCenterView, notificationAge, notificationTurnTarget, newlyAddedNotifications, systemAlertsView, type NotificationItemState } from "./notifications"
+import {
+  enqueueToasts,
+  groupActionableAlertsBySession,
+  groupNotifications,
+  isNotificationResolved,
+  isNotificationUnread,
+  joinActionableNotifications,
+  loadReadAlertKeys,
+  noticeCenterView,
+  notificationAge,
+  notificationReadKey,
+  notificationTurnTarget,
+  newlyAddedNotifications,
+  saveReadAlertKeys,
+  systemAlertsView,
+  type NotificationItemState,
+} from "./notifications"
 import type { RemoteNotificationView } from "../notifications"
+import type { SessionView } from "../projection"
 
 test("Atelier notifications use a serif sheet title and bare open rows without removing the unread badge", async () => {
   const sheet = await readStylesheet("../remote/ui/notifications.css")
@@ -164,4 +181,193 @@ test("attention groups never combine devices or treat resolved alerts as pending
   const second = { ...notice("b", today - 1), deviceID: "device-b" }
   const groups = groupActionableAlertsBySession([first, second, { ...first, id: "resolved", resolved: true }])
   expect(groups.map(group => group.items.map(item => item.id))).toEqual([["a"], ["b"]])
+})
+
+describe("joinActionableNotifications and persisted read state (#70)", () => {
+  const baseView = (overrides: Partial<SessionView> = {}): SessionView => ({
+    id: "ses_alpha",
+    title: "Alpha",
+    location: "/repo",
+    status: "idle",
+    messages: [],
+    requests: [],
+    todos: [],
+    ...overrides,
+  } as SessionView)
+
+  test("joins pending reviews and requests with notices without double-counting matching device+session notices", () => {
+    const view = baseView({
+      review: {
+        status: "ready",
+        items: [
+          {
+            kind: "guardrail",
+            itemID: "rvw_1",
+            sessionID: "ses_alpha",
+            rootSessionID: "ses_alpha",
+            sessionTitle: "Alpha",
+            created: today - 1_000,
+            reason: "defer_entry",
+            action: "shell",
+            resources: ["cat <(printf ONE)"],
+            ruleIDs: ["shell-substitution-and-redirection"],
+            detail: "Requires review",
+          },
+          {
+            kind: "guardrail",
+            itemID: "rvw_2",
+            sessionID: "ses_alpha",
+            rootSessionID: "ses_alpha",
+            sessionTitle: "Alpha",
+            created: today - 2_000,
+            reason: "defer_entry",
+            action: "shell",
+            resources: ["cat <(printf TWO)"],
+            ruleIDs: ["shell-substitution-and-redirection"],
+            detail: "Requires review",
+          },
+        ],
+      },
+      requests: [
+        {
+          kind: "guardrail",
+          id: "req_live_dup",
+          sessionID: "ses_alpha",
+          action: "shell",
+          resources: ["cat <(printf ONE)"],
+          ruleIDs: ["shell-substitution-and-redirection"],
+          reason: "Requires review",
+          metadata: { messageID: "msg_101" },
+          askedAt: today - 900,
+        },
+      ],
+    })
+    const notices: NotificationItemState[] = [
+      { ...notice("101", today - 500), deviceID: "dev_1", sessionID: "ses_alpha", synced: true },
+      { ...notice("102", today - 400), deviceID: "dev_1", sessionID: "ses_alpha", category: "agent-completed", synced: true },
+      { ...notice("103", today - 300), deviceID: "dev_2", sessionID: "ses_alpha", synced: true },
+    ]
+    const joined = joinActionableNotifications({
+      notices,
+      view,
+      activeDeviceID: "dev_1",
+      now: today,
+    })
+    const groups = groupActionableAlertsBySession(joined)
+    expect(groups.map((g) => ({ sessionID: g.sessionID, deviceID: g.items[0]?.deviceID, count: g.count }))).toEqual([
+      { sessionID: "ses_alpha", deviceID: "dev_2", count: 1 },
+      { sessionID: "ses_alpha", deviceID: "dev_1", count: 2 },
+    ])
+    expect(joined.filter((item) => item.category === "agent-completed").map((item) => item.id)).toEqual(["102"])
+    expect(joined.find((item) => item.reviewItemID === "rvw_1")?.messageID).toBe("msg_101")
+    const sync = { status: "ready", total: 3, loaded: 3, hidden: 0, loadingMore: false, message: undefined } as const
+    expect(noticeCenterView(sync, joined).unread).toBe(4)
+  })
+
+  test("extracts recovery tool messageID for turn target and drops row once resolved elsewhere", () => {
+    const viewWithRecovery = baseView({
+      review: {
+        status: "ready",
+        items: [
+          {
+            kind: "recovery",
+            itemID: "rvw_rec_1",
+            sessionID: "ses_alpha",
+            rootSessionID: "ses_alpha",
+            sessionTitle: "Alpha",
+            created: today - 1_500,
+            reason: "restart",
+            tools: [{ messageID: "msg_rec_9", callID: "call_9", name: "shell" }],
+          },
+        ],
+      },
+    })
+    const joined = joinActionableNotifications({ notices: [], view: viewWithRecovery, activeDeviceID: "dev_1", now: today })
+    expect(joined.length).toBe(1)
+    expect(notificationTurnTarget(joined[0]!)).toEqual({ sessionID: "ses_alpha", turnID: "msg_rec_9" })
+
+    const afterResolve = joinActionableNotifications({ notices: [], view: baseView({ review: { status: "ready", items: [] } }), activeDeviceID: "dev_1", now: today })
+    expect(afterResolve).toEqual([])
+  })
+
+  test("persists read keys separately from resolution and caps storage to 200 entries", () => {
+    const store = new Map<string, string>()
+    const storage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => { store.set(key, value) },
+    }
+    const readKey = notificationReadKey({ id: "review:rvw_1", deviceID: "dev_1", sessionID: "ses_alpha", reviewItemID: "rvw_1" })
+    saveReadAlertKeys(new Set([readKey]), storage)
+    const reloaded = loadReadAlertKeys(storage)
+    expect(reloaded.has(readKey)).toBe(true)
+
+    const view = baseView({
+      review: {
+        status: "ready",
+        items: [
+          {
+            kind: "permission",
+            itemID: "rvw_1",
+            sessionID: "ses_alpha",
+            rootSessionID: "ses_alpha",
+            sessionTitle: "Alpha",
+            created: today - 1_000,
+            reason: "defer_entry",
+            action: "shell",
+            resources: ["echo hi"],
+          },
+          {
+            kind: "permission",
+            itemID: "rvw_2",
+            sessionID: "ses_alpha",
+            rootSessionID: "ses_alpha",
+            sessionTitle: "Alpha",
+            created: today - 2_000,
+            reason: "defer_entry",
+            action: "shell",
+            resources: ["echo two"],
+          },
+        ],
+      },
+    })
+    const joined = joinActionableNotifications({ notices: [], view, activeDeviceID: "dev_1", readKeys: reloaded, now: today })
+    const group = groupActionableAlertsBySession(joined)[0]!
+    expect(group.count).toBe(2)
+    expect(group.unreadCount).toBe(1)
+    expect(isNotificationUnread(joined.find((item) => item.reviewItemID === "rvw_1")!)).toBe(false)
+    expect(isNotificationResolved(joined.find((item) => item.reviewItemID === "rvw_1")!)).toBe(false)
+    expect(isNotificationUnread(joined.find((item) => item.reviewItemID === "rvw_2")!)).toBe(true)
+
+    const many = new Set(Array.from({ length: 225 }, (_, i) => `k_${i}`))
+    saveReadAlertKeys(many, storage)
+    const capped = loadReadAlertKeys(storage)
+    expect(capped.size).toBe(200)
+    expect(capped.has("k_0")).toBe(false)
+    expect(capped.has("k_224")).toBe(true)
+  })
+
+  test("shell.tsx wires onOpenTurn across NotificationCenter, NotificationsInboxPage, and ToastLayer after navigateToSession", async () => {
+    const shell = await Bun.file(new URL("shell.tsx", import.meta.url)).text()
+    expect(shell).toContain("const openTurn = (sessionID: string, turnID: string) => {")
+    const openTurnBlock = shell.slice(shell.indexOf("const openTurn = (sessionID: string, turnID: string) => {"), shell.indexOf("const openTurn = (sessionID: string, turnID: string) => {") + 400)
+    const navigateIndex = openTurnBlock.indexOf("navigateToSession(sessionID)")
+    const rememberIndex = openTurnBlock.indexOf("atelier.remember(sessionID, { anchor: { top: 0, key: turnID } })")
+    expect(navigateIndex).toBeGreaterThan(-1)
+    expect(rememberIndex).toBeGreaterThan(navigateIndex)
+    expect(openTurnBlock).toContain('atelier.set("focus", true)')
+    expect(openTurnBlock).toContain('office.present("conversation")')
+
+    const notificationCenters = shell.match(/<NotificationCenter\b[^>]*>/g) ?? []
+    expect(notificationCenters.length).toBe(2)
+    for (const tag of notificationCenters) {
+      expect(tag).toContain("onOpenSession={openSession}")
+      expect(tag).toContain("onOpenTurn={openTurn}")
+    }
+    const inbox = shell.match(/<NotificationsInboxPage\b[^>]*>/s)?.[0] ?? ""
+    expect(inbox).toContain("onOpenSession={openSession}")
+    expect(inbox).toContain("onOpenTurn={openTurn}")
+    const toast = shell.match(/<ToastLayer\b[^>]*>/s)?.[0] ?? ""
+    expect(toast).toContain("onOpenSession={openSession}")
+    expect(toast).toContain("onOpenTurn={openTurn}")
+  })
 })

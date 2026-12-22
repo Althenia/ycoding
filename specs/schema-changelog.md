@@ -2,6 +2,15 @@
 
 Status: **Historical pre-release compatibility ledger.** Older entries retain the names and behavior that were accurate when written; current contracts live in Protocol, Schema, Core, and the indexed specifications.
 
+## 2026-12-21: Guardrail decision actor attribution (`decidedBy`)
+
+- Extend `Guardrail.DecidedBy` (`PublicEvent_guardrail_replied_data_decidedBy` and new `Guardrail_DecidedBy` in `protocol/ycoding/v5/session.proto`) with `manual` (2) and `coordinator` (3) alongside `decision-model` (1). Add optional `decidedBy` to durable `session.guardrail.decided.1` (`SessionLogItemValue55_data`, tag 16) and `Guardrail.Status.decisions[]` (`Guardrail_Status_decisionsItem`, tag 12).
+- Core records `decidedBy: "manual"` once for client manual replies (including `reject`, atomically with `session.guardrail.approved.1` on `always`), `decidedBy: "decision-model"` for decision-model settlements, and `decidedBy: "coordinator"` alongside `actor: "coordinator"` for coordinator reconsiderations (with legacy `actor: "coordinator"` read fallback when `decidedBy` is absent). Auto-rule settlements, unknown/legacy records without `decidedBy` or `actor: "coordinator"`, cancellations, and unattested Native Dots replies omit `decidedBy`. Additive only. Regenerate the TypeScript bindings and handshake vectors from Protocol.
+
+## 2026-12-21: Remote provider profile kind, status, and refresh failure message
+
+- Add optional `kind` (`Connector_AuthInfo_profilesItem_kind`: `oauth` | `key`, tag 3), optional `status` (`Connector_AuthInfo_profilesItem_status`: `connected` | `expired` | `refresh_failed`, tag 4), and optional `message` (`LosslessString`, tag 5, `utf16_max: 2048`) to `Connector_AuthInfo_profilesItem` (`provider.auth.list`). Servers populate exact known `kind` and `status` without guessing defaults and attach the control-sanitized, 2048-unit-bounded refresh failure `message` only for `refresh_failed` profiles (omitted when blank after sanitization and never populated for non-refresh local diagnostics). Additive only. Regenerate the TypeScript bindings and handshake vectors from Protocol.
+
 ## 2026-12-08: Language-server update event
 
 - Add the public ephemeral event `lsp.updated` (PublicEvent tag 155, `PublicEvent_lsp_updated`) with empty data and the Location `Ref`. Core publishes it when a Location's language-server set, health or diagnostics change; clients re-read. Additive only. Regenerate the TypeScript bindings and handshake vectors from Protocol.

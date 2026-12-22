@@ -153,6 +153,7 @@
   .companion :is(.team-view__tabs button[aria-selected="true"], .review-box__list button[aria-pressed="true"]) { border-block-end: 1px solid Highlight; }
 }
 
+.review-box[data-suite-surface="team-review"] { container: team-panel / inline-size; min-inline-size: 0; }
 .review-box__layout { display: grid; gap: var(--yc-space-3); min-inline-size: 0; }
 .review-box__list { display: grid; gap: var(--yc-space-1); max-block-size: 50dvh; overflow: auto; margin: 0; padding: 0; list-style: none; }
 .review-box__list button { display: grid; gap: var(--yc-space-1); inline-size: 100%; min-block-size: var(--yc-hit-min); padding: var(--yc-space-3); border: 0; border-radius: var(--yc-radius-control); background: transparent; color: var(--yc-ink); text-align: start; overflow-wrap: anywhere; }

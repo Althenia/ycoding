@@ -188,6 +188,32 @@ test("#135 arranges 4 cards across at 1363x936 and preserves draft and All pages
   }
 }, 45_000)
 
+test("#135 keeps all 4 swatch cards on one row at 950x816 without pushing the specimen card below y=408", async () => {
+  const page = await openComponentScreen(135, 950, 816)
+  try {
+    const tablet = await page.evaluate(`(() => {
+      const swatches = [...document.querySelectorAll('[data-component-state="135"] .component-state__swatch')]
+      const rects = swatches.map((el) => el.getBoundingClientRect())
+      const bars = [...document.querySelectorAll('[data-component-state="135"] .component-state__swatch-bar')]
+      const surface = document.querySelector('[data-component-state="135"] .component-state__surface')
+      return {
+        overflowX: document.documentElement.scrollWidth - window.innerWidth,
+        count: rects.length,
+        oneRow: rects.length === 4 && rects.every((r) => Math.abs(r.top - rects[0].top) <= 1),
+        minBarHeight: bars.length ? Math.min(...bars.map((el) => Math.round(el.getBoundingClientRect().height))) : 0,
+        surfaceTop: surface ? Math.round(surface.getBoundingClientRect().top) : 9999,
+      }
+    })()`, decodeRecord)
+    expect(decodeNumber(tablet.overflowX)).toBeLessThanOrEqual(1)
+    expect(decodeNumber(tablet.count)).toBe(4)
+    expect(decodeBoolean(tablet.oneRow)).toBe(true)
+    expect(Math.abs(decodeNumber(tablet.minBarHeight) - 50)).toBeLessThanOrEqual(2)
+    expect(decodeNumber(tablet.surfaceTop)).toBeLessThan(408)
+  } finally {
+    await page.close()
+  }
+}, 45_000)
+
 test("#130-134 use 39px action heights, vertical #131 selector stack, and inline #134 composer spacing without overlap", async () => {
   const page = await openComponentScreen(131, 1363, 936)
   try {

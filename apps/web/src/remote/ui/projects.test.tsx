@@ -6,8 +6,13 @@ import {
   ProjectsPage,
   applyProjectScreenTarget,
   projectDirectoryTarget,
+  reconcileProjectSettingsDraft,
+  resolveCommandScopeSelection,
   resolveCreatedProjectTarget,
   resolveProjectScreenEvent,
+  resolveProjectSelectionID,
+  shouldOfferDetachUndo,
+  submitProjectCreate,
   type ProjectsData,
 } from "./projects"
 import { ProjectHomeView } from "./project-home"
@@ -129,7 +134,7 @@ test("the selected Project starts with outcomes, not execution or member managem
     summary: { id: project.id, name: project.name, revision: project.revision, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: project.members.length, settings: project.settings },
   }])} />)
   const sectionTitles = [...html.matchAll(/<h3\b[^>]*>([^<]+)<\/h3>/g)].map((match) => match[1]?.replaceAll("&amp;", "&"))
-  expect(sectionTitles).toEqual(["Outcome", "Next", "Inbox", "Priorities & blocks", "Responsibilities", "Verified results", "Recorded decisions", "Context"])
+  expect(sectionTitles).toEqual(["Outcome", "Next", "Inbox", "Priorities & blocks", "Responsibilities", "Verified results", "Recorded decisions", "Project context"])
   expect(html).toContain("Open Master conversation")
   expect(html).toContain('aria-label="Open session Member to review"')
   expect(html).not.toContain("Capacity &amp; activity")
@@ -352,7 +357,7 @@ test("Screen 83 ProjectHomeView exposes Members, Settings, and Open board shortc
     />
   ))
   const sectionTitles = [...html.matchAll(/<h3\b[^>]*>([^<]+)<\/h3>/g)].map((match) => match[1]?.replaceAll("&amp;", "&"))
-  expect(sectionTitles).toEqual(["Outcome", "Next", "Inbox", "Priorities & blocks", "Responsibilities", "Verified results", "Recorded decisions", "Context"])
+  expect(sectionTitles).toEqual(["Outcome", "Next", "Inbox", "Priorities & blocks", "Responsibilities", "Verified results", "Recorded decisions", "Project context"])
   expect(html).toContain("Members")
   expect(html).toContain("Settings")
   expect(html).toContain("Open board")
@@ -478,6 +483,147 @@ test("resolveProjectScreenEvent distinguishes 07 overview from 83 Project Home a
     pendingTab: "execution",
   })
   expect(resolveProjectScreenEvent(88, undefined, "cgrp_a")).toBeUndefined()
+})
+
+test("ProjectsPage keeps #83-86 selection local instead of rewriting URL via onSelectProject", () => {
+  const projectB: ProjectDetail = {
+    ...project,
+    id: "cgrp_beta",
+    name: "Beta",
+    master: { ...project.master, sessionID: "ses_master_beta", title: "Beta Lead" },
+    members: [],
+  }
+  const groups = new Map<string, ProjectDetail>([
+    [project.id, project],
+    [projectB.id, projectB],
+  ])
+
+  for (const isPhone of [false, true]) {
+    expect(resolveProjectSelectionID({
+      propProjectID: projectB.id,
+      activeSelectionID: project.id,
+      closingInspectionID: undefined,
+      createdProjectID: undefined,
+      dataReady: true,
+      isPhone,
+      groups,
+    })).toBe(projectB.id)
+    expect(resolveProjectSelectionID({
+      propProjectID: "cgrp_stale",
+      activeSelectionID: projectB.id,
+      closingInspectionID: undefined,
+      createdProjectID: undefined,
+      dataReady: true,
+      isPhone,
+      groups,
+    })).toBe(projectB.id)
+    expect(resolveProjectSelectionID({
+      propProjectID: undefined,
+      activeSelectionID: projectB.id,
+      closingInspectionID: undefined,
+      createdProjectID: undefined,
+      dataReady: true,
+      isPhone,
+      groups,
+    })).toBe(projectB.id)
+  }
+  expect(resolveProjectSelectionID({
+    propProjectID: "cgrp_pending",
+    activeSelectionID: project.id,
+    closingInspectionID: undefined,
+    createdProjectID: undefined,
+    dataReady: false,
+    isPhone: false,
+    groups,
+  })).toBe("cgrp_pending")
+  expect(resolveProjectSelectionID({
+    propProjectID: "cgrp_stale",
+    activeSelectionID: "cgrp_other_device",
+    closingInspectionID: undefined,
+    createdProjectID: undefined,
+    dataReady: true,
+    isPhone: false,
+    groups,
+  })).toBe("cgrp_stale")
+
+  for (const [screen, tab] of [[83, "home"], [84, "sessions"], [85, "settings"], [86, "execution"]] as const) {
+    expect(resolveProjectScreenEvent(screen, undefined, project.id)).toEqual({
+      kind: "detail",
+      selectProjectID: project.id,
+      selection: { id: project.id, tab },
+    })
+    expect(resolveProjectScreenEvent(screen, projectB.id, project.id)).toEqual({
+      kind: "detail",
+      selection: { id: projectB.id, tab },
+    })
+  }
+
+  const bundles = [project, projectB].map((detail) => ({
+    detail,
+    summary: {
+      id: detail.id,
+      name: detail.name,
+      revision: detail.revision,
+      active: detail.active,
+      created: detail.created,
+      updated: detail.updated,
+      masterSessionID: detail.master.sessionID,
+      memberCount: detail.members.length,
+      settings: detail.settings,
+    },
+  }))
+  const client = new QueryClient()
+  const remoteStub = {
+    scope: () => undefined,
+    state: () => ({ notificationFilter: { scope: "all" as const } }),
+    store: { queryClient: client, setNotificationFilter: () => true },
+    queries: {
+      swarmBoard: () => ({
+        queryKey: ["swarm-board-ssr"],
+        enabled: false,
+        queryFn: async () => { throw new Error("SSR test does not fetch swarm board") },
+      }),
+    },
+  }
+  const selectCalls: Array<{ readonly id: string | undefined; readonly replace: boolean | undefined }> = []
+  const onSelectProject = (id: string | undefined, replace?: boolean) => {
+    selectCalls.push({ id, replace })
+  }
+  const data = projectData(bundles, true, undefined, remoteStub as unknown as ProjectsData["remote"])
+
+  const explicitHtml = renderToString(() => (
+    <ProjectsPage data={data} projectID={projectB.id} initialTab="settings" onSelectProject={onSelectProject} />
+  ))
+  expect(explicitHtml).toContain("<h1>Project settings</h1>")
+  expect(explicitHtml).toContain("Beta")
+
+  const staleHtml = renderToString(() => (
+    <ProjectsPage data={data} projectID="cgrp_stale" onSelectProject={onSelectProject} />
+  ))
+  expect(staleHtml).toContain("project-empty")
+  expect(staleHtml).not.toContain("<h1>Project Home</h1>")
+
+  const overviewHtml = renderToString(() => (
+    <ProjectsPage data={data} onSelectProject={onSelectProject} />
+  ))
+  expect(overviewHtml).toContain("<h1>Projects</h1>")
+  expect(overviewHtml).toContain("Sample")
+  expect(overviewHtml).toContain("Beta")
+  expect(selectCalls).toEqual([])
+})
+
+test("ProjectsPage clears local selection and pendingTab on close, leave with undefined projectID, and rail open", async () => {
+  const source = await Bun.file(new URL("projects.tsx", import.meta.url)).text()
+  const closeBody = source.slice(source.indexOf("const closeInspection = () => {"), source.indexOf("const openInspection ="))
+  expect(closeBody).toContain("setPendingTab(undefined)")
+  expect(closeBody).toContain("setActiveSelection(undefined)")
+  expect(closeBody).toContain("setCreatedProject(undefined)")
+  const activeEffect = source.slice(source.indexOf("createEffect(on(() => props.active,"), source.indexOf("resolveProjectScreenEvent(event.detail"))
+  expect(activeEffect).toContain("previous === true && active === false && props.projectID === undefined")
+  expect(activeEffect).toContain("setPendingTab(undefined)")
+  expect(activeEffect).toContain("setActiveSelection(undefined)")
+  const railClick = source.slice(source.indexOf("class=\"button button--ghost button--small\" onClick={() => {"), source.indexOf(">Project Home</button>"))
+  expect(railClick).toContain("setPendingTab(undefined)")
 })
 
 test("Screens 83-86 render distinct page headings when a project is open in ProjectDetails", () => {
@@ -697,7 +843,7 @@ test("projects.css spans Recorded decisions full width at 1280px, wraps project-
   expect(css).toMatch(/@media \(max-width:767px\)[^@]*\.projects-metrics\s*\{[^}]*repeat\(2/)
 })
 
-test("Screen 82 CreateProject renders Name, Workspace, Master, and an optional inert Outcome textarea", () => {
+test("Screen 82 CreateProject renders start-aligned compact form with collapsed Workspace and Master session disclosures", () => {
   const client = new QueryClient()
   const remoteStub = {
     scope: () => undefined,
@@ -716,14 +862,35 @@ test("Screen 82 CreateProject renders Name, Workspace, Master, and an optional i
       projectID={undefined}
     />
   ))
-  expect(html).toContain("<span>1</span>Name")
-  expect(html).toContain("<span>2</span>Workspace")
-  expect(html).toContain("<span>3</span>Master")
-  expect(html).toContain("<span>4</span>Outcome")
+  expect(html).toContain("Project coordination")
+  expect(html).toContain(">New project</h1>")
+  expect(html).toContain(">Name<")
+  expect(html).toContain(">Outcome<")
+  expect(html).toContain(">Workspace<")
+  expect(html).toContain(">Master session<")
+  expect(html).toContain("project-create__outcome")
+  expect(html).toContain('rows="1"')
+  expect(html).toContain("From Master session")
+  expect(html).toContain("Existing session")
+  expect(html).not.toMatch(/<details[^>]*class="[^"]*project-field--disclosure[^"]*"[^>]*\sopen(?:=|[\s>])/)
+  expect(html).not.toContain("<span>1</span>Name")
+  expect(html).not.toContain("<span>2</span>Workspace")
+  expect(html).not.toContain("<span>3</span>Master")
+  expect(html).not.toContain("<span>4</span>Outcome")
+  expect(html).not.toContain("project-create__summary")
+  expect(html).not.toContain("Project draft")
+  expect(html).not.toContain("project-create__primary")
+  expect(html).not.toContain("Name it, set an optional outcome")
+  expect(html).toContain('maxlength="120"')
   expect(html).toContain('maxlength="2000"')
   expect(html).toContain("Does not create a task, Goal, permission, or prompt")
   expect(html).not.toContain("Not supported on project creation")
+  expect(html).toContain("Cancel")
   expect(html).toContain("Create project")
+  expect(html.indexOf("Name")).toBeLessThan(html.indexOf("Outcome"))
+  expect(html.indexOf("Outcome")).toBeLessThan(html.indexOf("Workspace"))
+  expect(html.indexOf("Workspace")).toBeLessThan(html.indexOf("Master session"))
+  expect(html.indexOf("Create project")).toBeLessThan(html.indexOf("Cancel"))
 })
 
 test("ProjectHomeView shows persisted project.outcome without replacing continuity outcome", () => {
@@ -778,4 +945,256 @@ test("ProjectHomeView shows persisted project.outcome without replacing continui
   expect(withBoth).toContain("User outcome metadata")
   expect(withBoth).toContain("Continuity objective")
   expect(withBoth).toContain("All checks green")
+})
+
+test("submitProjectCreate routes once on incidental hydration and ignores stale workspace, form, or device changes", async () => {
+  const createdProject: ProjectDetail = { ...project, id: "cgrp_created", name: "Created" }
+  const makeFixture = (scenario: "hydrate" | "switch-workspace" | "inactive-form" | "switch-device") => {
+    let selectedWorkspaceID: string | undefined = scenario === "hydrate" ? undefined : "ws_a"
+    let deviceID = "dev_1"
+    let creating = true
+    let active = true
+    let pending = false
+    let routedCount = 0
+    let lastRouted: ProjectDetail | undefined
+    let observedCurrent: boolean | undefined
+    const reported: Array<{ reached: boolean; message: string }> = []
+    const data = {
+      remote: {
+        scope: () => ({ deviceID, generation: 1 }),
+        state: () => ({ selectedWorkspaceID }),
+        queries: {
+          changeCoordination: async (
+            _scope: unknown,
+            _operation: unknown,
+            _input: unknown,
+            isCurrent?: () => boolean,
+          ) => {
+            if (scenario === "hydrate") selectedWorkspaceID = "ws_a"
+            if (scenario === "switch-workspace") selectedWorkspaceID = "ws_b"
+            if (scenario === "inactive-form") active = false
+            if (scenario === "switch-device") deviceID = "dev_2"
+            observedCurrent = isCurrent?.()
+            return { reached: true, message: "", project: createdProject }
+          },
+        },
+      },
+      groups: () => [],
+      creating: () => creating,
+      pending: () => pending,
+      setPending: (value: boolean) => { pending = value },
+      setNotice: () => {},
+      setCreating: (value: boolean) => { creating = value },
+      report: (result: { reached: boolean; message: string }) => {
+        reported.push(result)
+        return result.reached
+      },
+    } as unknown as ProjectsData
+    return {
+      data,
+      isActive: () => active,
+      getCreating: () => creating,
+      getRoutedCount: () => routedCount,
+      getLastRouted: () => lastRouted,
+      getObservedCurrent: () => observedCurrent,
+      onCreated: (next: ProjectDetail) => {
+        routedCount += 1
+        lastRouted = next
+      },
+      reported,
+    }
+  }
+
+  const draft = {
+    name: "Created",
+    outcome: "",
+    source: "existing" as const,
+    masterSessionID: project.master.sessionID,
+    path: "",
+    workspace: "",
+    title: "",
+  }
+
+  const hydrated = makeFixture("hydrate")
+  const hydratedResult = await submitProjectCreate(hydrated.data, draft, {
+    onCreated: hydrated.onCreated,
+    isActive: hydrated.isActive,
+  })
+  expect(hydratedResult.status).toBe("created")
+  expect(hydrated.getObservedCurrent()).toBe(true)
+  expect(hydrated.getCreating()).toBe(false)
+  expect(hydrated.getRoutedCount()).toBe(1)
+  expect(hydrated.getLastRouted()?.id).toBe("cgrp_created")
+
+  for (const stale of ["switch-workspace", "inactive-form", "switch-device"] as const) {
+    const fixture = makeFixture(stale)
+    const result = await submitProjectCreate(fixture.data, draft, {
+      onCreated: fixture.onCreated,
+      isActive: fixture.isActive,
+    })
+    expect(result.status).toBe("ignored")
+    expect(fixture.getObservedCurrent()).toBe(false)
+    expect(fixture.getCreating()).toBe(true)
+    expect(fixture.getRoutedCount()).toBe(0)
+    expect(fixture.reported).toEqual([])
+  }
+})
+
+test("resolveProjectSelectionID falls back from stale projectID only to a valid current-device selection", () => {
+  const validGroups = new Map([["cgrp_a", project]])
+  expect(resolveProjectSelectionID({
+    propProjectID: "cgrp_deleted",
+    activeSelectionID: "cgrp_a",
+    closingInspectionID: undefined,
+    createdProjectID: undefined,
+    dataReady: true,
+    isPhone: false,
+    groups: validGroups,
+  })).toBe("cgrp_a")
+
+  expect(resolveProjectSelectionID({
+    propProjectID: "cgrp_deleted",
+    activeSelectionID: "cgrp_other_device",
+    closingInspectionID: undefined,
+    createdProjectID: undefined,
+    dataReady: true,
+    isPhone: false,
+    groups: validGroups,
+  })).toBe("cgrp_deleted")
+
+  expect(resolveProjectSelectionID({
+    propProjectID: "cgrp_a",
+    activeSelectionID: "cgrp_other",
+    closingInspectionID: "cgrp_a",
+    createdProjectID: undefined,
+    dataReady: true,
+    isPhone: true,
+    groups: validGroups,
+  })).toBeUndefined()
+
+  expect(resolveProjectSelectionID({
+    propProjectID: "cgrp_created",
+    activeSelectionID: undefined,
+    closingInspectionID: undefined,
+    createdProjectID: "cgrp_created",
+    dataReady: true,
+    isPhone: false,
+    groups: validGroups,
+  })).toBe("cgrp_created")
+})
+
+test("reconcileProjectSettingsDraft protects dirty fields across refresh and resets on scope change", () => {
+  const kept = reconcileProjectSettingsDraft({
+    sameScope: true,
+    nameDirty: true,
+    concurrencyDirty: true,
+    currentName: "Unsaved project title",
+    currentCapped: true,
+    currentLimit: "4",
+    nextName: "Release train",
+    nextConcurrency: 2,
+  })
+  expect(kept).toEqual({
+    name: "Unsaved project title",
+    capped: true,
+    limit: "4",
+    nameDirty: true,
+    concurrencyDirty: true,
+  })
+
+  const partial = reconcileProjectSettingsDraft({
+    sameScope: true,
+    nameDirty: true,
+    concurrencyDirty: false,
+    currentName: "Unsaved project title",
+    currentCapped: false,
+    currentLimit: "1",
+    nextName: "Release train",
+    nextConcurrency: 3,
+  })
+  expect(partial).toEqual({
+    name: "Unsaved project title",
+    capped: true,
+    limit: "3",
+    nameDirty: true,
+    concurrencyDirty: false,
+  })
+
+  const switched = reconcileProjectSettingsDraft({
+    sameScope: false,
+    nameDirty: true,
+    concurrencyDirty: true,
+    currentName: "Old device draft",
+    currentCapped: true,
+    currentLimit: "9",
+    nextName: "Other device project",
+    nextConcurrency: null,
+  })
+  expect(switched).toEqual({
+    name: "Other device project",
+    capped: false,
+    limit: "1",
+    nameDirty: false,
+    concurrencyDirty: false,
+  })
+})
+
+test("resolveCommandScopeSelection keeps explicit project tab across device scope changes and clears local selections", () => {
+  expect(resolveCommandScopeSelection({
+    current: { id: "cgrp_a", tab: "settings" },
+    propProjectID: "cgrp_a",
+    initialTab: "settings",
+  })).toEqual({ id: "cgrp_a", tab: "settings" })
+
+  expect(resolveCommandScopeSelection({
+    current: { id: "cgrp_a", tab: "settings" },
+    propProjectID: "cgrp_a",
+    initialTab: undefined,
+  })).toEqual({ id: "cgrp_a", tab: "settings" })
+
+  expect(resolveCommandScopeSelection({
+    current: { id: "cgrp_other", tab: "execution" },
+    propProjectID: "cgrp_a",
+    initialTab: "settings",
+  })).toEqual({ id: "cgrp_a", tab: "settings" })
+
+  expect(resolveCommandScopeSelection({
+    current: { id: "cgrp_a", tab: "settings" },
+    propProjectID: undefined,
+    initialTab: undefined,
+  })).toBeUndefined()
+})
+
+test("Screen 84 offers Undo removal after an unconfirmed detach when the refreshed roster shows the member absent", () => {
+  const withoutMember = [{
+    detail: { ...project, members: [] },
+    summary: { id: project.id, name: project.name, revision: 2, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: 0, settings: project.settings },
+  }]
+  const withMember = [{
+    detail: project,
+    summary: { id: project.id, name: project.name, revision: 1, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: 1, settings: project.settings },
+  }]
+  expect(shouldOfferDetachUndo({ reached: true, unconfirmed: false, groups: withMember, projectID: project.id, sessionID: "ses_member" })).toBe(true)
+  expect(shouldOfferDetachUndo({ reached: false, unconfirmed: true, groups: withoutMember, projectID: project.id, sessionID: "ses_member" })).toBe(true)
+  expect(shouldOfferDetachUndo({ reached: false, unconfirmed: true, groups: withMember, projectID: project.id, sessionID: "ses_member" })).toBe(false)
+  expect(shouldOfferDetachUndo({ reached: false, unconfirmed: true, groups: [], projectID: project.id, sessionID: "ses_member" })).toBe(false)
+  expect(shouldOfferDetachUndo({ reached: false, unconfirmed: false, groups: withoutMember, projectID: project.id, sessionID: "ses_member" })).toBe(false)
+})
+
+test("Screen 83 ProjectHomeView renders Project context heading and an Inbox jump action in Next", () => {
+  const data = projectData([{
+    detail: project,
+    summary: { id: project.id, name: project.name, revision: project.revision, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: project.members.length, settings: project.settings },
+  }], true)
+  const html = renderToString(() => (
+    <ProjectHomeView
+      data={data}
+      project={project}
+      enabled
+      onRefresh={() => {}}
+      onNavigateSection={() => {}}
+    />
+  ))
+  expect(html).toContain(">Project context</h3>")
+  expect(html).toContain(">Inbox</button>")
 })

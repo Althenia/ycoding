@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
 import type { FormAnswerView, ReviewItemView, ReviewReason, SessionView } from "../projection"
@@ -13,11 +13,21 @@ import { parseScreenHash } from "./screen-index-model"
 import { createDocumentVisibility } from "./visibility"
 import { formatElapsed } from "./team-model"
 import { DecisionProvenance, GuardrailDecisionRows } from "./decision-grades"
-import { escalationText } from "../decision-grades"
+import { escalationText, type GuardrailDecisionView } from "../decision-grades"
 import { ProjectEscalationNote } from "./project-escalation"
 import { guardrailCommand, guardrailHeader, permissionHeader, recoveryHeader, subagentQuestionHeader, uniqueStrings, withQueuePosition } from "../decision-dock"
 
 type ReviewStatus = NonNullable<SessionView["review"]>["status"]
+export type DecisionHistoryFilter = "all" | "automatic" | "manual"
+
+export function filterDecisionHistory(
+  decisions: readonly GuardrailDecisionView[],
+  filter: DecisionHistoryFilter,
+): readonly GuardrailDecisionView[] {
+  if (filter === "automatic") return decisions.filter((entry) => entry.closed === undefined && entry.decidedBy === "decision-model")
+  if (filter === "manual") return decisions.filter((entry) => entry.closed === undefined && entry.decidedBy === "manual")
+  return decisions
+}
 
 export function reviewItemRevisionKey(item: { readonly itemID: string; readonly kind: string; readonly created: number }): string {
   return JSON.stringify([item.itemID, item.kind, item.created])
@@ -53,7 +63,11 @@ export function reviewClock(active: () => boolean) {
   return now
 }
 
-export function ReviewBox(props: { readonly review: () => SessionView["review"]; readonly onOpenSession: (sessionID: string) => void }): JSX.Element {
+export function ReviewBox(props: {
+  readonly review: () => SessionView["review"]
+  readonly onOpenSession: (sessionID: string) => void
+  readonly screenJump?: () => { readonly screen: number; readonly seq: number } | undefined
+}): JSX.Element {
   const remote = useRemote()
   const items = () => {
     return props.review()?.items ?? []
@@ -103,6 +117,13 @@ export function ReviewBox(props: { readonly review: () => SessionView["review"];
     const screen = parseScreenHash(location.hash)
     if (screen) navigate(screen)
     onCleanup(onScreenEvent(navigate))
+  })
+  let handledJumpSeq = 0
+  createEffect(() => {
+    const pending = props.screenJump?.()
+    if (!pending || pending.seq === handledJumpSeq) return
+    handledJumpSeq = pending.seq
+    navigate(pending.screen)
   })
   createEffect(() => {
     const screen = jump()
@@ -218,6 +239,164 @@ export function ReviewBox(props: { readonly review: () => SessionView["review"];
           </div>
         </div>
       </div>
+    </section>
+  )
+}
+
+export function TeamReviewPage(props: {
+  readonly review: () => SessionView["review"]
+  readonly onOpenSession: (sessionID: string) => void
+  readonly onOpenHistory: () => void
+  readonly onViewDiff?: () => void
+}): JSX.Element {
+  const remote = useRemote()
+  const hasSession = () => remote.state().activeSessionID !== undefined
+  const items = () => props.review()?.items ?? []
+  const failed = () => props.review()?.status === "error"
+  const [selected, setSelected] = createSignal<string>()
+  const [detail, setDetail] = createSignal(false)
+  const now = reviewClock(() => items().length > 0)
+  let list: HTMLUListElement | undefined
+  let backButton: HTMLButtonElement | undefined
+  const row = (id: string) => list?.querySelector<HTMLButtonElement>(`[data-review-row="${CSS.escape(id)}"]`)
+  let selectedIndex = 0
+  const scopeKey = () => `${remote.state().activeDeviceID}:${remote.state().generation}:${remote.state().activeSessionID}`
+  let scope = ""
+  createEffect(() => {
+    const current = scopeKey()
+    if (current === scope) return
+    scope = current
+    setSelected(undefined)
+    setDetail(false)
+  })
+  createEffect(() => {
+    if (selected() && !items().some((item) => item.itemID === selected())) {
+      const next = items()[Math.min(selectedIndex, items().length - 1)]?.itemID
+      setSelected(undefined)
+      setDetail(false)
+      if (next) queueMicrotask(() => row(next)?.focus())
+    }
+  })
+  const back = () => {
+    const id = selected()
+    setDetail(false)
+    queueMicrotask(() => row(id ?? "")?.focus())
+  }
+  const openRow = (id: string, index: number) => {
+    selectedIndex = index
+    setSelected(id)
+    setDetail(true)
+    queueMicrotask(() => {
+      if (backButton?.getClientRects().length) {
+        backButton.focus()
+        return
+      }
+      row(id)?.focus()
+    })
+  }
+  const handleListKeyDown = (event: KeyboardEvent, index: number) => {
+    if (event.defaultPrevented || event.isComposing || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return
+    const entries = items()
+    if (entries.length === 0) return
+    if (event.key === "Enter") {
+      event.preventDefault()
+      const target = entries[index]
+      if (!event.repeat && target) openRow(target.itemID, index)
+      return
+    }
+    let nextIndex = -1
+    if (event.key === "ArrowDown") nextIndex = Math.min(index + 1, entries.length - 1)
+    if (event.key === "ArrowUp") nextIndex = Math.max(index - 1, 0)
+    if (event.key === "Home") nextIndex = 0
+    if (event.key === "End") nextIndex = entries.length - 1
+    if (nextIndex < 0) return
+    event.preventDefault()
+    const target = entries[nextIndex]
+    if (target) row(target.itemID)?.focus()
+  }
+  const handleDetailKeyDown = (event: KeyboardEvent) => {
+    if (event.defaultPrevented || event.isComposing || event.key !== "Escape" || !detail()) return
+    event.preventDefault()
+    event.stopPropagation()
+    back()
+  }
+  return (
+    <section class="requests review-box" data-suite-surface="team-review" aria-label="Team review">
+      <div class="request__actions">
+        <button type="button" class="button button--secondary button--small" onClick={props.onOpenHistory}>Decision history</button>
+        <Show when={props.onViewDiff}>{(openDiff) => <button type="button" class="button button--ghost button--small" data-action="view-diff" onClick={openDiff()}>View diff</button>}</Show>
+        <Show when={items().length > 0}><span class="request__note">{items().length} waiting</span></Show>
+      </div>
+      <Show when={hasSession()} fallback={<p role="status">Select a Session to inspect pending review items.</p>}>
+        <SkillConflict />
+        <Show when={failed()}><p class="request__note" role="alert">Review items could not be loaded. <button type="button" class="button button--secondary button--small" onClick={() => void remote.store.reloadReview()}>Retry</button></p></Show>
+        <Show when={props.review() === undefined}><p role="status">Gathering what needs you…</p></Show>
+        <Show when={props.review()?.status === "unsupported"}><p role="status">Review is unavailable on this machine.</p></Show>
+        <Show when={!failed() && props.review()?.status === "ready" && items().length === 0}><p>Nothing waiting on you.</p></Show>
+        <div class="review-box__layout" classList={{ "review-box__layout--detail": detail() }}>
+          <ul ref={list} class="review-box__list"><For each={items().map((item) => item.itemID)}>{(id, index) => {
+            const item = () => items().find((entry) => entry.itemID === id)
+            return <Show when={item()}>{entry => <li>
+              <button type="button" data-review-row={id} aria-pressed={selected() === id} onKeyDown={event => handleListKeyDown(event, index())} onClick={() => openRow(id, index())}>
+                <strong>{kindLabel[entry().kind]}</strong>
+                <span>{attribution(entry())} · Waiting {formatElapsed(entry().created, now())}</span>
+                <span>{reviewSummary(entry())}</span>
+              </button>
+            </li>}</Show>
+          }}</For></ul>
+          <div class="review-box__details" onKeyDown={handleDetailKeyDown}>
+            <Show when={selected()}><button ref={backButton} type="button" class="button button--secondary button--small review-box__back" onClick={back}>Back to review list</button></Show>
+            <For each={[scopeKey()]}>{() => <For each={items().map((item) => item.itemID)}>{(id) => {
+              const entry = () => items().find((candidate) => candidate.itemID === id)
+              return <Show when={entry()}>{(current) => <div hidden={selected() !== id} inert={selected() !== id}><ReviewItemCard item={current} liveItems={items} reviewStatus={() => props.review()?.status} onOpenSession={props.onOpenSession} /></div>}</Show>
+            }}</For>}</For>
+            <Show when={!selected() && items().length > 0}><p>Select an item to review.</p></Show>
+          </div>
+        </div>
+      </Show>
+    </section>
+  )
+}
+
+export function DecisionHistoryPage(props: {
+  readonly decisions?: () => readonly GuardrailDecisionView[] | undefined
+  readonly onOpenReview: () => void
+}): JSX.Element {
+  const remote = useRemote()
+  const [filter, setFilter] = createSignal<DecisionHistoryFilter>("all")
+  const scopeKey = () => `${remote.state().activeDeviceID}:${remote.state().generation}:${remote.state().activeSessionID}`
+  let scope = ""
+  createEffect(() => {
+    const current = scopeKey()
+    if (current === scope) return
+    scope = current
+    setFilter("all")
+  })
+  const hasSession = () => remote.state().activeSessionID !== undefined
+  const outcomes = () => props.decisions
+    ? props.decisions()
+    : remote.state().view?.id === remote.state().activeSessionID
+      ? remote.state().view?.guardrailDecisions
+      : undefined
+  const automaticCount = createMemo(() => filterDecisionHistory(outcomes() ?? [], "automatic").length)
+  const manualCount = createMemo(() => filterDecisionHistory(outcomes() ?? [], "manual").length)
+  const filtered = createMemo(() => filterDecisionHistory(outcomes() ?? [], filter()))
+  return (
+    <section class="requests review-box" data-suite-surface="decision-history" aria-label="Decision history">
+      <div class="request__actions">
+        <button type="button" class="button button--secondary button--small" onClick={props.onOpenReview}>All requests</button>
+        <button type="button" class="button button--ghost button--small" aria-pressed={filter() === "all"} onClick={() => setFilter("all")}>All ({outcomes()?.length ?? 0})</button>
+        <button type="button" class="button button--ghost button--small" aria-pressed={filter() === "automatic"} onClick={() => setFilter("automatic")}>Automatic ({automaticCount()})</button>
+        <button type="button" class="button button--ghost button--small" aria-pressed={filter() === "manual"} onClick={() => setFilter("manual")}>Manual ({manualCount()})</button>
+      </div>
+      <Show when={hasSession()} fallback={<p role="status">Select a Session to inspect recorded guardrail decisions.</p>}>
+        <p class="request__note">Guardrail decisions for this Session</p>
+        <Show when={outcomes() !== undefined} fallback={<p role="status">Guardrail decisions have not been read yet.</p>}>
+          <Show when={filtered().length > 0} fallback={<p>{outcomes()!.length === 0 ? "No recorded guardrail decisions." : `No ${filter()} guardrail decisions.`}</p>}>
+            <GuardrailDecisionRows decisions={filtered()} />
+          </Show>
+        </Show>
+      </Show>
     </section>
   )
 }

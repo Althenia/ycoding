@@ -61,12 +61,24 @@ Footprint Measure(const fs::path &path) {
 
 Footprint MeasureRoot(const fs::path &root) {
     Footprint total;
-    for (const auto &entry : fs::recursive_directory_iterator(root)) {
-        if (fs::is_regular_file(entry.symlink_status())) {
-            const auto size = Measure(entry.path());
+    std::error_code error;
+    fs::recursive_directory_iterator it(root, error);
+    if (error) {
+        throw IOException("Cannot scan analytics derived store");
+    }
+    for (const fs::recursive_directory_iterator end; !error && it != end; it.increment(error)) {
+        const auto kind = it->symlink_status(error);
+        if (error) {
+            throw IOException("Cannot inspect analytics store entry");
+        }
+        if (fs::is_regular_file(kind)) {
+            const auto size = Measure(it->path());
             total.apparent += size.apparent;
             total.allocated += size.allocated;
         }
+    }
+    if (error) {
+        throw IOException("Cannot scan analytics derived store");
     }
     return total;
 }
@@ -161,16 +173,31 @@ struct Ledger {
             }
             remaining -= bytes;
         };
-        for (const auto &entry : fs::recursive_directory_iterator(root)) {
-            const auto kind = entry.symlink_status();
+        std::error_code error;
+        fs::recursive_directory_iterator it(root, error);
+        if (error) {
+            throw IOException("Cannot scan analytics derived store");
+        }
+        for (const fs::recursive_directory_iterator end; !error && it != end; it.increment(error)) {
+            const auto kind = it->symlink_status(error);
+            if (error) {
+                throw IOException("Cannot inspect analytics store entry");
+            }
             if (fs::is_directory(kind)) {
                 continue;
             }
-            if (!fs::is_regular_file(kind) || fs::hard_link_count(entry.path()) != 1) {
+            if (!fs::is_regular_file(kind)) {
                 throw IOException("Invalid entry in analytics derived store");
             }
-            const auto file = files.find(entry.path());
-            consume(Charge(Measure(entry.path()), file == files.end() ? 0 : file->second->pending));
+            const auto links = fs::hard_link_count(it->path(), error);
+            if (error || links != 1) {
+                throw IOException("Invalid entry in analytics derived store");
+            }
+            const auto file = files.find(it->path());
+            consume(Charge(Measure(it->path()), file == files.end() ? 0 : file->second->pending));
+        }
+        if (error) {
+            throw IOException("Cannot scan analytics derived store");
         }
         for (auto it = detached.begin(); it != detached.end();) {
             if (auto charge = it->lock()) {
@@ -199,7 +226,8 @@ struct Ledger {
     std::shared_ptr<OpenFileCharge> Track(const fs::path &path) {
         for (auto it = files.begin(); it != files.end();) {
             const auto unused = it->second.use_count() == 1;
-            it = unused && (!it->second->pending || !fs::exists(it->first)) ? files.erase(it) : std::next(it);
+            std::error_code error;
+            it = unused && (!it->second->pending || (!fs::exists(it->first, error) && !error)) ? files.erase(it) : std::next(it);
         }
         const auto entry = files.find(path);
         if (entry != files.end()) {
@@ -232,7 +260,11 @@ struct Ledger {
 std::shared_ptr<Ledger> GetLedger(const char *root, uint64_t limit, Observer observer) {
     static std::mutex mutex;
     static std::map<fs::path, std::weak_ptr<Ledger>> ledgers;
-    auto path = fs::canonical(fs::u8path(root));
+    std::error_code error;
+    auto path = fs::canonical(fs::u8path(root), error);
+    if (error) {
+        throw IOException("Cannot resolve analytics derived store path");
+    }
     std::lock_guard<std::mutex> lock(mutex);
     for (auto it = ledgers.begin(); it != ledgers.end();) {
         if (it->second.expired()) {
@@ -283,9 +315,17 @@ public:
             path = ledger->Owned(name);
             std::error_code error;
             const auto kind = fs::symlink_status(path, error);
-            if ((error && error != std::errc::no_such_file_or_directory) ||
-                (fs::exists(kind) && (!fs::is_regular_file(kind) || fs::hard_link_count(path) != 1))) {
+            if (error && error != std::errc::no_such_file_or_directory) {
                 throw IOException("Invalid analytics store file");
+            }
+            if (!error && fs::exists(kind)) {
+                if (!fs::is_regular_file(kind)) {
+                    throw IOException("Invalid analytics store file");
+                }
+                const auto links = fs::hard_link_count(path, error);
+                if (error || links != 1) {
+                    throw IOException("Invalid analytics store file");
+                }
             }
             charge = ledger->Track(path);
         }

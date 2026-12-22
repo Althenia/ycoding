@@ -909,6 +909,34 @@ impl Service {
                             now,
                             decided(&owner, &target.item.item_id, &target.decision),
                         )?;
+                        if let (Decision::Guardrail { reply }, Payload::Guardrail(payload)) =
+                            (&target.decision, &target.item.deferral.payload)
+                        {
+                            review_fold::append(
+                                tx,
+                                &target.root,
+                                "session.guardrail.decided.1",
+                                now,
+                                ObjectEncoder::new()
+                                    .field("sessionID", &target.root)
+                                    .field("reviewSessionID", &owner)
+                                    .field("requestID", &payload.request_id)
+                                    .field("reply", reply)
+                                    .optional(
+                                        "decidedBy",
+                                        &target
+                                            .native
+                                            .is_none()
+                                            .then_some(guardrail::DecidedBy::Manual),
+                                    )
+                                    .field("ruleIDs", &payload.rule_ids)
+                                    .optional(
+                                        "source",
+                                        &guardrail_source(&target.item.deferral.origin),
+                                    )
+                                    .finish(),
+                            )?;
+                        }
                     }
                     if let Some((id, input, decided_by)) = &rejection {
                         crate::model_incident::record::rejection(tx, id, input, decided_by)?;
@@ -1725,6 +1753,21 @@ fn rejected(
         model_incident::DecidedBy::decode(&JsonValue::String("client".into()))
             .expect("client decider"),
     ))
+}
+
+fn guardrail_source(origin: &Origin) -> Option<guardrail::Source> {
+    match origin {
+        Origin::Tool {
+            message_id,
+            call_id,
+        } => Some(guardrail::Source::Assistant(
+            ycoding_schema::tool_invocation::AssistantSource {
+                message_id: message_id.clone(),
+                call_id: call_id.clone(),
+            },
+        )),
+        _ => None,
+    }
 }
 
 fn guardrail_incident(

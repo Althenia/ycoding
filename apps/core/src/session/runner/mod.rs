@@ -135,6 +135,8 @@ struct Work {
     reroutable: std::sync::atomic::AtomicBool,
     spend_limited: std::sync::atomic::AtomicBool,
     auth_rejected: std::sync::atomic::AtomicBool,
+    unknown_tool: std::sync::atomic::AtomicBool,
+    known_tool_call: std::sync::atomic::AtomicBool,
     text_only: bool,
     start_snapshot: Option<ycoding_schema::snapshot::Id>,
     queue: publication::Queue,
@@ -180,6 +182,8 @@ impl Work {
             reroutable: std::sync::atomic::AtomicBool::new(false),
             spend_limited: std::sync::atomic::AtomicBool::new(false),
             auth_rejected: std::sync::atomic::AtomicBool::new(false),
+            unknown_tool: std::sync::atomic::AtomicBool::new(false),
+            known_tool_call: std::sync::atomic::AtomicBool::new(false),
             text_only,
             start_snapshot,
             queue: publication::Queue::default(),
@@ -1711,7 +1715,9 @@ impl Local {
         let mut step = 1u64;
         let mut force = request.force;
         let mut recovery = false;
-        let mut recovery_used = false;
+        let mut recovery_attempts = 0u8;
+        let mut recovery_problem: Option<unfinished_ending::Problem> = None;
+        let mut recovery_delay_ms: Option<u64> = None;
         let mut continuation = false;
         let mut user_reply_pending = false;
         let mut overflow = None;
@@ -2237,7 +2243,9 @@ impl Local {
                 if step_input == react::StepInput::Work || !continuation {
                     step = 1;
                     recovery = false;
-                    recovery_used = false;
+                    recovery_attempts = 0;
+                    recovery_problem = None;
+                    recovery_delay_ms = None;
                 }
                 if local
                     .read_session(&session.id, |store, id| {
@@ -3016,7 +3024,75 @@ impl Local {
                     prepared.messages.insert(index, marker);
                 }
             }
-            let text_only = recovery
+            if let Some(delay) = recovery_delay_ms.take() {
+                let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
+                let wake_sub = services
+                    .events
+                    .subscribe_durable_only(
+                        crate::event_feed::Scope::Session(session.id.clone()),
+                        None,
+                        move || {
+                            let _ = wake_tx.try_send(());
+                        },
+                    )
+                    .ok();
+                let mut steered = local
+                    .read_session(&session.id, |store, id| {
+                        Ok(store.pending_list(id)?.iter().any(|pending| {
+                            pending
+                                .delivery
+                                .as_ref()
+                                .and_then(|delivery| delivery.as_str())
+                                == Some("steer")
+                        }))
+                    })
+                    .await?;
+                if !steered {
+                    let mut cancellation = request.cancellation.clone();
+                    let wake_fut = async {
+                        loop {
+                            if wake_rx.recv().await.is_err() {
+                                futures_util::future::pending::<()>().await;
+                            }
+                            if local
+                                .read_session(&session.id, |store, id| {
+                                    Ok(store.pending_list(id)?.iter().any(|pending| {
+                                        pending
+                                            .delivery
+                                            .as_ref()
+                                            .and_then(|delivery| delivery.as_str())
+                                            == Some("steer")
+                                    }))
+                                })
+                                .await
+                                .unwrap_or(false)
+                            {
+                                break;
+                            }
+                        }
+                    };
+                    futures_util::select! {
+                        () = services.clock.sleep(delay).fuse() => {}
+                        () = wake_fut.fuse() => {
+                            steered = true;
+                        }
+                        reason = cancellation.cancelled().fuse() => {
+                            return Err(Error::Interrupted(reason));
+                        }
+                    }
+                }
+                drop(wake_sub);
+                if steered {
+                    recovery = false;
+                    recovery_attempts = 0;
+                    recovery_problem = None;
+                    recovery_delay_ms = None;
+                    drop(step_guard.take());
+                    continue;
+                }
+            }
+            let text_only = (recovery
+                && recovery_attempts >= unfinished_ending::MAX_RECOVERY_ATTEMPTS)
                 || agent
                     .steps
                     .as_ref()
@@ -3106,10 +3182,12 @@ impl Local {
                 prepared.tool_choice = Some(llm::ToolChoice::None);
             }
             if recovery {
+                let instruction =
+                    unfinished_ending::recovery_instruction(recovery_attempts, recovery_problem);
                 let mut request = if prepared.model.route.protocol.id() == "anthropic-messages" {
-                    llm::Message::system(unfinished_ending::RECOVERY_REQUEST)
+                    llm::Message::system(instruction)
                 } else {
-                    llm::Message::context(unfinished_ending::RECOVERY_REQUEST)
+                    llm::Message::context(instruction)
                 };
                 request.volatile = true;
                 prepared.messages.push(request);
@@ -3930,7 +4008,7 @@ impl Local {
                 work.queue.clone(),
             )
             .with_live_draft(work.live_draft.clone());
-            publisher.reject_local_tools = recovery;
+            publisher.reject_local_tools = recovery && text_only;
             publisher.scoped_context =
                 tracked.project.is_some() || (session.parent_id.is_some() && recalled);
             if replay_opportunity {
@@ -4038,6 +4116,8 @@ impl Local {
                 );
             }
             let mut observed_finish = publisher.settlement.as_ref().map(|finish| finish.reason);
+            let step_problem: Option<unfinished_ending::Problem>;
+            let tool_input_exhausted: bool;
             match result {
                 Err(failure) => {
                     let mut failure = failure;
@@ -4241,24 +4321,67 @@ impl Local {
                         AttemptEnd::Finished => None,
                         AttemptEnd::RefreshProject => unreachable!("handled above"),
                     };
-                    if malformed.is_some()
-                        || (observed_finish == Some(llm::FinishReason::ToolCalls)
-                            && !publisher.continuation
-                            && !publisher.has_tool_call()
-                            && !publisher.rejected_local_tool)
-                    {
+                    let tool_without_call = observed_finish == Some(llm::FinishReason::ToolCalls)
+                        && !publisher.continuation
+                        && !publisher.has_tool_call()
+                        && !publisher.rejected_local_tool;
+                    if malformed.is_some() || tool_without_call {
                         observed_finish = Some(llm::FinishReason::Incomplete);
                     }
-                    let failure = malformed.or_else(|| {
-                        unfinished_ending::step_error(
-                            observed_finish,
-                            publisher.assistant_text,
-                            publisher.continuation,
-                            recovery,
-                            publisher.rejected_local_tool,
-                        )
-                        .map(|message| error("provider.invalid-output", message))
-                    });
+                    let unknown_tool = work.unknown_tool.load(std::sync::atomic::Ordering::Acquire);
+                    let known_tool_call = work
+                        .known_tool_call
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    let only_malformed_tool =
+                        publisher.tool_input_error && !publisher.has_tool_call();
+                    let only_unknown_tool =
+                        unknown_tool && !known_tool_call && !publisher.tool_input_error;
+                    let only_bad_tool = only_malformed_tool
+                        || only_unknown_tool
+                        || (publisher.tool_input_error && unknown_tool && !known_tool_call);
+                    step_problem = unfinished_ending::classify(
+                        observed_finish,
+                        publisher.assistant_text,
+                        malformed.is_some(),
+                        only_malformed_tool,
+                        only_unknown_tool,
+                        tool_without_call,
+                        text_only && recovery && publisher.rejected_local_tool,
+                    );
+                    tool_input_exhausted = only_bad_tool
+                        && recovery_attempts >= unfinished_ending::MAX_RECOVERY_ATTEMPTS;
+                    let recovery_exhausted = (recovery
+                        && recovery_attempts >= unfinished_ending::MAX_RECOVERY_ATTEMPTS)
+                        || tool_input_exhausted;
+                    let failure = if recovery_exhausted && malformed.is_some() {
+                        Some(error(
+                            "provider.invalid-output",
+                            unfinished_ending::exhausted_message(
+                                unfinished_ending::Problem::MalformedOutput,
+                            ),
+                        ))
+                    } else if tool_input_exhausted {
+                        Some(error(
+                            "provider.invalid-output",
+                            unfinished_ending::exhausted_message(if publisher.tool_input_error {
+                                unfinished_ending::Problem::MalformedToolCall
+                            } else {
+                                unfinished_ending::Problem::UnknownTool
+                            }),
+                        ))
+                    } else {
+                        malformed.or_else(|| {
+                            unfinished_ending::step_error(
+                                observed_finish,
+                                publisher.assistant_text,
+                                publisher.continuation,
+                                recovery_exhausted,
+                                publisher.rejected_local_tool,
+                                step_problem,
+                            )
+                            .map(|message| error("provider.invalid-output", message))
+                        })
+                    };
                     if let Some(failure) = failure {
                         if publisher.rejected_local_tool
                             && observed_finish == Some(llm::FinishReason::Stop)
@@ -4401,9 +4524,9 @@ impl Local {
                     finish: observed_finish,
                     assistant_text: publisher.assistant_text,
                     continuation: publisher.continuation,
-                    recovering: recovery,
+                    recovery_attempts,
                 },
-                recovery_used || quiet_wait,
+                quiet_wait,
             );
             let decision = verdict.decision;
             if let Some(run) = harness.as_mut() {
@@ -4429,9 +4552,44 @@ impl Local {
                 )
                 .await?;
             }
+            let unknown_tool = work.unknown_tool.load(std::sync::atomic::Ordering::Acquire);
+            let known_tool_call = work
+                .known_tool_call
+                .load(std::sync::atomic::Ordering::Acquire);
+            let only_bad_tool = (publisher.tool_input_error && !publisher.has_tool_call())
+                || (unknown_tool && !known_tool_call);
             force = decision != react::Decision::Complete;
             recovery = decision == react::Decision::Recover;
-            recovery_used |= recovery;
+            if recovery {
+                recovery_attempts = recovery_attempts.saturating_add(1);
+                recovery_problem = step_problem;
+                recovery_delay_ms = Some(unfinished_ending::backoff_ms(recovery_attempts));
+            } else if verdict.basis == react::Basis::Answered
+                || quiet_wait
+                || (verdict.basis == react::Basis::ToolResults
+                    && publisher.has_tool_call()
+                    && !publisher.tool_input_error
+                    && !unknown_tool)
+            {
+                recovery_attempts = 0;
+                recovery_problem = None;
+                recovery_delay_ms = None;
+            } else if verdict.basis == react::Basis::ToolResults && only_bad_tool {
+                if tool_input_exhausted {
+                    force = false;
+                    recovery = false;
+                    recovery_delay_ms = None;
+                } else if recovery_attempts < unfinished_ending::MAX_RECOVERY_ATTEMPTS {
+                    recovery = true;
+                    recovery_attempts = recovery_attempts.saturating_add(1);
+                    recovery_problem = Some(if publisher.tool_input_error {
+                        unfinished_ending::Problem::MalformedToolCall
+                    } else {
+                        unfinished_ending::Problem::UnknownTool
+                    });
+                    recovery_delay_ms = Some(unfinished_ending::backoff_ms(recovery_attempts));
+                }
+            }
             continuation = force;
             if !continuation {
                 user_reply_pending = false;
@@ -5008,6 +5166,7 @@ impl Local {
                         let progress_session = session.clone();
                         let progress_assistant = assistant.clone();
                         let progress_call = call.id.clone();
+                        let progress_callback_work = progress_work.clone();
                         let invocations = (call.name.as_str() == Some("execute")).then(|| {
                             Arc::new(publisher::Invocations::new(
                                 store.clone(),
@@ -5050,7 +5209,7 @@ impl Local {
                                 let session = progress_session.clone();
                                 let assistant = progress_assistant.clone();
                                 let call = progress_call.clone();
-                                let work = progress_work.clone();
+                                let work = progress_callback_work.clone();
                                 let activity = progress_activity.clone();
                                 Box::pin(async move {
                                     activity.touch();
@@ -5080,6 +5239,9 @@ impl Local {
                         let invocation = tools
                             .invoke(
                                 call.name.as_str().ok_or_else(|| {
+                                    progress_work
+                                        .unknown_tool
+                                        .store(true, std::sync::atomic::Ordering::Release);
                                     error("tool.unknown", "Tool name is not UTF-8")
                                 })?,
                                 call.input,
@@ -5115,6 +5277,15 @@ impl Local {
                         match result {
                             Ok(settlement) => {
                                 if let Some(failure) = settlement.error {
+                                    if failure.r#type.as_str() == Some("tool.unknown") {
+                                        progress_work
+                                            .unknown_tool
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                    } else {
+                                        progress_work
+                                            .known_tool_call
+                                            .store(true, std::sync::atomic::Ordering::Release);
+                                    }
                                     return publish(
                                         &store,
                                         &session,
@@ -5132,6 +5303,9 @@ impl Local {
                                 let mut output = settlement.output.ok_or_else(|| {
                                     error("tool.execution", "Tool result has no output")
                                 })?;
+                                progress_work
+                                    .known_tool_call
+                                    .store(true, std::sync::atomic::Ordering::Release);
                                 let result = if continuity_read {
                                     let JsonValue::Object(fields) = &output.structured else {
                                         return Err(error("project.context", "Invalid Project continuity response"));

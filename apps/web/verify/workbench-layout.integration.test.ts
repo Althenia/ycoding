@@ -302,3 +302,73 @@ test("the Session companion moves like a workbench panel: docks right, floats, d
     await until(page, `!document.querySelector('#session-companion-panel') || document.querySelector('#session-companion-panel').inert`, "companion closed by Escape")
   } finally { await page.close(); await browser.close() }
 }, 60_000)
+
+test("Sessions dock flips side via direct header button, preserves grip and layout menu, persists across resize, and keeps phone full width", async () => {
+  const flipProfile = mkdtempSync(join(tmpdir(), "ycoding-workbench-flip-"))
+  const browser = await launchBrowser(chrome, 1363, 936, { profile: flipProfile })
+  const page = await browser.openPage()
+  try {
+    await page.setViewport(1363, 936)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&sessionView=focus&details=folded&workbench=keep#screen/4`)
+    await until(page, `!!document.querySelector('#session-companion-panel .quick-dock[data-screen="4"]')`, "Sessions dock open")
+    await settle(page)
+    const controls = await page.evaluate(`(() => {
+      const bar = document.querySelector('#session-companion-panel .reader-panel__bar')
+      const grip = bar?.querySelector('.reader-panel__grip')
+      const menu = bar?.querySelector('.reader-panel__menu-button')
+      const flip = bar?.querySelector('.reader-panel__flip')
+      const close = bar?.querySelector('.reader-panel__collapse')
+      return Boolean(grip && menu && flip && close && flip.compareDocumentPosition(close) & Node.DOCUMENT_POSITION_FOLLOWING)
+    })()`)
+    expect(controls).toBe(true)
+    expect(await page.evaluate(`document.querySelectorAll('#reader-sessions .reader-panel__flip, #reader-changes .reader-panel__flip').length`)).toBe(0)
+    expect(await page.evaluate(`document.querySelector('#session-companion-panel').dataset.edge`)).toBe("right")
+    await page.evaluate(`document.querySelector('#session-companion-panel .reader-panel__flip').click()`)
+    await until(page, `document.querySelector('#session-companion-panel').dataset.edge === 'left'`, "Sessions dock flipped left")
+    await settle(page)
+    expect(await page.evaluate(`Object.keys(localStorage).filter(key => key.startsWith('ycoding.workbench')).map(key => JSON.parse(localStorage.getItem(key)).wide.companion?.edge).join()`)).toBe("left")
+
+    await page.setViewport(950, 816)
+    await settle(page)
+    expect(await page.evaluate(`document.querySelector('#session-companion-panel').dataset.edge`)).toBe("left")
+    await page.evaluate(`document.querySelector('#session-companion-panel .reader-panel__flip').click()`)
+    await until(page, `document.querySelector('#session-companion-panel').dataset.edge === 'right'`, "Sessions dock flipped right at tablet")
+    await settle(page)
+    expect(await page.evaluate(`Object.keys(localStorage).filter(key => key.startsWith('ycoding.workbench')).map(key => JSON.parse(localStorage.getItem(key)).wide.companion?.edge).join()`)).toBe("right")
+
+    await page.setMobileViewport(375, 812)
+    await settle(page)
+    await until(page, `!!document.querySelector('#session-companion-panel .quick-dock[data-screen="4"] header button[aria-label^="Move panel to "]')`, "phone Sessions dock flip button")
+    const phoneBox = await rect(page, "#session-companion-panel")
+    expect(Math.abs(phoneBox.width - 375)).toBeLessThanOrEqual(1)
+    expect(await page.evaluate(`document.documentElement.scrollWidth <= window.innerWidth + 1`)).toBe(true)
+    const phoneOrder = await page.evaluate(`(() => {
+      const header = document.querySelector('#session-companion-panel .quick-dock[data-screen="4"] header')
+      const flip = header?.querySelector('button[aria-label^="Move panel to "]')
+      const close = header?.querySelector('button[aria-label="Close Sessions"]')
+      return Boolean(flip && close && flip.compareDocumentPosition(close) & Node.DOCUMENT_POSITION_FOLLOWING)
+    })()`)
+    expect(phoneOrder).toBe(true)
+    expect(await page.evaluate(`document.querySelector('#session-companion-panel .quick-dock').dataset.dockSide`)).toBe("right")
+    expect(await page.evaluate(`document.querySelector('#session-companion-panel .quick-dock__status')?.textContent?.trim() ?? ''`)).toBe("Panel side set to right")
+
+    await page.evaluate(`document.querySelector('#session-companion-panel .quick-dock header button[aria-label="Move panel to left side"]').click()`)
+    await until(page, `document.querySelector('#session-companion-panel .quick-dock').dataset.dockSide === 'left'`, "phone flipped to left")
+    expect(await page.evaluate(`document.querySelector('#session-companion-panel .quick-dock__status')?.textContent?.trim() ?? ''`)).toBe("Panel side set to left")
+
+    await page.setViewport(1363, 936)
+    await settle(page)
+    await until(page, `document.querySelector('#session-companion-panel')?.dataset.edge === 'left'`, "wide persisted left after phone flip")
+
+    await page.setMobileViewport(375, 812)
+    await settle(page)
+    await until(page, `document.querySelector('#session-companion-panel .quick-dock').dataset.dockSide === 'left'`, "phone retained left after resize")
+    await page.evaluate(`document.querySelector('#session-companion-panel .quick-dock header button[aria-label="Move panel to right side"]').click()`)
+    await until(page, `document.querySelector('#session-companion-panel .quick-dock').dataset.dockSide === 'right'`, "phone flipped back to right")
+    expect(await page.evaluate(`document.querySelector('#session-companion-panel .quick-dock__status')?.textContent?.trim() ?? ''`)).toBe("Panel side set to right")
+
+    await page.setViewport(1363, 936)
+    await settle(page)
+    await until(page, `document.querySelector('#session-companion-panel')?.dataset.edge === 'right'`, "wide persisted right after phone flip")
+  } finally { await page.close(); await browser.close(); rmSync(flipProfile, { recursive: true, force: true }) }
+}, 60_000)

@@ -356,10 +356,16 @@ impl Journey {
         .await
     }
 
-    fn choose(&self, cx: &mut gpui::AsyncApp, choice: Provider, saved: &str) -> Result<(), String> {
-        let source = match choice {
-            Provider::GeminiLive => crate::voice_audio::Source::GeminiLive,
-            Provider::OpenAIRealtime => crate::voice_audio::Source::OpenaiRealtime,
+    fn choose(&self, cx: &mut gpui::AsyncApp, choice: Provider) -> Result<(), String> {
+        let (source, cloud) = match choice {
+            Provider::GeminiLive => (
+                crate::voice_audio::Source::GeminiLive,
+                crate::voice_audio::Cloud::GeminiLive,
+            ),
+            Provider::OpenAIRealtime => (
+                crate::voice_audio::Source::OpenaiRealtime,
+                crate::voice_audio::Cloud::OpenaiRealtime,
+            ),
         };
         for action in [
             super::voice_lab::Action::Open,
@@ -370,13 +376,15 @@ impl Journey {
                 desktop.handle(Action::Voice(voice::Action::Lab(action)), window, cx)
             })?;
         }
-        let file = fs::read_to_string(self.output.join("voice.json"))
+        let reloaded = crate::voice_audio::Prefs::load(&self.output.join("voice.json"))
             .map_err(|error| error.to_string())?;
         check(
             self.update(cx, |desktop, _, _| {
                 desktop.voice.prefs.selection().provider == choice && !desktop.lab_open()
-            })? && file.contains(saved),
-            || format!("Voice provider was not saved as {saved}: {file}"),
+            })? && reloaded.source == source
+                && reloaded.chat == cloud
+                && reloaded.selection().provider == choice,
+            || format!("Voice provider was not persisted as {choice:?}: {reloaded:?}"),
         )
     }
 
@@ -1023,7 +1031,101 @@ impl Journey {
                 format!("{part} shown before voice starts")
             })?;
         }
-        self.choose(cx, Provider::OpenAIRealtime, "openaiRealtime")?;
+        {
+            let mut snapshot = self.fixture.state.borrow_mut();
+            let caps = Arc::make_mut(&mut snapshot)
+                .meeting
+                .capabilities
+                .as_mut()
+                .ok_or("Missing synthetic voice capabilities")?;
+            caps.voice_routes = Some(crate::meeting::VoiceRoutes {
+                revision: Some("c".repeat(64)),
+                choices: vec![
+                    crate::meeting::VoiceRouteChoice {
+                        provider: "google".into(),
+                        label: "studio-key".into(),
+                        model: "gemini-2.5-flash-native-audio".into(),
+                        token: "a".repeat(64),
+                        selected: true,
+                    },
+                    crate::meeting::VoiceRouteChoice {
+                        provider: "openai".into(),
+                        label: "team".into(),
+                        model: "gpt-realtime".into(),
+                        token: "b".repeat(64),
+                        selected: true,
+                    },
+                ],
+            });
+        }
+        self.update(cx, |desktop, window, cx| desktop.refresh(window, cx))?;
+        let offered_with_routes = self.update(cx, |desktop, _, _| {
+            crate::voice_audio::Source::offered(desktop.voice_capabilities())
+        })?;
+        check(
+            offered_with_routes.contains(&crate::voice_audio::Source::GeminiLive)
+                && offered_with_routes.contains(&crate::voice_audio::Source::OpenaiRealtime),
+            || format!("Voice routes did not offer both cloud providers: {offered_with_routes:?}"),
+        )?;
+        self.choose(cx, Provider::OpenAIRealtime)?;
+        let saved_openai = crate::voice_audio::Prefs::load(&self.output.join("voice.json"))
+            .map_err(|error| error.to_string())?;
+        check(
+            saved_openai.source == crate::voice_audio::Source::OpenaiRealtime
+                && saved_openai.chat == crate::voice_audio::Cloud::OpenaiRealtime
+                && saved_openai.route_token.is_some(),
+            || format!("Offered OpenAI Realtime route was not persisted: {saved_openai:?}"),
+        )?;
+        {
+            let mut snapshot = self.fixture.state.borrow_mut();
+            let caps = Arc::make_mut(&mut snapshot)
+                .meeting
+                .capabilities
+                .as_mut()
+                .ok_or("Missing synthetic voice capabilities")?;
+            caps.voice_routes = None;
+        }
+        self.update(cx, |desktop, window, cx| desktop.refresh(window, cx))?;
+        self.choose(cx, Provider::GeminiLive)?;
+        let offered_google_only = self.update(cx, |desktop, _, _| {
+            crate::voice_audio::Source::offered(desktop.voice_capabilities())
+        })?;
+        check(
+            offered_google_only
+                == vec![
+                    crate::voice_audio::Source::Device,
+                    crate::voice_audio::Source::GeminiLive,
+                ],
+            || {
+                format!(
+                    "Unconfigured OpenAI voice provider should not be offered when only google is configured for voice: {offered_google_only:?}"
+                )
+            },
+        )?;
+        for action in [
+            super::voice_lab::Action::Open,
+            super::voice_lab::Action::Source(crate::voice_audio::Source::OpenaiRealtime),
+            super::voice_lab::Action::Save,
+        ] {
+            self.update(cx, |desktop, window, cx| {
+                desktop.handle(Action::Voice(voice::Action::Lab(action)), window, cx)
+            })?;
+        }
+        let after_refusal = crate::voice_audio::Prefs::load(&self.output.join("voice.json"))
+            .map_err(|error| error.to_string())?;
+        check(
+            self.update(cx, |desktop, _, _| {
+                desktop.voice.prefs.selection().provider == Provider::GeminiLive
+                    && !desktop.lab_open()
+            })? && after_refusal.source == crate::voice_audio::Source::GeminiLive
+                && after_refusal.chat == crate::voice_audio::Cloud::GeminiLive
+                && after_refusal.route_token.is_none(),
+            || {
+                format!(
+                    "Unconfigured OpenAI Realtime should be refused when only google is configured for voice: {after_refusal:?}"
+                )
+            },
+        )?;
         self.fixture.check_calls(&[])?;
         let configured = || Call::Start(SESSION_ID.into(), "Gemini Live");
         self.click(cx, "voice-entry")?;
@@ -1131,7 +1233,7 @@ impl Journey {
         })
         .await?;
         self.capture(cx, "06-session-switch", None)?;
-        self.choose(cx, Provider::GeminiLive, "geminiLive")?;
+        self.choose(cx, Provider::GeminiLive)?;
         self.update(cx, |desktop, window, cx| {
             window.focus(&desktop.voice.entry_focus, cx)
         })?;

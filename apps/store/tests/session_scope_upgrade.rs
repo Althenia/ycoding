@@ -191,6 +191,9 @@ fn seed(path: &Path) {
     store.shutdown().unwrap();
     rewrite_sessions(path, |value| {
         let mut value = common::unwrap_framed(&value);
+        assert_eq!(value[0], 2);
+        value[0] = 1;
+        assert_eq!(value.pop(), Some(0));
         assert!(value.ends_with(BOUND));
         value.truncate(value.len() - BOUND.len());
         value
@@ -248,11 +251,13 @@ fn assert_only_sessions_gained_the_bound_scope(before: &Dump, after: &Dump) {
                 let expected = rows
                     .iter()
                     .map(|(key, value)| {
-                        let raw = [value.as_slice(), BOUND].concat();
-                        let (&version, body) = raw.split_first().expect("session record version");
+                        let (version, body) =
+                            ycoding_store::compression::decode_framed(value).unwrap();
+                        assert_eq!(version, 1);
+                        let body = [body.as_ref(), BOUND, &[0]].concat();
                         (
                             key.clone(),
-                            ycoding_store::compression::encode_framed(version, body),
+                            ycoding_store::compression::encode_framed(2, &body),
                         )
                     })
                     .collect::<Vec<_>>();
@@ -338,14 +343,15 @@ fn records_round_trip_each_scope_and_reject_unknown_scopes() {
     for scope in ["bound", "standalone"] {
         let row = session_row("ses_scope_new", Some("dots-executor"), scope);
         let bytes = session::SessionTable::encode(&row).unwrap();
-        assert_eq!(bytes[0] & !0x80, 1);
+        assert_eq!(bytes[0] & !0x80, 2);
         assert_eq!(session::SessionTable::decode(&bytes).unwrap(), row);
     }
     let bound = common::unwrap_framed(
         &session::SessionTable::encode(&session_row("ses_scope_new", None, "bound")).unwrap(),
     );
-    assert!(bound.ends_with(&[[0].as_slice(), BOUND].concat()));
-    assert!(session::SessionTable::decode(&bound[..bound.len() - BOUND.len()]).is_err());
+    let tail = [BOUND, [0].as_slice()].concat();
+    assert!(bound.ends_with(&[[0].as_slice(), tail.as_slice()].concat()));
+    assert!(session::SessionTable::decode(&bound[..bound.len() - tail.len()]).is_err());
     for scope in ["other", "", "Bound"] {
         assert!(session::SessionTable::encode(&session_row("ses_scope_bad", None, scope)).is_err());
     }

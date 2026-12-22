@@ -46,15 +46,17 @@ pub(super) fn panel_for_spec(
             if height != target {
                 window.request_animation_frame();
             }
+            let day_label = format!(
+                "Day {day}: {} invitations, {total} total",
+                plan.daily[index]
+            );
             div()
                 .id(bar_id.clone())
                 .scene_probe(&bar_id)
+                .scene_probe(&format!("{bar_id}={day_label}"))
                 .debug_selector(move || bar_id.clone())
                 .role(gpui::Role::ListItem)
-                .aria_label(format!(
-                    "Day {day}: {} invitations, {total} total",
-                    plan.daily[index]
-                ))
+                .aria_label(day_label)
                 .flex()
                 .flex_col()
                 .flex_1()

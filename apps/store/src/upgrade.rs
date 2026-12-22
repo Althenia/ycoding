@@ -2283,9 +2283,11 @@ mod mcp_events_tests {
             let mut table = write.open_table(definition(SessionTable::NAME)).unwrap();
             let encoded = SessionTable::encode(&owner).unwrap();
             let (version, body) = crate::compression::decode_framed(&encoded).unwrap();
+            assert_eq!(version, 2);
             let mut legacy = Vec::with_capacity(1 + body.len());
-            legacy.push(version);
+            legacy.push(1);
             legacy.extend_from_slice(&body);
+            assert_eq!(legacy.pop(), Some(0));
             assert!(legacy.ends_with(BOUND));
             legacy.truncate(legacy.len() - BOUND.len());
             assert_eq!(legacy.pop(), Some(0));
@@ -2416,11 +2418,12 @@ mod mcp_events_tests {
                     .iter()
                     .map(|(key, value)| {
                         let (version, body) = crate::compression::decode_framed(value).unwrap();
+                        assert_eq!(version, 1);
                         (
                             key.clone(),
                             crate::compression::encode_framed(
-                                version,
-                                &[body.as_ref(), &[0], BOUND].concat(),
+                                2,
+                                &[body.as_ref(), &[0], BOUND, &[0]].concat(),
                             ),
                         )
                     })

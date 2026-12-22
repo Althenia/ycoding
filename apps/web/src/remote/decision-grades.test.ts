@@ -128,3 +128,56 @@ test("decision history retains exact tool and external sources and distinguishes
   expect(readGuardrailDecisions({ data: { decisions: [tool, external, { ...malformed, source: { type: "external", callID: "x" } }] } }, "ses_a"))
     .toEqual([{ ...row, closed: "expired", source: tool.source }, external, malformed])
 })
+
+test("decision maker accepts manual, decision-model and coordinator authoritatively, preserves legacy coordinator actor, and excludes unknown or closed rows", () => {
+  const base = { sessionID: "ses_a", created: 1000, reply: "once" as const }
+  const rows = readGuardrailDecisions({
+    data: {
+      decisions: [
+        { ...base, requestID: "grq_manual", decidedBy: "manual" },
+        { ...base, requestID: "grq_model", decidedBy: "decision-model" },
+        { ...base, requestID: "grq_coord_new", decidedBy: "coordinator" },
+        { ...base, requestID: "grq_coord_legacy", actor: "coordinator" },
+        { ...base, requestID: "grq_auth", decidedBy: "manual", actor: "coordinator" },
+        { ...base, requestID: "grq_unknown", decidedBy: "human" },
+        { ...base, requestID: "grq_expired", reply: "reject", reason: "expired", decidedBy: "manual" },
+        { ...base, requestID: "grq_cancelled", reply: "reject", reason: "cancelled", actor: "coordinator" },
+      ],
+    },
+  }, "ses_a")
+  expect(rows?.map((item) => [item.requestID, item.decidedBy ?? null, item.closed ?? null])).toEqual([
+    ["grq_manual", "manual", null],
+    ["grq_model", "decision-model", null],
+    ["grq_coord_new", "coordinator", null],
+    ["grq_coord_legacy", "coordinator", null],
+    ["grq_auth", "manual", null],
+    ["grq_unknown", null, null],
+    ["grq_expired", null, "expired"],
+    ["grq_cancelled", null, "cancelled"],
+  ])
+})
+
+test("merging guardrail decisions preserves verified maker when incoming omits it, lets authoritative incoming maker win, and clears maker on closure", () => {
+  const prior = [
+    { sessionID: "ses_a", requestID: "grq_manual", created: 1, reply: "once" as const, decidedBy: "manual" as const },
+    { sessionID: "ses_a", requestID: "grq_model", created: 2, reply: "once" as const, decidedBy: "decision-model" as const },
+    { sessionID: "ses_a", requestID: "grq_coord", created: 3, reply: "always" as const, decidedBy: "coordinator" as const },
+    { sessionID: "ses_a", requestID: "grq_override", created: 4, reply: "always" as const, decidedBy: "coordinator" as const },
+    { sessionID: "ses_a", requestID: "grq_close", created: 5, reply: "reject" as const, decidedBy: "manual" as const },
+  ]
+  const incoming = [
+    { sessionID: "ses_a", requestID: "grq_manual", created: 1, reply: "once" as const },
+    { sessionID: "ses_a", requestID: "grq_model", created: 2, reply: "once" as const },
+    { sessionID: "ses_a", requestID: "grq_coord", created: 3, reply: "always" as const },
+    { sessionID: "ses_a", requestID: "grq_override", created: 4, reply: "always" as const, decidedBy: "manual" as const },
+    { sessionID: "ses_a", requestID: "grq_close", created: 5, reply: "reject" as const, closed: "expired" as const },
+  ]
+  const merged = mergeGuardrailDecisions(prior, incoming)
+  expect(merged.map((item) => [item.requestID, item.decidedBy ?? null, item.closed ?? null])).toEqual([
+    ["grq_manual", "manual", null],
+    ["grq_model", "decision-model", null],
+    ["grq_coord", "coordinator", null],
+    ["grq_override", "manual", null],
+    ["grq_close", null, "expired"],
+  ])
+})

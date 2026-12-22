@@ -37,7 +37,11 @@ export function ArtifactDock(): JSX.Element {
   const [notice, setNotice] = createSignal<string>()
   const [unscopedFiles, setUnscopedFiles] = createSignal<readonly LocalFileItem[]>([])
   const [retentionTick, setRetentionTick] = createSignal(0)
-  const [activeLocal, setActiveLocal] = createSignal<{ readonly item: LocalFileItem; readonly opener: Element | null }>()
+  const [activeLocal, setActiveLocal] = createSignal<{
+    readonly item: LocalFileItem
+    readonly opener: Element | null | (() => Element | null)
+  }>()
+  let dockElement: HTMLDivElement | undefined
   let fileInput: HTMLInputElement | undefined
   let nextUnscopedId = 0
 
@@ -124,10 +128,18 @@ export function ArtifactDock(): JSX.Element {
     })
   }
 
-  const openLocalFile = (item: LocalFileItem, opener: Element | null) => {
+  const openLocalFile = (item: LocalFileItem, opener: Element | null | (() => Element | null)) => {
     setNotice(undefined)
     setPreview(undefined)
     setActiveLocal({ item, opener })
+  }
+
+  const findLocalRow = (id: string): HTMLButtonElement | null => {
+    if (!dockElement) return null
+    for (const row of dockElement.querySelectorAll<HTMLButtonElement>("button.artifact-dock__row[data-local-artifact-id]")) {
+      if (row.dataset.localArtifactId === id) return row
+    }
+    return null
   }
 
   const removeLocalFile = (id: string) => {
@@ -156,7 +168,11 @@ export function ArtifactDock(): JSX.Element {
     } else {
       setRetentionTick((value) => value + 1)
     }
-    if (added[0]) openLocalFile(added[0], document.activeElement)
+    if (added[0]) {
+      const first = added[0]
+      const fallbackOpener = document.activeElement
+      openLocalFile(first, () => findLocalRow(first.id) ?? fallbackOpener)
+    }
   }
 
   const renderRow = (entry: DockArtifactEntry) => {
@@ -187,7 +203,7 @@ export function ArtifactDock(): JSX.Element {
   }
 
   return (
-    <div class="artifact-dock" data-artifact-dock="true">
+    <div ref={dockElement} class="artifact-dock" data-artifact-dock="true">
       <Show when={notice()}>{(message) => <p class="artifact-dock__notice" role="status">{message()}</p>}</Show>
 
       <Show
@@ -227,9 +243,10 @@ export function ArtifactDock(): JSX.Element {
                 <button
                   type="button"
                   class="artifact-dock__row"
+                  data-local-artifact-id={item.id}
                   aria-pressed={activeLocal()?.item.id === item.id}
                   title={item.file.name}
-                  onClick={(event) => openLocalFile(item, event.currentTarget)}
+                  onClick={(event) => openLocalFile(item, () => findLocalRow(item.id) ?? event.currentTarget)}
                 >
                   <span class="artifact-dock__row-icon">
                     <Icon name={iconForKind(item.displayKind)} size={15} />
@@ -288,7 +305,7 @@ export function ArtifactDock(): JSX.Element {
 
 function LocalFilePreview(props: {
   readonly item: LocalFileItem
-  readonly opener: Element | null
+  readonly opener: Element | null | (() => Element | null)
   readonly close: () => void
 }): JSX.Element {
   const [expanded, setExpanded] = createSignal(false)
@@ -360,14 +377,16 @@ function LocalFilePreview(props: {
     closeButton?.focus({ preventScroll: true })
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return
+      event.preventDefault()
       event.stopPropagation()
       props.close()
     }
     window.addEventListener("keydown", onKeyDown, true)
     onCleanup(() => {
       window.removeEventListener("keydown", onKeyDown, true)
-      if (props.opener instanceof HTMLElement && props.opener.isConnected) {
-        props.opener.focus({ preventScroll: true })
+      const target = typeof props.opener === "function" ? props.opener() : props.opener
+      if (target instanceof HTMLElement && target.isConnected) {
+        target.focus({ preventScroll: true })
       }
     })
   })

@@ -20,6 +20,7 @@ pub(crate) struct Entry {
     pub worktree: String,
     pub directory: String,
     pub strategy: Option<String>,
+    pub branch: Option<String>,
     pub sessions: u64,
     pub active: u64,
     pub available: bool,
@@ -33,10 +34,20 @@ impl Entry {
             worktree: value["projectWorktree"].as_str()?.to_owned(),
             directory: value["directory"].as_str()?.to_owned(),
             strategy: wire::field(value, "strategy").map(str::to_owned),
+            branch: wire::field(value, "branch")
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
             sessions: value["sessions"].as_u64().unwrap_or_default(),
             active: value["timeActive"].as_u64().unwrap_or_default(),
             available: value["available"] == true,
         })
+    }
+
+    fn branch_label(&self) -> Option<String> {
+        let branch = self.branch.as_deref()?;
+        let safe = crate::terminal::safe(branch);
+        (!safe.is_empty()).then_some(safe)
     }
 
     fn kind(&self) -> &'static str {
@@ -595,14 +606,19 @@ impl Workspaces {
                     let directory = abbreviate(&entry.directory, home);
                     let meta = format!("{} sess {}", entry.sessions, relative(entry.active, now));
                     let path = row_width.saturating_sub(meta.len() + 30).max(4);
+                    let location = match entry.branch_label() {
+                        Some(branch) if path >= 12 => {
+                            let branch_budget = path.saturating_sub(6).min(18);
+                            let suffix = format!(" ({})", truncate(&branch, branch_budget));
+                            let dir_budget = path.saturating_sub(suffix.width()).max(4);
+                            format!("{}{suffix}", truncate_left(&directory, dir_budget))
+                        }
+                        _ => truncate_left(&directory, path),
+                    };
                     let label = if destructive {
                         format!("Press {delete} again to delete copy {directory}")
                     } else {
-                        format!(
-                            "{glyph} {:<8} {:<path$} {meta}",
-                            entry.kind(),
-                            truncate_left(&directory, path),
-                        )
+                        format!("{glyph} {:<8} {:<path$} {meta}", entry.kind(), location)
                     };
                     let fg = if destructive {
                         ERROR
@@ -689,6 +705,10 @@ impl Workspaces {
         frame
     }
 
+    pub(crate) fn overlay_open(&self) -> bool {
+        self.forgetting.is_some() || self.dirty_copy.is_some()
+    }
+
     fn deletable(&self, project: &str, directory: &str, current: &str) -> bool {
         directory != current
             && self.entries.iter().any(|entry| {
@@ -762,13 +782,17 @@ impl Workspaces {
         canvas.text(left, row, right, status, ink, true);
         row += 2;
         let value_x = left + 17;
-        for (label, value) in [
-            ("Directory", abbreviate(&entry.directory, home)),
+        let mut fields = vec![("Directory", abbreviate(&entry.directory, home))];
+        if let Some(branch) = entry.branch_label() {
+            fields.push(("Branch", branch));
+        }
+        fields.extend([
             ("Project", entry.title()),
             ("Kind", entry.kind().into()),
             ("Sessions", entry.sessions.to_string()),
             ("Last activity", relative(entry.active, now)),
-        ] {
+        ]);
+        for (label, value) in fields {
             if row >= bottom {
                 return;
             }
@@ -1553,6 +1577,252 @@ mod tests {
         assert_eq!(
             recent_titles(&sessions),
             vec!["Fix CI · Dots", "Dots · unattributed"]
+        );
+    }
+
+    #[test]
+    fn branch_renders_safely_alongside_directory_and_omits_when_absent() {
+        let with_branch = Entry::parse(&json!({
+            "projectID": "proj_app",
+            "projectName": "app",
+            "projectWorktree": "/srv/app",
+            "directory": "/srv/app",
+            "branch": "feat/inv\u{202e}\nctl",
+            "sessions": 4,
+            "timeActive": NOW - 3 * MINUTE,
+            "available": true,
+        }))
+        .unwrap();
+        assert_eq!(with_branch.branch.as_deref(), Some("feat/inv\u{202e}\nctl"));
+
+        for empty in [
+            json!({"projectID": "proj_app", "projectWorktree": "/srv/app", "directory": "/srv/copies/app-feature", "sessions": 1, "timeActive": NOW, "available": true}),
+            json!({"projectID": "proj_app", "projectWorktree": "/srv/app", "directory": "/srv/app", "branch": null, "sessions": 1, "timeActive": NOW, "available": true}),
+            json!({"projectID": "proj_app", "projectWorktree": "/srv/app", "directory": "/srv/app", "branch": "", "sessions": 1, "timeActive": NOW, "available": true}),
+            json!({"projectID": "proj_app", "projectWorktree": "/srv/app", "directory": "/srv/app", "branch": "   ", "sessions": 1, "timeActive": NOW, "available": true}),
+            json!({"projectID": "proj_app", "projectWorktree": "/srv/app", "directory": "/srv/app", "branch": 42, "sessions": 1, "timeActive": NOW, "available": true}),
+        ] {
+            assert_eq!(Entry::parse(&empty).unwrap().branch, None);
+        }
+
+        let wide_text = |frame: Frame| {
+            frame
+                .lines
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let wide_branch = wide_text(run(140, Some(Ok(vec![with_branch.clone()])), &[]).render(
+            (140, 40),
+            NOW,
+            "",
+            None,
+        ));
+        assert!(wide_branch.contains("Branch"), "{wide_branch}");
+        assert!(
+            wide_branch.contains("feat/inv\\u{202e} ctl"),
+            "{wide_branch}"
+        );
+        assert!(wide_branch.contains("/srv/app (feat/inv"), "{wide_branch}");
+        assert!(!wide_branch.contains('\u{202e}'), "{wide_branch}");
+
+        let narrow_branch =
+            wide_text(run(80, Some(Ok(vec![with_branch])), &[]).render((80, 24), NOW, "", None));
+        assert!(
+            narrow_branch.contains("/srv/app (feat/inv"),
+            "{narrow_branch}"
+        );
+        assert!(
+            narrow_branch.contains("4 sess 3 min ago"),
+            "{narrow_branch}"
+        );
+        assert!(!narrow_branch.contains('\u{202e}'), "{narrow_branch}");
+
+        let without_branch = Entry::parse(&json!({
+            "projectID": "proj_app",
+            "projectName": "app",
+            "projectWorktree": "/srv/app",
+            "directory": "/srv/copies/app-feature",
+            "strategy": "git_worktree",
+            "sessions": 1,
+            "timeActive": NOW - 3 * MINUTE,
+            "available": true,
+        }))
+        .unwrap();
+        let wide_absent = wide_text(
+            run(140, Some(Ok(vec![without_branch.clone()])), &[]).render((140, 40), NOW, "", None),
+        );
+        assert!(!wide_absent.contains("Branch"), "{wide_absent}");
+        assert!(!wide_absent.contains("()"), "{wide_absent}");
+
+        let narrow_absent =
+            wide_text(run(80, Some(Ok(vec![without_branch])), &[]).render((80, 24), NOW, "", None));
+        assert!(!narrow_absent.contains("()"), "{narrow_absent}");
+        assert!(
+            narrow_absent.contains("/srv/copies/app-feature"),
+            "{narrow_absent}"
+        );
+    }
+
+    #[test]
+    fn workspaces_toasts_yield_to_confirmation_overlays_and_popup_modals() {
+        let render = |app: &crate::session::App| {
+            crate::view::frame(app, (110, 30))
+                .lines
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut app = crate::session::App::new(
+            ycoding_client::Location {
+                directory: "/srv/app".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        let state = run(110, Some(Ok(inventory())), &[Key::Down, Key::Down]);
+        app.modal = crate::session::Modal::Workspaces(Box::new(state));
+
+        settle(
+            &mut app,
+            Write::DeleteCopy,
+            ("proj_app", "/srv/copies/app-feature"),
+            Err("UnexpectedStatus".into()),
+        );
+        let page = render(&app);
+        assert!(
+            page.contains("Failed to delete project copy") && page.contains("UnexpectedStatus"),
+            "Workspaces page must display its action toast:\n{page}"
+        );
+
+        let crate::session::Modal::Workspaces(state) = &mut app.modal else {
+            unreachable!()
+        };
+        assert!(matches!(
+            state.key(&Key::Ctrl('x'), 110, "/srv/app"),
+            Outcome::None
+        ));
+        let with_forget = render(&app);
+        assert!(
+            with_forget.contains("Forget workspace directory?"),
+            "forget confirmation overlay must render:\n{with_forget}"
+        );
+        assert!(
+            !with_forget.contains("Failed to delete project copy")
+                && !with_forget.contains("UnexpectedStatus"),
+            "toast must not overpaint Workspaces forget confirmation overlay:\n{with_forget}"
+        );
+        assert!(
+            app.actions.toast.is_some(),
+            "toast must remain preserved while forget confirmation overlay is open"
+        );
+
+        let crate::session::Modal::Workspaces(state) = &mut app.modal else {
+            unreachable!()
+        };
+        assert!(matches!(
+            state.key(&Key::Escape, 110, "/srv/app"),
+            Outcome::None
+        ));
+        let after_forget = render(&app);
+        assert!(
+            after_forget.contains("Failed to delete project copy")
+                && after_forget.contains("UnexpectedStatus"),
+            "preserved toast must reappear after closing forget confirmation overlay:\n{after_forget}"
+        );
+
+        let crate::session::Modal::Workspaces(state) = &mut app.modal else {
+            unreachable!()
+        };
+        assert!(matches!(
+            state.key(&Key::Ctrl('d'), 110, "/srv/app"),
+            Outcome::None
+        ));
+        assert!(matches!(
+            state.key(&Key::Ctrl('d'), 110, "/srv/app"),
+            Outcome::DeleteCopy(owner, path)
+                if owner == "proj_app" && path == "/srv/copies/app-feature"
+        ));
+        settle(
+            &mut app,
+            Write::DeleteCopy,
+            ("proj_app", "/srv/copies/app-feature"),
+            Err(WriteError::Dirty(Some(vec!["M notes.txt +2 -1".into()]))),
+        );
+        unavailable(&mut app, "/srv/elsewhere/missing");
+        let with_dirty = render(&app);
+        assert!(
+            with_dirty.contains("Delete working copy?"),
+            "dirty copy confirmation overlay must render:\n{with_dirty}"
+        );
+        assert!(
+            !with_dirty.contains("Directory is unavailable"),
+            "toast must not overpaint Workspaces dirty copy confirmation overlay:\n{with_dirty}"
+        );
+        assert!(
+            app.actions.toast.is_some(),
+            "toast must remain preserved while dirty copy confirmation overlay is open"
+        );
+
+        let crate::session::Modal::Workspaces(state) = &mut app.modal else {
+            unreachable!()
+        };
+        assert!(matches!(
+            state.key(&Key::Left, 110, "/srv/app"),
+            Outcome::None
+        ));
+        assert!(matches!(
+            state.key(&Key::Enter, 110, "/srv/app"),
+            Outcome::None
+        ));
+        let after_dirty = render(&app);
+        assert!(
+            after_dirty.contains("Directory is unavailable: /srv/elsewhere/missing"),
+            "preserved toast must reappear after cancelling dirty copy confirmation:\n{after_dirty}"
+        );
+
+        app.modal = crate::session::Modal::Commands(crate::dialog::Select::default());
+        let with_commands = render(&app);
+        assert!(
+            !with_commands.contains("Directory is unavailable"),
+            "popup Commands modal must keep suppressing toasts:\n{with_commands}"
+        );
+
+        app.modal = crate::session::Modal::Mcp(crate::mcp::Dialog::default());
+        let with_mcp = render(&app);
+        assert!(
+            with_mcp.contains("Directory is unavailable"),
+            "MCP management page must display action toasts:\n{with_mcp}"
+        );
+
+        for dialog in [
+            crate::services::Dialog::Settings {
+                list: Default::default(),
+                values: json!({}),
+            },
+            crate::services::Dialog::Status(Default::default()),
+            crate::services::Dialog::Debug {
+                list: Default::default(),
+                date: "2026-01-02T03:04:05.678Z".into(),
+                copied: false,
+            },
+        ] {
+            app.modal = crate::session::Modal::Service(Box::new(dialog));
+            let with_service = render(&app);
+            assert!(
+                with_service.contains("Directory is unavailable"),
+                "Settings/System/Debug management page must display action toasts:\n{with_service}"
+            );
+        }
+
+        app.modal = crate::session::Modal::Projects(Box::default());
+        let with_projects = render(&app);
+        assert!(
+            !with_projects.contains("Directory is unavailable"),
+            "non-toast Projects page must remain protected:\n{with_projects}"
         );
     }
 }

@@ -850,7 +850,7 @@ impl Local {
             }
             let selected = session.model.as_ref().unwrap_or(target);
             if self
-                .run_compaction(session, selected, &job)
+                .run_compaction(session, selected, &job, None)
                 .await?
                 .status
                 .as_str()
@@ -972,7 +972,16 @@ impl Local {
                     .await?
             }
         };
-        Ok(Box::pin(self.run_compaction(&session, &selected, &job)).await?)
+        Ok(Box::pin(self.run_compaction(
+            &session,
+            &selected,
+            &job,
+            Some(super::compaction::CompactionBudget {
+                context_window: context,
+                ..super::compaction::CompactionBudget::default()
+            }),
+        ))
+        .await?)
     }
     async fn has_complete_boundary(&self, id: &session::Id) -> Result<bool, IngressError> {
         let id = id.clone();

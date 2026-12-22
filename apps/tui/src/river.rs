@@ -984,19 +984,37 @@ fn inspector(
     if let Some(cmp) = comparison
         && y + 2 <= height
     {
-        canvas.band(left, y, right - left, dialog::PANEL);
-        canvas.text(
-            left + 2,
-            y,
-            right,
-            &terminal::trim_cells(
-                &format!("COMPARE   ·   {} vs {}", cmp.left, cmp.right),
-                inner,
-            ),
-            INFO,
-            true,
-        );
-        y += 1;
+        let inline = format!("COMPARE   ·   {} vs {}", cmp.left, cmp.right);
+        let head_lines = if terminal::cell_width(&inline) <= inner || y + 2 == height {
+            vec![terminal::trim_cells(&inline, inner)]
+        } else {
+            let pair = format!("{} vs {}", cmp.left, cmp.right);
+            let mut lines = vec!["COMPARE".to_owned()];
+            if terminal::cell_width(&pair) <= inner {
+                lines.push(pair);
+            } else {
+                lines.extend(terminal::wrap(&cmp.left, inner));
+                lines.extend(terminal::wrap(&format!("vs {}", cmp.right), inner));
+            }
+            lines
+        };
+        let reserve = usize::from(!cmp.rows.is_empty()).min(height.saturating_sub(y + 1));
+        for (idx, line) in head_lines
+            .into_iter()
+            .take(height.saturating_sub(y + reserve))
+            .enumerate()
+        {
+            canvas.band(left, y, right - left, dialog::PANEL);
+            canvas.text(
+                left + 2,
+                y,
+                right,
+                &line,
+                if idx == 0 { INFO } else { LABEL },
+                idx == 0,
+            );
+            y += 1;
+        }
         for row in cmp.rows.iter().take(height.saturating_sub(y)) {
             canvas.band(left, y, right - left, dialog::PANEL);
             let line = format!("{}: {} → {}", row.label, row.before, row.after);
@@ -1536,6 +1554,7 @@ mod tests {
             state: "completed".into(),
             result: Some("All green".into()),
         }];
+        item.events = vec![event(EventKind::Subagent, 1_500, Some(0))];
         let board = Board {
             units: vec![item],
             gates: Vec::new(),

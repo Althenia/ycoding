@@ -329,4 +329,59 @@ describe("v3 Settings page W102, W25, and presentation contracts", () => {
     expect(pageCss).toContain(".app--settings:not(.app--meetings) .top-bar .top-bar__caret")
     expect(pageCss).toContain(".preferences .settings .list__row.preferences__scheme-row")
   })
+
+  test("keeps Settings top-bar CSS visible for RemoteConnection alongside active device and Close settings", async () => {
+    const [pageCss, topBarCss, sharedCss] = await Promise.all([
+      readStylesheet("../remote/ui/settings-page.css"),
+      readStylesheet("../remote/ui/top-bar.css"),
+      readStylesheet("remote.css"),
+    ])
+    const hiddenConnectionRules = [pageCss, topBarCss, sharedCss].flatMap((sheet) =>
+      sheet.rules.filter((candidate) =>
+        /\.remote-connection(?![\w-])/.test(candidate.header) &&
+        (candidate.declarations.display === "none" || candidate.declarations.visibility === "hidden" || candidate.declarations.opacity === "0"),
+      ),
+    )
+    expect(hiddenConnectionRules).toEqual([])
+    const settingsEnd = declared(pageCss, ".app.app--settings:not(.app--meetings) .top-bar .top-bar__end")
+    expect(settingsEnd.display).toBe("flex")
+    expect(settingsEnd["align-items"]).toBe("center")
+    const note = declared(pageCss, ".top-bar__settings-note")
+    expect(note["white-space"]).toBe("nowrap")
+    expect(note.display).not.toBe("none")
+    const narrowNote = declarationsWhere(pageCss, (candidate) =>
+      candidate.header === ".top-bar__settings-note" && candidate.conditions.includes("@media (max-width: 500px)"),
+    )
+    expect(narrowNote.display).toBe("none")
+    const closeButton = declared(pageCss, ".top-bar__settings-close")
+    expect(closeButton.display).toBe("grid")
+    expect(closeButton["inline-size"]).toBe("34px")
+    expect(closeButton["block-size"]).toBe("34px")
+    const hiddenCloseRules = pageCss.rules.filter((candidate) =>
+      candidate.header.includes(".top-bar__settings-close") && candidate.declarations.display === "none",
+    )
+    expect(hiddenCloseRules).toEqual([])
+  })
+
+  test("scopes inner preferences scroll rules away from SuitePages so Session library shares workspace__scroll", async () => {
+    const [pageCss, screenCss] = await Promise.all([read("settings-page.css"), read("screen-index.css")])
+    expect(pageCss).toContain(".app--settings .workspace__scroll:has(> .route-panel--active > .preferences:not(.suite-page))")
+    expect(pageCss).toContain(".route-panel:has(> .preferences:not(.suite-page))")
+    expect(pageCss).not.toMatch(/\.route-panel:has\(>\s*\.preferences\)\s*\{/)
+    expect(pageCss).toMatch(/\.preferences:not\(\.suite-page\)\s*\{[^}]*block-size:\s*100%/)
+    expect(pageCss).toMatch(/\.preferences:not\(\.suite-page\)\s*>\s*\.preferences__body\s*\{[^}]*overflow:\s*auto/)
+    expect(screenCss).toMatch(/\.preferences\.suite-page\s*\{[^}]*block-size:\s*auto/)
+    expect(screenCss).toMatch(/\.preferences\.suite-page\s*>\s*\.preferences__body\s*\{[^}]*overflow:\s*visible/)
+  })
+
+  test("compacts #opsNav to a single scrollable row on short narrow viewports without losing navigation or overriding --yc-header-h", async () => {
+    const screenCss = await read("screen-index.css")
+    const shortBlock = screenCss.match(/@media\s*\(max-width:\s*640px\)\s*and\s*\(max-height:\s*480px\)\s*\{[\s\S]*?\n\}/)?.[0] ?? ""
+    expect(shortBlock).toContain("--yc-ops-nav-h: 40px")
+    expect(shortBlock).toContain("display: flex")
+    expect(shortBlock).toContain("overflow-x: auto")
+    expect(shortBlock).not.toContain("display: none")
+    expect(shortBlock).not.toContain("--yc-header-h")
+    expect(screenCss).not.toMatch(/(^|[\s;{])cursor\s*:/m)
+  })
 })

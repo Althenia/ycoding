@@ -65,6 +65,8 @@ export function createAppUpdate() {
       return () => { holds.delete(check) }
     },
     available: () => offered() !== undefined && !dismissed(),
+    pending: () => offered() !== undefined,
+    dismissed,
     blocked,
     applying,
     dismiss: () => setDismissed(true),

@@ -3,7 +3,7 @@ import { renderToString } from "solid-js/web"
 import { RemoteProvider } from "../context"
 import { createRemoteHttp } from "../http"
 import { createRemoteStore } from "../store"
-import { SheetView, createBoardExplore } from "./board"
+import { SheetView, createBoardExplore, initialCanvasPlacement, visibleCanvasAnchor } from "./board"
 import { boardLayout } from "./board-model"
 import type { PromptUnit } from "./prompt-units"
 
@@ -120,4 +120,53 @@ test("clearing a changed filter restores the unfiltered Board anchor and both se
   explore.setQuery(" ")
   expect(explore.position()).toEqual(before)
   expect([...explore.selected()]).toEqual(["prompt:u2", "shell:u1"])
+})
+
+test("initialCanvasPlacement resets populated Board entry to top without overriding saved position, search, anchor, or latest reveal", () => {
+  expect(initialCanvasPlacement({ savedTop: undefined, autoReveal: false, hasAnchor: false, hasQuery: false })).toEqual({ scrollTop: 0, pinned: false })
+  expect(initialCanvasPlacement({ savedTop: 420, autoReveal: false, hasAnchor: false, hasQuery: false })).toEqual({ scrollTop: 420, pinned: false })
+  expect(initialCanvasPlacement({ savedTop: undefined, autoReveal: false, hasAnchor: false, hasQuery: true })).toEqual({ pinned: false })
+  expect(initialCanvasPlacement({ savedTop: undefined, autoReveal: false, hasAnchor: true, hasQuery: false })).toEqual({ pinned: false })
+  expect(initialCanvasPlacement({ savedTop: undefined, autoReveal: true, hasAnchor: false, hasQuery: false })).toEqual({ pinned: true })
+})
+
+test("visibleCanvasAnchor skips all layout reads at initial top and short-circuits on the first visible group", () => {
+  const belowFold = [{ id: "u1", top: 960, bottom: 1320 }]
+  const trackReads = <T,>(read: (item: T) => { readonly id: string; readonly top: number; readonly bottom: number }) => {
+    let count = 0
+    return {
+      count: () => count,
+      read: (item: T) => {
+        count += 1
+        return read(item)
+      },
+    }
+  }
+
+  const atTop = trackReads<{ readonly id: string; readonly top: number; readonly bottom: number }>((group) => group)
+  expect(visibleCanvasAnchor({ autoReveal: false, scrollTop: 0, viewportTop: 105, viewportBottom: 936, scrollLeft: 0, groups: [{ id: "u1", top: 820, bottom: 1180 }, { id: "u2", top: 1200, bottom: 1500 }], read: atTop.read })).toBeUndefined()
+  expect(atTop.count()).toBe(0)
+
+  const offscreen = trackReads<{ readonly id: string; readonly top: number; readonly bottom: number }>((group) => group)
+  expect(visibleCanvasAnchor({ autoReveal: false, scrollTop: 250, viewportTop: 105, viewportBottom: 936, scrollLeft: 0, groups: belowFold, read: offscreen.read })).toBeUndefined()
+  expect(offscreen.count()).toBe(1)
+
+  const scrolledGroups = [
+    { id: "u1", top: -220, bottom: 80 },
+    { id: "u2", top: 117, bottom: 520 },
+    { id: "u3", top: 540, bottom: 860 },
+    { id: "u4", top: 900, bottom: 1200 },
+  ]
+  const scrolled = trackReads<{ readonly id: string; readonly top: number; readonly bottom: number }>((group) => group)
+  expect(visibleCanvasAnchor({ autoReveal: false, scrollTop: 950, viewportTop: 105, viewportBottom: 936, scrollLeft: 24, groups: scrolledGroups, read: scrolled.read })).toEqual({ id: "u2", offset: 12, left: 24 })
+  expect(scrolled.count()).toBe(2)
+
+  const revealGroups = [
+    { id: "u1", top: 120, bottom: 420 },
+    { id: "u2", top: 460, bottom: 820 },
+    { id: "u3", top: 980, bottom: 1200 },
+  ]
+  const revealed = trackReads<{ readonly id: string; readonly top: number; readonly bottom: number }>((group) => group)
+  expect(visibleCanvasAnchor({ autoReveal: true, scrollTop: 0, viewportTop: 105, viewportBottom: 936, scrollLeft: 0, groups: revealGroups, read: revealed.read })).toEqual({ id: "u1", offset: 15, left: 0 })
+  expect(revealed.count()).toBe(1)
 })

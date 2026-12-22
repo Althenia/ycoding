@@ -131,8 +131,8 @@ describe("quiet workspace", () => {
     const page = await requireBrowser().openPage()
     try {
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=usage`)
-      await until(page, `document.querySelector('.usage-chart__head button') !== null`)
-      await page.evaluate(`document.querySelector('.usage-chart__head button').click()`)
+      await until(page, `document.querySelector('.usage-chart__head button[aria-controls="usage-daily-table"]') !== null`)
+      await page.evaluate(`document.querySelector('.usage-chart__head button[aria-controls="usage-daily-table"]').click()`)
       await until(page, `document.querySelectorAll('#usage-daily-table tbody tr').length === 30`)
       const costs = await page.evaluate(`[...document.querySelectorAll('#usage-daily-table tbody tr td:first-of-type')].map(cell => cell.textContent.trim())`, decodeArray(decodeString))
       expect(costs).toContain("—")
@@ -190,23 +190,61 @@ describe("quiet workspace", () => {
     } finally { await page.close() }
   }, 30_000)
 
-  test("composer presents model, agent and autonomy in one desktop metadata row", async () => {
+  test("composer keeps model in the action row and agent and autonomy in the desktop status footer", async () => {
     const page = await requireBrowser().openPage()
     try {
       await page.setViewport(1440, 1000)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&acceptedPreview=1`)
-      await until(page, `document.querySelector('.composer .session-status__autonomous-trigger') !== null`)
-      const sameRow = await page.evaluate(`(() => { const root = document.querySelector('.composer'), elements = ['.model-control__trigger','.mini-picker__trigger','.session-status__autonomous-trigger'].map(s => root.querySelector(s).getBoundingClientRect()); return Math.max(...elements.map(r => r.top)) < Math.min(...elements.map(r => r.bottom)) })()`)
-      expect(sameRow).toBe(true)
-      expect(await page.evaluate(`document.querySelector('.workspace__main .session-status__modes,.workspace__main .session-status__active-goal') === null`)).toBe(true)
+      await until(page, `document.querySelector('.composer .session-status__autonomous-trigger') !== null && document.querySelector('#session-companion-panel .reader-panel__collapse') !== null`)
+      await page.evaluate(`document.querySelector('#session-companion-panel .reader-panel__collapse').click()`)
+      await until(page, `document.querySelector('#session-companion-panel') === null && document.querySelector('[aria-label="Open Team"]')?.getAttribute('aria-expanded') === 'false'`)
+      const measureLayout = () => page.evaluate(`(() => {
+        const root = document.querySelector('.composer')
+        const visibleHit = (el) => {
+          if (!el) return false
+          const style = getComputedStyle(el)
+          if (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none') return false
+          const r = el.getBoundingClientRect()
+          if (r.width <= 0 || r.height <= 0 || r.left < 0 || r.right > innerWidth || r.top < 0 || r.bottom > innerHeight) return false
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+          return hit !== null && (el.contains(hit) || hit.closest('button') === el)
+        }
+        const onOneRow = (selectors) => {
+          const els = selectors.map(s => root.querySelector(s))
+          if (!els.every(visibleHit)) return false
+          const rects = els.map(el => el.getBoundingClientRect())
+          return Math.max(...rects.map(r => r.top)) < Math.min(...rects.map(r => r.bottom))
+        }
+        const add = root.querySelector('button[aria-label="Add to conversation"]')?.getBoundingClientRect()
+        const model = root.querySelector('.model-control__trigger')?.getBoundingClientRect()
+        const sessions = root.querySelector('.composer__sessions')?.getBoundingClientRect()
+        return {
+          composerWidth: root.getBoundingClientRect().width,
+          metadataRow: onOneRow(['.mini-picker__trigger', '.session-status__autonomous-trigger']),
+          actionRow: onOneRow(['button[aria-label="Add to conversation"]', '.model-control__trigger', '.composer__sessions', '.mini-composer__send']),
+          modelBetweenAddAndSessions: Boolean(add && model && sessions && add.right <= model.left + 1 && model.right <= sessions.left + 1),
+        }
+      })()`, (value: unknown) => {
+        const record = decodeRecord(value)
+        return {
+          composerWidth: decodeNumber(record["composerWidth"]),
+          metadataRow: decodeBoolean(record["metadataRow"]),
+          actionRow: decodeBoolean(record["actionRow"]),
+          modelBetweenAddAndSessions: decodeBoolean(record["modelBetweenAddAndSessions"]),
+        }
+      })
+      const wide = await measureLayout()
+      expect({ metadataRow: wide.metadataRow, actionRow: wide.actionRow, modelBetweenAddAndSessions: wide.modelBetweenAddAndSessions }).toEqual({ metadataRow: true, actionRow: true, modelBetweenAddAndSessions: true })
+      expect(await page.evaluate(`document.querySelector('.workspace__main .session-status__modes, .workspace__main .session-status__active-goal') === null`)).toBe(true)
       await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
-      await until(page, `document.querySelector('#session-companion-panel') !== null`)
+      await until(page, `document.querySelector('#session-companion-panel') !== null && document.querySelector('#session-companion-panel').getAnimations().length === 0`)
       const details = await page.evaluate(`document.querySelector('#session-companion-panel').innerText + ' ' + document.querySelector('.composer .session-status__autonomous-trigger').getAttribute('aria-label')`)
       expect(details).toContain('Permissions Auto')
       expect(details).toContain('Guardrails Auto')
       expect(details).toContain('Goal active · Ship the remote workspace')
-      const narrowed = await page.evaluate(`(() => { const root=document.querySelector('.composer'), elements=['.model-control__trigger','.mini-picker__trigger','.session-status__autonomous-trigger'].map(s=>root.querySelector(s).getBoundingClientRect()); return Math.max(...elements.map(r=>r.top)) < Math.min(...elements.map(r=>r.bottom)) })()`)
-      expect(narrowed).toBe(true)
+      const narrowed = await measureLayout()
+      expect(narrowed.composerWidth).toBeLessThan(wide.composerWidth)
+      expect({ metadataRow: narrowed.metadataRow, actionRow: narrowed.actionRow, modelBetweenAddAndSessions: narrowed.modelBetweenAddAndSessions }).toEqual({ metadataRow: true, actionRow: true, modelBetweenAddAndSessions: true })
     } finally { await page.close() }
   }, 30_000)
 
@@ -258,10 +296,13 @@ describe("quiet workspace", () => {
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&acceptedPreview=1`)
       await until(page, `document.querySelector('.composer__mobile-trigger') !== null && document.querySelector('.companion-context-trigger') !== null`)
       await page.evaluate(`document.querySelector('.composer-toolbar__more').click()`)
-      const result = await page.evaluate(`(() => { const goal = document.querySelector('.session-status__goal-trigger'), attach = document.querySelector('[aria-label="Attach files"]'), mobile = document.querySelector('.composer__mobile-trigger'), title = document.querySelector('.top-bar__title'), context = document.querySelector('.companion-context-trigger'); const g = goal.getBoundingClientRect(), a = attach.getBoundingClientRect(), m = mobile.getBoundingClientRect(); return { goalHit: document.elementFromPoint(g.x + g.width / 2, g.y + g.height / 2)?.closest('button')?.getAttribute('aria-label'), overlap: a.left < m.right && a.right > m.left && a.top < m.bottom && a.bottom > m.top, title: title.getBoundingClientRect().width, context: context.getBoundingClientRect().height, disclosure: document.body.innerText.includes('browser cannot read host paths') } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, goalHit: (decodeString)(record["goalHit"]), overlap: (decodeBoolean)(record["overlap"]), title: (decodeNumber)(record["title"]), context: (decodeNumber)(record["context"]), disclosure: (decodeBoolean)(record["disclosure"]) } })
+      const result = await page.evaluate(`(() => { const goal = document.querySelector('.session-status__goal-trigger'), attach = document.querySelector('button[aria-label="Add to conversation"]'), mobile = document.querySelector('.composer__mobile-trigger'), header = document.querySelector('.top-bar'), switcher = document.querySelector('.top-bar__switcher'), title = document.querySelector('.top-bar__title'), context = document.querySelector('.companion-context-trigger'); const g = goal.getBoundingClientRect(), a = attach.getBoundingClientRect(), m = mobile.getBoundingClientRect(), s = switcher.getBoundingClientRect(); return { goalHit: document.elementFromPoint(g.x + g.width / 2, g.y + g.height / 2)?.closest('button')?.getAttribute('aria-label'), overlap: a.left < m.right && a.right > m.left && a.top < m.bottom && a.bottom > m.top, headerHeight: header.getBoundingClientRect().height, switcherWidth: s.width, switcherHeight: s.height, titleText: title.textContent?.trim() ?? '', context: context.getBoundingClientRect().height, disclosure: document.body.innerText.includes('browser cannot read host paths') } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, goalHit: (decodeString)(record["goalHit"]), overlap: (decodeBoolean)(record["overlap"]), headerHeight: (decodeNumber)(record["headerHeight"]), switcherWidth: (decodeNumber)(record["switcherWidth"]), switcherHeight: (decodeNumber)(record["switcherHeight"]), titleText: (decodeString)(record["titleText"]), context: (decodeNumber)(record["context"]), disclosure: (decodeBoolean)(record["disclosure"]) } })
       expect(result.goalHit).toBe("Goal active")
       expect(result.overlap).toBe(false)
-      expect(result.title).toBeGreaterThanOrEqual(60)
+      expect(result.headerHeight).toBeLessThanOrEqual(54)
+      expect(result.switcherWidth).toBeGreaterThanOrEqual(44)
+      expect(result.switcherHeight).toBeGreaterThanOrEqual(44)
+      expect(result.titleText.length).toBeGreaterThan(0)
       expect(result.context).toBeLessThanOrEqual(44)
       expect(result.disclosure).toBe(true)
     } finally { await page.close() }
@@ -291,7 +332,7 @@ describe("quiet workspace", () => {
       await until(page, `document.querySelector('.mini-composer__input-wrap') !== null`)
       await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
       await until(page, `document.querySelector('#session-companion-panel') !== null`)
-      const result = await page.evaluate(`(() => { const box = document.querySelector('.composer').getBoundingClientRect(), controls = [...document.querySelectorAll('.composer .composer__attach, .composer .mini-composer__send')]; return { inside: controls.length === 2 && controls.every(e => { const r = e.getBoundingClientRect(); return r.left >= box.left && r.right <= box.right && r.top >= box.top && r.bottom <= box.bottom }), identityWidth: document.querySelector('.top-bar__switcher').getBoundingClientRect().width } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, inside: (decodeBoolean)(record["inside"]), identityWidth: (decodeNumber)(record["identityWidth"]) } })
+      const result = await page.evaluate(`(() => { const box = document.querySelector('.composer').getBoundingClientRect(), controls = [...document.querySelectorAll('.composer button[aria-label="Add to conversation"], .composer .mini-composer__send')]; return { inside: controls.length === 2 && controls.every(e => { const r = e.getBoundingClientRect(); return r.left >= box.left && r.right <= box.right && r.top >= box.top && r.bottom <= box.bottom }), identityWidth: document.querySelector('.top-bar__switcher').getBoundingClientRect().width } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, inside: (decodeBoolean)(record["inside"]), identityWidth: (decodeNumber)(record["identityWidth"]) } })
       expect(result.inside).toBe(true)
       expect(result.identityWidth).toBeGreaterThanOrEqual(140)
     } finally { await page.close() }
@@ -306,11 +347,11 @@ describe("quiet workspace", () => {
       await openSheet(page)
       await until(page, `document.querySelector('.overlay--sessions-sheet .new-session__trigger:not([disabled])') !== null`)
       await page.evaluate(`document.querySelector('.overlay--sessions-sheet .new-session__trigger').click()`)
-      await until(page, `document.querySelector('.new-session-composer__header h2') !== null`)
-      const result = await page.evaluate(`(() => { const header = document.querySelector('.new-session-composer__header'), children = [...header.children].map(e => e.getBoundingClientRect()); return { heading: header.querySelector('h2 .landing__ask')?.textContent ?? '', noBrand: !header.querySelector('.new-session-composer__brand'), overflow: children.some(r => r.left < 0 || r.right > innerWidth) } })()`)
-      expect(result).toEqual({ heading: "What shall we build?", noBrand: true, overflow: false })
-      const copy = await page.evaluate(`(() => { const section = document.querySelector('.new-session-composer'), helper = section.querySelector('.new-session-composer__helper'), summary = section.querySelector('.composer__mobile-trigger'), sectionRect = section.getBoundingClientRect(); return { helperAligned: getComputedStyle(helper).textAlign === 'start', singleHelper: section.querySelectorAll(':scope > p').length === 1, summaryFits: !!summary && summary.scrollWidth <= summary.clientWidth && summary.getBoundingClientRect().height >= 44, fitsAboveNav: helper.getBoundingClientRect().bottom <= innerHeight, noOverflow: document.documentElement.scrollWidth <= innerWidth, sectionWidthOk: sectionRect.width <= innerWidth } })()`)
-      expect(copy).toEqual({ helperAligned: true, singleHelper: true, summaryFits: true, fitsAboveNav: true, noOverflow: true, sectionWidthOk: true })
+      await until(page, `document.querySelector('.new-session-composer .new-session-composer__headline') !== null`)
+      const result = await page.evaluate(`(() => { const header = document.querySelector('.new-session-composer .focus-scenery'), headline = header.querySelector('.new-session-composer__headline'), children = [...header.children].map(e => e.getBoundingClientRect()); return { hasHeading: (headline?.textContent?.trim() ?? '').length > 0, noBrand: !header.querySelector('.new-session-composer__brand'), overflow: children.some(r => r.left < 0 || r.right > innerWidth) } })()`)
+      expect(result).toEqual({ hasHeading: true, noBrand: true, overflow: false })
+      const copy = await page.evaluate(`(() => { const section = document.querySelector('.new-session-composer'), repo = section.querySelector('.new-session-composer__repository'), helper = section.querySelector('.new-session-composer__helper'), summary = section.querySelector('.composer__mobile-trigger'), sectionRect = section.getBoundingClientRect(), repoRect = repo.getBoundingClientRect(), helperRect = helper.getBoundingClientRect(); return { helperAligned: getComputedStyle(helper).textAlign === 'start', singleHelper: section.querySelectorAll('.new-session-composer__helper').length === 1, repoFits: repoRect.left >= 0 && repoRect.right <= innerWidth, summaryFits: !!summary && summary.scrollWidth <= summary.clientWidth && summary.getBoundingClientRect().height >= 44, helperVisible: helperRect.height > 0 && helperRect.right <= innerWidth, noOverflow: document.documentElement.scrollWidth <= innerWidth, sectionWidthOk: sectionRect.width <= innerWidth } })()`)
+      expect(copy).toEqual({ helperAligned: true, singleHelper: true, repoFits: true, summaryFits: true, helperVisible: true, noOverflow: true, sectionWidthOk: true })
     } finally { await page.close() }
   }, 30_000)
   test("pinned Session status and pin remain on one desktop row", async () => {
@@ -387,7 +428,7 @@ describe("quiet workspace", () => {
       await openSheet(page)
       await until(page, `document.querySelector('.overlay--sessions-sheet .new-session__trigger:not([disabled])') !== null`)
       await page.evaluate(`document.querySelector('.overlay--sessions-sheet .new-session__trigger').click()`)
-      await until(page, `document.body.innerText.includes('What shall we build?')`)
+      await until(page, `document.querySelector('.new-session-composer .new-session-composer__helper') !== null`)
       expect(await page.evaluate(`document.body.innerText`)).toContain('requires selecting a repository')
     } finally { await page.close() }
   }, 30_000)
@@ -433,8 +474,60 @@ describe("quiet workspace", () => {
     try {
       for (const width of [390, 1440]) {
         await page.setViewport(width, 900)
-        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings`)
-        await until(page, `document.querySelector('[aria-labelledby="app-settings"]') !== null`)
+        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/system`)
+        await until(page, `document.querySelector('[aria-labelledby="app-settings"]') !== null && document.querySelector('.top-bar__end .remote-connection-label')?.textContent?.trim() === 'Connected'`)
+        const bar = await page.evaluate(`(() => {
+          const end = document.querySelector('.top-bar__end')
+          const conn = end?.querySelector('.remote-connection')
+          const note = end?.querySelector('.top-bar__settings-note')
+          const close = end?.querySelector('.top-bar__settings-close')
+          if (!conn || !note || !close) return { mounted: false, connVisible: false, noteVisible: false, closeVisible: false, label: '', ariaLabel: '', noteText: '', closeLabel: '', domOrder: false, sameRow: false, horizontalOrder: false }
+          const visible = (el) => { const s = getComputedStyle(el), r = el.getBoundingClientRect(); return s.display !== 'none' && s.visibility !== 'hidden' && r.width > 0 && r.height > 0 }
+          const c = conn.getBoundingClientRect(), n = note.getBoundingClientRect(), x = close.getBoundingClientRect()
+          const noteShown = visible(note)
+          const activeRects = noteShown ? [c, n, x] : [c, x]
+          return {
+            mounted: true,
+            connVisible: visible(conn),
+            noteVisible: noteShown,
+            closeVisible: visible(close),
+            label: conn.querySelector('.remote-connection-label')?.textContent?.trim() ?? '',
+            ariaLabel: conn.getAttribute('aria-label') ?? '',
+            noteText: note.textContent?.trim() ?? '',
+            closeLabel: close.getAttribute('aria-label') ?? '',
+            domOrder: Boolean(conn.compareDocumentPosition(note) & Node.DOCUMENT_POSITION_FOLLOWING) && Boolean(note.compareDocumentPosition(close) & Node.DOCUMENT_POSITION_FOLLOWING),
+            sameRow: Math.max(...activeRects.map((r) => r.top)) < Math.min(...activeRects.map((r) => r.bottom)),
+            horizontalOrder: noteShown ? c.right <= n.left + 1 && n.right <= x.left + 1 : c.right <= x.left + 1,
+          }
+        })()`, (value: unknown) => {
+          const record = decodeRecord(value)
+          return {
+            mounted: decodeBoolean(record["mounted"]),
+            connVisible: decodeBoolean(record["connVisible"]),
+            noteVisible: decodeBoolean(record["noteVisible"]),
+            closeVisible: decodeBoolean(record["closeVisible"]),
+            label: decodeString(record["label"]),
+            ariaLabel: decodeString(record["ariaLabel"]),
+            noteText: decodeString(record["noteText"]),
+            closeLabel: decodeString(record["closeLabel"]),
+            domOrder: decodeBoolean(record["domOrder"]),
+            sameRow: decodeBoolean(record["sameRow"]),
+            horizontalOrder: decodeBoolean(record["horizontalOrder"]),
+          }
+        })
+        expect(bar).toEqual({
+          mounted: true,
+          connVisible: true,
+          noteVisible: width >= 501,
+          closeVisible: true,
+          label: "Connected",
+          ariaLabel: "Connected",
+          noteText: "Studio Mac",
+          closeLabel: "Close settings",
+          domOrder: true,
+          sameRow: true,
+          horizontalOrder: true,
+        })
         const text = await page.evaluate(`document.querySelector('[aria-labelledby="app-settings"]').innerText`)
         expect(text).toContain("Closing this browser disconnects only this tab")
         expect(text).toContain("Saved permissions, MCP servers, plugins")

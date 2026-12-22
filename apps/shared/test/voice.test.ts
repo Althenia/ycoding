@@ -361,9 +361,11 @@ test("abort after Start before Ready retires both legs before an immediate fresh
 
 test("startup validation, refusal, provider error, abort and timeout release the pair", async () => {
   const f = fixture()
+  const handshake = [{ type: "subscribe", requestID: 4, track: "index", receiptID: "delivery:4" }]
+  expect(f.peer.events).toEqual(handshake)
   for (const invalid of [{ clientEpoch: "x/y" }, { clientEpoch: "a".repeat(65) }, { sessionID: "a\nb" }, { sessionID: "é".repeat(65) }])
     await rejected(startVoice(f.client, { ...input, ...invalid }), "invalid")
-  expect(f.peer.events).toHaveLength(0)
+  expect(f.peer.events).toEqual(handshake)
   const refused = startVoice(f.client, input)
   f.peer.transmit(f.peer.carrier.rejectSubscribe(f.peer.subscription("voice/v1/epoch-1/out"), MOQ_REQUEST_ERROR_UNAUTHORIZED, "refused"))
   await rejected(refused, "denied")

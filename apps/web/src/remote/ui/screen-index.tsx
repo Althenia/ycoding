@@ -1,6 +1,6 @@
-import { For, Show, createRenderEffect, on, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
+import { For, Show, createRenderEffect, on, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
 import { browserStorage } from "../../lib/storage"
-import { Icon } from "../../ui/icon"
+import { Icon, type IconName } from "../../ui/icon"
 import {
   SCREEN_COUNT,
   SCREEN_GROUPS,
@@ -340,11 +340,117 @@ export function ScreenReviewBar(props: {
 }
 const suiteGroups = SCREEN_GROUPS.filter(group => group.items[0]!.number >= 64)
 
+const SUITE_ENTRY_ICONS: Readonly<Record<number, IconName>> = {
+  64: "play",
+  65: "key",
+  66: "user",
+  67: "devices",
+  68: "refresh",
+  69: "terminal",
+  70: "bell",
+  71: "sessions",
+  72: "plus",
+  73: "settings",
+  74: "messages-square",
+  75: "queue",
+  76: "target",
+  77: "zap",
+  78: "list",
+  79: "code",
+  80: "bookmark",
+  81: "folder",
+  82: "folder-plus",
+  83: "office",
+  84: "team",
+  85: "settings",
+  86: "columns",
+  87: "monitor",
+  88: "check-all",
+  89: "help",
+  90: "file-text",
+  91: "shield",
+  92: "key",
+  93: "reset",
+  94: "history",
+  95: "diff",
+  96: "folder",
+  97: "git-branch",
+  98: "undo",
+  99: "file-text",
+  100: "plug",
+  101: "monitor",
+  102: "server",
+  103: "user",
+  104: "plug",
+  105: "sparkles",
+  106: "package",
+  107: "target",
+  108: "globe",
+  109: "laptop",
+  110: "cpu",
+  111: "download",
+  112: "microphone",
+  113: "globe",
+  114: "microphone-off",
+  115: "monitor",
+  116: "hand",
+  117: "usage",
+  118: "cpu",
+  119: "list",
+  120: "history",
+  121: "columns",
+  122: "chat",
+  123: "folder",
+  124: "zap",
+  125: "team",
+  126: "message-square",
+  127: "check",
+  128: "alert",
+  129: "shield",
+  130: "check",
+  131: "edit",
+  132: "refresh",
+  133: "panel-left",
+  134: "send",
+  135: "sparkles",
+}
+
+export function suiteEntryIcon(screen: number, fallback: IconName): IconName {
+  return SUITE_ENTRY_ICONS[screen] ?? fallback
+}
+
+type SuiteRailScrollTarget = {
+  scrollTop: number
+  readonly scrollHeight: number
+  readonly clientHeight: number
+  getBoundingClientRect(): { readonly top: number; readonly height: number }
+}
+
+type SuiteRailEntryTarget = {
+  getBoundingClientRect(): { readonly top: number; readonly height: number }
+  scrollIntoView(options?: ScrollIntoViewOptions): void
+}
+
+export function revealSuiteRailEntry(nav: SuiteRailScrollTarget | undefined, entry: SuiteRailEntryTarget | null | undefined) {
+  if (!nav || !entry) return
+  const navRect = nav.getBoundingClientRect()
+  if (nav.clientHeight <= 0 || navRect.height <= 0) {
+    entry.scrollIntoView({ block: "center" })
+    return
+  }
+  const entryRect = entry.getBoundingClientRect()
+  const maxScroll = Math.max(0, nav.scrollHeight - nav.clientHeight)
+  const centered = nav.scrollTop + (entryRect.top - navRect.top) - (nav.clientHeight - entryRect.height) / 2
+  nav.scrollTop = Math.max(0, Math.min(maxScroll, Math.round(centered)))
+}
+
 export function SuitePages(props: {
   readonly screen: number
   readonly group: string
   readonly wide?: boolean
   readonly hideHeading?: boolean
+  readonly centered?: boolean
+  readonly active?: boolean
   readonly class?: string
   readonly onNavigate: (screen: number) => void
   readonly onIndex: () => void
@@ -358,26 +464,42 @@ export function SuitePages(props: {
   let navigation!: HTMLElement
   let heading: HTMLHeadingElement | undefined
   let body!: HTMLElement
+  let revealFrame: number | undefined
+  const cancelReveal = () => {
+    if (revealFrame !== undefined && typeof cancelAnimationFrame === "function") cancelAnimationFrame(revealFrame)
+    revealFrame = undefined
+  }
+  const revealCurrent = () => {
+    cancelReveal()
+    const run = () => {
+      revealFrame = undefined
+      revealSuiteRailEntry(navigation, navigation?.querySelector<HTMLElement>('[aria-current="page"]'))
+    }
+    if (typeof requestAnimationFrame === "function") revealFrame = requestAnimationFrame(run)
+    else queueMicrotask(run)
+  }
   const showPage = (focusHeading = true) => {
     setList(false)
     setQuery("")
-    queueMicrotask(() => {
-      navigation.querySelector<HTMLElement>('[aria-current="page"]')?.scrollIntoView({ block: "center" })
-      if (focusHeading) heading?.focus({ preventScroll: true })
-    })
+    revealCurrent()
+    if (focusHeading) queueMicrotask(() => heading?.focus({ preventScroll: true }))
   }
   const showList = () => {
     setList(true)
-    queueMicrotask(() => search.focus())
+    revealCurrent()
+    queueMicrotask(() => search?.focus())
   }
   const select = (screen: number) => {
-    showPage(true)
+    showPage(!props.hideHeading)
     if (screen !== props.screen) props.onNavigate(screen)
   }
-  createEffect(on(() => props.screen, () => {
-    body.scrollTop = 0
-    showPage(!props.hideHeading)
-  }, { defer: props.hideHeading === true }))
+  createEffect(on(() => [props.screen, props.active !== false] as const, ([screen, active], prev) => {
+    if (!active) return
+    const screenChanged = prev !== undefined && prev[0] !== screen
+    if (screenChanged && body) body.scrollTop = 0
+    if (screenChanged) showPage(!props.hideHeading)
+    else revealCurrent()
+  }, { defer: true }))
   const key = (event: KeyboardEvent) => {
     if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.altKey || event.metaKey || document.querySelector("dialog[open]")) return
     if (event.key === "/" && !(event.target instanceof HTMLElement && event.target.closest("input,textarea,select,[contenteditable]"))) {
@@ -390,13 +512,22 @@ export function SuitePages(props: {
       else showPage(!props.hideHeading)
     }
   }
-  document.addEventListener("keydown", key, true)
-  onCleanup(() => document.removeEventListener("keydown", key, true))
-  const sectionClass = () => {
-    if (props.class) return `preferences ${props.class}`
-    return props.wide ? "preferences suite-page suite-page--wide" : "preferences suite-page"
-  }
-  return <section class={sectionClass()} classList={{ "preferences--list": list() }} aria-label={props.group}>
+  onMount(() => {
+    document.addEventListener("keydown", key, true)
+    onCleanup(() => {
+      document.removeEventListener("keydown", key, true)
+      cancelReveal()
+    })
+    if (props.active !== false) revealCurrent()
+  })
+  const sectionClass = () => [
+    "preferences",
+    ...(props.class
+      ? [props.class]
+      : ["suite-page", ...(props.wide ? ["suite-page--wide"] : []), ...(props.centered ? ["suite-page--centered"] : [])]),
+    ...(list() ? ["preferences--list"] : []),
+  ].join(" ")
+  return <section class={sectionClass()} aria-label={props.group}>
     <aside class="preferences__rail">
       <label><Icon name="search" size={17} /><input ref={search} type="search" aria-label="Find a page" placeholder="Find a page" value={query()} onInput={event => setQuery(event.currentTarget.value)} onKeyDown={event => {
         const first = matches()[0]?.items[0]
@@ -409,7 +540,7 @@ export function SuitePages(props: {
         <For each={matches()} fallback={<p>No matching pages.</p>}>{group => <>
           <h3>{group.title}</h3>
           <For each={group.items}>{entry => <button type="button" aria-current={entry.number === props.screen ? "page" : undefined} onClick={() => select(entry.number)}>
-            <Icon name={entry.number === 113 ? "globe" : entry.number === 114 ? "microphone-off" : entry.number === 115 ? "monitor" : group.icon} size={16} />{entry.name}
+            <Icon name={suiteEntryIcon(entry.number, group.icon)} size={16} />{entry.name}
           </button>}</For>
         </>}</For>
       </nav>

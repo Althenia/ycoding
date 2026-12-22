@@ -1059,23 +1059,47 @@ impl View {
                 .as_ref()
                 .is_none_or(|item| item.meeting_id == id)
         {
-            let mut item = self
-                .recents
-                .iter()
-                .find(|item| item.meeting_id == id)
+            let recent = self.recents.iter().find(|item| item.meeting_id == id);
+            let selected = self
+                .selected_recent
+                .as_ref()
+                .filter(|item| item.meeting_id == id);
+            let is_terminal = |status: &str| matches!(status, "stopped" | "error");
+            let mut item = selected
+                .filter(|item| is_terminal(&item.status))
+                .or_else(|| recent.filter(|item| is_terminal(&item.status)))
+                .or(selected)
+                .or(recent)
                 .cloned()
                 .unwrap_or_default();
             item.meeting_id = id.to_owned();
-            item.session_id.clone_from(&room.session_id);
-            if let Some(title) = &room.title {
+            if item.session_id.is_none() {
+                item.session_id.clone_from(&room.session_id);
+            }
+            if item.title.is_empty()
+                && let Some(title) = &room.title
+            {
                 item.title.clone_from(title);
             }
             if item.title.is_empty() {
                 item.title = "Meeting".into();
             }
-            item.status.clone_from(&room.phase);
+            if !is_terminal(&item.status) {
+                item.status = if room.phase == "failed" {
+                    "error"
+                } else {
+                    "stopped"
+                }
+                .into();
+            }
             self.selected_recent = Some(item);
-            self.recent_notes.clone_from(&self.notes);
+            if self
+                .recent_notes
+                .as_ref()
+                .is_none_or(|n| n.meeting_id != id)
+            {
+                self.recent_notes.clone_from(&self.notes);
+            }
         }
         self.room = room.meeting_id.is_some().then_some(room);
         Some(Settled {
@@ -2713,5 +2737,182 @@ mod tests {
         assert!(view.settle(reply).is_some());
         assert_eq!(view.room.as_ref().unwrap().revision, 9);
         assert_eq!(client.calls().len(), 1);
+    }
+
+    #[test]
+    fn terminal_room_refresh_preserves_opened_renamed_stopped_history() {
+        let renamed_stopped = Recent {
+            meeting_id: "meet_hist".into(),
+            session_id: Some("ses_hist".into()),
+            title: "Local private meeting history".into(),
+            status: "stopped".into(),
+            updated_at: "2026-12-21T00:00:00Z".into(),
+            created_at: "2026-12-21T00:00:00Z".into(),
+            elapsed_ms: Some(1200),
+        };
+        let saved_notes = Arc::new(Notes {
+            meeting_id: "meet_hist".into(),
+            summary: Some("Final recap.".into()),
+            ..Default::default()
+        });
+        let room_for = |meeting_id: &str, phase: &str, title: &str, revision: u64| {
+            let mut room: Room = serde_json::from_value(response(phase, revision)).unwrap();
+            room.meeting_id = Some(meeting_id.into());
+            room.session_id = Some("ses_hist".into());
+            room.title = Some(title.into());
+            room
+        };
+        let reply_for = |room: Room, notes: Option<Notes>| Reply {
+            revision: room.revision,
+            directory: DIR.into(),
+            epoch: 0,
+            write: false,
+            started: false,
+            reloaded: false,
+            history_only: false,
+            join: None,
+            switched: false,
+            agent_error: None,
+            capabilities: None,
+            result: Ok(room),
+            notes,
+            notes_issue: None,
+            recents: None,
+            reopened: None,
+            renamed: None,
+        };
+
+        let mut view = state();
+        view.room = Some(room_for("meet_hist", "left", "Seed title", 1));
+        view.recents = vec![renamed_stopped.clone()];
+        view.selected_recent = Some(renamed_stopped.clone());
+        view.recent_notes = Some(saved_notes);
+        let stale_notes = Some(Notes {
+            meeting_id: "meet_hist".into(),
+            summary: Some("Stale room notes.".into()),
+            ..Default::default()
+        });
+        assert!(
+            view.settle(reply_for(
+                room_for("meet_hist", "left", "Seed title", 2),
+                stale_notes,
+            ))
+            .is_some()
+        );
+        let selected = view.selected_recent.as_ref().unwrap();
+        assert_eq!(selected.meeting_id, "meet_hist");
+        assert_eq!(selected.session_id.as_deref(), Some("ses_hist"));
+        assert_eq!(selected.title, "Local private meeting history");
+        assert_eq!(selected.status, "stopped");
+        assert_eq!(
+            view.recent_notes
+                .as_ref()
+                .and_then(|n| n.summary.as_deref()),
+            Some("Final recap.")
+        );
+        assert_eq!(view.room.as_ref().unwrap().phase, "left");
+
+        view.recents = vec![Recent {
+            status: "recording".into(),
+            title: "Stale active title".into(),
+            ..renamed_stopped.clone()
+        }];
+        assert!(
+            view.settle(reply_for(
+                room_for("meet_hist", "left", "Seed title", 3),
+                None,
+            ))
+            .is_some()
+        );
+        assert_eq!(
+            view.selected_recent.as_ref().unwrap().title,
+            "Local private meeting history"
+        );
+        assert_eq!(view.selected_recent.as_ref().unwrap().status, "stopped");
+
+        view.recents.clear();
+        assert!(
+            view.settle(reply_for(
+                room_for("meet_hist", "left", "Seed title", 4),
+                None,
+            ))
+            .is_some()
+        );
+        assert_eq!(
+            view.selected_recent.as_ref().unwrap().title,
+            "Local private meeting history"
+        );
+        assert_eq!(view.selected_recent.as_ref().unwrap().status, "stopped");
+
+        let mut stale_only = state();
+        stale_only.room = Some(room_for("meet_hist", "left", "Seed title", 1));
+        stale_only.recents = vec![Recent {
+            status: "recording".into(),
+            ..renamed_stopped
+        }];
+        assert!(
+            stale_only
+                .settle(reply_for(
+                    room_for("meet_hist", "left", "Seed title", 2),
+                    None,
+                ))
+                .is_some()
+        );
+        assert_eq!(
+            stale_only.selected_recent.as_ref().unwrap().status,
+            "stopped"
+        );
+
+        let mut no_persisted_left = state();
+        assert!(
+            no_persisted_left
+                .settle(reply_for(
+                    room_for("meet_new", "left", "Fresh room", 1),
+                    None,
+                ))
+                .is_some()
+        );
+        assert_eq!(
+            no_persisted_left.selected_recent.as_ref().unwrap().status,
+            "stopped"
+        );
+
+        let mut no_persisted_failed = state();
+        assert!(
+            no_persisted_failed
+                .settle(reply_for(
+                    room_for("meet_fail", "failed", "Failed room", 1),
+                    None,
+                ))
+                .is_some()
+        );
+        assert_eq!(
+            no_persisted_failed.selected_recent.as_ref().unwrap().status,
+            "error"
+        );
+
+        let mut live = state();
+        live.room = Some(room_for("meet_other", "listening", "Live room", 1));
+        live.selected_recent = Some(Recent {
+            meeting_id: "meet_other".into(),
+            session_id: Some("ses_other".into()),
+            title: "Unrelated meeting".into(),
+            status: "stopped".into(),
+            updated_at: "2026-12-21T00:01:00Z".into(),
+            created_at: "2026-12-21T00:01:00Z".into(),
+            elapsed_ms: Some(500),
+        });
+        assert!(
+            live.settle(reply_for(
+                room_for("meet_other", "listening", "Live room", 2),
+                None,
+            ))
+            .is_some()
+        );
+        assert_eq!(
+            live.selected_recent.as_ref().unwrap().title,
+            "Unrelated meeting"
+        );
+        assert_eq!(live.room.as_ref().unwrap().phase, "listening");
     }
 }

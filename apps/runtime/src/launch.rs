@@ -1145,6 +1145,7 @@ pub(crate) fn startup_stage(stage: &'static str, started: Instant) {
         rss_status = memory.rss_status,
         peak_rss_bytes = memory.peak_rss_bytes,
         peak_rss_status = memory.peak_rss_status,
+        cpu_percent = ycoding_core::observability::memory::cpu_percent_since_last_reading(),
         "server startup"
     );
 }

@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "eddf560ddf125167efa0d4f77005aa6489e55c76fd4fc1708ae9d268a9367a7e"
+export const CONTRACT_DIGEST = "fa058f720c70db78cd6966b916ac62ac79035fb321e58a0efd72401aa8d4ffb2"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -17159,6 +17159,14 @@ export const messages = {
         repeated: false,
         target: "ycoding.v5.Guardrail_ClosedReason",
       },
+      {
+        tag: 12,
+        name: "decidedBy",
+        type: 14,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Guardrail_DecidedBy",
+      },
     ],
   },
   "ycoding.v5.Guardrail_Status_decisionsItem_grades": {
@@ -29535,6 +29543,14 @@ export const messages = {
         required: false,
         repeated: false,
         target: "ycoding.v5.Guardrail_ClosedReason",
+      },
+      {
+        tag: 16,
+        name: "decidedBy",
+        type: 14,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Guardrail_DecidedBy",
       },
       {
         tag: 11,
@@ -50557,6 +50573,35 @@ export const messages = {
         repeated: false,
         target: "",
       },
+      {
+        tag: 3,
+        name: "kind",
+        type: 14,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Connector_AuthInfo_profilesItem_kind",
+      },
+      {
+        tag: 4,
+        name: "status",
+        type: 14,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.Connector_AuthInfo_profilesItem_status",
+      },
+      {
+        tag: 5,
+        name: "message",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 0,
+          utf16Max: 2048,
+          domainObligations: ["packages/cli/src/remote-operations.ts#run"],
+        },
+      },
     ],
   },
   "ycoding.v5.Connector_AuthInfo_methods": {
@@ -51799,6 +51844,19 @@ export const messages = {
         constraints: {
           utf16Min: 0,
           utf16Max: 9007199254740991,
+          domainObligations: ["packages/cli/src/remote-operations.ts#run"],
+        },
+      },
+      {
+        tag: 6,
+        name: "branch",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 255,
           domainObligations: ["packages/cli/src/remote-operations.ts#run"],
         },
       },
@@ -79275,6 +79333,26 @@ export const messages = {
           integerMax: "9007199254740991",
         },
       },
+      {
+        tag: 3,
+        name: "rssBytes",
+        type: 4,
+        required: false,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "0",
+          integerMax: "9007199254740991",
+        },
+      },
+      {
+        tag: 4,
+        name: "cpuPct",
+        type: 1,
+        required: false,
+        repeated: false,
+        target: "",
+      },
     ],
   },
   "ycoding.v5.Monitoring_Row": {
@@ -89626,6 +89704,19 @@ export const messages = {
         repeated: false,
         target: "",
       },
+      {
+        tag: 9,
+        name: "branch",
+        type: 11,
+        required: false,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          utf16Min: 1,
+          utf16Max: 255,
+          domainObligations: ["packages/schema/src/project.ts#Project.InventoryEntry"],
+        },
+      },
     ],
   },
   "ycoding.v5.ProjectInventoryResponse_cursor": {
@@ -93046,6 +93137,7 @@ export const enums = {
   "ycoding.v5.Guardrail_Reply": [1, 2, 3],
   "ycoding.v5.Guardrail_Counter_scope": [1, 2],
   "ycoding.v5.Guardrail_ClosedReason": [1, 2],
+  "ycoding.v5.Guardrail_DecidedBy": [1, 2, 3],
   "ycoding.v5.InstructionEntryValueTooLargeError__tag": [1],
   "ycoding.v5.Interaction_PreviewValue1_state": [1],
   "ycoding.v5.Interaction_PreviewValue2_state": [1],
@@ -93336,6 +93428,8 @@ export const enums = {
   "ycoding.v5.SessionLogItemValue86_type": [1],
   "ycoding.v5.GoalRequestStatus": [1, 2, 3, 4],
   "ycoding.v5.GoalRequestFailure": [1, 2, 3, 4],
+  "ycoding.v5.Connector_AuthInfo_profilesItem_kind": [1, 2],
+  "ycoding.v5.Connector_AuthInfo_profilesItem_status": [1, 2, 3],
   "ycoding.v5.Connector_AuthInfo_methodsItem_type": [1, 2, 3],
   "ycoding.v5.Connector_AuthPromptValue1_type": [1],
   "ycoding.v5.Connector_AuthPromptValue1_when_op": [1, 2],
@@ -93394,7 +93488,7 @@ export const enums = {
   "ycoding.v5.PublicEvent_permission_cancelled_type": [1],
   "ycoding.v5.PublicEvent_guardrail_asked_type": [1],
   "ycoding.v5.PublicEvent_guardrail_replied_type": [1],
-  "ycoding.v5.PublicEvent_guardrail_replied_data_decidedBy": [1],
+  "ycoding.v5.PublicEvent_guardrail_replied_data_decidedBy": [1, 2, 3],
   "ycoding.v5.PublicEvent_guardrail_decided_type": [1],
   "ycoding.v5.Guardrail_Decision": [1, 2, 3, 4],
   "ycoding.v5.PublicEvent_guardrail_deferred_type": [1],

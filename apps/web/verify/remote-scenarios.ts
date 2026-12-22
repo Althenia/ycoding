@@ -443,7 +443,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
     sessions: sessionListSessions,
     expectedText: ["Async Auth Token Revocation Migration", "auth-gate"],
   }
-  if (name === "workspace-directory") return { ...common, view: "workspaces", sessions: sessionListSessions, expectedText: ["Workspaces", "Browse registered repositories or open any folder"] }
+  if (name === "workspace-directory") return { ...common, view: "workspaces", sessions: sessionListSessions, expectedText: ["Workspaces", "CURRENT WORKSPACE"] }
   if (name === "session-list-waiting") return {
     ...common, view: "sessions", noSelection: true, permissions: [], guardrails: [], forms: [],
     sessions: [

@@ -69,7 +69,7 @@ import {
   type ShellOutputView,
   type SessionView,
 } from "./projection"
-import { escalationText, humanReviewText } from "./decision-grades"
+import { escalationText, humanReviewText, mergeGuardrailDecisions, readGuardrailDecisions } from "./decision-grades"
 
 test("guardrail grades survive review items, pending escalations, and live settlements without duplicate rows", () => {
   const grades = [{ choice: "approve_all", confidence: 0.934567, evidence: "Verified all targets." }]
@@ -85,6 +85,52 @@ test("guardrail grades survive review items, pending escalations, and live settl
   expect(applySessionEvent(settled, { type: "guardrail.replied", created: 3, data: { sessionID: "ses_a", rootSessionID: "ses_root", requestID: "grq_a", reply: "always", decidedBy: "decision-model", ...escalation } }, 3).guardrailDecisions).toEqual([{ sessionID: "ses_a", requestID: "grq_a", created: 3, reply: "always", ...escalation, decidedBy: "decision-model" }])
   expect(applySessionEvent(createSessionView("ses_other"), event, 3).guardrailDecisions).toEqual([])
   expect(applySessionEvent(createSessionView("ses_a"), { id: "evt_escalation", type: "session.guardrail.escalated.1", created: 2, data: { sessionID: "ses_a", ...escalation } }, 2).messages[0]).toMatchObject({ kind: "system", guardrail: escalation })
+})
+
+test("live guardrail.replied, durable session.guardrail.decided and status reload record each request once with verified maker and remove pending requests", () => {
+  const cases = [
+    { id: "grq_manual", sessionID: "ses_a", reply: "once" as const, data: { decidedBy: "manual" }, expectedMaker: "manual" },
+    { id: "grq_reject_manual", sessionID: "ses_a", reply: "reject" as const, data: { decidedBy: "manual" }, expectedMaker: "manual" },
+    { id: "grq_coord", sessionID: "ses_a", reply: "always" as const, data: { decidedBy: "coordinator" }, expectedMaker: "coordinator" },
+    { id: "grq_coord_legacy", sessionID: "ses_a", reply: "once" as const, data: { actor: "coordinator" }, expectedMaker: "coordinator" },
+    { id: "grq_model", sessionID: "ses_a", reply: "once" as const, data: { decidedBy: "decision-model" }, expectedMaker: "decision-model" },
+    { id: "grq_unknown", sessionID: "ses_a", reply: "reject" as const, data: { decidedBy: "human" }, expectedMaker: null },
+    { id: "grq_expired", sessionID: "ses_a", reply: "reject" as const, data: { decidedBy: "manual", reason: "expired" }, expectedMaker: null, expectedClosed: "expired" },
+    { id: "grq_cancelled", sessionID: "ses_a", reply: "reject" as const, data: { decidedBy: "decision-model", reason: "cancelled" }, expectedMaker: null, expectedClosed: "cancelled" },
+  ]
+  let view = createSessionView("ses_a")
+  for (const item of cases) {
+    view = applySessionEvent(view, { type: "guardrail.asked", created: 1, data: { id: item.id, sessionID: item.sessionID, action: "shell", resources: ["echo ok"], reason: "Review" } }, 1)
+    expect(view.requests.some((request) => request.kind === "guardrail" && request.id === item.id)).toBe(true)
+    view = applySessionEvent(view, { type: "guardrail.replied", created: 2, data: { sessionID: item.sessionID, rootSessionID: "ses_root", requestID: item.id, reply: item.reply, ...item.data } }, 2)
+    expect(view.requests.some((request) => request.kind === "guardrail" && request.id === item.id)).toBe(false)
+    view = applySessionEvent(view, { type: "session.guardrail.decided.1", created: 3, data: { sessionID: "ses_root", reviewSessionID: item.sessionID, requestID: item.id, reply: item.reply } }, 3)
+  }
+  const reloaded = readGuardrailDecisions({
+    data: { decisions: cases.map((item) => ({ sessionID: item.sessionID, requestID: item.id, created: 4, reply: item.reply })) },
+  }, "ses_a") ?? []
+  const afterReload = mergeGuardrailDecisions(reloaded, view.guardrailDecisions ?? [])
+  const afterStatusFollowup = mergeGuardrailDecisions(view.guardrailDecisions ?? [], reloaded)
+  const expected = cases
+    .map((item) => [item.id, item.expectedMaker, item.expectedClosed ?? null])
+    .sort((left, right) => String(left[0]).localeCompare(String(right[0])))
+  for (const list of [view.guardrailDecisions ?? [], afterReload, afterStatusFollowup]) {
+    expect(list).toHaveLength(cases.length)
+    expect(list.map((entry) => [entry.requestID, entry.decidedBy ?? null, entry.closed ?? null])).toEqual(expected)
+  }
+})
+
+test("child review guardrail settlements record once on the child view and never leak onto the root view", () => {
+  let child = applySessionEvent(createSessionView("ses_child"), { type: "guardrail.asked", created: 1, data: { id: "grq_child", sessionID: "ses_child", rootSessionID: "ses_root", action: "shell", resources: ["bun test"], reason: "Review" } }, 1)
+  let root = applySessionEvent(createSessionView("ses_root"), { type: "guardrail.asked", created: 1, data: { id: "grq_child", sessionID: "ses_child", rootSessionID: "ses_root", action: "shell", resources: ["bun test"], reason: "Review" } }, 1)
+  const replied = { type: "guardrail.replied", created: 2, data: { sessionID: "ses_child", rootSessionID: "ses_root", requestID: "grq_child", reply: "once", decidedBy: "manual" } }
+  const durable = { type: "session.guardrail.decided", created: 3, data: { sessionID: "ses_root", reviewSessionID: "ses_child", requestID: "grq_child", reply: "once" } }
+  child = applySessionEvent(applySessionEvent(child, replied, 2), durable, 3)
+  root = applySessionEvent(applySessionEvent(root, replied, 2), durable, 3)
+  expect(child.requests).toHaveLength(0)
+  expect(root.requests).toHaveLength(0)
+  expect(child.guardrailDecisions).toEqual([{ sessionID: "ses_child", requestID: "grq_child", created: 3, reply: "once", decidedBy: "manual" }])
+  expect(root.guardrailDecisions).toEqual([])
 })
 
 test("decision failure reasons survive pending, deferred, and live projections without an invented judgment", () => {

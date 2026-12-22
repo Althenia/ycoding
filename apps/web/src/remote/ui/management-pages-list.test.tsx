@@ -3,8 +3,14 @@ import { renderToString } from "solid-js/web"
 import { catalogKey, type CatalogTarget, type CatalogView } from "../catalog"
 import { RemoteProvider } from "../context"
 import { createRemoteHttp } from "../http"
+import type { ProviderAuthState } from "../provider-auth"
+import type { QueryScope } from "../queries"
 import { createRemoteStore } from "../store"
-import { createManagementNavigation, ManagementPage } from "./management-pages"
+import type { RemoteRequestOutcome, RemoteTransportStatus } from "../transport"
+import type { RemoteConnectionState } from "../view-model"
+import { createAppUpdate } from "../../pwa/update"
+import { remoteKeys } from "../queries"
+import { createManagementNavigation, createReadOnlyProviderAuthController, formatCpuPercent, formatMemoryBytes, ManagementPage, roundTripSeries } from "./management-pages"
 
 const target: CatalogTarget = { workspaceID: "ws_mgmt_test" }
 const longSkillDescription = "Very long multiline skill description that must live in the selected detail panel instead of pushing the list fold down."
@@ -31,10 +37,12 @@ const readyCatalog: CatalogView = {
 }
 
 function renderManagementPage(
-  pageID: 101 | 105 | 106 | 109,
+  pageID: 101 | 105 | 106 | 109 | 110 | 111,
   configure?: (navigation: ReturnType<typeof createManagementNavigation>) => void,
   catalogOverride: CatalogView = readyCatalog,
   targetOverride: CatalogTarget | undefined = target,
+  appUpdateOverride?: ReturnType<typeof createAppUpdate>,
+  setupStore?: (store: ReturnType<typeof createRemoteStore>) => void,
 ): string {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
   Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
@@ -59,6 +67,7 @@ function renderManagementPage(
       ],
       catalogs: targetOverride ? { ...current.catalogs, [catalogKey(targetOverride)]: catalogOverride } : current.catalogs,
     }))
+    setupStore?.(store)
     return renderToString(() => (
       <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}>
         <ManagementPage
@@ -66,6 +75,7 @@ function renderManagementPage(
           pageID={pageID}
           phoneLayout={false}
           target={targetOverride}
+          update={appUpdateOverride}
           connect={() => {}}
           dots={() => {}}
           onOpenPage={() => {}}
@@ -198,14 +208,14 @@ describe("management pages layout (#101/#105/#106/#109)", () => {
       plugins: [{ id: "id-only-plugin" }, { id: "zero-tools-plugin", tools: [] }],
     })
     expect(idOnlyHtml).toContain("id-only-plugin")
-    expect(idOnlyHtml).toContain("Tools unreported")
+    expect(idOnlyHtml).toContain("Tools not advertised")
     expect(idOnlyHtml).toContain("zero-tools-plugin")
     expect(idOnlyHtml).toContain("No tools")
     expect(idOnlyHtml).not.toContain("Built-in")
     expect(idOnlyHtml).not.toContain("Extension")
     const idOnlyDetail = idOnlyHtml.slice(idOnlyHtml.indexOf('aria-label="Selected plugin details"'))
-    expect(idOnlyDetail).toContain("<dt>Kind</dt><dd>Not reported</dd>")
-    expect(idOnlyDetail).toContain("<dt>Tools</dt><dd>Not reported</dd>")
+    expect(idOnlyDetail).toContain("<dt>Kind</dt><dd>Not advertised</dd>")
+    expect(idOnlyDetail).toContain("<dt>Tools</dt><dd>Tools not advertised</dd>")
 
     const emptyToolsHtml = renderManagementPage(
       106,
@@ -213,7 +223,7 @@ describe("management pages layout (#101/#105/#106/#109)", () => {
       { ...readyCatalog, plugins: [{ id: "id-only-plugin" }, { id: "zero-tools-plugin", tools: [] }] },
     )
     const emptyToolsDetail = emptyToolsHtml.slice(emptyToolsHtml.indexOf('aria-label="Selected plugin details"'))
-    expect(emptyToolsDetail).toContain("<dt>Kind</dt><dd>Not reported</dd>")
+    expect(emptyToolsDetail).toContain("<dt>Kind</dt><dd>Not advertised</dd>")
     expect(emptyToolsDetail).toContain("<dt>Tools</dt><dd>None (0 tools)</dd>")
   })
 
@@ -221,6 +231,74 @@ describe("management pages layout (#101/#105/#106/#109)", () => {
     const css = await Bun.file(new URL("./management-console.css", import.meta.url)).text()
     expect(css).toContain('.app--settings:has([data-management-page="105"], [data-management-page="106"]) .status-footer--standalone')
     expect(css).toContain(':is([data-management-page="105"], [data-management-page="106"]) .mg-list--roomy')
+  })
+
+  test("management-console.css gives non-roomy row copy full width before wrapping meta on narrow screens (#102)", async () => {
+    const css = await Bun.file(new URL("./management-console.css", import.meta.url)).text()
+    expect(css).toContain(".mg-row:not(.mg-row--roomy) > .mg-row__copy")
+    expect(css).toContain(".mg-row:not(.mg-row--roomy) > .mg-row__meta")
+  })
+
+  test("runtime diagnostics (#110) uses plain titles, leads with round-trip chart and empty state, and renders memory/CPU or unreported", () => {
+    expect(formatMemoryBytes(undefined)).toBe("Unreported")
+    expect(formatMemoryBytes(0)).toBe("0 B")
+    expect(formatMemoryBytes(402_653_184)).toBe("384.0 MiB")
+    expect(formatCpuPercent(undefined)).toBe("Unreported")
+    expect(formatCpuPercent(0)).toBe("0.0%")
+    expect(formatCpuPercent(6.8)).toBe("6.8%")
+
+    const now = 1_700_000_060_000
+    expect(roundTripSeries([], now)).toEqual({ points: [], latestMs: undefined, maxMs: 0 })
+    const oldSample = { kind: "request" as const, at: new Date(now - 61_000).toISOString(), operation: "session.list" as const, outcome: "ok" as const, queueMs: 1, totalMs: 99 }
+    const longTask = { kind: "long-task" as const, at: new Date(now - 10_000).toISOString(), durationMs: 55 }
+    expect(roundTripSeries([oldSample, longTask], now)).toEqual({ points: [], latestMs: undefined, maxMs: 0 })
+
+    const s1 = { kind: "request" as const, at: new Date(now - 30_000).toISOString(), operation: "session.list" as const, outcome: "ok" as const, queueMs: 1, totalMs: 40 }
+    const s2 = { kind: "request" as const, at: new Date(now - 10_000).toISOString(), operation: "session.get" as const, outcome: "ok" as const, queueMs: 2, totalMs: 80 }
+    const series = roundTripSeries([s1, s2], now)
+    expect(series.latestMs).toBe(80)
+    expect(series.points).toHaveLength(2)
+    expect(series.points[0]!.x).toBe(50)
+    expect(series.points[1]!.x).toBeGreaterThan(series.points[0]!.x)
+
+    const emptyHtml = renderManagementPage(110)
+    expect(emptyHtml).toContain('data-management-page="110"')
+    expect(emptyHtml).toContain("<h2>Machine monitoring</h2>")
+    expect(emptyHtml).toContain("<h2>Model incidents</h2>")
+    expect(emptyHtml).not.toContain("3058 monitoring.get")
+    expect(emptyHtml).not.toContain("2064 incident.report")
+    expect(emptyHtml).toContain("No round-trip samples in the last 60 seconds.")
+    expect(emptyHtml).not.toContain("<polyline")
+
+    const withMetricsHtml = renderManagementPage(110, undefined, readyCatalog, target, undefined, (store) => {
+      store.container.setState((current) => ({ ...current, transport: { kind: "open" } }))
+      const scope = { deviceID: "dev_alpha", generation: 0 }
+      store.queryClient.setQueryData(remoteKeys.monitoring(scope), {
+        status: "ready",
+        data: {
+          scope: "machine",
+          live: { state: "healthy", observedAtMs: now, rssBytes: 402_653_184, cpuPct: 6.8 },
+          historical: { availability: "fresh", rows: [], incidents: [], regressions: [] },
+        },
+      })
+    })
+    expect(withMetricsHtml).toContain("<dt>Memory</dt><dd>384.0 MiB</dd>")
+    expect(withMetricsHtml).toContain("<dt>CPU</dt><dd>6.8%</dd>")
+
+    const unreportedHtml = renderManagementPage(110, undefined, readyCatalog, target, undefined, (store) => {
+      store.container.setState((current) => ({ ...current, transport: { kind: "open" } }))
+      const scope = { deviceID: "dev_alpha", generation: 0 }
+      store.queryClient.setQueryData(remoteKeys.monitoring(scope), {
+        status: "ready",
+        data: {
+          scope: "machine",
+          live: { state: "healthy", observedAtMs: now },
+          historical: { availability: "fresh", rows: [], incidents: [], regressions: [] },
+        },
+      })
+    })
+    expect(unreportedHtml).toContain("<dt>Memory</dt><dd>Unreported</dd>")
+    expect(unreportedHtml).toContain("<dt>CPU</dt><dd>Unreported</dd>")
   })
 
   test("machine manager renders KPIs, full-width device search, status filter, refresh, pair, settings, and compact rows", () => {
@@ -248,5 +326,270 @@ describe("management pages layout (#101/#105/#106/#109)", () => {
     expect(html).toContain("studio-beta")
     expect(html).not.toContain('data-device-id="dev_alpha"')
     expect(html).not.toContain('data-device-id="dev_gamma"')
+  })
+
+  test("updates page (#111) shows real update lifecycle, dismissed pending retry, unsent guard, and no Later while applying", () => {
+    const idle = createAppUpdate()
+    const idleHtml = renderManagementPage(111, undefined, readyCatalog, target, idle)
+    expect(idleHtml).toContain('data-management-page="111"')
+    expect(idleHtml).toContain("Web client update")
+    expect(idleHtml).toContain("No update waiting")
+    expect(idleHtml).toContain("Managed on the connected machine.")
+    expect(idleHtml).not.toContain("remote Web protocol")
+    expect(idleHtml).not.toContain("Up to date")
+    expect(idleHtml).not.toContain("Rollback")
+    expect(idleHtml).not.toContain("Later")
+
+    let unsaved = false
+    const ready = createAppUpdate()
+    const worker = { state: "installed", postMessage: () => {}, addEventListener: () => {} }
+    ready.start(
+      { waiting: worker, update: async () => {}, addEventListener: () => {} },
+      {
+        container: { controller: {}, addEventListener: () => {} },
+        reload: () => {},
+        every: () => () => {},
+        onResume: () => () => {},
+        unsaved: () => unsaved,
+        now: () => 0,
+      },
+    )
+    const readyHtml = renderManagementPage(111, undefined, readyCatalog, target, ready)
+    expect(readyHtml).toContain("Update ready")
+    expect(readyHtml).toContain(">Later<")
+    expect(readyHtml).toContain(">Update<")
+
+    ready.dismiss()
+    const dismissedHtml = renderManagementPage(111, undefined, readyCatalog, target, ready)
+    expect(ready.available()).toBe(false)
+    expect(ready.pending()).toBe(true)
+    expect(dismissedHtml).toContain("Update waiting")
+    expect(dismissedHtml).not.toContain("No update waiting")
+    expect(dismissedHtml).not.toContain("No newer Web client build is waiting")
+    expect(dismissedHtml).not.toContain(">Later<")
+    expect(dismissedHtml).toContain(">Update<")
+
+    unsaved = true
+    ready.apply()
+    const blockedHtml = renderManagementPage(111, undefined, readyCatalog, target, ready)
+    expect(blockedHtml).toContain("Waiting on unsent work")
+    expect(blockedHtml).toContain("Send or clear your unsent work, then update.")
+    expect(blockedHtml).toContain(">Update<")
+
+    unsaved = false
+    ready.apply()
+    const applyingHtml = renderManagementPage(111, undefined, readyCatalog, target, ready)
+    expect(applyingHtml).toContain("Updating…")
+    expect(applyingHtml).not.toContain(">Later<")
+    expect(applyingHtml).toContain("disabled")
+  })
+})
+
+describe("provider registry read-only load controller (#102)", () => {
+  const providerList = (name: string) => ({
+    status: "ok" as const,
+    value: {
+      data: [{
+        id: "llama",
+        name,
+        providers: ["llama"],
+        profiles: [{ name: "default", active: true, kind: "key", status: "connected" }],
+        methods: [{ type: "key", label: "API key", available: true }],
+      }],
+    },
+  })
+
+  const createStateObserver = () => {
+    let latest: ProviderAuthState = { phase: "loading", integrations: [] }
+    const waiters: { readonly match: (state: ProviderAuthState) => boolean; readonly resolve: (state: ProviderAuthState) => void }[] = []
+    const changed = (next: ProviderAuthState) => {
+      latest = next
+      for (let index = waiters.length - 1; index >= 0; index -= 1) {
+        const waiter = waiters[index]!
+        if (waiter.match(next)) {
+          waiters.splice(index, 1)
+          waiter.resolve(next)
+        }
+      }
+    }
+    const waitFor = (match: (state: ProviderAuthState) => boolean): Promise<ProviderAuthState> =>
+      match(latest) ? Promise.resolve(latest) : new Promise((resolve) => waiters.push({ match, resolve }))
+    return { latest: () => latest, changed, waitFor }
+  }
+
+  const createDeferredReply = () => {
+    let settle!: (value: RemoteRequestOutcome) => void
+    const promise = new Promise<RemoteRequestOutcome>((resolve) => { settle = resolve })
+    return {
+      promise,
+      deliver: async (value: RemoteRequestOutcome) => {
+        settle(value)
+        await promise
+        await new Promise<void>((resolve) => queueMicrotask(resolve))
+      },
+    }
+  }
+
+  test("waits for open connected state before issuing provider.auth.list and reports offline without firing", async () => {
+    let scope: QueryScope | undefined = { deviceID: "dev_alpha", generation: 1 }
+    let transportKind: RemoteTransportStatus["kind"] = "connecting"
+    let connectionKind: RemoteConnectionState["kind"] = "connecting"
+    let currentTarget: CatalogTarget | undefined = undefined
+    const calls: { readonly operation: string; readonly input: Readonly<Record<string, unknown>> }[] = []
+    const observer = createStateObserver()
+    const controller = createReadOnlyProviderAuthController({
+      scope: () => scope,
+      connectionKind: () => connectionKind,
+      transportKind: () => transportKind,
+      target: () => currentTarget,
+      request: async (_owner, operation, input) => {
+        calls.push({ operation, input })
+        return providerList("Local llama-server")
+      },
+      changed: observer.changed,
+    })
+
+    controller.sync()
+    expect(observer.latest().phase).toBe("loading")
+    expect(observer.latest().message).toBeUndefined()
+    expect(calls).toEqual([])
+
+    currentTarget = target
+    transportKind = "open"
+    controller.sync()
+    expect(observer.latest().phase).toBe("loading")
+    expect(observer.latest().message).toBeUndefined()
+    expect(calls).toEqual([])
+
+    connectionKind = "offline"
+    controller.sync()
+    expect(observer.latest().phase).toBe("failed")
+    expect(observer.latest().message).toBe("Reconnect to the machine to load providers.")
+    expect(calls).toEqual([])
+
+    connectionKind = "connected"
+    controller.sync()
+    const ready = await observer.waitFor((state) => state.phase === "ready")
+    expect(calls).toEqual([{ operation: "provider.auth.list", input: { target: { workspace: "ws_mgmt_test" } } }])
+    expect(ready.integrations[0]?.name).toBe("Local llama-server")
+
+    currentTarget = undefined
+    controller.sync()
+    expect(observer.latest().phase).toBe("failed")
+    expect(observer.latest().message).toBe("Select a workspace or Session to inspect provider integrations.")
+
+    scope = undefined
+    controller.dispose()
+  })
+
+  test("fences stale provider.auth.list replies across reload and disconnect", async () => {
+    const scope: QueryScope = { deviceID: "dev_alpha", generation: 1 }
+    let transportKind: RemoteTransportStatus["kind"] = "open"
+    let connectionKind: RemoteConnectionState["kind"] = "connected"
+    const replies: ReturnType<typeof createDeferredReply>[] = []
+    const observer = createStateObserver()
+    const controller = createReadOnlyProviderAuthController({
+      scope: () => scope,
+      connectionKind: () => connectionKind,
+      transportKind: () => transportKind,
+      target: () => target,
+      request: () => {
+        const reply = createDeferredReply()
+        replies.push(reply)
+        return reply.promise
+      },
+      changed: observer.changed,
+    })
+
+    controller.sync()
+    controller.reload()
+    expect(replies).toHaveLength(2)
+
+    const freshReady = observer.waitFor((state) => state.phase === "ready")
+    await replies[1]!.deliver(providerList("Fresh provider"))
+    expect((await freshReady).integrations[0]?.name).toBe("Fresh provider")
+
+    await replies[0]!.deliver({ status: "unavailable", reason: "in-flight-limit" })
+    expect(observer.latest().phase).toBe("ready")
+    expect(observer.latest().message).toBeUndefined()
+    expect(observer.latest().integrations[0]?.name).toBe("Fresh provider")
+
+    controller.reload()
+    expect(replies).toHaveLength(3)
+    connectionKind = "offline"
+    transportKind = "closed"
+    controller.sync()
+    expect(observer.latest().phase).toBe("failed")
+    expect(observer.latest().message).toBe("Reconnect to the machine to load providers.")
+
+    await replies[2]!.deliver(providerList("Late after disconnect"))
+    expect(observer.latest().phase).toBe("failed")
+    expect(observer.latest().message).toBe("Reconnect to the machine to load providers.")
+
+    controller.dispose()
+  })
+
+  test("same owner/key with repeated unrelated changes while loading and after response causes only one read; reload and target change load fresh", async () => {
+    let scope: QueryScope = { deviceID: "dev_alpha", generation: 1 }
+    let currentTarget: CatalogTarget = { workspaceID: "wsp_work" }
+    const requests: Readonly<Record<string, unknown>>[] = []
+    const replies: ReturnType<typeof createDeferredReply>[] = []
+    const observer = createStateObserver()
+    const controller = createReadOnlyProviderAuthController({
+      scope: () => scope,
+      connectionKind: () => "connected",
+      transportKind: () => "open",
+      target: () => currentTarget,
+      request: (_owner, _operation, input) => {
+        requests.push(input)
+        const reply = createDeferredReply()
+        replies.push(reply)
+        return reply.promise
+      },
+      changed: observer.changed,
+    })
+
+    controller.sync()
+    expect(replies).toHaveLength(1)
+    expect(requests[0]).toEqual({ target: { workspace: "wsp_work" } })
+    expect(observer.latest().phase).toBe("loading")
+
+    for (let index = 0; index < 3; index += 1) {
+      scope = { deviceID: "dev_alpha", generation: 1 }
+      currentTarget = { workspaceID: "wsp_work" }
+      controller.sync()
+    }
+    expect(replies).toHaveLength(1)
+    expect(observer.latest().phase).toBe("loading")
+
+    const initialReady = observer.waitFor((state) => state.phase === "ready")
+    await replies[0]!.deliver(providerList("Workspace provider"))
+    expect((await initialReady).integrations[0]?.name).toBe("Workspace provider")
+
+    for (let index = 0; index < 3; index += 1) {
+      scope = { deviceID: "dev_alpha", generation: 1 }
+      currentTarget = { workspaceID: "wsp_work" }
+      controller.sync()
+    }
+    expect(replies).toHaveLength(1)
+    expect(observer.latest().phase).toBe("ready")
+    expect(observer.latest().integrations[0]?.name).toBe("Workspace provider")
+
+    controller.reload()
+    expect(replies).toHaveLength(2)
+    expect(requests[1]).toEqual({ target: { workspace: "wsp_work" } })
+    const reloadedReady = observer.waitFor((state) => state.phase === "ready" && state.integrations[0]?.name === "Reloaded provider")
+    await replies[1]!.deliver(providerList("Reloaded provider"))
+    expect((await reloadedReady).integrations[0]?.name).toBe("Reloaded provider")
+
+    currentTarget = { sessionID: "ses_live" }
+    controller.sync()
+    expect(replies).toHaveLength(3)
+    expect(requests[2]).toEqual({ target: { sessionID: "ses_live" } })
+    const sessionReady = observer.waitFor((state) => state.phase === "ready" && state.integrations[0]?.name === "Session provider")
+    await replies[2]!.deliver(providerList("Session provider"))
+    expect((await sessionReady).integrations[0]?.name).toBe("Session provider")
+
+    controller.dispose()
   })
 })

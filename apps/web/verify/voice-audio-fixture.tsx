@@ -2,6 +2,7 @@ import type { VoiceEvent, VoiceOptions, VoiceStream } from "@ycoding-ai/remote"
 import { render } from "solid-js/web"
 import { setVoiceConnection, setVoicePreviewRoute, setVoiceReadiness, setVoiceSettingsOpen, voicePreferences, voiceUnreadable, type VoiceReadiness } from "../src/remote/voice-preference"
 import { VoiceAudioDialogSurface } from "../src/remote/ui/voice-audio-settings"
+import { VoiceAudioPage } from "../src/remote/ui/voice-audio-page"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
 import "../src/styles/remote.css"
@@ -17,7 +18,10 @@ const readiness: Record<string, VoiceReadiness | undefined> = {
   unreadable: voiceUnreadable,
   unknown: undefined,
 }
-const initial = new URLSearchParams(location.search).get("voiceReadiness") ?? "ready"
+const params = new URLSearchParams(location.search)
+const initial = params.get("voiceReadiness") ?? "ready"
+const surface = params.get("surface") ?? "dialog"
+const initialRuntime = params.get("initialRuntime")
 setVoiceReadiness(readiness[initial])
 
 function tone(frequency: number, seconds: number) {
@@ -42,7 +46,11 @@ function machineStart(input: VoiceOptions): Promise<VoiceStream> {
   })
 }
 
-setVoiceConnection({ key: "fixture:1", machine: "Fixture Mac" })
+setVoiceConnection({
+  key: "fixture:1",
+  machine: "Fixture Mac",
+  ...(initialRuntime && initialRuntime !== "none" ? { runtime: initialRuntime } : {}),
+})
 
 Object.assign(window, {
   voiceOpen: () => setVoiceSettingsOpen(true),
@@ -51,5 +59,8 @@ Object.assign(window, {
   voiceStarts: () => starts,
   voiceSent: () => sent,
   voiceReadinessSet: (name: string) => setVoiceReadiness(readiness[name]),
+  voiceConnectionSet: (key: string, runtime?: string) => setVoiceConnection({ key, machine: "Fixture Mac", ...(runtime ? { runtime } : {}) }),
 })
-render(() => <main style={{ "min-height": "100dvh" }}><button type="button" id="opener" onClick={() => setVoiceSettingsOpen(true)}>Voice &amp; audio</button><VoiceAudioDialogSurface /></main>, document.getElementById("root")!)
+render(() => surface === "page"
+  ? <main style={{ "min-height": "100dvh" }}><VoiceAudioPage screen={30} /></main>
+  : <main style={{ "min-height": "100dvh" }}><button type="button" id="opener" onClick={() => setVoiceSettingsOpen(true)}>Voice &amp; audio</button><VoiceAudioDialogSurface /></main>, document.getElementById("root")!)

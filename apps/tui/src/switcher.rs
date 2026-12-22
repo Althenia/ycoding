@@ -95,11 +95,23 @@ pub(crate) fn short_thread_id(id: &str) -> String {
     format!("{prefix}…")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ActiveClose {
+    Pending {
+        session: String,
+        closed_reason: Option<&'static str>,
+    },
+    AwaitingClose {
+        session: String,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     placed: bool,
     deleting: Option<String>,
     deleting_in_flight: BTreeSet<String>,
+    active_close: Option<ActiveClose>,
     archiving: Option<(String, String, u8)>,
     renaming: Option<String>,
     search: Option<(String, Result<Vec<Value>, String>)>,
@@ -572,6 +584,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
             }
             if deleting.as_ref() == Some(&id) {
                 app.switcher.deleting_in_flight.insert(id.clone());
+                begin_active_close(app, &id);
                 app.status("Deleting Session…", false);
                 return Next::Op(Op::Delete(id));
             }
@@ -635,8 +648,16 @@ fn confirm(app: &mut App, key: Key) -> Next {
         Key::Escape => app.switcher.archiving = None,
         Key::Enter => {
             let op = match *choice {
-                1 => Some(Op::Archive(id.clone())),
-                2 => Some(Op::RemoveWorkspace(id.clone())),
+                1 => {
+                    let target = id.clone();
+                    begin_active_close(app, &target);
+                    Some(Op::Archive(target))
+                }
+                2 => {
+                    let target = id.clone();
+                    begin_active_close(app, &target);
+                    Some(Op::RemoveWorkspace(target))
+                }
                 _ => None,
             };
             app.switcher.archiving = None;
@@ -1007,7 +1028,8 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
             }
             false
         }
-        Outcome::Changed(Op::Rename(id, _), Ok(())) => {
+        Outcome::Changed(Op::Rename(id, title), Ok(())) => {
+            apply_renamed_title(app, &id, &title);
             if app.switcher.renaming.as_ref() == Some(&id) {
                 app.switcher.renaming = None;
                 app.actions.prompt = None;
@@ -1015,30 +1037,49 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
             true
         }
         Outcome::Changed(op, Ok(())) => {
-            if let Op::Delete(id) = &op {
-                app.switcher.deleting_in_flight.remove(id);
-                if app.switcher.deleting.as_deref() == Some(id.as_str()) {
-                    app.switcher.deleting = None;
+            match &op {
+                Op::Archive(id) | Op::RemoveWorkspace(id) => {
+                    ack_active_close(app, id);
                 }
-                app.list
-                    .retain(|item| field(item, "id") != Some(id.as_str()));
-                app.switcher
-                    .pinned
-                    .retain(|item| field(item, "id") != Some(id.as_str()));
-                app.switcher
-                    .roots
-                    .retain(|item| field(item, "id") != Some(id.as_str()));
-                app.status("Session deleted", false);
+                Op::Unarchive(id) => {
+                    if active_close_matches(app, id) {
+                        clear_active_close(app);
+                    }
+                }
+                Op::Delete(id) => {
+                    ack_active_close(app, id);
+                    app.switcher.deleting_in_flight.remove(id);
+                    if app.switcher.deleting.as_deref() == Some(id.as_str()) {
+                        app.switcher.deleting = None;
+                    }
+                    app.list
+                        .retain(|item| field(item, "id") != Some(id.as_str()));
+                    app.switcher
+                        .pinned
+                        .retain(|item| field(item, "id") != Some(id.as_str()));
+                    app.switcher
+                        .roots
+                        .retain(|item| field(item, "id") != Some(id.as_str()));
+                    app.status("Session deleted", false);
+                }
+                _ => {}
             }
             true
         }
         Outcome::Changed(op, Err(error)) => {
             let action = match op {
-                Op::Archive(_) => "archive session",
-                Op::RemoveWorkspace(_) => "remove session from workspace",
+                Op::Archive(id) => {
+                    fail_active_close(app, &id);
+                    "archive session"
+                }
+                Op::RemoveWorkspace(id) => {
+                    fail_active_close(app, &id);
+                    "remove session from workspace"
+                }
                 Op::Unarchive(_) => "restore session",
                 Op::Pin(_) | Op::Unpin(_) => "update pin",
                 Op::Delete(id) => {
+                    fail_active_close(app, &id);
                     app.switcher.deleting_in_flight.remove(&id);
                     if app.switcher.deleting.as_deref() == Some(id.as_str()) {
                         app.switcher.deleting = None;
@@ -1058,6 +1099,112 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) -> bool {
             true
         }
     }
+}
+
+pub(crate) fn apply_renamed_title(app: &mut App, id: &str, title: &str) {
+    let value = Value::String(title.to_owned());
+    if app.id.as_deref() == Some(id) {
+        app.transcript.info["title"] = value.clone();
+    }
+    for item in app
+        .list
+        .iter_mut()
+        .chain(app.switcher.pinned.iter_mut())
+        .chain(app.switcher.roots.iter_mut())
+    {
+        if field(item, "id") == Some(id) {
+            item["title"] = value.clone();
+        }
+    }
+}
+
+pub(crate) fn begin_active_close(app: &mut App, id: &str) {
+    if app.id.as_deref() == Some(id) {
+        app.switcher.active_close = Some(ActiveClose::Pending {
+            session: id.to_owned(),
+            closed_reason: None,
+        });
+    }
+}
+
+fn active_close_matches(app: &App, id: &str) -> bool {
+    matches!(
+        app.switcher.active_close.as_ref(),
+        Some(ActiveClose::Pending { session, .. } | ActiveClose::AwaitingClose { session })
+            if session == id
+    )
+}
+
+fn ack_active_close(app: &mut App, id: &str) {
+    match app.switcher.active_close.take() {
+        Some(ActiveClose::Pending {
+            session,
+            closed_reason: Some(_),
+        }) if session == id => {}
+        Some(ActiveClose::Pending {
+            session,
+            closed_reason: None,
+        }) if session == id && app.id.as_deref() == Some(id) => {
+            app.switcher.active_close = Some(ActiveClose::AwaitingClose { session });
+        }
+        other => {
+            if let Some(state) = other
+                && !matches!(
+                    &state,
+                    ActiveClose::Pending { session, .. } | ActiveClose::AwaitingClose { session }
+                        if session == id
+                )
+            {
+                app.switcher.active_close = Some(state);
+            }
+        }
+    }
+}
+
+fn fail_active_close(app: &mut App, id: &str) {
+    match app.switcher.active_close.take() {
+        Some(ActiveClose::Pending {
+            session,
+            closed_reason: Some(reason),
+        }) if session == id => {
+            if app.id.as_deref() == Some(id) {
+                app.session_sync_error = Some(format!("Session stream closed: {reason}"));
+            }
+        }
+        Some(ActiveClose::Pending { session, .. } | ActiveClose::AwaitingClose { session })
+            if session == id => {}
+        other => app.switcher.active_close = other,
+    }
+}
+
+pub(crate) fn on_active_session_ended(app: &mut App, id: &str, reason: &'static str) -> bool {
+    if reason != "track ended" {
+        if active_close_matches(app, id) {
+            clear_active_close(app);
+        }
+        return false;
+    }
+    match app.switcher.active_close.take() {
+        Some(ActiveClose::Pending {
+            session,
+            closed_reason: _,
+        }) if session == id => {
+            app.switcher.active_close = Some(ActiveClose::Pending {
+                session,
+                closed_reason: Some(reason),
+            });
+            true
+        }
+        Some(ActiveClose::AwaitingClose { session }) if session == id => true,
+        other => {
+            app.switcher.active_close = other;
+            false
+        }
+    }
+}
+
+pub(crate) fn clear_active_close(app: &mut App) {
+    app.switcher.active_close = None;
 }
 
 pub(crate) fn begin_activity(app: &mut App) {
@@ -1412,6 +1559,95 @@ pub(crate) fn relative(updated: u64, now: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_outcome_updates_active_title_and_lists_without_stream_event() {
+        let id = "ses_rename_73";
+        let mut app = App::new(
+            Location {
+                directory: "/tmp/ycoding/switcher-rename".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact(id.into()),
+        );
+        app.transcript.info = json!({"id": id, "title": "Acceptance workspace_core"});
+        app.list = vec![json!({"id": id, "title": "Acceptance workspace_core"})];
+        app.switcher.pinned = vec![json!({"id": id, "title": "Acceptance workspace_core"})];
+        app.switcher.roots = vec![json!({"id": id, "title": "Acceptance workspace_core"})];
+        app.switcher.renaming = Some(id.into());
+        actions::open(&mut app, Form::Rename, "FixtureRenameCheck");
+
+        assert!(apply(
+            &mut app,
+            Outcome::Changed(Op::Rename(id.into(), "FixtureRenameCheck".into()), Ok(())),
+        ));
+        assert!(app.switcher.renaming.is_none());
+        assert!(app.actions.prompt.is_none());
+        assert_eq!(app.transcript.info["title"], "FixtureRenameCheck");
+        assert_eq!(app.list[0]["title"], "FixtureRenameCheck");
+        assert_eq!(app.switcher.pinned[0]["title"], "FixtureRenameCheck");
+        assert_eq!(app.switcher.roots[0]["title"], "FixtureRenameCheck");
+        assert!(
+            options(&app, "FixtureRenameCheck", 0)
+                .iter()
+                .any(|item| item.title == "FixtureRenameCheck")
+        );
+    }
+
+    #[test]
+    fn active_close_handles_sequencing_without_rearming_or_tracking_unrelated_ids() {
+        let active = "ses_remove_73";
+        let other = "ses_background";
+        let mut app = App::new(
+            Location {
+                directory: "/tmp/ycoding/switcher-remove".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact(active.into()),
+        );
+        app.id = Some(active.into());
+
+        begin_active_close(&mut app, other);
+        assert!(!on_active_session_ended(&mut app, active, "track ended"));
+        apply(
+            &mut app,
+            Outcome::Changed(Op::RemoveWorkspace(other.into()), Ok(())),
+        );
+        assert!(!on_active_session_ended(&mut app, active, "track ended"));
+
+        begin_active_close(&mut app, active);
+        assert!(on_active_session_ended(&mut app, active, "track ended"));
+        apply(
+            &mut app,
+            Outcome::Changed(Op::RemoveWorkspace(active.into()), Ok(())),
+        );
+        assert!(app.session_sync_error.is_none());
+        assert!(!on_active_session_ended(&mut app, active, "track ended"));
+
+        begin_active_close(&mut app, active);
+        apply(
+            &mut app,
+            Outcome::Changed(Op::RemoveWorkspace(active.into()), Ok(())),
+        );
+        assert!(on_active_session_ended(&mut app, active, "track ended"));
+        assert!(!on_active_session_ended(&mut app, active, "track ended"));
+
+        begin_active_close(&mut app, active);
+        assert!(on_active_session_ended(&mut app, active, "track ended"));
+        apply(
+            &mut app,
+            Outcome::Changed(Op::RemoveWorkspace(active.into()), Err("boom".into())),
+        );
+        assert_eq!(
+            app.session_sync_error.as_deref(),
+            Some("Session stream closed: track ended")
+        );
+
+        app.session_sync_error = None;
+        begin_active_close(&mut app, active);
+        clear_active_close(&mut app);
+        assert!(!on_active_session_ended(&mut app, active, "track ended"));
+    }
 
     #[compio::test]
     async fn uncertain_delete_settles_from_a_session_read() {

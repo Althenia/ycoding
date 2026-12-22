@@ -512,6 +512,8 @@ fn switch_session_dialog_actions_call_the_runtime_and_settle() {
             .join(" ")
             .contains("Review the rail layout Archived · 3 hr ago")
     }));
+    app.edit(Key::Down, size);
+    app.edit(Key::Down, size);
     assert!(
         matches!(app.edit(Key::Ctrl('a'), size), Action::Manage(crate::switcher::Op::Unarchive(id)) if id == review())
     );

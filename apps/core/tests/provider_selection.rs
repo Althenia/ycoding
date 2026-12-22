@@ -771,6 +771,9 @@ async fn codex_http_turn_state_does_not_reuse_pre_compaction_user_id_after_compa
                 job: &job,
                 policy,
                 helper_context_window: None,
+                context_window: 0,
+                token_ratio: 1.0,
+                overhead_tokens: 0,
                 generate: None,
                 live_state: std::sync::Arc::new(|_| Ok(compaction::LiveState::default())),
             })
@@ -2091,14 +2094,14 @@ async fn runner_does_not_retry_after_partial_chat_output() {
     assert_eq!(
         captured.len(),
         2,
-        "one unsettled Step and one text-only recovery Step"
+        "one unsettled Step and one recovery Step"
     );
     assert!(captured[1].body.contains("Return an answer"));
     assert!(
         !captured[1].body.contains("partial answer"),
         "the recovery Step never resends the unsettled output"
     );
-    assert!(clock.delays.lock().unwrap().is_empty());
+    assert_eq!(*clock.delays.lock().unwrap(), vec![1_000]);
     let assistants = service
         .context(&session::Id::new("ses_one").unwrap())
         .unwrap()
@@ -2873,6 +2876,9 @@ async fn test_041_runner_instruction_tool_permission_profile_variant_away_back_a
                 job: &job,
                 policy,
                 helper_context_window: None,
+                context_window: 0,
+                token_ratio: 1.0,
+                overhead_tokens: 0,
                 generate: None,
                 live_state: std::sync::Arc::new(|_| Ok(compaction::LiveState::default())),
             })

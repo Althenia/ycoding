@@ -204,6 +204,10 @@ export function WorkbenchPanelFrame(props: {
     const rect = floating()
     commit(panel => ({ ...panel, floating: event.shiftKey ? resizeRect(rect, "se", dx, dy, bounds()) : clampRect({ ...rect, x: rect.x + dx, y: rect.y + dy }, bounds()) }))
   }
+  const flipTarget = () => layout().mode === "docked" && layout().edge === "left" ? "right" : "left"
+  const flipSide = () => layout().mode === "docked" && (layout().edge === "left" || layout().edge === "right") ? layout().edge : undefined
+  const flipLabel = () => flipSide() ? `Move panel to ${flipTarget()} side` : "Move panel to the other side"
+  const flipPanel = () => commit(panel => placePanel(panel, flipTarget(), current(), bounds()))
   const commands = () => [
     ...(["left", "right", "bottom"] as const).map(side => ({ label: `Dock ${side}`, run: () => commit(panel => placePanel(panel, side, current(), bounds())) })),
     { label: "Float", run: () => commit(panel => placePanel(panel, "float", panel.floating ?? defaultFloating(bounds()), bounds())) },
@@ -252,6 +256,9 @@ export function WorkbenchPanelFrame(props: {
             <For each={commands()}>{command => <button type="button" role="menuitem" tabindex="-1" onClick={() => { closeMenu(command.label !== "Close panel" && command.label !== "Reset workbench layout"); command.run() }}>{command.label}</button>}</For>
           </div></Show>
         </div>
+        <Show when={props.side === "companion"}>
+          <button type="button" class="reader-panel__flip" aria-label={flipLabel()} aria-description={flipSide() ? `Currently docked ${flipSide()}.` : undefined} data-tooltip={flipLabel()} onClick={flipPanel}><Icon name="panel-left-right-dashed" size={16} /></button>
+        </Show>
         <button class="reader-panel__collapse" type="button" aria-label={`Close ${label()}`} data-tooltip={`Close ${label()}`} onClick={close}><Icon name="close" size={14} /></button>
       </header>
       <div class="reader-panel__body" hidden={layout().collapsed}>{props.children}</div>

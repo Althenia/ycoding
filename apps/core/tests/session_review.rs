@@ -1138,6 +1138,97 @@ async fn guardrail_decisions_grant_once_and_record_family_rule_ids_with_executio
 }
 
 #[compio::test]
+async fn deferred_guardrail_decisions_record_decided_event_once_for_allow_deny_and_replay() {
+    let f = fixture();
+    let allowed = f
+        .reviews
+        .open(guardrail(CHILD, false, &[], &digest('d')))
+        .await
+        .unwrap();
+    f.reviews
+        .decide(decision(
+            ROOT,
+            &allowed,
+            r#"{"kind":"guardrail","reply":"once"}"#,
+        ))
+        .await
+        .unwrap();
+
+    let denied = f
+        .reviews
+        .open(guardrail(CHILD, false, &[], &digest('e')))
+        .await
+        .unwrap();
+    f.reviews
+        .decide(decision(
+            ROOT,
+            &denied,
+            r#"{"kind":"guardrail","reply":"reject"}"#,
+        ))
+        .await
+        .unwrap();
+
+    assert!(events(&f.store, CHILD, "session.guardrail.decided.1").is_empty());
+    let recorded = events(&f.store, ROOT, "session.guardrail.decided.1");
+    assert_eq!(recorded.len(), 2);
+    for (event, expected_reply) in recorded.iter().zip(["\"once\"", "\"reject\""]) {
+        assert_eq!(
+            field(&event.data, "sessionID"),
+            Some(&json(&format!("\"{ROOT}\"")))
+        );
+        assert_eq!(
+            field(&event.data, "reviewSessionID"),
+            Some(&json(&format!("\"{CHILD}\"")))
+        );
+        assert_eq!(
+            field(&event.data, "requestID"),
+            Some(&json(r#""grq_review""#))
+        );
+        assert_eq!(field(&event.data, "reply"), Some(&json(expected_reply)));
+        assert_eq!(field(&event.data, "decidedBy"), Some(&json(r#""manual""#)));
+        assert_eq!(field(&event.data, "ruleIDs"), Some(&json(r#"["review"]"#)));
+    }
+
+    assert_eq!(f.reviews.reconcile(60).await.unwrap(), 0);
+    assert_eq!(
+        events(&f.store, ROOT, "session.guardrail.decided.1").len(),
+        2
+    );
+
+    let replayed = f
+        .reviews
+        .open(guardrail(CHILD, false, &[], &digest('f')))
+        .await
+        .unwrap();
+    let data = ObjectEncoder::new()
+        .field("sessionID", CHILD)
+        .field("itemID", &replayed.deferral.item_id)
+        .field(
+            "decision",
+            &decode::<Decision>(r#"{"kind":"guardrail","reply":"reject"}"#),
+        )
+        .finish();
+    f.store
+        .submit(move |tx| {
+            raw(
+                tx,
+                &CHILD.into(),
+                "evt_guardrail_decided_replay",
+                "session.review.decided.1",
+                data,
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(f.reviews.reconcile(62).await.unwrap(), 1);
+    assert_eq!(
+        events(&f.store, ROOT, "session.guardrail.decided.1").len(),
+        2
+    );
+}
+
+#[compio::test]
 async fn permission_always_records_root_family_event_without_writing_project_table() {
     let f = fixture();
     let saved = f
@@ -2106,4 +2197,78 @@ fn review_kinds_reasons_and_origins_decode_from_the_frozen_wire_values() {
     assert_eq!(literal::<Reason>("defer_entry"), Reason::DeferEntry);
     assert!(matches!(decode::<Origin>(REQUEST), Origin::Request { .. }));
     assert!(matches!(decode::<Payload>(RECOVERY), Payload::Recovery(_)));
+}
+
+#[compio::test]
+async fn deferred_guardrail_tool_rejection_keeps_source_manual_actor_and_omits_non_tool_source() {
+    let f = fixture();
+    let tool_item = f
+        .reviews
+        .open(open(
+            CHILD,
+            "guardrail",
+            "defer_entry",
+            r#"{"messageID":"msg_tool_reject","callID":"call_tool_reject"}"#,
+            &guardrail_payload(false, &[], &digest('7')),
+        ))
+        .await
+        .unwrap();
+    f.reviews
+        .decide(decision(
+            ROOT,
+            &tool_item,
+            r#"{"kind":"guardrail","reply":"reject"}"#,
+        ))
+        .await
+        .unwrap();
+
+    let non_tool_item = f
+        .reviews
+        .open(guardrail(CHILD, false, &[], &digest('8')))
+        .await
+        .unwrap();
+    f.reviews
+        .decide(decision(
+            ROOT,
+            &non_tool_item,
+            r#"{"kind":"guardrail","reply":"reject"}"#,
+        ))
+        .await
+        .unwrap();
+
+    assert!(events(&f.store, CHILD, "session.guardrail.decided.1").is_empty());
+    let recorded = events(&f.store, ROOT, "session.guardrail.decided.1");
+    assert_eq!(recorded.len(), 2);
+
+    assert_eq!(
+        field(&recorded[0].data, "reply"),
+        Some(&json(r#""reject""#))
+    );
+    assert_eq!(
+        field(&recorded[0].data, "decidedBy"),
+        Some(&json(r#""manual""#))
+    );
+    assert_eq!(
+        field(&recorded[0].data, "source"),
+        Some(&json(
+            r#"{"type":"tool","messageID":"msg_tool_reject","callID":"call_tool_reject"}"#
+        ))
+    );
+
+    assert_eq!(
+        field(&recorded[1].data, "reply"),
+        Some(&json(r#""reject""#))
+    );
+    assert_eq!(
+        field(&recorded[1].data, "decidedBy"),
+        Some(&json(r#""manual""#))
+    );
+    assert_eq!(field(&recorded[1].data, "source"), None);
+
+    assert_eq!(f.reviews.reconcile(90).await.unwrap(), 0);
+    assert_eq!(
+        events(&f.store, ROOT, "session.guardrail.decided.1").len(),
+        2
+    );
+    assert!(f.reviews.list(&id(ROOT)).unwrap().is_empty());
 }

@@ -4,6 +4,7 @@ import { createRemoteHttp } from "./http"
 import { NOTICE_WINDOW, createNotificationDelivery } from "./notifications"
 import { normalizeNotificationPreferences } from "./preferences"
 import { createRemoteStore } from "./store"
+import { connectionDetail } from "./view-model"
 import type {
   NoticeFrame,
   RemoteRequestOutcome,
@@ -938,6 +939,201 @@ describe("browser-side memory & listener bounds (Section 3.4)", () => {
       await h.advance(50)
       expect(h.store.state().view?.messages.some((m) => m.id === "msg_old_0")).toBe(true)
     } finally {
+      h.store.dispose()
+    }
+  })
+
+  test("maps agent_unavailable notice and consent reads to offline reconnect state without a notice banner while keeping genuine notice errors visible", async () => {
+    const offline = createStoreHarness({
+      request: (call) => {
+        if (
+          call.operation === "notice.subscribe" ||
+          call.operation === "notice.list" ||
+          call.operation === "notice.read" ||
+          call.operation === "workspace.list" ||
+          call.operation === "telemetry.consent.get"
+        ) {
+          return { status: "failed", error: { code: "agent_unavailable", message: "No local agent is connected" } }
+        }
+        return undefined
+      },
+    })
+    try {
+      await offline.openDevice("dev_1")
+      await offline.flushMicrotasks()
+
+      expect(offline.store.state().connection.kind).toBe("offline")
+      const detail = connectionDetail(offline.store.state().connection)
+      expect(detail?.showReconnect).toBe(true)
+      expect(detail?.title).toContain("is not reachable")
+      expect(detail?.body).toContain("Reconnect after it is back online.")
+      expect(offline.store.state().notice).toBeUndefined()
+      expect(offline.store.state().telemetryConsent.error).toBeUndefined()
+      expect(offline.store.state().noticeSync.status).toBe("idle")
+
+      await offline.store.readNotification("ntc_1")
+      await offline.flushMicrotasks()
+      expect(offline.store.state().connection.kind).toBe("offline")
+      expect(offline.store.state().notice).toBeUndefined()
+    } finally {
+      offline.store.dispose()
+    }
+
+    let failListOffline = false
+    const pagination = createStoreHarness({
+      request: (call) => {
+        if (call.operation === "notice.subscribe") {
+          return {
+            status: "ok",
+            value: {
+              notices: [{ id: "ntc_10", category: "agent-completed", createdAt: 1000, sessionID: "ses_1" }],
+              total: 2,
+              unavailable: false,
+            },
+          }
+        }
+        if (call.operation === "notice.list" && failListOffline) {
+          return { status: "failed", error: { code: "agent_unavailable", message: "No local agent is connected" } }
+        }
+        return undefined
+      },
+    })
+    try {
+      await pagination.openDevice("dev_1")
+      await pagination.flushMicrotasks()
+      failListOffline = true
+      await pagination.store.loadMoreNotifications()
+      await pagination.flushMicrotasks()
+
+      expect(pagination.store.state().connection.kind).toBe("offline")
+      expect(connectionDetail(pagination.store.state().connection)?.showReconnect).toBe(true)
+      expect(pagination.store.state().notice).toBeUndefined()
+      expect(pagination.store.state().noticeSync.loadingMore).toBe(false)
+    } finally {
+      pagination.store.dispose()
+    }
+
+    const genuine = createStoreHarness({
+      request: (call) => {
+        if (call.operation === "notice.subscribe") {
+          return { status: "failed", error: { code: "internal_error", message: "Notice store down" } }
+        }
+        if (call.operation === "notice.read") {
+          return { status: "failed", error: { code: "forbidden", message: "Notice denied" } }
+        }
+        return undefined
+      },
+    })
+    try {
+      await genuine.openDevice("dev_1")
+      await genuine.flushMicrotasks()
+
+      expect(genuine.store.state().connection.kind).toBe("connected")
+      expect(genuine.store.state().notice).toContain("Notice store down")
+      expect(genuine.store.state().noticeSync.status).toBe("error")
+      expect(genuine.store.state().noticeSync.message).toContain("Notice store down")
+
+      await genuine.store.readNotification("ntc_1")
+      await genuine.flushMicrotasks()
+      expect(genuine.store.state().notice).toContain("Notice denied")
+    } finally {
+      genuine.store.dispose()
+    }
+  })
+
+  test("preserves active deviceID on subscribe, loadMore, and live notices without adding it to offline notices", async () => {
+    const h = createStoreHarness({
+      request: (call) => {
+        if (call.operation === "notice.subscribe") {
+          return {
+            status: "ok",
+            value: { notices: [notice("ntc_2", "ses_a", 20)], total: 2, unavailable: false },
+          }
+        }
+        if (call.operation === "notice.list") {
+          return {
+            status: "ok",
+            value: { notices: [notice("ntc_1", "ses_a", 10)], total: 2, unavailable: false },
+          }
+        }
+        return undefined
+      },
+    })
+    try {
+      const conn = await h.openDevice("dev_1")
+      await h.store.loadMoreNotifications()
+      await h.flushMicrotasks()
+      conn.emitNotice({ type: "notice.added", notices: [notice("ntc_3", "ses_a", 30)], total: 3 })
+      await h.flushMicrotasks()
+      const synced = h.store.state().notifications
+      expect(synced.find((entry) => entry.id === "ntc_2")?.deviceID).toBe("dev_1")
+      expect(synced.find((entry) => entry.id === "ntc_1")?.deviceID).toBe("dev_1")
+      expect(synced.find((entry) => entry.id === "ntc_3")?.deviceID).toBe("dev_1")
+      conn.emitNotice({ type: "notice.offline", at: 40 })
+      await h.flushMicrotasks()
+      const offlineEntries = h.store.state().notifications
+      expect(offlineEntries.find((entry) => entry.category === "machine-offline")?.deviceID).toBeUndefined()
+    } finally {
+      h.store.dispose()
+    }
+  })
+
+  test("ignores a pending guardrail status read from a superseded session selection after switching to a valid session", async () => {
+    const statusReplyA = deferred<RemoteRequestOutcome>()
+    const guardrailStatus = (rootSessionID: string, requestID: string, created: number, reply: "once" | "reject"): RemoteRequestOutcome => ({
+      status: "ok",
+      value: {
+        data: {
+          rootSessionID,
+          customRules: 0,
+          approvals: 0,
+          blocked: 0,
+          counters: [],
+          invalidFiles: [],
+          decisions: [{ sessionID: rootSessionID, requestID, created, reply }],
+        },
+      },
+    })
+    const h = createStoreHarness({
+      request: (call) => {
+        if (call.operation === "session.guardrail.status" && call.request.sessionID === "ses_a") {
+          return statusReplyA.promise
+        }
+        if (call.operation === "session.guardrail.status" && call.request.sessionID === "ses_b") {
+          return guardrailStatus("ses_b", "grq_b", 2, "once")
+        }
+        return undefined
+      },
+    })
+    const openingA: { promise?: Promise<void> } = {}
+    try {
+      await h.openDevice("dev_1")
+      openingA.promise = h.store.selectSession("ses_a")
+      await h.flushMicrotasks()
+      expect(h.store.state().activeSessionID).toBe("ses_a")
+      expect(h.store.state().view?.id).toBe("ses_a")
+      expect(h.calls.some((call) => call.operation === "session.guardrail.status" && call.request.sessionID === "ses_a")).toBe(true)
+
+      await h.store.selectSession("ses_b")
+      await h.flushMicrotasks()
+      expect(h.store.state().activeSessionID).toBe("ses_b")
+      expect(h.store.state().view?.id).toBe("ses_b")
+      expect(h.store.state().view?.guardrailDecisions?.map((entry) => ({ sessionID: entry.sessionID, requestID: entry.requestID, reply: entry.reply }))).toEqual([
+        { sessionID: "ses_b", requestID: "grq_b", reply: "once" },
+      ])
+
+      statusReplyA.resolve(guardrailStatus("ses_a", "grq_a", 1, "reject"))
+      await openingA.promise
+      await h.flushMicrotasks()
+
+      expect(h.store.state().activeSessionID).toBe("ses_b")
+      expect(h.store.state().view?.id).toBe("ses_b")
+      expect(h.store.state().view?.guardrailDecisions?.map((entry) => ({ sessionID: entry.sessionID, requestID: entry.requestID, reply: entry.reply }))).toEqual([
+        { sessionID: "ses_b", requestID: "grq_b", reply: "once" },
+      ])
+    } finally {
+      statusReplyA.resolve(guardrailStatus("ses_a", "grq_a", 1, "reject"))
+      await openingA.promise?.catch(() => undefined)
       h.store.dispose()
     }
   })

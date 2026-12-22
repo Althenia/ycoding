@@ -148,13 +148,19 @@ fn release_assets(release: &Release) -> Option<ReleaseAssets> {
     .then_some(assets)
 }
 
-fn is_newer(version: &str, current: &str) -> bool {
-    let compare_current = compare_cores(version, current);
-    let prerelease_current = current
+fn is_prerelease(version: &str) -> bool {
+    version
         .split('+')
         .next()
-        .is_some_and(|value| value.contains('-'));
-    compare_current.is_gt() || compare_current.is_eq() && prerelease_current
+        .is_some_and(|value| value.contains('-'))
+}
+
+fn is_newer(version: &str, current: &str) -> bool {
+    match compare_cores(version, current) {
+        Ordering::Greater => true,
+        Ordering::Equal => !is_prerelease(version) && is_prerelease(current),
+        Ordering::Less => false,
+    }
 }
 
 fn metadata(bytes: &[u8], current: &str) -> Result<DesktopUpdate, Error> {
@@ -383,6 +389,35 @@ mod tests {
         assert_eq!(preview.notes.chars().count(), 601);
         assert!(!metadata(&bytes, "1.10.0+build").unwrap().available);
         assert!(!metadata(&bytes, "1.10.1").unwrap().available);
+    }
+
+    #[test]
+    fn same_core_only_treats_stable_over_prerelease_as_newer() {
+        assert!(is_newer("0.4.1", "0.4.1-local.1"));
+        assert!(is_newer("0.4.2", "0.4.1"));
+        assert!(is_newer("0.4.2-rc.1", "0.4.1"));
+        assert!(!is_newer("0.4.1-local.1", "0.4.1-local.1"));
+        assert!(!is_newer("0.4.1-local.1", "0.4.1-local.2"));
+        assert!(!is_newer("0.4.1+build2", "0.4.1+build1"));
+        assert!(!is_newer("0.4.1-local.1+build2", "0.4.1-local.1+build1"));
+        assert!(!is_newer("0.4.1-local.1", "0.4.1"));
+        assert!(!is_newer("0.4.1", "0.4.1"));
+        let plist = |v: &str| format!("<key>YCodingReleaseVersion</key><string>{v}</string>");
+        assert_eq!(newer_bundle(&plist("0.4.1-local.1"), "0.4.1-local.1"), None);
+        assert_eq!(newer_bundle(&plist("0.4.1-local.1"), "0.4.1-local.2"), None);
+        assert_eq!(
+            newer_bundle(&plist("0.4.1-local.1+b2"), "0.4.1-local.1+b1"),
+            None
+        );
+        assert_eq!(newer_bundle(&plist("0.4.1-local.1"), "0.4.1"), None);
+        assert_eq!(
+            newer_bundle(&plist("0.4.1"), "0.4.1-local.1").as_deref(),
+            Some("0.4.1")
+        );
+        assert_eq!(
+            newer_bundle(&plist("0.4.2"), "0.4.1-local.1").as_deref(),
+            Some("0.4.2")
+        );
     }
 
     #[test]

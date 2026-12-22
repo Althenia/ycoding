@@ -885,6 +885,7 @@ pub fn record(
                 source: data.opt("source").map(payload::source).transpose()?,
                 authority: opt_literal(data, "authority", payload::AUTHORITY)?,
                 actor: opt_literal(data, "actor", payload::ACTOR)?,
+                decided_by: opt_literal(data, "decidedBy", payload::DECIDED_BY)?,
                 coordinator_session_id: opt_text(data, "coordinatorSessionID")?,
                 group_id: opt_text(data, "groupID")?,
                 rationale: opt_text(data, "rationale")?,

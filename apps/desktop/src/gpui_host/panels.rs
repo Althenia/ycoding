@@ -4491,30 +4491,40 @@ fn agents_settings_section(
                 }),
             ),
         ))
-        .child(settings_pages::pref_row(
-            "Skill activation",
-            "Managed per session by the backend; not directly editable in Desktop Settings.",
-            compact,
-            palette,
-            settings_pages::pref_value_badge(
-                "settings-agents-skill-activation",
-                "Backend managed",
-                palette.secondary_ink,
+        .child(
+            settings_pages::pref_row(
+                "Skill activation",
+                "Managed per session by the backend; not directly editable in Desktop Settings.",
+                compact,
                 palette,
-            ),
-        ))
-        .child(settings_pages::pref_row(
-            "Project memory",
-            "Automatic recall reads repository memory when permitted; manage notes via memory actions.",
-            compact,
-            palette,
-            settings_pages::pref_value_badge(
-                "settings-agents-project-memory",
-                "Repository scope",
-                palette.secondary_ink,
+                settings_pages::pref_value_badge(
+                    "settings-agents-skill-activation",
+                    "Backend managed",
+                    palette.secondary_ink,
+                    palette,
+                ),
+            )
+            .id("settings-agents-skill-activation-row")
+            .role(Role::Group)
+            .aria_label("Skill activation"),
+        )
+        .child(
+            settings_pages::pref_row(
+                "Project memory",
+                "Automatic recall reads repository memory when permitted; manage notes via memory actions.",
+                compact,
                 palette,
-            ),
-        ));
+                settings_pages::pref_value_badge(
+                    "settings-agents-project-memory",
+                    "Repository scope",
+                    palette.secondary_ink,
+                    palette,
+                ),
+            )
+            .id("settings-agents-project-memory-row")
+            .role(Role::Group)
+            .aria_label("Project memory"),
+        );
 
     if !agents_rows.is_empty() {
         for (index, row) in agents_rows.iter().take(6).enumerate() {

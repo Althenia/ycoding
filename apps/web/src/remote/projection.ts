@@ -1545,10 +1545,13 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       if (!view.requests.some((request) => request.kind === "guardrail" && request.id === requestID)) return removeRequest(view, requestID)
       return pushNotice(removeRequest(view, requestID), "guardrail-closed", guardrailClosedNotice(data.reason), now)
     }
-    case "guardrail.replied":
-      return { ...removeRequest(view, stringField(data.requestID)), ...(data.decidedBy === "decision-model" ? {
-        guardrailDecisions: mergeGuardrailDecisions(view.guardrailDecisions ?? [], readGuardrailDecisions({ data: { decisions: [{ ...data, created: event.created ?? now }] } }, view.id) ?? []),
-      } : {}) }
+    case "guardrail.replied": {
+      const decisions = readGuardrailDecisions({ data: { decisions: [{ ...data, created: event.created ?? now }] } }, view.id) ?? []
+      return {
+        ...removeRequest(view, stringField(data.requestID)),
+        ...(decisions.length > 0 ? { guardrailDecisions: mergeGuardrailDecisions(view.guardrailDecisions ?? [], decisions) } : {}),
+      }
+    }
     case "form.created": {
       const form = readForms([data.form])[0]
       if (form === undefined || form.sessionID !== view.id) return view

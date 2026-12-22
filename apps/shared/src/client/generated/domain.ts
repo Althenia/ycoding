@@ -655,6 +655,11 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "1": "cancelled",
     "2": "expired",
   },
+  "ycoding.v5.Guardrail_DecidedBy": {
+    "1": "decision-model",
+    "2": "manual",
+    "3": "coordinator",
+  },
   "ycoding.v5.InstructionEntryValueTooLargeError__tag": {
     "1": "InstructionEntryValueTooLargeError",
   },
@@ -1783,6 +1788,15 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "3": "interrupted",
     "4": "superseded",
   },
+  "ycoding.v5.Connector_AuthInfo_profilesItem_kind": {
+    "1": "oauth",
+    "2": "key",
+  },
+  "ycoding.v5.Connector_AuthInfo_profilesItem_status": {
+    "1": "connected",
+    "2": "expired",
+    "3": "refresh_failed",
+  },
   "ycoding.v5.Connector_AuthInfo_methodsItem_type": {
     "1": "key",
     "2": "oauth",
@@ -2026,6 +2040,8 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
   },
   "ycoding.v5.PublicEvent_guardrail_replied_data_decidedBy": {
     "1": "decision-model",
+    "2": "manual",
+    "3": "coordinator",
   },
   "ycoding.v5.PublicEvent_guardrail_decided_type": {
     "1": "guardrail.decided",

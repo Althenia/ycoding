@@ -33,9 +33,9 @@ async function palette(page: Page) {
 }
 async function choose(page: Page, label: string, option: string, expectedOptions?: readonly string[]) {
   await page.evaluate(`document.querySelector('dialog[aria-label="Connect provider"] button[aria-label=${JSON.stringify(label)}]').click()`)
-  await wait(page, `[...document.querySelectorAll('[role=option]')].some(item=>item.textContent.includes(${JSON.stringify(option)}))`)
+  await wait(page, `[...document.querySelectorAll('[role=option]')].some(item=>item.textContent.trim()===${JSON.stringify(option)})`)
   if (expectedOptions) expect(await page.evaluate(`[...document.querySelectorAll('[role=listbox][aria-label="${label}"] [role=option]')].map(item=>item.textContent.trim())`)).toEqual(expectedOptions)
-  await page.evaluate(`[...document.querySelectorAll('[role=option]')].find(item=>item.textContent.includes(${JSON.stringify(option)})).click()`)
+  await page.evaluate(`[...document.querySelectorAll('[role=option]')].find(item=>item.textContent.trim()===${JSON.stringify(option)}).click()`)
   await page.evaluate(`document.querySelector('dialog[aria-label="${label}"] .custom-select__confirm')?.click()`)
   await page.evaluate(`[...document.querySelectorAll('dialog button')].find(item=>item.textContent.trim()==='Confirm Selection')?.click()`)
   await wait(page, `document.querySelector('dialog[aria-label="Connect provider"] button[aria-label=${JSON.stringify(label)}]').textContent.includes(${JSON.stringify(option)})`)
@@ -129,7 +129,7 @@ test("palette provider connection adds a named key profile to the Session's mach
           actionsContained: bounds(actions).right <= bounds(card).right && bounds(actions).bottom <= bounds(card).bottom,
           fits: body.scrollWidth <= body.clientWidth,
         };
-      })()`)).toMatchObject({ nameInset: width === 390 ? 12 : 16, ...(width === 390 ? { metadataBelowName: true } : {}), actionsContained: true, fits: true })
+      })()`)).toMatchObject({ nameInset: 0, ...(width === 390 ? { metadataBelowName: true } : {}), actionsContained: true, fits: true })
       await choose(page, "Authentication method", "API key")
       await input(page, "provider-profile-name", "Web profile")
       await input(page, "provider-api-key", "synthetic-test-key")

@@ -4,7 +4,7 @@ import { Icon } from "../../ui/icon"
 import { openVoiceAudio } from "../voice-audio"
 import { playCue } from "../voice-audition"
 import { conversationBusy, createVoiceDisclosureGate, setVoiceBusy, setVoicePreviewRoute, setVoiceSettingsOpen, voiceChatPlan, voiceConnection, voiceGate, voicePreferences, voiceReadiness, voiceSelection, type VoiceReadiness } from "../voice-preference"
-import { createVoiceSession, type VoiceSessionState } from "../voice-session"
+import { createVoiceSession, playVoiceTransitionCue, type VoiceSessionState } from "../voice-session"
 import { checkRemoteVoice, openRemoteVoice, remoteVoiceError } from "../voice-remote"
 import "./voice-control.css"
 
@@ -127,8 +127,7 @@ export function VoiceControl(props: { readonly sessionID?: string; readonly owne
     onCleanup(() => setVoicePreviewRoute((current) => current === route ? undefined : current))
   })
   createEffect(on(() => state().kind, (kind, previous) => {
-    if (kind === "live" && previous === "connecting") playCue(voicePreferences().cue, "listen")
-    if (kind === "idle" && previous === "live") playCue(voicePreferences().cue, "done")
+    playVoiceTransitionCue(kind, previous, voicePreferences().cue, playCue)
   }, { defer: true }))
   const identity = createMemo(() => JSON.stringify([props.sessionID, props.owner, props.suspended === true]))
   createEffect(on(() => live()?.muted, (muted, previous) => {

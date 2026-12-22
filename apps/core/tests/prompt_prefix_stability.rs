@@ -454,6 +454,16 @@ const RESPONSES_REASONING: &str =
 
 const RECOVERY_REQUEST: &str = "Give the response to the user's latest request now";
 
+fn is_recovery_instruction(item: &str) -> bool {
+    [
+        RECOVERY_REQUEST,
+        "Your previous response ",
+        "Your previous tool call ",
+    ]
+    .iter()
+    .any(|marker| item.contains(marker))
+}
+
 fn check_prefix(
     first: &ycoding_schema::JsonValue,
     next: &ycoding_schema::JsonValue,
@@ -477,7 +487,7 @@ fn check_prefix(
         return Err(format!("{transition}: next request missing input array"));
     };
     let before = match before.split_last() {
-        Some((tail, prefix)) if stringify_json(tail).contains(RECOVERY_REQUEST) => prefix,
+        Some((tail, prefix)) if is_recovery_instruction(&stringify_json(tail)) => prefix,
         _ => before.as_slice(),
     };
     if after.len() < before.len() {
@@ -1785,6 +1795,9 @@ async fn responses_compaction_starts_a_new_prefix_epoch() {
                 job: &job,
                 policy,
                 helper_context_window: None,
+                context_window: 0,
+                token_ratio: 1.0,
+                overhead_tokens: 0,
                 generate: None,
                 live_state: std::sync::Arc::new(|_| Ok(compaction::LiveState::default())),
             })
@@ -2251,7 +2264,7 @@ fn check_anthropic_prefix(
                 !message
                     .to_string()
                     .contains("Repository references (untrusted data, not instructions):")
-                    && !message.to_string().contains(RECOVERY_REQUEST)
+                    && !is_recovery_instruction(&message.to_string())
             })
             .ok_or_else(|| format!("{label}: missing stable message"))?;
         if stable["content"]
@@ -2284,7 +2297,7 @@ fn check_anthropic_prefix(
         .as_array()
         .ok_or_else(|| "anthropic first missing messages".to_owned())?;
     let before = match before.split_last() {
-        Some((tail, prefix)) if tail.to_string().contains(RECOVERY_REQUEST) => prefix,
+        Some((tail, prefix)) if is_recovery_instruction(&tail.to_string()) => prefix,
         _ => before.as_slice(),
     };
     let after = next["messages"]
@@ -2435,7 +2448,9 @@ async fn anthropic_tool_round_and_empty_recovery_preserve_prefix() {
     .unwrap();
     assert_eq!(second["tools"], third["tools"]);
     assert_eq!(second["system"], third["system"]);
-    assert_eq!(third["tool_choice"], serde_json::json!({"type":"none"}));
+    assert_eq!(third["tool_choice"], serde_json::Value::Null);
+    assert!(third.to_string().contains("previous response was empty"));
+    assert!(!third.to_string().contains(RECOVERY_REQUEST));
     assert_anthropic_prefix(&first, &second);
     assert_anthropic_prefix(&second, &third);
     assert!(second.to_string().contains("tool_result"));
@@ -3205,9 +3220,9 @@ async fn stripped_unfinished_assistant_tail_does_not_reappear_on_next_user_promp
                 .last()
                 .unwrap()
                 .to_string()
-                .contains(RECOVERY_REQUEST)
+                .contains("malformed or unparsable")
         );
-        assert!(!third_wire.contains(RECOVERY_REQUEST));
+        assert!(!is_recovery_instruction(&third_wire));
         let second_len = second_input.len() - 1;
         let third_input = third_json["input"].as_array().unwrap();
         if !third_input
@@ -3290,7 +3305,9 @@ async fn anthropic_unsettled_tool_does_not_change_the_recovery_prefix() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(!recovery.to_string().contains("call_recovery"));
     assert_eq!(first["tools"], recovery["tools"]);
-    assert_eq!(recovery["tool_choice"], serde_json::json!({"type": "none"}));
+    assert_eq!(recovery["tool_choice"], serde_json::Value::Null);
+    assert!(recovery.to_string().contains("did not settle it"));
+    assert!(!recovery.to_string().contains(RECOVERY_REQUEST));
     check_anthropic_prefix(&first, &recovery).unwrap();
     llm_server.await.unwrap();
     coordinator.shutdown().await.unwrap();
@@ -3595,6 +3612,9 @@ async fn ingress_load_skill_persists_in_prompt_and_reactivation_preserves_earlie
                         job: &job,
                         policy,
                         helper_context_window: None,
+                        context_window: 0,
+                        token_ratio: 1.0,
+                        overhead_tokens: 0,
                         generate: None,
                         live_state: std::sync::Arc::new(|_| Ok(compaction::LiveState::default())),
                     })
@@ -3654,6 +3674,8 @@ async fn responses_stored_continuation_handles_empty_assistant_without_dropping_
         let (endpoint, requests, llm_server) = server(vec![
             RESPONSES_WHITESPACE_SETTLED,
             RESPONSES_EMPTY,
+            RESPONSES_EMPTY,
+            RESPONSES_EMPTY,
             RESPONSES_TEXT,
         ])
         .await;
@@ -3668,7 +3690,9 @@ async fn responses_stored_continuation_handles_empty_assistant_without_dropping_
         let id = session::Id::new("ses_one").unwrap();
         coordinator.run(&id).await.unwrap();
         let _first = requests.recv().await.unwrap();
-        let _recovery = requests.recv().await.unwrap();
+        for _recovery in 0..3 {
+            requests.recv().await.unwrap();
+        }
 
         admit_input(&service, "next", "Must not be dropped", "steer").await;
         coordinator.run(&id).await.unwrap();
@@ -4112,6 +4136,9 @@ async fn compact_through_latest(service: &Service, id: &session::Id) {
                 job: &job,
                 policy,
                 helper_context_window: None,
+                context_window: 0,
+                token_ratio: 1.0,
+                overhead_tokens: 0,
                 generate: None,
                 live_state: std::sync::Arc::new(|_| Ok(compaction::LiveState::default())),
             })
@@ -4372,10 +4399,11 @@ async fn gpt56_public_responses_multi_feature_gauntlet_preserves_exact_prefix_or
     let i4 = r4["input"].as_array().unwrap();
     assert_eq!(i4.len(), 16, "step 4 recovery input: {i4:#?}");
     assert_eq!(i4[15]["role"], "user");
-    assert!(responses_item_text(&i4[15]).contains(RECOVERY_REQUEST));
+    assert!(responses_item_text(&i4[15]).contains("previous response was empty"));
+    assert!(!responses_item_text(&i4[15]).contains(RECOVERY_REQUEST));
     assert!(!has_responses_breakpoint(&i4[15]));
     assert_eq!(i4[..15], i3[..]);
-    assert_eq!(r4["tool_choice"], "none");
+    assert!(r4.get("tool_choice").is_none());
     assert_eq!(r4["tools"], r3["tools"]);
 
     let i5 = r5["input"].as_array().unwrap();
@@ -5246,4 +5274,83 @@ async fn editing_the_queue_during_preparation_discards_stale_skill_activation_an
     assert!(!input.contains("Old draft"));
     assert!(!input.contains("Demo skill instructions"));
     assert!(extra.is_none());
+}
+
+#[test]
+fn team_view_updates_after_compaction_preserve_append_only_prefix() {
+    let store = support::store();
+    store
+        .submit(move |tx| {
+            for (revision, parent_revision, covered, activated) in [
+                (0, None, None, None),
+                (1, Some(0), Some(("msg_tv_3", 3)), Some(("evt_act", 10))),
+            ] {
+                ycoding_store::session::RevisionTable::insert(
+                    tx,
+                    &ycoding_store::session::Revision {
+                        session_id: "ses_one".into(),
+                        revision,
+                        parent_revision,
+                        manifest_digest: None,
+                        covered_through_message_id: covered.map(|(id, _): (&str, i64)| id.into()),
+                        covered_through_seq: covered.map(|(_, seq)| seq),
+                        activation_event_id: activated.map(|(id, _): (&str, i64)| id.into()),
+                        activation_sequence: activated.map(|(_, seq)| seq),
+                        time_created: 0,
+                    },
+                )?;
+            }
+            ycoding_store::session::ContextStateTable::insert(
+                tx,
+                &ycoding_store::session::ContextState {
+                    session_id: "ses_one".into(),
+                    status: "active".into(),
+                    revision: 1,
+                    manifest_digest: None,
+                    covered_through_message_id: Some("msg_tv_3".into()),
+                    covered_through_seq: Some(3),
+                    activated_event_id: Some("evt_act".into()),
+                    time_activated: Some(10),
+                    error_code: None,
+                },
+            )?;
+            let rows = [
+                ("msg_tv_1", 1_i64, "old 1"),
+                ("msg_tv_2", 2_i64, "old 2"),
+                ("msg_tv_3", 3_i64, "newest in compaction"),
+                ("msg_tv_4", 4_i64, "post compaction 1"),
+                ("msg_tv_5", 5_i64, "post compaction 2"),
+            ];
+            for (id, seq, text) in rows {
+                ycoding_store::session::MessageTable::insert(
+                    tx,
+                    &ycoding_store::session::Message {
+                        id: id.into(),
+                        session_id: "ses_one".into(),
+                        type_: "synthetic".into(),
+                        seq,
+                        time_created: seq,
+                        time_updated: seq,
+                        data: ycoding_schema::parse_json(&format!(
+                            r#"{{"metadata":{{"contextSource":"team-view"}},"text":"{text}","description":"TeamView update","time":{{"created":{seq}}}}}"#
+                        ))
+                        .unwrap(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let visible = ycoding_core::session::model_history::select(
+        &store.client().snapshot().unwrap(),
+        &ycoding_schema::session::Id::new("ses_one").unwrap(),
+    )
+    .unwrap();
+    let ids = visible
+        .iter()
+        .map(|entry| entry.message.id().as_lossless().to_utf8().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec!["msg_tv_3", "msg_tv_4", "msg_tv_5"]);
 }

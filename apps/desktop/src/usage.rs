@@ -1194,6 +1194,9 @@ impl Query {
                     view,
                     days: retain.then_some(self.days).flatten(),
                     period_offset: if retain { self.period_offset } else { 0 },
+                    ledger_range: self.ledger_range,
+                    ledger_metric: self.ledger_metric,
+                    ledger_quotas_open: self.ledger_quotas_open,
                     custom: retain.then_some(self.custom).flatten(),
                     filters: if retain {
                         self.filters.clone()
@@ -5849,5 +5852,24 @@ mod tests {
             let view = View::for_screen(screen).expect("screen maps to Usage view");
             assert_eq!(view.title(), title);
         }
+    }
+
+    #[test]
+    fn usage_query_preserves_ledger_range_metric_and_quotas_across_view_switches() {
+        let mut query = Query::default();
+        query
+            .change(Control::SetLedgerRange(LedgerRange::Weeks4), None)
+            .unwrap();
+        query
+            .change(Control::SetLedgerMetric(LedgerMetric::Cost), None)
+            .unwrap();
+        query
+            .change(Control::SetLedgerQuotasOpen(true), None)
+            .unwrap();
+        query.change(Control::Select(View::Projects), None).unwrap();
+        query.change(Control::Select(View::Overview), None).unwrap();
+        assert_eq!(query.ledger_range, LedgerRange::Weeks4);
+        assert_eq!(query.ledger_metric, LedgerMetric::Cost);
+        assert!(query.ledger_quotas_open);
     }
 }

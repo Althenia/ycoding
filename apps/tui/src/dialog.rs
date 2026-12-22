@@ -829,9 +829,17 @@ pub(crate) fn select_panel(
                 ),
                 Some(Row::Option(index)) => {
                     let option = &options[view.order[*index]];
+                    let (list_content, list_right) = if layout == Layout::Page {
+                        pane(width).map_or((content, content.saturating_sub(INSET_RIGHT)), |list| {
+                            (list, list.saturating_sub(1))
+                        })
+                    } else {
+                        (content, content.saturating_sub(INSET_RIGHT))
+                    };
                     option_row(
                         width,
-                        content,
+                        list_content,
+                        list_right,
                         option,
                         *index == select.selected,
                         &select.filter.text(),
@@ -921,13 +929,13 @@ fn matched(
 fn option_row(
     width: usize,
     content: usize,
+    right: usize,
     option: &SelectOption,
     active: bool,
     query: &str,
 ) -> Line {
     let bg = if active { SELECTED } else { PANEL };
     let title_fg = if option.current { INFO } else { TEXT };
-    let right = content.saturating_sub(INSET_RIGHT);
     let footer = terminal::trim_cells(&terminal::safe(&option.footer), right.saturating_sub(8));
     let footer_at = right.saturating_sub(terminal::cell_width(&footer));
     let title = terminal::trim_cells(

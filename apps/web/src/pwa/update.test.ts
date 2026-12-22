@@ -174,6 +174,8 @@ describe("update notice", () => {
     update.start(browser.registration, browser.environment)
     update.dismiss()
     expect(update.available()).toBe(false)
+    expect(update.pending()).toBe(true)
+    expect(update.dismissed()).toBe(true)
     expect(browser.calls).toEqual([])
     const newer = browser.worker("newer")
     browser.registration.installing = newer
@@ -181,6 +183,8 @@ describe("update notice", () => {
     newer.state = "installed"
     browser.emit("newer:statechange")
     expect(update.available()).toBe(true)
+    expect(update.pending()).toBe(true)
+    expect(update.dismissed()).toBe(false)
     update.apply()
     expect(browser.calls).toEqual([`newer.postMessage ${JSON.stringify({ type: ACTIVATE_UPDATE })}`])
   })

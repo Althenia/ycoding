@@ -22,6 +22,118 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.4.2",
+    date: "2026-12-22",
+    title: "Decision history, Desktop workspaces, and terminal reliability",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Terminal Decision history lets you press `h` from Pending decisions or open it from the command palette to inspect who decided each guardrail event, its outcome, timestamp, and scope.",
+      },
+      {
+        tag: "Added",
+        text: "The terminal Workspaces list shows each workspace's current Git branch beside its directory when available.",
+      },
+      {
+        tag: "Added",
+        text: "Desktop Decision history adds filters for All, Manual, Decision model, Coordinator, and Unrecorded, updating live as new guardrail decisions arrive.",
+      },
+      {
+        tag: "Added",
+        text: "Desktop Workspaces adds project coordination navigation, a Current workspace header with path, owner, branch, and session count, and Add folder, New chat, and New project actions.",
+      },
+      {
+        tag: "Added",
+        text: "Desktop Usage adds a Restore totals button when inspecting a chart bar and links project rows directly to the matching project.",
+      },
+      {
+        tag: "Changed",
+        text: "The terminal Runtime monitor shows memory and CPU usage beside round-trip time.",
+      },
+      {
+        tag: "Changed",
+        text: "Terminal Status and Plugins views label plugins without a tool list as \"tools not listed\" or \"Not listed\" instead of \"incomplete\" or \"unreported\".",
+      },
+      {
+        tag: "Changed",
+        text: "Terminal cold start waits for the selected Session to load before starting background reads.",
+      },
+      {
+        tag: "Changed",
+        text: "Terminal Scrap opens as an overlay over the workspace frame instead of replacing the screen.",
+      },
+      {
+        tag: "Changed",
+        text: "Remote provider profile lists report credential kind, connection status, and a short failure reason when a token refresh fails.",
+      },
+      {
+        tag: "Changed",
+        text: "Context compaction reduces context size for long conversations based on the active model's context window and current usage.",
+      },
+      {
+        tag: "Changed",
+        text: "Desktop Usage displays the active query period label and larger headline figures, and the empty Session view shows live elapsed time for running subagents and shells.",
+      },
+      {
+        tag: "Fixed",
+        text: "Renaming a Session in the terminal updates the active title and session lists immediately.",
+      },
+      {
+        tag: "Fixed",
+        text: "Deleting, archiving, or removing the active Session in the terminal closes it cleanly without a spurious stream-closed error.",
+      },
+      {
+        tag: "Fixed",
+        text: "Terminal Workspaces keeps action toasts behind confirmation overlays and popup modals instead of painting over them.",
+      },
+      {
+        tag: "Fixed",
+        text: "Terminal narrow layouts shorten the model name and tighten footer spacing so safety indicators remain visible.",
+      },
+      {
+        tag: "Fixed",
+        text: "Terminal compare headers and meeting metadata wrap cleanly on narrow screens instead of clipping mid-label.",
+      },
+      {
+        tag: "Fixed",
+        text: "Terminal Rename prompt no longer overlaps a stray \"S\" prefix with the Search label, and page-layout lists keep right-edge padding clear.",
+      },
+      {
+        tag: "Fixed",
+        text: "Terminal tmux graphics passthrough wraps pending image delete commands on release and fallback clear, and narrow fallback labels stay inside their cell width.",
+      },
+      {
+        tag: "Fixed",
+        text: "Analytics storage operations return explicit I/O errors instead of aborting the runtime when filesystem calls fail (such as under exhausted file descriptors / `EMFILE`).",
+      },
+      {
+        tag: "Fixed",
+        text: "Guardrail decision history records the decision `source` from the deferral origin alongside who decided, the reply, and matching rule IDs.",
+      },
+      {
+        tag: "Fixed",
+        text: "Google Interactions responses with malformed tool-call arguments emit a tool input error instead of failing the stream or executing a malformed tool call.",
+      },
+      {
+        tag: "Fixed",
+        text: "For recoverable empty or malformed replies, YCoding retries up to three times and reports the problem if all four attempts fail.",
+      },
+      {
+        tag: "Fixed",
+        text: "Desktop status footer truncates agent and model labels below 1100 px so Model, Approval, Execution mode, and Activity stay accessible.",
+      },
+      {
+        tag: "Fixed",
+        text: "Desktop Meeting keeps compact live controls on one row in short windows and preserves saved recent notes when a stopped room refreshes.",
+      },
+      {
+        tag: "Fixed",
+        text: "Desktop update checks ignore build metadata and older versions, and management search fields and skill/memory sections now include accessible labels.",
+      },
+    ],
+  },
+  {
     version: "0.4.1",
     date: "2026-12-21",
     title: "Workbench views, queued-input editing, reversible workspace removal and Session fixes",

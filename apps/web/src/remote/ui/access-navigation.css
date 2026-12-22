@@ -10,13 +10,18 @@
 .sign-in__content .sign-in__lede { font: 450 16px/1.6 var(--yc-font-sans); color: var(--pref-soft); }
 .sign-in__providers { justify-items: center; }
 .sign-in__content .access-alternative { max-inline-size: 475px; margin: 18px auto; }
-.sign-in__content .sign-in__provider { min-block-size: 44px; inline-size: fit-content; max-inline-size: 100%; padding-inline: 15px; }
-.sign-in__content .access-alternative summary { color: var(--pref-soft); font-size: 14px; }
+.sign-in__content .sign-in__provider { min-block-size: var(--yc-hit-min); inline-size: fit-content; max-inline-size: 100%; padding-inline: 15px; }
+.sign-in__content .access-alternative summary,
+.sign-in__content .access-info summary { color: var(--pref-soft); font-size: 14px; min-block-size: var(--yc-hit-min); padding-block: 10px; box-sizing: border-box; }
+.sign-in__content .preferences__back { min-inline-size: var(--yc-hit-min); min-block-size: var(--yc-hit-min); }
 .sign-in__content .sign-in__trust { max-inline-size: 475px; margin: 26px auto; }
 @media (max-width: 760px) {
   .sign-in:has(.sign-in__layout) { --access-header: 54px; }
   .sign-in__layout .sign-in__content { padding: 24px 18px 50px; }
   .sign-in__content .sign-in__panel { margin-block-start: 14px; padding: 22px; }
+  .sign-in__layout .preferences__rail label { min-block-size: var(--yc-hit-min); block-size: auto; }
+  .sign-in__layout .preferences__rail nav button,
+  .sign-in__layout .preferences__rail > button { min-block-size: var(--yc-hit-min); }
 }
 
 .sign-in__layout .preferences__rail nav { padding-block-start: 12px; }
@@ -41,7 +46,8 @@
 :root[data-theme="dark"][data-scheme="default"] .sign-in:has(.sign-in__layout) .sign-in__bar { background: #121319; color: #f2f2fa; }
 @media (max-width: 760px) {
   .sign-in:has(.sign-in__layout) .sign-in__bar { padding-inline: 10px; gap: 4px; }
-  .sign-in__bar .brand { margin-inline-end: auto; }
+  .sign-in__bar .brand { margin-inline-end: auto; min-inline-size: var(--yc-hit-min); min-block-size: var(--yc-hit-min); justify-content: center; }
+  .sign-in__bar .button--icon { min-inline-size: var(--yc-hit-min); min-block-size: var(--yc-hit-min); }
   .sign-in__bar .brand__text { display: none; }
   .sign-in__heading h1 { font-size: 25px; }
 }

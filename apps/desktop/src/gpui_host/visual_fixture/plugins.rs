@@ -356,7 +356,7 @@ pub fn plugins_recovery(viewport: Option<&str>) -> Result<(), String> {
                         }
                         11 if !fixture.resolved_conflicts.borrow().is_empty() => {
                             if fixture.resolved_conflicts.borrow().as_slice()
-                                != &[("skill-a".to_owned(), "skill-b".to_owned())]
+                                != [("skill-a".to_owned(), "skill-b".to_owned())]
                             {
                                 return Some(Err(
                                     "Unexpected #105 skill conflict resolution payload".into(),

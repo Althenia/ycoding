@@ -918,8 +918,8 @@ export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
       queryKey: remoteKeys.swarmBoard(current, masterSessionID, groupID),
       enabled: scope !== undefined && enabled,
       retry: false,
-      queryFn: async () => {
-        const outcome = await link.request(current, "coordination.board", { input: { groupID }, timeoutMs: 10_000 })
+      queryFn: async ({ signal }) => {
+        const outcome = await link.request(current, "coordination.board", { input: { groupID }, timeoutMs: 10_000, signal })
         if (outcome.status !== "ok") throw new Error(describeOutcome(outcome, "Swarm Board"))
         const value = outcome.value
         const board = (typeof value === "object" && value !== null ? Reflect.get(value, "data") : undefined) as CoordinationBoard | undefined
@@ -1378,8 +1378,26 @@ function readWorkspaceItem(value: unknown): RemoteWorkspaceInfo | undefined {
   const directory = Reflect.get(value, "directory")
   const name = Reflect.get(value, "name")
   const workspaceID = Reflect.get(value, "workspaceID")
-  if (typeof id !== "string" || id.length === 0 || typeof projectID !== "string" || projectID.length === 0 || typeof directory !== "string" || directory.length === 0 || (name !== undefined && typeof name !== "string") || (workspaceID !== undefined && typeof workspaceID !== "string")) return undefined
-  return { id, projectID, directory, ...(workspaceID === undefined ? {} : { workspaceID }), ...(name === undefined ? {} : { name }) }
+  const branch = Reflect.get(value, "branch")
+  if (
+    typeof id !== "string" ||
+    id.length === 0 ||
+    typeof projectID !== "string" ||
+    projectID.length === 0 ||
+    typeof directory !== "string" ||
+    directory.length === 0 ||
+    (name !== undefined && typeof name !== "string") ||
+    (workspaceID !== undefined && typeof workspaceID !== "string") ||
+    (branch !== undefined && typeof branch !== "string")
+  ) return undefined
+  return {
+    id,
+    projectID,
+    directory,
+    ...(workspaceID === undefined ? {} : { workspaceID }),
+    ...(name === undefined ? {} : { name }),
+    ...(branch === undefined ? {} : { branch }),
+  }
 }
 
 export function readOpenedWorkspace(payload: unknown): RemoteWorkspaceInfo | undefined {

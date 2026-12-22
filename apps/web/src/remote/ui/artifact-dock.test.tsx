@@ -462,3 +462,8 @@ test("local preview disposal inside a Solid reactive root revokes URLs cleanly",
   disposeRoot?.()
   expect(revoked).toEqual(["blob:ycoding-test/root-1"])
 })
+
+test("artifact-dock.tsx resolves local preview opener lazily via findLocalRow on row click", () => {
+  const source = readFileSync(new URL("./artifact-dock.tsx", import.meta.url), "utf8")
+  expect(source).toContain("openLocalFile(item, () => findLocalRow(item.id) ?? event.currentTarget)")
+})

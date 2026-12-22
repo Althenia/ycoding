@@ -585,6 +585,9 @@ fn strip_origin(path: &Path) {
             .collect::<Vec<_>>();
         for (key, value) in rows {
             let mut value = common::unwrap_framed(&value);
+            assert_eq!(value[0], 2);
+            value[0] = 1;
+            assert_eq!(value.pop(), Some(0));
             assert!(value.ends_with(BOUND));
             value.truncate(value.len() - BOUND.len());
             assert_eq!(value.pop(), Some(0));
@@ -1174,10 +1177,13 @@ fn usage_catalog_evolution_preserves_legacy_rows_indexes_history_and_absent_outc
             let current = rows
                 .iter()
                 .map(|(key, value)| {
-                    (
-                        key.clone(),
-                        [common::unwrap_framed(value).as_slice(), &[0], BOUND].concat(),
-                    )
+                    let mut current = common::unwrap_framed(value);
+                    assert_eq!(current[0], 1);
+                    current[0] = 2;
+                    current.extend_from_slice(&[0]);
+                    current.extend_from_slice(BOUND);
+                    current.extend_from_slice(&[0]);
+                    (key.clone(), current)
                 })
                 .collect::<Vec<_>>();
             let actual = after.get(name).map(|rows| {
@@ -1312,7 +1318,10 @@ fn assert_preserved_except(before: &Dump, after: &Dump, rewritten: &[&str]) {
                     }
                     current.extend_from_slice(appended);
                     if name == "session" {
+                        assert_eq!(current[0], 1);
+                        current[0] = 2;
                         current.extend_from_slice(BOUND);
+                        current.extend_from_slice(&[0]);
                     }
                     (key.clone(), current)
                 })

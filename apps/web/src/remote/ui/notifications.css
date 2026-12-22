@@ -160,12 +160,26 @@
 .yc-notification-session-group { border-block-start: var(--yc-border-width) solid var(--yc-line-divider); }
 .yc-notification-session-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--yc-space-2);
-  padding: var(--yc-space-2) var(--yc-space-4) 0;
+  gap: var(--yc-space-1) var(--yc-space-2);
+  padding: var(--yc-space-2) var(--yc-space-4) var(--yc-space-1);
   color: var(--yc-ink-secondary);
   font: var(--yc-weight-medium) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
+}
+.yc-notification-session-title {
+  min-inline-size: 0;
+  overflow: hidden;
+  color: var(--yc-ink);
+  font: var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.yc-notification-session-count {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .yc-notification__status {
   margin-inline-start: var(--yc-space-2);

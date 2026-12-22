@@ -33,6 +33,21 @@ export function estimateRowHeight(message: RemoteMessageView | undefined): numbe
   return 192
 }
 
+export function nextRestoreSettle(input: {
+  readonly drift: number
+  readonly stable: number
+  readonly frames: number
+}): { readonly write: boolean; readonly stable: number; readonly done: boolean } {
+  const settled = Math.abs(input.drift) <= 1
+  const stable = settled ? input.stable + 1 : 0
+  const done = stable >= 2 || input.frames <= 1
+  return { write: !settled, stable, done }
+}
+
+export function isProgrammaticScrollEcho(scrollTop: number, expectedTop: number | undefined): boolean {
+  return expectedTop !== undefined && Math.abs(scrollTop - expectedTop) < 1
+}
+
 export type TranscriptPosition = { readonly top: number; readonly key?: string; readonly offset?: number; readonly callID?: string }
 
 export function TranscriptNavigation(props: { readonly messages: () => readonly RemoteMessageView[]; readonly decisions?: readonly GuardrailDecisionView[]; readonly active?: boolean; readonly waiting?: boolean; readonly position?: TranscriptPosition; readonly onPositioned?: () => void }): JSX.Element {
@@ -208,7 +223,8 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     scrollEndThreshold: 48,
     layout: historyHeader,
     compensate: () => !following(),
-    retainWindow: () => !active() || placed() !== undefined,
+    retainWindow: () => !active(),
+    pinnedKey: () => placed()?.key,
     onChange: () => { if (mounted && following() && !jumping && !jumpingTop) pin() },
   })
   const restorePosition = () => {
@@ -229,19 +245,32 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     const root = scrollRoot
     const target = position.callID ? row?.querySelector<HTMLElement>(`[data-call-id="${CSS.escape(position.callID)}"]`) ?? row : row
     const drift = () => target ? target.getBoundingClientRect().top - root.getBoundingClientRect().top - (position.offset ?? 0) : position.top - root.scrollTop
+    measureRows()
     virtual.write(root, root.scrollTop + drift())
+    pinnedTop = root.scrollTop
     setScrollTop(root.scrollTop)
     if (settling !== undefined) cancelAnimationFrame(settling)
-    const settle = (frames: number) => {
+    const settle = (frames: number, stable: number) => {
       settling = requestAnimationFrame(() => {
         settling = undefined
-        if (placed() !== position || !mounted) return
-        if (Math.abs(drift()) > 1) virtual.write(root, root.scrollTop + drift())
-        if (frames > 1) settle(frames - 1)
-        else props.onPositioned?.()
+        if (placed() !== position || !mounted || !active() || (target && !target.isConnected)) return
+        virtual.measureLayout()
+        measureRows()
+        const step = nextRestoreSettle({ drift: drift(), stable, frames })
+        if (step.write) {
+          virtual.write(root, root.scrollTop + drift())
+          pinnedTop = root.scrollTop
+          setScrollTop(root.scrollTop)
+        }
+        if (step.done) {
+          pinnedTop = root.scrollTop
+          props.onPositioned?.()
+          return
+        }
+        settle(frames - 1, step.stable)
       })
     }
-    settle(6)
+    settle(12, 0)
   }
   createEffect(() => {
     placed()
@@ -258,13 +287,18 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   }
   const onScroll = () => {
     if (!active() || !scrollRoot || virtual.writing()) return
+    if (placed() !== undefined) {
+      setScrollTop(scrollRoot.scrollTop)
+      visibility.maybeExecute()
+      return
+    }
     if (distance() <= 1 && (intent() === "leaving" || !following() && document.activeElement?.closest(".native-card"))) return
     if (contentUpdate && following()) {
       pin()
       return
     }
     settle.maybeExecute()
-    if (pinnedTop !== undefined && Math.abs(scrollRoot.scrollTop - pinnedTop) < 1) return
+    if (isProgrammaticScrollEcho(scrollRoot.scrollTop, pinnedTop)) return
     pinnedTop = undefined
     if (selecting) {
       setScrollTop(scrollRoot.scrollTop)
@@ -290,9 +324,11 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     jumpingTop = false
     selecting = false
     pinnedTop = undefined
-    if (settling !== undefined) {
-      cancelAnimationFrame(settling)
-      settling = undefined
+    if (settling !== undefined || placed() !== undefined) {
+      if (settling !== undefined) {
+        cancelAnimationFrame(settling)
+        settling = undefined
+      }
       props.onPositioned?.()
     }
     if (event instanceof WheelEvent && event.deltaY < 0 && !event.ctrlKey && !event.metaKey) setIntent("leaving")
@@ -416,7 +452,9 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
   }
   const measureRows = () => {
     if (!list) return
-    const sizes = [...list.querySelectorAll<HTMLElement>(":scope > [data-index]")].map(row => ({ index: Number(row.dataset.index), height: row.offsetHeight }))
+    const sizes = [...list.querySelectorAll<HTMLElement>(":scope > [data-index]")]
+      .filter(row => row.offsetParent !== null && row.offsetHeight > 0)
+      .map(row => ({ index: Number(row.dataset.index), height: row.offsetHeight }))
     for (const row of sizes) virtual.virtualizer.resizeItem(row.index, row.height)
   }
   onMount(() => {
@@ -514,6 +552,10 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       if (hasActiveSelection() && following()) setIntent("reading")
     }
     const stop = () => {
+      if (settling !== undefined) {
+        cancelAnimationFrame(settling)
+        settling = undefined
+      }
       if (!observing) return
       observing = false
       touchY = undefined
@@ -568,8 +610,11 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
       jumpingTop = false
       setScrollTop(root.scrollTop)
       const anchor = placed()
-      if (anchor) virtual.write(root, anchor.top)
-      else pin()
+      if (anchor) {
+        virtual.write(root, anchor.top)
+        pinnedTop = root.scrollTop
+      }
+      if (!anchor) pin()
       restorePosition()
       visibility.maybeExecute()
     }

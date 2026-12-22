@@ -538,6 +538,7 @@ type HeadValidator = {
 type HydrationWindow = {
   readonly sessionID: string
   readonly startedAt: number
+  readonly archiveEpoch: number
   readonly validator?: HeadValidator
   readonly controller: AbortController
   readonly completion: ReturnType<typeof Promise.withResolvers<void>>
@@ -794,6 +795,17 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     familyRead?.controller.abort()
     familyRead = undefined
   }
+  const shellNoticeMatchesFamily = (notice: unknown, activeSessionID: string | undefined, team: TeamView | undefined): boolean => {
+    if (team === undefined || typeof notice !== "object" || notice === null) return false
+    if (Reflect.get(notice, "kind") !== "INDEX_NOTICE_SHELL_CHANGED") return false
+    const root = Reflect.get(notice, "root_session_id")
+    const rootID = typeof root === "string" && root.length > 0 ? root : undefined
+    if (rootID !== undefined) return rootID === team.rootID
+    const session = Reflect.get(notice, "session_id")
+    const sessionID = typeof session === "string" && session.length > 0 ? session : undefined
+    if (sessionID === undefined) return true
+    return sessionID === team.rootID || sessionID === activeSessionID || team.tasks.some((task) => task.sessionID === sessionID)
+  }
   const stopTeamReads = (selecting = false) => {
     stopFamilyActivity()
     teamWatchToken += 1
@@ -810,6 +822,48 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   let sessionPages: { readonly rows: readonly SessionInfoView[]; readonly previous?: string; readonly next?: string }[] = []
   let sessionListAnchor: string | undefined
   let openRootInfo: SessionInfoView | undefined
+  let openRootReconcile: { readonly owner: RemoteTransport; readonly sessionID: string; readonly controller: AbortController } | undefined
+  let sessionArchiveEpoch = 0
+  const sessionArchiveEdits = new Map<string, { readonly epoch: number; readonly archived: boolean; readonly removed?: boolean; readonly removedAt?: number }>()
+  const activeListArchiveEpochs = new Map<object, number>()
+  const pruneSessionArchiveEdits = () => {
+    if (activeListArchiveEpochs.size === 0) {
+      sessionArchiveEdits.clear()
+      return
+    }
+    let minEpoch = Infinity
+    for (const epoch of activeListArchiveEpochs.values()) {
+      if (epoch < minEpoch) minEpoch = epoch
+    }
+    for (const [sessionID, edit] of sessionArchiveEdits) {
+      if (edit.epoch <= minEpoch) sessionArchiveEdits.delete(sessionID)
+    }
+  }
+  const cancelOpenRootReconcile = () => {
+    openRootReconcile?.controller.abort()
+    openRootReconcile = undefined
+  }
+  const recordSessionArchiveEdit = (sessionID: string, archived: boolean, removed?: boolean, removedAt?: number) => {
+    if (activeListArchiveEpochs.size > 0) {
+      const previous = sessionArchiveEdits.get(sessionID)
+      sessionArchiveEpoch += 1
+      sessionArchiveEdits.set(sessionID, {
+        epoch: sessionArchiveEpoch,
+        archived,
+        removed: archived ? (removed === true || previous?.removed === true) : false,
+      removedAt: archived ? (removedAt ?? previous?.removedAt) : undefined,
+      })
+    }
+    if (openRootReconcile?.sessionID === sessionID) cancelOpenRootReconcile()
+  }
+  const applySessionArchiveRow = <T extends SessionInfoView>(row: T, archived: boolean, removed?: boolean, removedAt?: number): T => {
+    if (!archived) {
+      const { removedAt: _removedAt, ...rest } = row
+      return { ...rest, archived: false, removed: false } as T
+    }
+    if (removed === true) return { ...row, archived: true, removed: true, ...(removedAt === undefined ? {} : { removedAt }) }
+    return { ...row, archived: true }
+  }
   let loadingPage: { readonly token: number; readonly controller: AbortController } | undefined
   let statusReadOwner: RemoteTransport | undefined
   let statusReadPending = false
@@ -1080,7 +1134,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const owner = transport
       if (!inScope(scope) || owner === undefined || container.state.transport.kind !== "open" || container.state.connection.kind === "offline")
         return { status: "unavailable", reason: "not-connected" }
-      if (operation === "coordination.list" || operation === "coordination.get" || operation === "coordination.settings" ||
+      if (operation === "coordination.list" || operation === "coordination.get" || operation === "coordination.settings" || operation === "coordination.board" ||
+        operation === "provider.auth.list" ||
         (operation === "usage.dashboard" && request?.input?.refresh === false))
         return owner.request(operation, { ...request, waitForSlot: true })
       return owner.request(operation, request)
@@ -1332,8 +1387,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   const withTitle = (notice: RemoteNotice) => ({ id: notice.id, category: notice.category, at: notice.createdAt, sessionID: notice.sessionID, ...titleOf(notice.sessionID) })
 
-  const readNoticePage = (outcome: RemoteRequestOutcome): { readonly page: RemoteNoticePage } | { readonly message: string } | { readonly lost: true } => {
+  const isAgentUnavailable = (outcome: RemoteRequestOutcome): boolean =>
+    outcome.status === "failed" && outcome.error.code === "agent_unavailable"
+
+  const readNoticePage = (outcome: RemoteRequestOutcome): { readonly page: RemoteNoticePage } | { readonly message: string } | { readonly lost: true } | { readonly offline: true } => {
     if (outcome.status === "unknown" || (outcome.status === "unavailable" && outcome.reason === "not-connected")) return { lost: true }
+    if (isAgentUnavailable(outcome)) return { offline: true }
     if (outcome.status !== "ok") return { message: describeOutcome(outcome, "Notifications") }
     const parsed = parseNoticePage(outcome.value)
     return parsed.ok ? { page: parsed.value } : { message: noticeUnreadableMessage }
@@ -1395,13 +1454,18 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       publishNotices({ status: "idle", loadingMore: false })
       return
     }
+    if ("offline" in read) {
+      setState(markAgentOffline())
+      publishNotices({ status: "idle", loadingMore: false })
+      return
+    }
     if ("message" in read) {
       resolveNoticeTitles()
       failNoticeSync(read.message)
       return
     }
     noticeFault = read.page.unavailable
-    delivery.replaceSynced(read.page.notices.map(withTitle))
+    delivery.replaceSynced(read.page.notices.map(withTitle), container.state.activeDeviceID)
     resolveNoticeTitles()
     if (noticeFault) setState({ notice: noticeUnavailableMessage })
     publishNotices({ total: read.page.total, status: noticeStatus(), message: noticeFault ? noticeUnavailableMessage : undefined })
@@ -1419,6 +1483,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       publishNotices({ loadingMore: false })
       return
     }
+    if ("offline" in read) {
+      setState(markAgentOffline())
+      publishNotices({ loadingMore: false })
+      return
+    }
     if ("message" in read) {
       failNoticeSync(read.message)
       return
@@ -1428,7 +1497,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return
     }
     noticeFault = read.page.unavailable || noticeFault
-    delivery.appendSynced(read.page.notices.map(withTitle))
+    delivery.appendSynced(read.page.notices.map(withTitle), container.state.activeDeviceID)
     resolveNoticeTitles()
     publishNotices({
       total: read.page.total,
@@ -1442,11 +1511,22 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const owner = transport
     if (owner === undefined) return
     const outcome = await owner.request(operation, input === undefined ? {} : { input })
-    if (outcome.status !== "ok" && isCurrentConnection(owner)) setState({ notice: describeOutcome(outcome, "Notifications") })
+    if (outcome.status !== "ok" && isCurrentConnection(owner)) {
+      if (isAgentUnavailable(outcome)) {
+        setState(markAgentOffline())
+        return
+      }
+      setState({ notice: describeOutcome(outcome, "Notifications") })
+    }
   }
 
   const reportMachineOffline = () => {
     if (container.state.activeDeviceID !== undefined) offlineDeviceID = container.state.activeDeviceID
+  }
+
+  const markAgentOffline = (): Partial<RemoteStoreState> => {
+    reportMachineOffline()
+    return { connection: { kind: "offline", deviceName: deviceName(container.state.activeDeviceID ?? "device") } }
   }
 
   /**
@@ -1469,6 +1549,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const cancelSnapshotWork = () => {
     const snapshot = hydration
     hydration = undefined
+    if (snapshot !== undefined) {
+      activeListArchiveEpochs.delete(snapshot)
+      pruneSessionArchiveEdits()
+    }
     snapshot?.controller.abort()
     snapshot?.completion.resolve()
     watermarkRead?.controller.abort()
@@ -1482,9 +1566,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     container.state.history?.before === validator.before && validator.limit === historyPageSize
   const beginHydration = (sessionID: string, owns: () => boolean): HydrationWindow => {
     const validator = headValidator?.sessionID === sessionID && ownsHeadValidator(headValidator) ? headValidator : undefined
-    const window: HydrationWindow = { sessionID, startedAt: monotonicNow(), validator, owns, controller: new AbortController(), completion: Promise.withResolvers<void>(),
+    const archiveEpoch = sessionArchiveEpoch
+    const window: HydrationWindow = { sessionID, startedAt: monotonicNow(), archiveEpoch, validator, owns, controller: new AbortController(), completion: Promise.withResolvers<void>(),
       events: [], streamed: streamedPartText(container.state.view?.id === sessionID ? container.state.view.messages : []) }
     hydration = window
+    activeListArchiveEpochs.set(window, archiveEpoch)
     return window
   }
   const publishHead = (window: HydrationWindow, patch: Partial<RemoteStoreState> & { readonly view: SessionView }, validator: HeadValidator | undefined) => {
@@ -1493,6 +1579,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (hydration === window && window.owns()) latency.recordClient("transcript.load", monotonicNow() - window.startedAt)
   }
   const endHydration = (window: HydrationWindow) => {
+    activeListArchiveEpochs.delete(window)
+    pruneSessionArchiveEdits()
     if (hydration !== window) return
     hydration = undefined
     if (!window.repair || !window.owns()) {
@@ -1621,14 +1709,18 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     let readEffective = false
     const activity = new Map<string, { readonly at: number; readonly ended: boolean }>()
     const renamedTitles = new Map<string, string>()
+    const archiveChanges = new Map<string, { readonly archived: boolean; readonly removed?: boolean }>()
     const deletedSessions = new Set<string>()
     const oversizedIDs = new Set<string>()
     batch(() => {
     for (const item of items) {
+      const type = typeof item.event === "object" && item.event !== null ? Reflect.get(item.event, "type") : undefined
+      if ((type === "session.archived" || type === "session.unarchived") && hydration?.sessionID === item.sessionID) {
+        holdHydrationEvent(item.sessionID, item.event)
+      }
       if (!view || item.sessionID !== view.id) continue
       const sequence = readEventSequence(item.event)
       const aggregate = readAggregateID(item.event)
-      const type = typeof item.event === "object" && item.event !== null ? Reflect.get(item.event, "type") : undefined
       const eventData = typeof item.event === "object" && item.event !== null ? Reflect.get(item.event, "data") : undefined
       const familyGuardrail = (type === "guardrail.asked" || type === "guardrail.replied" || type === "guardrail.cancelled" || type === "guardrail.deferred") &&
         typeof eventData === "object" && eventData !== null && Reflect.get(eventData, "rootSessionID") === view.id
@@ -1694,6 +1786,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         activity.set(item.sessionID, { at: next.activeAt, ended })
       if (type === "session.renamed" && next.title !== undefined && next.title.length > 0)
         renamedTitles.set(item.sessionID, next.title)
+      if (type === "session.archived") {
+        const previous = archiveChanges.get(item.sessionID)
+        const removed = eventData && typeof eventData === "object" && Reflect.get(eventData, "removed") === true
+        archiveChanges.set(item.sessionID, { archived: true, removed: removed || previous?.removed === true })
+      }
+      if (type === "session.unarchived") archiveChanges.set(item.sessionID, { archived: false, removed: false })
       if (type === "session.deleted") {
         deletedSessions.add(item.sessionID)
         recordDeletedSession(transport, item.sessionID)
@@ -1734,12 +1832,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (key !== undefined || type === "session.retry.scheduled") holdHydrationEvent(item.sessionID, item.event)
     }
     let listed: Partial<RemoteStoreState> = {}
-    if (activity.size > 0 || renamedTitles.size > 0) {
+    if (activity.size > 0 || renamedTitles.size > 0 || archiveChanges.size > 0 || deletedSessions.size > 0) {
+      for (const [sessionID, change] of archiveChanges) recordSessionArchiveEdit(sessionID, change.archived, change.removed)
       const update = <T extends SessionInfoView>(row: T): T => {
         const terminal = activity.get(row.id)
         const renamed = renamedTitles.get(row.id)
-        if (terminal === undefined && renamed === undefined) return row
-        return {
+        const archived = archiveChanges.get(row.id)
+        if (terminal === undefined && renamed === undefined && archived === undefined) return row
+        const merged = {
           ...row,
           ...(renamed === undefined ? {} : { title: renamed }),
           ...(terminal === undefined ? {} : {
@@ -1747,11 +1847,25 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
             ...(container.state.sessionStatus === undefined ? terminal.ended ? { running: false } : {} : { running: container.state.sessionStatus.running.has(row.id) }),
           }),
         }
+        return archived === undefined ? merged : applySessionArchiveRow(merged, archived.archived, archived.removed)
       }
-      sessionPages = sessionPages.map((page) => ({ ...page, rows: page.rows.map(update) }))
+      sessionPages = sessionPages.map((page) => ({ ...page, rows: page.rows.filter((row) => !deletedSessions.has(row.id)).map(update) }))
+      if (openRootInfo && deletedSessions.has(openRootInfo.id)) {
+        openRootInfo = undefined
+        cancelOpenRootReconcile()
+      }
       if (openRootInfo) openRootInfo = update(openRootInfo)
-      listed = { sessions: withOpenRoot(sortSessions(sessionPages.flatMap((page) => page.rows))),
-        carouselSessions: sortSessions(container.state.carouselSessions?.map(update) ?? []) }
+      const nextSessions = sessionPages.length > 0
+        ? withOpenRoot(sortSessions(sessionPages.flatMap((page) => page.rows)))
+        : container.state.sessions.filter((row) => !deletedSessions.has(row.id)).map(update)
+      const nextCarousel = container.state.carouselSessions
+        ?.filter((row) => !deletedSessions.has(row.id) && archiveChanges.get(row.id)?.archived !== true)
+        .map(update)
+      listed = {
+        sessions: nextSessions,
+        ...(deletedSessions.size > 0 ? { advertised: nextSessions.map((row) => row.id) } : {}),
+        ...(nextCarousel === undefined ? {} : { carouselSessions: sortSessions(nextCarousel) }),
+      }
     }
     for (const [sessionID, title] of renamedTitles) syncSessionTitle(sessionID, title, false)
     for (const sessionID of deletedSessions) {
@@ -1764,20 +1878,33 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const publishedView = view && container.state.sessionStatus?.running.has(view.id) ? reconcileSessionStatus(view, container.state.sessionStatus,
       container.state.selectedSessionInfo?.id === view.id ? container.state.selectedSessionInfo.parentID : undefined) : view
     if (publishedView?.messages !== container.state.view?.messages) headValidator = undefined
+    const selectedChange = view === undefined ? undefined : archiveChanges.get(view.id)
+    const nextSelected = container.state.selectedSessionInfo && deletedSessions.has(container.state.selectedSessionInfo.id)
+      ? undefined
+      : view !== undefined && container.state.selectedSessionInfo?.id === view.id
+        ? (() => {
+            const base = {
+              ...container.state.selectedSessionInfo,
+              title: view.title ?? container.state.selectedSessionInfo.title,
+              agent: view.agent ?? container.state.selectedSessionInfo.agent,
+              model: view.model ?? container.state.selectedSessionInfo.model,
+              modelLabel: modelLabel(view.model ?? container.state.selectedSessionInfo.model) ?? container.state.selectedSessionInfo.modelLabel,
+            }
+            return selectedChange === undefined ? base : applySessionArchiveRow(base, selectedChange.archived, selectedChange.removed)
+          })()
+        : container.state.selectedSessionInfo
     container.setState((previous) => ({
       ...previous,
       ...listed,
       todos,
       view: publishedView,
-      selectedSessionInfo: view !== undefined && container.state.selectedSessionInfo?.id === view.id
-        ? { ...container.state.selectedSessionInfo, title: view.title ?? container.state.selectedSessionInfo.title, agent: view.agent ?? container.state.selectedSessionInfo.agent,
-          model: view.model ?? container.state.selectedSessionInfo.model, modelLabel: modelLabel(view.model ?? container.state.selectedSessionInfo.model) ?? container.state.selectedSessionInfo.modelLabel }
-        : container.state.selectedSessionInfo,
+      selectedSessionInfo: nextSelected,
       unhandledEvents: unhandled,
       notifications: delivery.entries(),
       teamCues,
     }))
     })
+    if (archiveChanges.size > 0 || deletedSessions.size > 0) invalidateSessionInventoryQueries()
     if (view) {
       if (refreshPending && transport && view.id === container.state.activeSessionID) void loadPendingInputs(transport, view.id, selectionToken)
       reconcileGoalDraft(view.id, view.autonomy?.goalRequest)
@@ -1815,7 +1942,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
 
   const queueEvent = (sessionID: string, event: unknown) => {
-    if (sessionID !== container.state.view?.id) return
+    if (sessionID !== container.state.view?.id) {
+      const type = typeof event === "object" && event !== null ? Reflect.get(event, "type") : undefined
+      if ((type === "session.archived" || type === "session.unarchived") && hydration?.sessionID === sessionID) {
+        holdHydrationEvent(sessionID, event)
+      }
+      return
+    }
     const previous = queued.at(-1)
     if (previous?.sessionID === sessionID) {
       const next = textDelta(event)
@@ -2649,6 +2782,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     let hydrated: SessionView = unchanged ? view : { ...view, messages: carryStreamedText(view.messages, streamed) }
     let watermark = snapshot.watermark
     let compactedDuringRead = false
+    let archiveEventApplied = false
     for (const [index, event] of events.entries()) {
       const aggregate = readAggregateID(event)
       const seq = aggregate === undefined || aggregate === sessionID ? readEventSequence(event).seq : undefined
@@ -2657,6 +2791,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (seq !== undefined && seq <= watermark || !acceptsPartEvent(sessionID, event, ephemeralPartKey(event))) continue
       const type = event && typeof event === "object" ? Reflect.get(event, "type") : undefined
       if (typeof type === "string" && type.startsWith("session.compaction.")) compactedDuringRead = true
+      if (type === "session.archived" || type === "session.unarchived") archiveEventApplied = true
       hydrated = applySessionEvent(hydrated, event, now())
       if (seq !== undefined) watermark = seq
     }
@@ -2671,11 +2806,26 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       hydrated.messages === projected.messages && projected.messages.every((message) => historyRows.has(message.id) && message.kind !== "oversized")
       ? { token, deviceID, sessionID, sourceEpoch: snapshot.sourceEpoch, limit: historyPageSize, before: retainedBefore } : undefined
     const selected = container.state.selectedSessionInfo
-    const headInfo = typeof payload === "object" && payload !== null ? readSessionInfo(Reflect.get(payload, "session")) : undefined
+    const rawHeadInfo = typeof payload === "object" && payload !== null ? readSessionInfo(Reflect.get(payload, "session")) : undefined
+    const archiveEdit = sessionArchiveEdits.get(sessionID)
+    const newerArchiveEdit = archiveEdit !== undefined && archiveEdit.epoch > owned.archiveEpoch ? archiveEdit : undefined
+    const headInfo = rawHeadInfo?.id === sessionID && newerArchiveEdit !== undefined
+      ? applySessionArchiveRow(rawHeadInfo, newerArchiveEdit.archived, newerArchiveEdit.removed, newerArchiveEdit.removedAt)
+      : rawHeadInfo?.id === sessionID && archiveEventApplied && hydrated.archived !== undefined
+        ? applySessionArchiveRow(rawHeadInfo, hydrated.archived, hydrated.removed)
+        : rawHeadInfo
     const moved = headInfo?.id === sessionID && selected?.id === sessionID && selected.directory !== undefined && headInfo.directory !== undefined && catalogLocation(headInfo) !== catalogLocation(selected)
-    const info = unchanged ? headInfo : moved ? { ...selected, projectID: headInfo.projectID, directory: headInfo.directory, workspaceID: headInfo.workspaceID,
-      title: hydrated.title ?? selected.title, agent: hydrated.agent ?? selected.agent, model: hydrated.model ?? selected.model,
-      modelLabel: modelLabel(hydrated.model) ?? selected.modelLabel } : undefined
+    const archiveChanged = headInfo?.id === sessionID && selected?.id === sessionID && (headInfo.archived !== selected.archived || headInfo.removed !== selected.removed || headInfo.removedAt !== selected.removedAt)
+    const info = unchanged
+      ? headInfo
+      : moved
+        ? applySessionArchiveRow({ ...selected, projectID: headInfo.projectID, directory: headInfo.directory, workspaceID: headInfo.workspaceID,
+            title: hydrated.title ?? selected.title, agent: hydrated.agent ?? selected.agent, model: hydrated.model ?? selected.model,
+            modelLabel: modelLabel(hydrated.model) ?? selected.modelLabel }, headInfo.archived, headInfo.removed, headInfo.removedAt)
+        : archiveChanged
+          ? applySessionArchiveRow({ ...selected, title: hydrated.title ?? selected.title, agent: hydrated.agent ?? selected.agent,
+              model: hydrated.model ?? selected.model, modelLabel: modelLabel(hydrated.model) ?? selected.modelLabel }, headInfo.archived, headInfo.removed, headInfo.removedAt)
+          : undefined
     const selectedSessionInfo = info?.id === sessionID && selected?.id === sessionID
       ? { ...info, running: selected.running, attention: selected.attention, failed: selected.failed, lost: selected.lost } : info
     if (!unchanged) rememberPages(payload, false)
@@ -2789,7 +2939,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (admitted !== undefined && !await admitted) return
       if (token !== selectionToken || container.state.activeSessionID !== sessionID || !isCurrentConnection(active) || ownedSubscriptions.get(active) !== socket) return
       const view = container.state.view
-      if (!view) return
+      if (!view || view.id !== sessionID) return
       const requests = [
         ...(permissions.status === "ok" ? readPermissionRequests(permissions.value, now()) : view.requests.filter((request) => request.kind === "permission")),
         ...(guardrails.status === "ok" ? readGuardrailRequests(guardrails.value, now()) : view.requests.filter((request) => request.kind === "guardrail")),
@@ -3023,10 +3173,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   const retireRemovedSession = (sessionID: string) => {
     purgeAnswers(container.state.activeDeviceID, sessionID)
+    if (openRootInfo?.id === sessionID) openRootInfo = undefined
+    if (openRootReconcile?.sessionID === sessionID) cancelOpenRootReconcile()
     sessionPages = sessionPages.map((page) => ({ ...page, rows: page.rows.filter((row) => row.id !== sessionID) }))
+    const carouselSessions = container.state.carouselSessions?.filter((row) => row.id !== sessionID)
     setState({
       sessions: container.state.sessions.filter((row) => row.id !== sessionID),
       advertised: container.state.advertised.filter((id) => id !== sessionID),
+      ...(carouselSessions === undefined ? {} : { carouselSessions }),
       ...(container.state.activeSessionID === sessionID ? { activeSessionID: undefined, view: undefined, selectedSessionInfo: undefined, team: undefined } : {}),
     })
   }
@@ -3215,6 +3369,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       }
       publishHead(owned, { view, ...(container.state.live?.sessionID === sessionID ? { live: { sessionID, status: container.state.live.status, verified: true } } : {}),
         history: { status: "idle", ...(applied.before === undefined ? {} : { before: applied.before }) }, selectedSessionInfo: applied.selectedSessionInfo ?? container.state.selectedSessionInfo }, applied.validator)
+      if (applied.selectedSessionInfo?.id === sessionID && openRootInfo?.id === sessionID &&
+        (applied.selectedSessionInfo.archived !== openRootInfo.archived || applied.selectedSessionInfo.removed !== openRootInfo.removed)) {
+        applySessionArchiveState(sessionID, applied.selectedSessionInfo.archived, applied.selectedSessionInfo.removed, applied.selectedSessionInfo.removedAt)
+      }
       if (view.title !== undefined) syncSessionTitle(sessionID, view.title)
       settleConfirmedSends(sessionID, view.messages)
       void loadCompactionHistory(sessionID, token)
@@ -3232,10 +3390,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     container.state.live?.sessionID === sessionID ? { live: { ...container.state.live, cause } } : {}
 
   const listFailure = (outcome: Exclude<RemoteRequestOutcome, { status: "ok" }>, label: string): Partial<RemoteStoreState> => {
-    if (outcome.status === "failed" && outcome.error.code === "agent_unavailable") {
-      reportMachineOffline()
-      return { connection: { kind: "offline", deviceName: deviceName(container.state.activeDeviceID ?? "device") }, sessionListStatus: "error" }
-    }
+    if (isAgentUnavailable(outcome)) return { ...markAgentOffline(), sessionListStatus: "error" }
     return {
       sessionListStatus: container.state.sessionListStatus === "ready" || sessionPages.length > 0 ? "ready" : "error",
       sessionListNotice: describeOutcome(outcome, label),
@@ -3267,6 +3422,63 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const workspace = container.state.sessionGroups.find((group) => group.id === container.state.selectedWorkspaceID)
     if (!root || !isConversationRoot(root) || !workspace || root.archived || root.origin === "dots-unattributed" || root.projectID !== workspace.projectID || root.directory !== workspace.directory || root.workspaceID !== workspace.workspaceID || rows.some((row) => row.id === root.id)) return rows
     return sortSessions([{ ...root, ...(status ? rowStatus(status, root.id) : {}) }, ...rows])
+  }
+
+  const invalidateSessionInventoryQueries = () => {
+    const scope = currentScope()
+    if (scope === undefined) return
+    void queryClient.invalidateQueries({ queryKey: remoteKeys.workspaces(scope) }, { cancelRefetch: false })
+    void queryClient.invalidateQueries({ queryKey: [...remoteKeys.scope(scope), "project-candidates"] }, { cancelRefetch: false })
+  }
+
+  const applySessionArchiveState = (sessionID: string, archived: boolean, removed?: boolean, removedAt?: number) => {
+    recordSessionArchiveEdit(sessionID, archived, removed, removedAt)
+    const update = <T extends SessionInfoView>(row: T): T =>
+      row.id === sessionID ? applySessionArchiveRow(row, archived, removed, removedAt) : row
+    sessionPages = sessionPages.map((page) => ({ ...page, rows: page.rows.map(update) }))
+    if (openRootInfo?.id === sessionID) openRootInfo = update(openRootInfo)
+    const nextSessions = sessionPages.length > 0
+      ? withOpenRoot(sortSessions(sessionPages.flatMap((page) => page.rows)))
+      : container.state.sessions.map(update)
+    const carouselSessions = container.state.carouselSessions?.filter((row) => !(archived && row.id === sessionID)).map(update)
+    const currentView = container.state.view
+    const nextView = currentView?.id === sessionID
+      ? { ...currentView, archived, removed: archived ? (removed === true || currentView.removed === true) : false }
+      : undefined
+    setState({
+      sessions: nextSessions,
+      selectedSessionInfo: container.state.selectedSessionInfo ? update(container.state.selectedSessionInfo) : undefined,
+      ...(nextView === undefined ? {} : { view: nextView }),
+      ...(carouselSessions === undefined ? {} : { carouselSessions }),
+    })
+    invalidateSessionInventoryQueries()
+  }
+
+  const reconcileMissingOpenRoot = async (owner: RemoteTransport, sessionID: string) => {
+    if (openRootReconcile?.owner === owner && openRootReconcile.sessionID === sessionID) return
+    cancelOpenRootReconcile()
+    const controller = new AbortController()
+    const read = { owner, sessionID, controller }
+    openRootReconcile = read
+    const outcome = await owner.request("session.get", { sessionID, waitForSlot: true, signal: controller.signal, timeoutMs: 5_000 }).catch(() => undefined)
+    if (openRootReconcile !== read) return
+    openRootReconcile = undefined
+    if (controller.signal.aborted || !isCurrentConnection(owner) || openRootInfo?.id !== sessionID || openRootInfo.archived) return
+    if (outcome?.status === "ok") {
+      const resolved = readSessionInfo(typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined)
+      if (resolved?.id !== sessionID) return
+      if (resolved.archived) {
+        applySessionArchiveState(sessionID, true, resolved.removed, resolved.removedAt)
+        return
+      }
+      openRootInfo = { ...resolved, ...(container.state.sessionStatus === undefined ? {} : rowStatus(container.state.sessionStatus, sessionID)) }
+      return
+    }
+    if (outcome?.status === "failed" && outcome.error.code === "not_found") {
+      recordDeletedSession(owner, sessionID)
+      retireRemovedSession(sessionID)
+      invalidateSessionInventoryQueries()
+    }
   }
 
   const rowStatus = (status: NonNullable<RemoteStoreState["sessionStatus"]>, id: string, failures = true) => ({
@@ -3411,6 +3623,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (!isCurrentConnection(owner) || revision !== carouselRevision) return
     const waitingUnavailable = waiting !== undefined && waiting.status !== "ok"
     if (waitingUnavailable) {
+      if (isAgentUnavailable(waiting)) {
+        setState({ ...markAgentOffline(), carouselStatus: "error" })
+        return
+      }
       carouselNotice = describeOutcome(waiting, "Waiting Sessions")
       setState({ notice: carouselNotice })
     }
@@ -3418,6 +3634,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const current = waitingRows.length >= carouselLimit ? undefined : await list("running")
     if (!isCurrentConnection(owner) || revision !== carouselRevision) return
     if (current !== undefined && current.status !== "ok") {
+      if (isAgentUnavailable(current)) {
+        setState({ ...markAgentOffline(), carouselStatus: "error" })
+        return
+      }
       carouselNotice = describeOutcome(current, "Running Sessions")
       setState({ notice: carouselNotice, carouselStatus: "error" })
       return
@@ -3427,6 +3647,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (!isCurrentConnection(owner) || revision !== carouselRevision) return
     if (recent !== undefined && recent.status !== "ok") {
       syncSessionTitles(running)
+      if (isAgentUnavailable(recent)) {
+        setState({ ...markAgentOffline(), carouselSessions: withWorkspaceNames(running), carouselStatus: "error", notifications: delivery.entries() })
+        return
+      }
       carouselNotice = describeOutcome(recent, "Recent Sessions")
       setState({ notice: carouselNotice, carouselSessions: withWorkspaceNames(running), carouselStatus: "error", notifications: delivery.entries() })
       return
@@ -3444,10 +3668,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const workspace = container.state.selectedWorkspaceID
     if (!active || workspace === undefined || token !== sessionsToken || loadingPage?.token === token) return
     loadingPage?.controller.abort()
+    const archiveEpoch = sessionArchiveEpoch
     const pageRead = { token, controller: new AbortController() }
     loadingPage = pageRead
+    activeListArchiveEpochs.set(pageRead, archiveEpoch)
     if (cursor === undefined) statusReloadLocal = false
     setState({ sessionPageLoading: cursor !== undefined || rebase, sessionPaginationLoading: cursor !== undefined })
+    try {
     const current = () => token === sessionsToken && isCurrentConnection(active) && workspace === container.state.selectedWorkspaceID
     const query = {
       workspace,
@@ -3532,12 +3759,26 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (statusReloadLocal) void reloadStatusFirstPage(active)
       return
     }
-    const settled = pages.map((page) => ({ ...page, rows: page.rows.map((row) => ({ ...row,
+    const overlayArchive = <T extends SessionInfoView>(row: T): T => {
+      const edit = sessionArchiveEdits.get(row.id)
+      return edit !== undefined && edit.epoch > archiveEpoch
+        ? applySessionArchiveRow(row, edit.archived, edit.removed, edit.removedAt)
+        : row
+    }
+    const settled = pages.map((page) => ({ ...page, rows: page.rows.map((row) => overlayArchive({ ...row,
       ...(container.state.sessionStatus === undefined ? {} : rowStatus(container.state.sessionStatus, row.id)) })) }))
     sessionPages = cursor === undefined ? settled : direction === "next"
       ? [...sessionPages, ...settled].slice(-retainedSessionPages)
       : [...settled, ...sessionPages].slice(0, retainedSessionPages)
-    const sessions = withOpenRoot(sortSessions(sessionPages.flatMap((item) => item.rows))).map((item) => {
+    const settledRows = sessionPages.flatMap((item) => item.rows)
+    if (openRootInfo !== undefined) {
+      const matchedRoot = settledRows.find((row) => row.id === openRootInfo!.id)
+      if (matchedRoot !== undefined) {
+        openRootInfo = matchedRoot
+        if (openRootReconcile?.sessionID === matchedRoot.id) cancelOpenRootReconcile()
+      }
+    }
+    const sessions = withOpenRoot(sortSessions(settledRows)).map((item) => {
       const previous = container.state.sessions.find((row) => row.id === item.id)
       return replaceEqualDeep(previous, item)
     })
@@ -3556,9 +3797,21 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       sessionHasNext: sessionPages.at(-1)?.next !== undefined,
       notifications: delivery.entries(),
     })
+    if (cursor === undefined && container.state.sessionFilter === "all" && container.state.sessionQuery.trim() === "" && openRootInfo !== undefined && !openRootInfo.archived) {
+      const activeWorkspace = container.state.sessionGroups.find((group) => group.id === container.state.selectedWorkspaceID)
+      if (activeWorkspace && isConversationRoot(openRootInfo) && openRootInfo.origin !== "dots-unattributed" &&
+        openRootInfo.projectID === activeWorkspace.projectID && openRootInfo.directory === activeWorkspace.directory &&
+        openRootInfo.workspaceID === activeWorkspace.workspaceID && !settledRows.some((row) => row.id === openRootInfo!.id)) {
+        void reconcileMissingOpenRoot(active, openRootInfo.id)
+      }
+    }
     if (cursor === undefined) void readSessionStatus(active)
     if (statusReloadLocal) void reloadStatusFirstPage(active)
     resumeSends()
+    } finally {
+      activeListArchiveEpochs.delete(pageRead)
+      pruneSessionArchiveEdits()
+    }
   }
 
   const loadSessionGroups = async (token: number) => {
@@ -3613,6 +3866,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const refreshInventoryDependents = (owner: RemoteTransport) => {
     lastInventoryRefresh = monotonicNow()
     setState({ inventoryRevision: (container.state.inventoryRevision ?? 0) + 1 })
+    invalidateSessionInventoryQueries()
     invalidateCoordination(owner)
     invalidateUsage()
     const team = container.state.team
@@ -3715,7 +3969,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const rootHint = container.state.team?.tasks.find((task) => task.sessionID === sessionID)?.parentID ?? (sessionID === previousRootID ? previousRootID : undefined)
     const info = known ?? { id: sessionID, title: sessionID, updatedAt: 0, archived: false, ...(rootHint === undefined ? {} : { parentID: rootHint }) }
     const rootID = info.parentID ?? sessionID
-    if (openRootInfo?.id !== rootID) openRootInfo = (rootID === sessionID ? known : container.state.sessions.find((item) => item.id === rootID) ?? container.state.carouselSessions?.find((item) => item.id === rootID))
+    if (openRootInfo?.id !== rootID) {
+      cancelOpenRootReconcile()
+      openRootInfo = (rootID === sessionID ? known : container.state.sessions.find((item) => item.id === rootID) ?? container.state.carouselSessions?.find((item) => item.id === rootID))
+    }
     const sameFamily = previousRootID === rootID && container.state.team !== undefined
     const retainedTeam = teamWatching ? sameFamily && container.state.team
       ? { ...container.state.team, pageLoading: false, refreshing: false, sideChatLoading: false }
@@ -3876,8 +4133,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         selectedSessionInfo: applied.selectedSessionInfo ?? (container.state.selectedSessionInfo?.id === sessionID
           ? { ...container.state.selectedSessionInfo, title: view.title ?? container.state.selectedSessionInfo.title, agent: view.agent ?? container.state.selectedSessionInfo.agent,
               model: view.model ?? container.state.selectedSessionInfo.model, modelLabel: modelLabel(view.model) ?? container.state.selectedSessionInfo.modelLabel,
+              ...(view.archived === undefined ? {} : { archived: view.archived }),
+              ...(view.removed === undefined ? {} : { removed: view.removed }),
               ...(applied.parentID === undefined ? {} : { parentID: applied.parentID }) }
           : container.state.selectedSessionInfo) }, applied.validator)
+      if (applied.selectedSessionInfo?.id === sessionID && openRootInfo?.id === sessionID &&
+        (applied.selectedSessionInfo.archived !== openRootInfo.archived || applied.selectedSessionInfo.removed !== openRootInfo.removed)) {
+        applySessionArchiveState(sessionID, applied.selectedSessionInfo.archived, applied.selectedSessionInfo.removed, applied.selectedSessionInfo.removedAt)
+      }
       if (view.title !== undefined) syncSessionTitle(sessionID, view.title)
       resumeTeam(teamRootID, retained)
       settleConfirmedSends(sessionID, view.messages)
@@ -4239,8 +4502,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       container.state.connection.kind !== "offline"
     const checked = (started = false) => {
       if (!owns()) {
-        if (started && progress.evidenceCurrent && sends.get(progress.mutation.id) === progress)
-          finishMutation(progress.mutation.id, "failed", "Connection interrupted before the prompt was sent.", "evidence")
+        if (sends.get(progress.mutation.id) === progress) {
+          if (started && progress.evidenceCurrent)
+            finishMutation(progress.mutation.id, "failed", "Connection interrupted before the prompt was sent.", "evidence")
+          else if ((progress.mutation.kind === "prompt" || progress.mutation.kind === "command") &&
+            (container.state.transport.kind !== "open" || container.state.connection.kind === "offline"))
+            finishMutation(progress.mutation.id, "failed", "Connection interrupted before the prompt was sent.", progress.evidenceCurrent ? "evidence" : "preparing")
+        }
         return false
       }
       if (!progress.evidenceCurrent || progress.evidenceCurrent()) return true
@@ -4265,6 +4533,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
               return
             }
             if (owns()) scheduleSendRetry(progress)
+            else if (sends.get(progress.mutation.id) === progress && (progress.mutation.kind === "prompt" || progress.mutation.kind === "command"))
+              finishMutation(progress.mutation.id, "failed", "Connection interrupted while uploading attachments.", "preparing")
             return
           }
           progress.uploadsReady = true
@@ -4318,6 +4588,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
               return
             }
             if (owns()) scheduleSendRetry(progress)
+            else if (sends.get(progress.mutation.id) === progress && (progress.mutation.kind === "prompt" || progress.mutation.kind === "command"))
+              finishMutation(progress.mutation.id, outcome.status === "failed" ? "failed" : "unknown", describeOutcome(outcome, "Prompt"), "preparing")
             return
           }
           prerequisite.completed = true
@@ -4713,23 +4985,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       }
       return teamActionFailure(outcome, archived ? "Remove session" : "Restore session")
     }
-    const update = (row: SessionInfoView): SessionInfoView => {
-      if (row.id !== sessionID) return row
-      if (!archived) {
-        const { removedAt: _removedAt, ...rest } = row
-        return { ...rest, archived: false, removed: false }
-      }
-      if (removed) return { ...row, archived: true, removed: true }
-      return { ...row, archived: true }
-    }
-    sessionPages = sessionPages.map(page => ({ ...page, rows: page.rows.map(update) }))
-    if (openRootInfo) openRootInfo = update(openRootInfo)
-    const carouselSessions = container.state.carouselSessions?.filter((row) => !(archived && row.id === sessionID))
-    setState({
-      sessions: container.state.sessions.map(update),
-      selectedSessionInfo: container.state.selectedSessionInfo ? update(container.state.selectedSessionInfo) : undefined,
-      ...(carouselSessions === undefined ? {} : { carouselSessions }),
-    })
+    applySessionArchiveState(sessionID, archived, removed)
     sessionsToken += 1
     carouselRevision += 1
     carouselRefreshPending = false
@@ -4892,6 +5148,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const outcome = await owner.request("telemetry.consent.get", { timeoutMs: 5_000 })
       if (transport !== owner || container.state.activeDeviceID !== deviceID || container.state.generation !== generation) return { status: "unavailable" }
       if (outcome.status !== "ok") {
+        if (isAgentUnavailable(outcome)) {
+          setState(markAgentOffline())
+          return { status: "unavailable" }
+        }
         const unsupported = outcome.status === "failed" && outcome.error.code === "unknown_operation"
         setState({ telemetryConsent: { status: unsupported ? "unsupported" : "failed", ...(unsupported ? {} : { error: "Could not read telemetry consent." }) } })
         return { status: unsupported ? "unsupported" : "failed" }
@@ -5138,9 +5398,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       connectionOpened = false
       previous?.close(1000, "switching device")
       cancelSearch?.()
+      cancelOpenRootReconcile()
       if (!sameDevice) {
         sessionPages = []
         openRootInfo = undefined
+        activeListArchiveEpochs.clear()
+        sessionArchiveEdits.clear()
       }
       cancelStatusReload?.()
       cancelStatusReload = undefined
@@ -5328,6 +5591,36 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         onNotices: (frame) => applyNotices(created, frame, deviceID),
         onIndexNotices: (notices) => {
           if (!isCurrentConnection(created)) return
+          let needsInventoryRefresh = false
+          for (const notice of notices) {
+            if (typeof notice !== "object" || notice === null) continue
+            if (Reflect.get(notice, "kind") !== "INDEX_NOTICE_SESSION_LIFECYCLE") continue
+            const sessionID = Reflect.get(notice, "session_id")
+            if (typeof sessionID !== "string" || sessionID.length === 0) continue
+            const eventType = Reflect.get(notice, "event_type")
+            const state = Reflect.get(notice, "state")
+            if (eventType === "session.deleted.2" || eventType === "session.deleted" || state === "INDEX_SESSION_STATE_DELETED") {
+              recordDeletedSession(created, sessionID)
+              retireRemovedSession(sessionID)
+              invalidateSessionInventoryQueries()
+              continue
+            }
+            if (eventType === "session.archived.2" || eventType === "session.archived") {
+              applySessionArchiveState(sessionID, true)
+              continue
+            }
+            if (eventType === "session.unarchived.2" || eventType === "session.unarchived") {
+              applySessionArchiveState(sessionID, false, false)
+              if (!container.state.sessions.some((row) => row.id === sessionID)) needsInventoryRefresh = true
+            }
+          }
+          if (needsInventoryRefresh) applySessionsFrame(created)
+          const active = container.state.activeSessionID
+          const team = container.state.team
+          if (teamWatching && team !== undefined && team.shellStatus !== "unsupported" && selectionReadyToken === selectionToken &&
+            notices.some((notice) => shellNoticeMatchesFamily(notice, active, team))) {
+            void loadTeamShells(created, selectionToken, team.rootID)
+          }
           if (!notices.some((notice) => {
             if (typeof notice !== "object" || notice === null) return false
             const kind = Reflect.get(notice, "kind")
@@ -5336,7 +5629,6 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           setState({ inventoryRevision: (container.state.inventoryRevision ?? 0) + 1 })
           for (const waiter of recoveryWaiters) if (waiter.dashboard) waiter.settle(true)
           invalidateUsage()
-          const active = container.state.activeSessionID
           if (active !== undefined && notices.some((notice) => {
             if (typeof notice !== "object" || notice === null) return false
             if (Reflect.get(notice, "kind") !== "INDEX_NOTICE_USAGE_UPDATED") return false
@@ -6555,6 +6847,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     },
     dispose: () => {
       selectionReads.abort()
+      cancelOpenRootReconcile()
       cancelSnapshotWork()
       endOfflineEpisode()
       interactionWatching = false

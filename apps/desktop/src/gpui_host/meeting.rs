@@ -546,10 +546,10 @@ impl Desktop {
             Instant::now(),
         );
         if view.room.as_ref().is_some_and(Room::terminal)
-            && !previous.room.as_ref().is_some_and(Room::terminal)
+            && (previous.id() != view.id() || !previous.room.as_ref().is_some_and(Room::terminal))
         {
             self.inputs.remove("meeting-speech");
-            panel.tab = Tab::Transcript;
+            panel.tab = Tab::Notes;
             panel.screen = Screen::Recap;
             panel.refresh_recap = true;
         }
@@ -1196,7 +1196,18 @@ impl Desktop {
         }
     }
 
-    pub(super) fn meeting_header(&self, p: ShellPalette, animate: bool) -> Div {
+    pub(super) fn meeting_shows_room(&self) -> bool {
+        let Some(room) = self.state.meeting.room.as_ref() else {
+            return false;
+        };
+        !room.terminal()
+            || self
+                .meeting
+                .as_ref()
+                .is_some_and(|panel| panel.tab == Tab::Transcript && panel.screen == Screen::Recap)
+    }
+
+    pub(super) fn meeting_header(&self, p: ShellPalette, width: f32, animate: bool) -> Div {
         let state = &self.state;
         let view = &state.meeting;
         let controls = Controls {
@@ -1204,6 +1215,7 @@ impl Desktop {
             palette: p,
         };
         let room = view.room.as_ref();
+        let showing_room = self.meeting_shows_room();
         let current = view.current(state.connection.revision());
         let dir = self
             .meeting
@@ -1211,7 +1223,7 @@ impl Desktop {
             .and_then(|p| p.directory.as_deref())
             .unwrap_or_default();
         let req = |cmd| request(state, dir, cmd);
-        let header_title = if room.is_some() {
+        let header_title = if showing_room {
             "Meeting"
         } else {
             self.meeting
@@ -1228,8 +1240,8 @@ impl Desktop {
             .bg(rgb(p.chrome))
             .border_b_1()
             .border_color(rgb(p.divider))
-            .child(shell::wordmark(p))
-            .when(room.is_none(), |header| {
+            .child(shell::wordmark_for(p, width))
+            .when(!showing_room, |header| {
                 header.child(
                     div()
                         .id("meeting-breadcrumb")
@@ -1356,7 +1368,10 @@ impl Desktop {
             .child(caption(name.to_uppercase(), p))
             .child(
                 div()
+                    .id(gpui::SharedString::from(id.to_owned()))
                     .scene_probe(id)
+                    .role(Role::TextInput)
+                    .aria_label(name.to_owned())
                     .w_full()
                     .rounded(px(6.))
                     .border_1()
@@ -1387,17 +1402,10 @@ impl Desktop {
     ) -> AnyElement {
         let state = self.state.clone();
         let view = &state.meeting;
-        let Some(room) = &view.room else {
-            return self.meeting_idle_screen(window, cx, p);
-        };
-        if room.terminal()
-            && self
-                .meeting
-                .as_ref()
-                .is_some_and(|panel| panel.tab != Tab::Transcript || panel.screen != Screen::Recap)
-        {
+        if !self.meeting_shows_room() {
             return self.meeting_idle_screen(window, cx, p);
         }
+        let room = view.room.as_ref().unwrap();
         let mut private = column()
             .id("meeting-private-workspace")
             .role(Role::Group)
@@ -1586,25 +1594,32 @@ impl Desktop {
                 let time = format!("{:02}:{:02}", seconds / 60, seconds % 60);
                 side = side.child(
                     visuals::controls_card(p, paused, lost)
-                        .when(short, |card| card.min_h(px(48.)).px_2().py_1().gap_2())
+                        .when(short, |card| {
+                            card.flex_nowrap().min_h(px(48.)).px_2().py_1().gap_2()
+                        })
                         .id("meeting-live-controls-card")
                         .debug_selector(|| "meeting-live-controls-card".into())
                         .scene_probe("meeting-live-controls-card")
                         .child(
                             div()
                                 .flex()
-                                .flex_none()
+                                .flex_1()
+                                .min_w_0()
                                 .items_center()
                                 .gap(px(8.))
                                 .child(shell::status_dot_colored(dot_color, moving))
-                                .child(caption(
-                                    if audio || paused {
-                                        format!("{bar_status} · {time}")
-                                    } else {
-                                        bar_status.into()
-                                    },
-                                    p,
-                                )),
+                                .child(
+                                    caption(
+                                        if audio || paused {
+                                            format!("{bar_status} · {time}")
+                                        } else {
+                                            bar_status.into()
+                                        },
+                                        p,
+                                    )
+                                    .min_w_0()
+                                    .truncate(),
+                                ),
                         )
                         .child(visuals::level_meter(
                             "meeting-active-meter",
@@ -1617,16 +1632,20 @@ impl Desktop {
                             !audio,
                         ))
                         .child(
-                            row().gap(px(6.)).child(primary_control).child(
-                                controls
-                                    .submit(
-                                        "bar-stop",
-                                        "Stop",
-                                        req(Command::Leave),
-                                        current && room.phase != "leaving",
-                                    )
-                                    .text_color(rgb(p.danger_ink)),
-                            ),
+                            row()
+                                .flex_nowrap()
+                                .gap(px(6.))
+                                .child(primary_control)
+                                .child(
+                                    controls
+                                        .submit(
+                                            "bar-stop",
+                                            "Stop",
+                                            req(Command::Leave),
+                                            current && room.phase != "leaving",
+                                        )
+                                        .text_color(rgb(p.danger_ink)),
+                                ),
                         ),
                 );
             }
@@ -3119,6 +3138,357 @@ fn notes_with_ask(
     )
 }
 
+#[cfg(feature = "visual-fixture")]
+pub(super) fn verify_stopped_recap_sync(
+    cx: &mut gpui::AsyncApp,
+    output: &std::path::Path,
+) -> Result<(), String> {
+    use gpui::{Bounds, WindowHandle, px, size};
+
+    struct TestApp(Arc<std::sync::Mutex<Arc<State>>>);
+    impl Application for TestApp {
+        fn submit(&self, _: Intent) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn snapshot(&self) -> Arc<State> {
+            self.0.lock().unwrap().clone()
+        }
+        fn drain_attention(&self) -> (ui::Connection, Vec<serde_json::Value>) {
+            (ui::Connection::default(), Vec::new())
+        }
+        fn shutdown(&self) {}
+    }
+
+    let test_root = output.join(format!(
+        "meeting-recap-sync-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&test_root);
+    let dir = test_root.to_string_lossy().into_owned();
+    let layout = test_root.join("layout.json");
+    let active_state = State {
+        page: Page::Chat,
+        meeting: View {
+            directory: dir.clone(),
+            room: Some(Room {
+                meeting_id: Some("meet_a".into()),
+                session_id: Some("ses_a".into()),
+                title: Some("Release sync".into()),
+                phase: "listening".into(),
+                ..Default::default()
+            }),
+            notes: Some(Arc::new(crate::meeting::Notes {
+                meeting_id: "meet_a".into(),
+                summary: Some("Live summary kept on stop.".into()),
+                segments: vec![crate::meeting::Segment {
+                    id: "seg-live".into(),
+                    text: "Mac build is green.".into(),
+                    source: Some("remote".into()),
+                    start_ms: Some(12_000),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let shared = Arc::new(std::sync::Mutex::new(Arc::new(active_state.clone())));
+    let app = Rc::new(TestApp(shared.clone()));
+    let dir_for_panel = dir.clone();
+    let bounds = cx.update(|cx| Bounds::centered(None, size(px(1000.), px(600.)), cx));
+    let root: WindowHandle<Root> = cx
+        .open_window(
+            super::visual_fixture::scene_window(bounds),
+            move |window, cx| {
+                cx.new(|cx| {
+                    let mut desktop = Desktop::new_window(
+                        app,
+                        layout,
+                        Some(Panel::new(Some(dir_for_panel))),
+                        window,
+                        cx,
+                    )
+                    .expect("meeting desktop");
+                    desktop.state = Arc::new(active_state);
+                    desktop.companion.state.open = true;
+                    if let Some(panel) = desktop.meeting.as_mut() {
+                        panel.tab = Tab::Transcript;
+                        panel.screen = Screen::Live;
+                    }
+                    Root(Some(desktop))
+                })
+            },
+        )
+        .map_err(|error| error.to_string())?;
+
+    let outcome = (|| -> Result<(), String> {
+        super::visual_fixture::draw_scene(root.into(), cx)?;
+        if super::visual_fixture::probe("meeting-transcript").is_none() {
+            return Err("live meeting missing meeting-transcript".into());
+        }
+        if super::visual_fixture::probe("meeting-notes").is_none() {
+            return Err("live meeting missing meeting-notes".into());
+        }
+
+        root.update(cx, |root, window, cx| {
+            let desktop = root.0.as_mut().unwrap();
+            let mut stopped = (*desktop.state).clone();
+            stopped.meeting.room.as_mut().unwrap().phase = "left".into();
+            stopped.meeting.selected_recent = Some(crate::meeting::Recent {
+                meeting_id: "meet_a".into(),
+                session_id: Some("ses_a".into()),
+                title: "Release sync".into(),
+                status: "stopped".into(),
+                created_at: "Today".into(),
+                updated_at: "Now".into(),
+                elapsed_ms: Some(12_000),
+            });
+            stopped.meeting.recent_notes = stopped.meeting.notes.clone();
+            let next = Arc::new(stopped);
+            *shared.lock().unwrap() = next.clone();
+            desktop.sync_meeting(&next, window, cx);
+            desktop.state = next;
+            let panel = desktop.meeting.as_ref().unwrap();
+            if panel.screen != Screen::Recap {
+                return Err("stopped meeting did not default to Screen::Recap".into());
+            }
+            if !matches!(panel.tab, Tab::Notes) {
+                return Err("stopped meeting did not default to Tab::Notes".into());
+            }
+            if !panel.refresh_recap {
+                return Err("stopped meeting did not request recap refresh".into());
+            }
+            if desktop.shown_frames(window)[1].is_some() {
+                return Err("stopped meeting left inspector frame open".into());
+            }
+            cx.notify();
+            Ok::<_, String>(())
+        })
+        .map_err(|error| error.to_string())??;
+        super::visual_fixture::draw_scene(root.into(), cx)?;
+        if super::visual_fixture::probe("meeting-recap-summary").is_none() {
+            return Err("stopped meeting missing meeting-recap-summary".into());
+        }
+        if super::visual_fixture::probe("meeting-open-recap").is_some() {
+            return Err("stopped meeting exposed meeting-open-recap".into());
+        }
+        if super::visual_fixture::probe("meeting-transcript").is_some() {
+            return Err("stopped meeting exposed meeting-transcript".into());
+        }
+        for required in [
+            "meeting-back-chat",
+            "meeting-recap-tab-transcript",
+            "meeting-recap-tab-bookmarks",
+            "meeting-recap-ask-bar",
+            "meeting-notes-pane",
+            "meeting-copy-summary",
+            "meeting-copy-transcript",
+            "meeting-recap-export",
+        ] {
+            if super::visual_fixture::probe(required).is_none() {
+                return Err(format!("stopped meeting missing {required}"));
+            }
+        }
+        let notes_rect = super::visual_fixture::probe("meeting-notes-pane").unwrap();
+        let ask_rect = super::visual_fixture::probe("meeting-recap-ask-bar").unwrap();
+        if ask_rect[0] < notes_rect[0] - 1.
+            || ask_rect[0] + ask_rect[2] > notes_rect[0] + notes_rect[2] + 1.
+        {
+            return Err(format!(
+                "stopped meeting ask bar outside right notes pane: ask={ask_rect:?} notes={notes_rect:?}"
+            ));
+        }
+        for forbidden in [
+            "meeting-url",
+            "meeting-join",
+            "meeting-start",
+            "meeting-speak",
+        ] {
+            if super::visual_fixture::probe(forbidden).is_some() {
+                return Err(format!("stopped meeting exposed {forbidden}"));
+            }
+        }
+
+        root.update(cx, |root, window, cx| {
+            let desktop = root.0.as_mut().unwrap();
+            let mut other = (*desktop.state).clone();
+            other.meeting.room = Some(Room {
+                meeting_id: Some("meet_b".into()),
+                session_id: Some("ses_b".into()),
+                title: Some("Follow-up".into()),
+                phase: "left".into(),
+                ..Default::default()
+            });
+            other.meeting.notes = Some(Arc::new(crate::meeting::Notes {
+                meeting_id: "meet_b".into(),
+                summary: Some("Second meeting summary.".into()),
+                ..Default::default()
+            }));
+            other.meeting.selected_recent = Some(crate::meeting::Recent {
+                meeting_id: "meet_b".into(),
+                session_id: Some("ses_b".into()),
+                title: "Follow-up".into(),
+                status: "stopped".into(),
+                created_at: "Today".into(),
+                updated_at: "Now".into(),
+                elapsed_ms: Some(30_000),
+            });
+            other.meeting.recent_notes = other.meeting.notes.clone();
+            let next = Arc::new(other);
+            *shared.lock().unwrap() = next.clone();
+            desktop.sync_meeting(&next, window, cx);
+            desktop.state = next;
+            let panel = desktop.meeting.as_ref().unwrap();
+            if panel.screen != Screen::Recap {
+                return Err("second stopped meeting did not default to Screen::Recap".into());
+            }
+            if !matches!(panel.tab, Tab::Notes) {
+                return Err("second stopped meeting did not default to Tab::Notes".into());
+            }
+            if !panel.refresh_recap {
+                return Err("second stopped meeting did not request recap refresh".into());
+            }
+            if desktop.shown_frames(window)[1].is_some() {
+                return Err("second stopped meeting left inspector frame open".into());
+            }
+            cx.notify();
+            Ok::<_, String>(())
+        })
+        .map_err(|error| error.to_string())??;
+        super::visual_fixture::draw_scene(root.into(), cx)?;
+        if super::visual_fixture::probe("meeting-recap-summary").is_none() {
+            return Err("second stopped meeting missing meeting-recap-summary".into());
+        }
+        if super::visual_fixture::probe("meeting-open-recap").is_some() {
+            return Err("second stopped meeting exposed meeting-open-recap".into());
+        }
+
+        root.update(cx, |root, window, cx| {
+            let desktop = root.0.as_mut().unwrap();
+            let mut explicit = (*desktop.state).clone();
+            explicit.meeting.selected_recent = Some(crate::meeting::Recent {
+                meeting_id: "meet_other".into(),
+                session_id: Some("ses_other".into()),
+                title: "Explicit history".into(),
+                status: "stopped".into(),
+                created_at: "Yesterday".into(),
+                updated_at: "Now".into(),
+                elapsed_ms: Some(45_000),
+            });
+            explicit.meeting.recent_notes = Some(Arc::new(crate::meeting::Notes {
+                meeting_id: "meet_other".into(),
+                summary: Some("Explicit history summary.".into()),
+                ..Default::default()
+            }));
+            let next = Arc::new(explicit);
+            *shared.lock().unwrap() = next.clone();
+            desktop.state = next;
+            let panel = desktop.meeting.as_mut().unwrap();
+            panel.tab = Tab::Notes;
+            panel.screen = Screen::Recap;
+            if desktop.shown_frames(window)[1].is_some() {
+                return Err("explicit selection left inspector frame open".into());
+            }
+            cx.notify();
+            Ok::<_, String>(())
+        })
+        .map_err(|error| error.to_string())??;
+        super::visual_fixture::draw_scene(root.into(), cx)?;
+        if super::visual_fixture::probe("meeting-recap-summary").is_none() {
+            return Err("explicit selection missing meeting-recap-summary".into());
+        }
+        root.update(cx, |root, _, _| {
+            let desktop = root.0.as_ref().unwrap();
+            let selected_id = desktop
+                .state
+                .meeting
+                .selected_recent
+                .as_ref()
+                .map(|item| item.meeting_id.as_str());
+            if selected_id != Some("meet_other") {
+                return Err(format!(
+                    "explicit selected_recent changed to {selected_id:?}"
+                ));
+            }
+            let shown_id = displayed_notes(&desktop.state.meeting).map(|n| n.meeting_id.as_str());
+            if shown_id != Some("meet_other") {
+                return Err(format!("displayed_notes changed to {shown_id:?}"));
+            }
+            Ok::<_, String>(())
+        })
+        .map_err(|error| error.to_string())??;
+
+        root.update(cx, |root, _, cx| {
+            let desktop = root.0.as_mut().unwrap();
+            let panel = desktop.meeting.as_mut().unwrap();
+            panel.tab = Tab::Transcript;
+            panel.screen = Screen::Recap;
+            cx.notify();
+        })
+        .map_err(|error| error.to_string())?;
+        super::visual_fixture::draw_scene(root.into(), cx)?;
+        for required in [
+            "meeting-transcript",
+            "meeting-open-recap",
+            "meeting-back-chat",
+        ] {
+            if super::visual_fixture::probe(required).is_none() {
+                return Err(format!("recap transcript view missing {required}"));
+            }
+        }
+
+        root.update(cx, |root, window, cx| {
+            let desktop = root.0.as_mut().unwrap();
+            let mut history = (*desktop.state).clone();
+            history.meeting.room = None;
+            history.meeting.notes = None;
+            history.meeting.selected_recent = Some(crate::meeting::Recent {
+                meeting_id: "meet_hist".into(),
+                session_id: Some("ses_h".into()),
+                title: "Historical sync".into(),
+                status: "stopped".into(),
+                created_at: "Today".into(),
+                updated_at: "Now".into(),
+                elapsed_ms: Some(60_000),
+            });
+            history.meeting.recent_notes = Some(Arc::new(crate::meeting::Notes {
+                meeting_id: "meet_hist".into(),
+                summary: Some("Saved history summary.".into()),
+                ..Default::default()
+            }));
+            let next = Arc::new(history);
+            *shared.lock().unwrap() = next.clone();
+            desktop.state = next;
+            let panel = desktop.meeting.as_mut().unwrap();
+            panel.tab = Tab::Notes;
+            panel.screen = Screen::Recap;
+            if desktop.shown_frames(window)[1].is_some() {
+                return Err("history-only recap left inspector frame open".into());
+            }
+            cx.notify();
+            Ok::<_, String>(())
+        })
+        .map_err(|error| error.to_string())??;
+        super::visual_fixture::draw_scene(root.into(), cx)?;
+        if super::visual_fixture::probe("meeting-recap-summary").is_none() {
+            return Err("history-only recap missing meeting-recap-summary".into());
+        }
+        if super::visual_fixture::probe("meeting-back-chat").is_none() {
+            return Err("history-only recap missing meeting-back-chat".into());
+        }
+        Ok(())
+    })();
+
+    let _ = root.update(cx, |_, window, _| window.remove_window());
+    let _ = std::fs::remove_dir_all(&test_root);
+    outcome
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4344,9 +4714,16 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
+        let recap_notes = cx
+            .debug_bounds("meeting-notes-pane")
+            .expect("Recap right notes pane bounds");
+        let recap_ask = cx
+            .debug_bounds("meeting-recap-ask-bar")
+            .expect("Recap notes card must include the v3 Ask about this meeting bar");
         assert!(
-            cx.debug_bounds("meeting-recap-ask-bar").is_some(),
-            "Recap notes card must include the v3 Ask about this meeting bar"
+            recap_ask.origin.x >= recap_notes.origin.x - px(1.)
+                && recap_ask.right() <= recap_notes.right() + px(1.),
+            "Ask bar must stay inside the right notes pane, not centered across the body"
         );
 
         view.update(cx, |v, cx| {

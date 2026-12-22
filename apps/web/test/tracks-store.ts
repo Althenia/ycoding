@@ -1,7 +1,7 @@
 import { ConnectorNoticePageSchema, ResultSchema, TypedPayloadSchema, create, encodeStrict, type Decision } from "@ycoding-ai/remote"
 import { createRemoteHttp } from "../src/remote/http"
 import { createRemoteStore } from "../src/remote/store"
-import { createRemoteTransport } from "../src/remote/transport"
+import { createRemoteTransport, type RemoteTransportHandlers } from "../src/remote/transport"
 import type { RelayRequestView } from "../src/remote/wire-views"
 import { BinarySocket, fixtureSession, fixtureSnapshot, fixtureSourceEpoch } from "./wire-peer"
 import { logReadResult } from "./relay-double"
@@ -51,6 +51,7 @@ export type TracksStoreOptions = {
   readonly clock?: { now: number }
   readonly tasks?: TracksTask[]
   readonly deviceID?: string
+  readonly onHandlers?: (handlers: RemoteTransportHandlers) => void
 }
 
 export type TracksTask = { readonly at: number; readonly callback: () => void; cancelled: boolean }
@@ -182,6 +183,7 @@ export function storeTracksFixture(options: TracksStoreOptions = {}) {
     document: page,
     window: net,
     createTransport: (_deviceID, handlers, fence) =>
+      (options.onHandlers?.(handlers),
       createRemoteTransport({
         url: "wss://fixture.invalid/moq/v5/client",
         ...fence,
@@ -206,7 +208,7 @@ export function storeTracksFixture(options: TracksStoreOptions = {}) {
           sockets.push(socket)
           return socket as unknown as WebSocket
         },
-      }),
+      })),
   })
   store.connect(options.deviceID ?? "dev_tracks")
   sockets[0]!.open()

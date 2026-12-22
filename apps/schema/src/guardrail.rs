@@ -452,6 +452,7 @@ pub struct StatusDecision {
     pub created: crate::schema::NonNegativeInt,
     pub request_id: LosslessString,
     pub reply: Reply,
+    pub decided_by: Option<DecidedBy>,
     pub authority: Option<Authority>,
     pub choice: Option<DecisionChoice>,
     pub confidence: Option<Confidence>,
@@ -468,6 +469,7 @@ impl DomainDecode for StatusDecision {
             created: o.field("created")?,
             request_id: o.field("requestID")?,
             reply: o.field("reply")?,
+            decided_by: o.optional("decidedBy")?,
             reason: o.optional("reason")?,
             authority: o.optional("authority")?,
             choice: o.optional("choice")?,
@@ -485,6 +487,7 @@ impl DomainEncode for StatusDecision {
             .field("created", &self.created)
             .field("requestID", &self.request_id)
             .field("reply", &self.reply)
+            .optional("decidedBy", &self.decided_by)
             .optional("authority", &self.authority)
             .optional("choice", &self.choice)
             .optional("confidence", &self.confidence)
@@ -541,7 +544,11 @@ pub struct RepliedData {
     pub confidence: Option<Confidence>,
     pub grades: Option<Vec<Grade>>,
 }
-crate::schema::literal_enum_type!(DecidedBy,{DecisionModel=>"decision-model"});
+crate::schema::literal_enum_type!(DecidedBy, {
+    DecisionModel => "decision-model",
+    Manual => "manual",
+    Coordinator => "coordinator",
+});
 impl DomainDecode for RepliedData {
     fn decode_at(v: &JsonValue, p: &JsonPath) -> Result<Self, DecodeError> {
         let o = ObjectDecoder::new(v, p)?;

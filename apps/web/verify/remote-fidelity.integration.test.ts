@@ -28,24 +28,27 @@ afterAll(async () => {
 
 describe("remote responsive state behavior", () => {
   test("Office settings follow Office availability, not heading-only CSS", async () => {
-    const reports: { readonly width: number; readonly section: boolean; readonly controls: number; readonly text: string }[] = []
+    const reports: { readonly width: number; readonly section: boolean; readonly controls: number; readonly text: string; readonly notice: string }[] = []
     for (const width of [390, 768, 1440] as const) {
       const page = await fixture(`scenario=autonomy-goal-notification-settings-${width}#settings/office`, width, "Office")
       try {
         for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.preferences__heading h1')?.textContent?.trim() === 'Office'`); attempt += 1) await Bun.sleep(50)
         const state = await page.evaluate(`(() => { const section = document.querySelector('.settings__section[aria-labelledby="office-settings"]'); return {
           section: section !== null, controls: [...(section?.querySelectorAll('button') ?? [])].filter(button => button.getClientRects().length && getComputedStyle(button).visibility !== 'hidden').length,
-          text: section?.innerText ?? '' }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, section: (decodeBoolean)(record["section"]), controls: (decodeNumber)(record["controls"]), text: (decodeString)(record["text"]) } })
+          text: section?.innerText ?? '',
+          notice: document.querySelector('.preferences__notice')?.textContent?.trim() ?? '' }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, section: (decodeBoolean)(record["section"]), controls: (decodeNumber)(record["controls"]), text: (decodeString)(record["text"]), notice: (decodeString)(record["notice"]) } })
         await Bun.write(new URL(`../../../.cache/tmp/phone-settings-${process.env.PHONE_CAPTURE_PHASE ?? "after"}-office-${width}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
         reports.push({ width, ...state })
       } finally { await page.close() }
     }
-    expect(reports[0]).toEqual({ width: 390, section: false, controls: 0, text: "" })
-    for (const state of reports.slice(1)) {
+    for (const state of reports) {
       expect(state.section).toBe(true)
       expect(state.controls).toBeGreaterThan(0)
       expect(state.text).toContain("Workspace view")
     }
+    expect(reports[0]?.notice).toContain("simplified Office floor")
+    expect(reports[0]?.notice).toContain("detailed interactive map is available on wider screens")
+    for (const state of reports.slice(1)) expect(state.notice).toBe("")
   }, 30_000)
 
   test("notification headers stay on one line with toggles centered below both channel labels", async () => {
@@ -373,7 +376,7 @@ describe("remote responsive state behavior", () => {
     await selectSessionWorkspace(page, "db-pruner", "Postgres Partition Pruning Worker")
     const state = await page.evaluate(`(() => { const heading=document.querySelector('.sessions-page .page-head'); const grid=document.querySelector('.sessions-table'); const action=document.querySelector('.sessions-page > .page-head .new-session__trigger'); return {headingVisible:heading instanceof HTMLElement&&getComputedStyle(heading).display!=='none',title:document.querySelectorAll('.sessions-page h1').length===1?document.querySelector('.sessions-page h1').textContent.trim():'',newSession:action instanceof HTMLElement&&action.getBoundingClientRect().height>0,columns:grid instanceof HTMLElement?getComputedStyle(grid).gridTemplateColumns.split(' ').length:0} })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, headingVisible: (decodeBoolean)(record["headingVisible"]), title: (decodeString)(record["title"]), newSession: (decodeBoolean)(record["newSession"]), columns: (decodeNumber)(record["columns"]) } })
     expect(state.headingVisible).toBe(true)
-    expect(state.title).toBe("Sessions")
+    expect(state.title).toBe("Session library")
     expect(state.newSession).toBe(true)
     expect(state.columns).toBe(1)
     await page.close()
@@ -388,14 +391,25 @@ describe("remote responsive state behavior", () => {
         const table = document.querySelector('.sessions-results')
         const rows = [...document.querySelectorAll('.sessions-table__row')]
         const targets = [...document.querySelectorAll('.sessions-table__select')]
-        if (!(table instanceof HTMLElement) || !(rows[0] instanceof HTMLElement) || targets.length === 0) throw new Error('session list Sessions table missing')
+        const body = document.querySelector('.suite-page--wide > .preferences__body')
+        if (!(table instanceof HTMLElement) || !(rows[0] instanceof HTMLElement) || targets.length === 0 || !(body instanceof HTMLElement)) throw new Error('session list Sessions table missing')
         const layout = document.querySelector('.sessions-page__layout').getBoundingClientRect()
+        const bodyRect = body.getBoundingClientRect()
+        const bodyStyle = getComputedStyle(body)
+        const padStart = parseFloat(bodyStyle.paddingInlineStart)
+        const padEnd = parseFloat(bodyStyle.paddingInlineEnd)
+        const available = body.clientWidth
+        const expectedWidth = Math.min(available - padStart - padEnd, 945)
+        const centering = (available - padStart - padEnd - expectedWidth) / 2
         return {
-          available: document.querySelector('.workspace__scroll').clientWidth,
+          available,
+          expectedWidth,
+          expectedStartGap: padStart + centering,
+          expectedEndGap: padEnd + centering,
           width: layout.width,
-          startGap: layout.left - document.querySelector('.workspace__scroll').getBoundingClientRect().left,
-          endGap: (() => { const scroller = document.querySelector('.workspace__scroll'); return scroller.getBoundingClientRect().left + scroller.clientLeft + scroller.clientWidth - layout.right })(),
-          gutter: parseFloat(getComputedStyle(document.querySelector('.workspace__scroll')).paddingInlineStart),
+          startGap: layout.left - (bodyRect.left + body.clientLeft),
+          endGap: bodyRect.left + body.clientLeft + available - layout.right,
+          gutter: padStart,
           headerEndGap: document.querySelector('.top-bar').getBoundingClientRect().right - Math.max(...[...document.querySelectorAll('.top-bar__end button')].filter(button => button.getClientRects().length).map(button => button.getBoundingClientRect().right)),
           tableWidth: table.getBoundingClientRect().width,
           contentWidth: document.querySelector('.sessions-page__content').getBoundingClientRect().width,
@@ -405,10 +419,10 @@ describe("remote responsive state behavior", () => {
           minTargetHeight: Math.min(...targets.map(target => target.getBoundingClientRect().height)),
           overflowing: document.documentElement.scrollWidth > innerWidth,
         }
-      })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, available: (decodeNumber)(record["available"]), width: (decodeNumber)(record["width"]), startGap: (decodeNumber)(record["startGap"]), endGap: (decodeNumber)(record["endGap"]), gutter: (decodeNumber)(record["gutter"]), headerEndGap: (decodeNumber)(record["headerEndGap"]), viewport: (decodeNumber)(record["viewport"]), rows: (decodeNumber)(record["rows"]), columns: (decodeNumber)(record["columns"]), minTargetHeight: (decodeNumber)(record["minTargetHeight"]), overflowing: (decodeBoolean)(record["overflowing"]), tableWidth: (decodeNumber)(record["tableWidth"]), contentWidth: (decodeNumber)(record["contentWidth"]) } })
-      expect(Math.abs(state.width - (state.available - 2 * state.gutter)), JSON.stringify(state)).toBeLessThanOrEqual(1)
-      expect(Math.abs(state.startGap - state.gutter), JSON.stringify(state)).toBeLessThanOrEqual(1)
-      expect(Math.abs(state.endGap - state.gutter), JSON.stringify(state)).toBeLessThanOrEqual(1)
+      })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, available: (decodeNumber)(record["available"]), expectedWidth: (decodeNumber)(record["expectedWidth"]), expectedStartGap: (decodeNumber)(record["expectedStartGap"]), expectedEndGap: (decodeNumber)(record["expectedEndGap"]), width: (decodeNumber)(record["width"]), startGap: (decodeNumber)(record["startGap"]), endGap: (decodeNumber)(record["endGap"]), gutter: (decodeNumber)(record["gutter"]), headerEndGap: (decodeNumber)(record["headerEndGap"]), viewport: (decodeNumber)(record["viewport"]), rows: (decodeNumber)(record["rows"]), columns: (decodeNumber)(record["columns"]), minTargetHeight: (decodeNumber)(record["minTargetHeight"]), overflowing: (decodeBoolean)(record["overflowing"]), tableWidth: (decodeNumber)(record["tableWidth"]), contentWidth: (decodeNumber)(record["contentWidth"]) } })
+      expect(Math.abs(state.width - state.expectedWidth), JSON.stringify(state)).toBeLessThanOrEqual(1)
+      expect(Math.abs(state.startGap - state.expectedStartGap), JSON.stringify(state)).toBeLessThanOrEqual(1)
+      expect(Math.abs(state.endGap - state.expectedEndGap), JSON.stringify(state)).toBeLessThanOrEqual(1)
       expect(state.headerEndGap, JSON.stringify(state)).toBeGreaterThanOrEqual(0)
       expect(state.tableWidth).toBeGreaterThanOrEqual(state.contentWidth - 2)
       expect(state.rows).toBe(1)
@@ -453,18 +467,20 @@ describe("remote responsive state behavior", () => {
           return {
             rowHeight: row.getBoundingClientRect().height,
             statusOffset: status.getBoundingClientRect().top - title.getBoundingClientRect().top,
-            title: title.textContent?.trim() ?? '',
+            title: title.querySelector('.sessions-table__name')?.textContent?.trim() ?? '',
+            openCueHidden: title.querySelector('.sessions-table__open-cue')?.getAttribute('aria-hidden') === 'true',
             project: document.querySelector('.sessions-page__title')?.textContent?.trim() ?? '',
             updated: row.querySelector('.sessions-table__updated')?.textContent?.trim() ?? '',
             targets: [...document.querySelectorAll('.sessions-table__select')].map(button => button.getBoundingClientRect().height),
             rowCount: document.querySelectorAll('.sessions-table__row').length,
             overflowing: document.documentElement.scrollWidth > innerWidth,
           }
-        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rowHeight: (decodeNumber)(record["rowHeight"]), statusOffset: (decodeNumber)(record["statusOffset"]), title: (decodeString)(record["title"]), project: (decodeString)(record["project"]), updated: (decodeString)(record["updated"]), targets: (decodeArray(decodeNumber))(record["targets"]), rowCount: (decodeNumber)(record["rowCount"]), overflowing: (decodeBoolean)(record["overflowing"]) } })
+        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rowHeight: (decodeNumber)(record["rowHeight"]), statusOffset: (decodeNumber)(record["statusOffset"]), title: (decodeString)(record["title"]), openCueHidden: (decodeBoolean)(record["openCueHidden"]), project: (decodeString)(record["project"]), updated: (decodeString)(record["updated"]), targets: (decodeArray(decodeNumber))(record["targets"]), rowCount: (decodeNumber)(record["rowCount"]), overflowing: (decodeBoolean)(record["overflowing"]) } })
         expect(state.statusOffset).toBeGreaterThanOrEqual(44)
         expect(state.statusOffset).toBeLessThanOrEqual(64)
         expect(state.rowHeight).toBeLessThanOrEqual(width === 390 ? 164 : 150)
         expect(state.title).toBe("Async Auth Token Revocation Migration")
+        expect(state.openCueHidden).toBe(true)
         expect(state.project).toBe("auth-gate")
         expect(state.updated).not.toBe("")
         expect(state.targets).toHaveLength(1)
@@ -881,7 +897,7 @@ describe("remote responsive state behavior", () => {
     })()`, (value: unknown) => { const record = decodeRecord(value); return { categoryHidden: decodeBoolean(record["categoryHidden"]), themes: decodeArray(decodeString)(record["themes"]), headingSize: decodeNumber(record["headingSize"]) } })
     expect(appearance.categoryHidden).toBe(true)
     expect(appearance.themes).toEqual(["Dark", "Light", "System"])
-    expect(appearance.headingSize).toBeLessThanOrEqual(16)
+    expect(appearance.headingSize).toBe(18)
     await mobile.evaluate(`location.hash = '#settings/notice'`)
     for (let attempt = 0; attempt < 40 && !await mobile.evaluate(`document.querySelector('#notification-settings') !== null && document.body.innerText.includes('Machine offline')`); attempt += 1) await Bun.sleep(50)
     const notifications = await mobile.evaluate(`(() => {
@@ -893,7 +909,7 @@ describe("remote responsive state behavior", () => {
       };
     })()`, (value: unknown) => { const record = decodeRecord(value); return { categoryHidden: decodeBoolean(record["categoryHidden"]), headingSize: decodeNumber(record["headingSize"]) } })
     expect(notifications.categoryHidden).toBe(true)
-    expect(notifications.headingSize).toBeLessThanOrEqual(16)
+    expect(notifications.headingSize).toBe(18)
     await mobile.close()
   }, 30_000)
 })

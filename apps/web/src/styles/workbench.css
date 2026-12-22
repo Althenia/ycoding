@@ -278,6 +278,11 @@ html.atelier-switching::view-transition-new(root) {
   border-radius: var(--yc-radius-composer);
 }
 
+.app-header.top-bar {
+  background: var(--yc-plane-chrome);
+  backdrop-filter: none;
+}
+
 .app .top-bar {
   min-block-size: var(--yc-header-h);
 }

@@ -543,3 +543,13 @@ fn cpu_rate_uses_valid_consecutive_intervals_and_normalizes_to_one_minute() {
         Some(0)
     );
 }
+
+#[test]
+fn cpu_percent_covers_only_the_interval_between_readings() {
+    let second = Duration::from_secs(1);
+    assert_eq!(cpu_percent(5_000_000, 5_250_000, second), Some(25.0));
+    assert_eq!(cpu_percent(0, 2_000_000, second), Some(200.0));
+    assert_eq!(cpu_percent(7, 7, second), Some(0.0));
+    assert_eq!(cpu_percent(8, 7, second), None);
+    assert_eq!(cpu_percent(0, 7, Duration::ZERO), None);
+}

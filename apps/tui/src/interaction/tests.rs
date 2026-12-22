@@ -507,5 +507,8 @@ fn live_control_takeover_displays_stepped_back_and_resumes_with_generation() {
     let job = due(&mut app).expect("resume job");
     let (op, _, payload) = call(&job);
     assert_eq!(op, "session.interaction.resume");
-    assert_eq!(payload["params"]["generation"], FIRST);
+    assert_eq!(
+        payload,
+        &json!({"params": {"sessionID": "ses_live"}, "payload": {"generation": FIRST}})
+    );
 }

@@ -562,7 +562,7 @@ describe("Web 73 session action commands and UI", () => {
     expect(source).toContain("if (props.disabled === true) return")
   })
 
-  test("session-actions.css keeps the narrow row action track fixed at three hit targets and bounds modal controls", async () => {
+  test("session-actions.css sizes the narrow row action track to fit three unclipped hit targets including labeled Manage and bounds modal controls", async () => {
     const cssText = await Bun.file(new URL("./ui/session-actions.css", import.meta.url)).text()
     const sheet = parseStylesheet("session-actions.css", cssText)
     const narrowRow = declarationsWhere(
@@ -571,8 +571,12 @@ describe("Web 73 session action commands and UI", () => {
         rule.header === ".sessions-table .sessions-table__row"
         && rule.conditions.some((entry) => entry.includes("max-width: 1023px")),
     )
-    expect(narrowRow["grid-template-columns"]).toBe("auto minmax(0, 1fr) calc(var(--yc-hit-min) * 3 + var(--yc-space-1) * 2)")
+    expect(narrowRow["grid-template-columns"]).toBe("auto minmax(0, 1fr) max-content")
     expect(declarationsWhere(sheet, (rule) => rule.header === ".sessions-table .sessions-table__pin > *")["flex"]).toBe("none")
+    const actionButton = declarationsWhere(sheet, (rule) => rule.header === ".session-actions__button")
+    expect(actionButton["min-inline-size"]).toBe("var(--yc-hit-min)")
+    expect(actionButton["min-block-size"]).toBe("var(--yc-hit-min)")
+    expect(declarationsWhere(sheet, (rule) => rule.header === ".session-actions__button--labeled")["white-space"]).toBe("nowrap")
     expect(declarationsWhere(sheet, (rule) => rule.header === ".session-actions__input,\n.session-actions__select" || rule.header.includes(".session-actions__select"))["max-inline-size"]).toBe("100%")
     expect(declarationsWhere(sheet, (rule) => rule.header.includes(".session-actions__select"))["min-inline-size"]).toBe("0")
     expect(declarationsWhere(sheet, (rule) => rule.header === ".session-actions__form")["max-inline-size"]).toBe("100%")

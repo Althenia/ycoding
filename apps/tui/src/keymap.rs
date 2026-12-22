@@ -1299,8 +1299,27 @@ mod tests {
         let keys = Keymap::new(&json!({
             "dot_thread_list": "<leader>y",
         }));
+        let keys_commands: Vec<&'static str> = super::KEYS_PANE_HINTS
+            .iter()
+            .filter_map(|hint| hint.command)
+            .collect();
         for ch in ['d', 'r', 'b', 'g'] {
-            assert!(keys.commands(false, &Key::Char(ch)).is_empty());
+            let bound = keys.commands(false, &Key::Char(ch));
+            assert!(
+                bound.iter().all(|cmd| !keys_commands.contains(cmd)),
+                "keys pane hint '{ch}' must not bind a global keys-pane command: {bound:?}"
+            );
+            let allowed: &[&str] = match ch {
+                'd' => &["diff_switch_source"],
+                'r' => &[
+                    crate::composer::ANSWER,
+                    "dialog.answer.reset",
+                    "dialog.autonomous.default_reset",
+                ],
+                'b' => &["dialog.answer.baseline", "diff_toggle_file_tree"],
+                _ => &[],
+            };
+            assert_eq!(bound, allowed, "unexpected bare binding for '{ch}'");
         }
         assert_eq!(
             keys.keys_pane_action(&Key::Char('d')),

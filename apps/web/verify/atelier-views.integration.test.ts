@@ -239,8 +239,8 @@ test("empty selected Session keeps real work in Board and Timeline beside the dr
     await page.setReducedMotion(true)
     await page.evaluate(`responseSnapshot([], [], false)`)
     await until(page, `!!document.querySelector('.session-overview .focus-scenery')`, "empty Session summary")
-    await until(page, `!!document.querySelector('.session-overview .landing-task-hit')`, "active owner")
-    const owner = await page.evaluate(`document.querySelector('.session-overview .landing-task-hit strong').textContent`, decodeString)
+    await until(page, `!!document.querySelector('.session-overview .landing-task-row[data-task-id="ses_child"][data-session-id="ses_child"][data-group="Subagent"] .landing-task-hit')`, "active owner")
+    const owner = await page.evaluate(`document.querySelector('.session-overview .landing-task-row[data-task-id="ses_child"][data-session-id="ses_child"] .landing-task-hit strong').textContent`, decodeString)
     const composer = `document.querySelector('.composer-resident:not([inert]) .composer__input')`
     await page.evaluate(`(() => { const input = ${composer}; input.focus(); input.value = 'Keep the empty Session draft'; input.setSelectionRange(5, 8); input.dispatchEvent(new InputEvent('input', { bubbles: true })) })()`)
     for (const [number, tab] of [[1, "board"], [3, "timeline"], [2, "focus"]] as const) {
@@ -248,7 +248,7 @@ test("empty selected Session keeps real work in Board and Timeline beside the dr
       await until(page, `${view} === '${tab}'`, tab)
       expect(await page.evaluate(`document.activeElement === ${composer} && ${composer}.value`)).toBe("Keep the empty Session draft")
       expect(await page.evaluate(`[${composer}.selectionStart, ${composer}.selectionEnd]`)).toEqual([5, 8])
-      expect(await page.evaluate(`document.querySelector('.session-overview .landing-task-hit strong')?.textContent`)).toBe(owner)
+      expect(await page.evaluate(`document.querySelector('.session-overview .landing-task-row[data-task-id="ses_child"][data-session-id="ses_child"] .landing-task-hit strong')?.textContent`)).toBe(owner)
       expect(await page.evaluate(`document.querySelectorAll('.session-overview .focus-scenery').length`)).toBe(1)
       if (tab === "board") {
         expect(await page.evaluate(`[...document.querySelectorAll('.landing-view-empty__lanes > li > h4')].map(item => item.textContent)`)).toEqual(["Conversation", "Working result", "Saved"])
@@ -261,7 +261,7 @@ test("empty selected Session keeps real work in Board and Timeline beside the dr
       }
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
     }
-    await page.evaluate(`document.querySelector('.session-overview .landing-task-hit').click()`)
+    await page.evaluate(`document.querySelector('.session-overview .landing-task-row[data-task-id="ses_child"][data-session-id="ses_child"] .landing-task-hit').click()`)
     await until(page, `new URLSearchParams(location.search).get('session_id') === 'ses_child'`, "open active Session")
     expect(await page.evaluate(`window.requestLog.filter(row => row.operation === 'session.prompt').length`)).toBe(0)
   } finally { await page.close() }

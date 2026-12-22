@@ -318,11 +318,23 @@ fn parse_history_event(event: &Event) -> Result<Option<HistoryItem>, ycoding_sch
             source: object.optional("source")?,
         })))
     } else {
+        let decided_by = match object.optional::<guardrail::DecidedBy>("decidedBy")? {
+            Some(decided_by) => Some(decided_by),
+            None => match object
+                .optional::<LosslessString>("actor")?
+                .as_ref()
+                .and_then(LosslessString::as_str)
+            {
+                Some("coordinator") => Some(guardrail::DecidedBy::Coordinator),
+                _ => None,
+            },
+        };
         Ok(Some(HistoryItem::Decision(guardrail::StatusDecision {
             session_id,
             created,
             request_id: object.field("requestID")?,
             reply: object.field("reply")?,
+            decided_by,
             authority: object.optional("authority")?,
             choice: object.optional("choice")?,
             confidence: object.optional("confidence")?,
@@ -795,23 +807,6 @@ impl Guardrails {
         }
     }
 
-    fn approve(
-        &self,
-        root: &SessionId,
-        rule_ids: &[LosslessString],
-        execution: ExecutionMode,
-    ) -> Result<(), Error> {
-        self.provenance(
-            root,
-            APPROVED,
-            ObjectEncoder::new()
-                .field("sessionID", root)
-                .field("ruleIDs", &rule_ids.to_vec())
-                .field("execution", execution.as_str())
-                .finish(),
-        )
-    }
-
     fn reserve(
         &self,
         state: &mut State,
@@ -1164,6 +1159,7 @@ impl Guardrails {
                                         .field("reviewSessionID", &req.session_id)
                                         .field("requestID", &req.id)
                                         .field("reply", &guardrail::Reply::Once)
+                                        .field("decidedBy", &guardrail::DecidedBy::DecisionModel)
                                         .field("choice", &guardrail::DecisionChoice::Approve)
                                         .field("confidence", &confidence)
                                         .field("grades", &grades)
@@ -1696,6 +1692,7 @@ impl Guardrails {
                                 .field("reviewSessionID", &item.request.session_id)
                                 .field("requestID", &item.request.id)
                                 .field("reply", &guardrail::Reply::Once)
+                                .field("decidedBy", &guardrail::DecidedBy::DecisionModel)
                                 .field("choice", &guardrail::DecisionChoice::Approve)
                                 .field("confidence", &confidence)
                                 .field("grades", &grades)
@@ -1847,6 +1844,8 @@ impl Guardrails {
             let _ = item.sender.send(Err(Error::Declined));
             return Err(Error::Publish(error));
         }
+        let grant_always =
+            !automatic && reply == guardrail::Reply::Always && !item.request.rule_ids.is_empty();
         if let Err(error) = state::emit::<guardrail::Replied>(
             &self.0.publish,
             &guardrail::RepliedData {
@@ -1854,7 +1853,7 @@ impl Guardrails {
                 session_id: item.request.session_id.clone(),
                 request_id: id.clone(),
                 reply,
-                decided_by: None,
+                decided_by: (!automatic).then_some(guardrail::DecidedBy::Manual),
                 authority: None,
                 choice: None,
                 confidence: None,
@@ -1864,20 +1863,68 @@ impl Guardrails {
             let _ = item.sender.send(Err(Error::Declined));
             return Err(Error::Publish(error));
         }
+        if !automatic {
+            let result = (|| -> Result<(), Error> {
+                let decided_event = NewEvent {
+                    id: crate::session::projector::random_event_id()
+                        .map_err(Error::Store)?
+                        .as_lossless()
+                        .clone(),
+                    aggregate_id: root.as_lossless().clone(),
+                    created: now(),
+                    type_: "session.guardrail.decided.1".into(),
+                    data: ObjectEncoder::new()
+                        .field("sessionID", &root)
+                        .field("reviewSessionID", &item.request.session_id)
+                        .field("requestID", &item.request.id)
+                        .field("reply", &reply)
+                        .field("decidedBy", &guardrail::DecidedBy::Manual)
+                        .field("ruleIDs", &item.request.rule_ids)
+                        .optional("source", &item.source)
+                        .finish(),
+                };
+                let approved_event = if grant_always {
+                    Some(NewEvent {
+                        id: crate::session::projector::random_event_id()
+                            .map_err(Error::Store)?
+                            .as_lossless()
+                            .clone(),
+                        aggregate_id: root.as_lossless().clone(),
+                        created: now(),
+                        type_: APPROVED.into(),
+                        data: ObjectEncoder::new()
+                            .field("sessionID", &root)
+                            .field("ruleIDs", &item.request.rule_ids)
+                            .field("execution", current.root_autonomy.execution.as_str())
+                            .finish(),
+                    })
+                } else {
+                    None
+                };
+                self.0
+                    .authority
+                    .store
+                    .submit(move |tx| {
+                        if let Some(approved) = &approved_event {
+                            crate::session::projector::append(tx, approved)?;
+                        }
+                        crate::session::projector::append(tx, &decided_event).map(|_| ())
+                    })
+                    .map_err(Error::Store)?
+                    .wait()
+                    .map_err(Error::Store)
+            })();
+            if let Err(error) = result {
+                let _ = item.sender.send(Err(Error::Declined));
+                return Err(error);
+            }
+        }
         if reply == guardrail::Reply::Reject {
             let recorded = self.reject_incident(&item);
             let _ = item.sender.send(Err(Error::Declined));
             return recorded;
         }
-        if reply == guardrail::Reply::Always && !item.request.rule_ids.is_empty() {
-            if let Err(error) = self.approve(
-                &root,
-                &item.request.rule_ids,
-                current.root_autonomy.execution,
-            ) {
-                let _ = item.sender.send(Err(Error::Declined));
-                return Err(error);
-            }
+        if grant_always {
             advance(&mut state, &root);
         }
         *state.approvals.entry(root.clone()).or_default() += 1;
@@ -2311,6 +2358,7 @@ impl Guardrails {
                             .field("reviewSessionID", &request.session_id)
                             .field("requestID", &request.id)
                             .field("reply", &reply)
+                            .field("decidedBy", &guardrail::DecidedBy::Coordinator)
                             .optional(
                                 "authority",
                                 &provenance.as_ref().and_then(|item| item.authority),
@@ -2340,9 +2388,7 @@ impl Guardrails {
                         session_id: request.session_id.clone(),
                         request_id: id.clone(),
                         reply,
-                        decided_by: provenance
-                            .as_ref()
-                            .map(|_| guardrail::DecidedBy::DecisionModel),
+                        decided_by: Some(guardrail::DecidedBy::Coordinator),
                         authority: provenance.as_ref().and_then(|item| item.authority),
                         choice: provenance.as_ref().and_then(|item| item.choice),
                         confidence: provenance.as_ref().and_then(|item| item.confidence),
@@ -2574,8 +2620,7 @@ impl Guardrails {
                 drop(cache);
                 status.dismissals =
                     (!history.dismissals.is_empty()).then(|| history.dismissals.clone());
-                status.decisions =
-                    (!history.decisions.is_empty()).then(|| history.decisions.clone());
+                status.decisions = Some(history.decisions.clone());
                 return Ok(());
             }
             cache.epoch
@@ -2658,7 +2703,7 @@ impl Guardrails {
             }
         }
         status.dismissals = (!history.dismissals.is_empty()).then(|| history.dismissals.clone());
-        status.decisions = (!history.decisions.is_empty()).then(|| history.decisions.clone());
+        status.decisions = Some(history.decisions.clone());
         Ok(())
     }
     fn status_unlocked(&self, state: &State, root: &SessionId) -> guardrail::Status {

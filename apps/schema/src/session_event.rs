@@ -1186,6 +1186,7 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
             ("reviewSessionID", false),
             ("requestID", false),
             ("reply", false),
+            ("decidedBy", true),
             ("authority", true),
             ("choice", true),
             ("grades", true),
@@ -1286,6 +1287,9 @@ fn validate_event_field(
             "coordination",
         ]),
         ("session.permission.assessed", "actor") => Some(&["coordinator"]),
+        ("session.guardrail.decided", "decidedBy") => {
+            Some(&["manual", "decision-model", "coordinator"])
+        }
         ("session.guardrail.decided", "actor") => Some(&["coordinator"]),
         ("session.text.started" | "session.text.ended", "phase") => {
             Some(&["commentary", "final_answer"])

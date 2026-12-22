@@ -9,7 +9,7 @@ use crate::{
 };
 
 pub(super) mod board;
-pub(super) mod empty;
+pub(crate) mod empty;
 pub(super) mod nav;
 pub(super) mod timeline;
 

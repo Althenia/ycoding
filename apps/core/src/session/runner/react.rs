@@ -96,12 +96,14 @@ impl super::Local {
     }
 }
 
+pub const MAX_RECOVERY_ATTEMPTS: u8 = super::unfinished_ending::MAX_RECOVERY_ATTEMPTS;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Observation {
     pub finish: Option<FinishReason>,
     pub assistant_text: bool,
     pub continuation: bool,
-    pub recovering: bool,
+    pub recovery_attempts: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,14 +155,15 @@ pub fn evaluate(observation: &Observation, recovery_blocked: bool) -> Verdict {
             basis: Basis::ToolResults,
         };
     }
+    let can_recover = observation.recovery_attempts < MAX_RECOVERY_ATTEMPTS;
     let (basis, recoverable) = match observation.finish {
-        None | Some(FinishReason::Incomplete) => (Basis::Unsettled, !observation.recovering),
-        Some(FinishReason::Length) => (Basis::Truncated, !observation.recovering),
+        None | Some(FinishReason::Incomplete) => (Basis::Unsettled, can_recover),
+        Some(FinishReason::Length) => (Basis::Truncated, can_recover),
         Some(FinishReason::Unknown) if observation.assistant_text => {
-            (Basis::Unsettled, !observation.recovering)
+            (Basis::Unsettled, can_recover)
         }
         Some(_) if observation.assistant_text => (Basis::Answered, false),
-        Some(_) => (Basis::Silent, true),
+        Some(_) => (Basis::Silent, can_recover),
     };
     Verdict {
         decision: if recoverable && !recovery_blocked {

@@ -886,3 +886,94 @@ fn decoding_validates_the_wire_before_projection() {
     let foreign = v5::SessionAutonomySetValue3 { defer: true }.encode_to_vec();
     assert!(domain_json::decode(&name, &foreign).is_err());
 }
+
+#[test]
+fn provider_auth_profile_fields_are_additive_and_bounded() {
+    let profile = domain_json::message("ycoding.v5.Connector_AuthInfo_profilesItem").unwrap();
+    let kind = profile
+        .fields
+        .iter()
+        .find(|field| field.name == "kind")
+        .expect("Connector_AuthInfo_profilesItem.kind");
+    assert_eq!((kind.tag, kind.required, kind.repeated), (3, false, false));
+    let status = profile
+        .fields
+        .iter()
+        .find(|field| field.name == "status")
+        .expect("Connector_AuthInfo_profilesItem.status");
+    assert_eq!(
+        (status.tag, status.required, status.repeated),
+        (4, false, false)
+    );
+    let message = profile
+        .fields
+        .iter()
+        .find(|field| field.name == "message")
+        .expect("Connector_AuthInfo_profilesItem.message");
+    assert_eq!(
+        (message.tag, message.required, message.repeated),
+        (5, false, false)
+    );
+    assert_eq!(
+        message.constraints,
+        Some(ycoding_protocol::Constraints {
+            utf16_min: Some(0),
+            utf16_max: Some(2048),
+            ..Default::default()
+        })
+    );
+    let name = v5::ConnectorAuthInfoProfilesItem::full_name();
+    for value in [
+        object(&[("name", text("Legacy")), ("active", Domain::Bool(false))]),
+        object(&[
+            ("name", text("KeyWork")),
+            ("active", Domain::Bool(true)),
+            ("kind", text("key")),
+            ("status", text("connected")),
+        ]),
+        object(&[
+            ("name", text("OAuthLive")),
+            ("active", Domain::Bool(false)),
+            ("kind", text("oauth")),
+            ("status", text("connected")),
+        ]),
+        object(&[
+            ("name", text("OAuthExpired")),
+            ("active", Domain::Bool(false)),
+            ("kind", text("oauth")),
+            ("status", text("expired")),
+        ]),
+        object(&[
+            ("name", text("OAuthFailed")),
+            ("active", Domain::Bool(false)),
+            ("kind", text("oauth")),
+            ("status", text("refresh_failed")),
+            ("message", text(&"x".repeat(2048))),
+        ]),
+    ] {
+        let bytes = encode(&name, &value).unwrap();
+        assert_eq!(domain_json::decode(&name, &bytes).unwrap(), value);
+    }
+    let over = object(&[
+        ("name", text("OAuthFailed")),
+        ("active", Domain::Bool(false)),
+        ("kind", text("oauth")),
+        ("status", text("refresh_failed")),
+        ("message", text(&"x".repeat(2049))),
+    ]);
+    assert!(encode(&name, &over).is_err());
+    let invalid_kind = object(&[
+        ("name", text("BadKind")),
+        ("active", Domain::Bool(false)),
+        ("kind", text("env")),
+        ("status", text("connected")),
+    ]);
+    assert!(encode(&name, &invalid_kind).is_err());
+    let invalid_status = object(&[
+        ("name", text("BadStatus")),
+        ("active", Domain::Bool(false)),
+        ("kind", text("oauth")),
+        ("status", text("pending")),
+    ]);
+    assert!(encode(&name, &invalid_status).is_err());
+}

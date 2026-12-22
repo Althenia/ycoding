@@ -11,6 +11,7 @@ import {
   filterScreenGroups,
   firstUnchecked,
   formatScreenHash,
+  isCoordinationSuiteScreenNumber,
   isFilesScreenNumber,
   isRoutableScreenNumber,
   isSettingsScreenNumber,
@@ -27,7 +28,7 @@ import {
   toggleReviewed,
   writeReviewedScreens,
 } from "./screen-index-model"
-import { AudioAccessPages, ScreenIndexDialog, ScreenReviewBar, SuitePages, WorkspaceOpsNav } from "./screen-index"
+import { AudioAccessPages, ScreenIndexDialog, ScreenReviewBar, SuitePages, WorkspaceOpsNav, revealSuiteRailEntry, suiteEntryIcon } from "./screen-index"
 
 const EXPECTED_GROUPS = [
   ["Workspace", ["Focus & composer", "Board", "Timeline", "Sessions", "Activity", "Settings"]],
@@ -200,6 +201,12 @@ describe("screen index model", () => {
       expect(isSurfaceScreenNumber(screen)).toBe(true)
       expect(isSettingsScreenNumber(screen)).toBe(false)
     }
+    for (const screen of [81, 82, 83, 84, 85, 86]) {
+      expect(isCoordinationSuiteScreenNumber(screen)).toBe(true)
+    }
+    for (const screen of [4, 7, 71, 73, 80, 87, 117]) {
+      expect(isCoordinationSuiteScreenNumber(screen)).toBe(false)
+    }
     for (const screen of [96, 97, 98, 99, 100]) {
       expect(isFilesScreenNumber(screen)).toBe(true)
       expect(isUsageReportScreenNumber(screen)).toBe(false)
@@ -214,20 +221,27 @@ describe("screen index model", () => {
     expect(isUsageReportScreenNumber(130)).toBe(false)
   })
 
-  test("hides #opsNav for Files/results (#96-100), Usage reports (#117-129), active /remote/usage, Settings, audio, and floor desks", () => {
+  test("hides #opsNav for #71 Session library, #81 Workspaces, #82-86 Projects, Files/results (#96-100), Usage reports (#117-129), active /remote/sessions and /remote/usage, Settings, audio, and floor desks while keeping #04 and #73 visible", () => {
     const base = { audioActive: false, settingsVisible: false, floorDesks: false, usageActive: false, reviewAt: undefined as number | undefined }
     expect(shouldShowOpsNav(base)).toBe(true)
     expect(shouldShowOpsNav({ ...base, reviewAt: 1 })).toBe(true)
+    expect(shouldShowOpsNav({ ...base, reviewAt: 4 })).toBe(true)
     expect(shouldShowOpsNav({ ...base, reviewAt: 16 })).toBe(true)
     expect(shouldShowOpsNav({ ...base, reviewAt: 17 })).toBe(true)
     expect(shouldShowOpsNav({ ...base, reviewAt: 21 })).toBe(true)
+    expect(shouldShowOpsNav({ ...base, reviewAt: 71 })).toBe(false)
+    expect(shouldShowOpsNav({ ...base, reviewAt: 73 })).toBe(true)
     expect(shouldShowOpsNav({ ...base, audioActive: true })).toBe(false)
     expect(shouldShowOpsNav({ ...base, settingsVisible: true })).toBe(false)
     expect(shouldShowOpsNav({ ...base, floorDesks: true })).toBe(false)
     expect(shouldShowOpsNav({ ...base, usageActive: true })).toBe(false)
-    for (const screen of [96, 97, 98, 99, 100, 117, 118, 123, 128, 129]) {
+    expect(shouldShowOpsNav({ ...base, sessionsActive: true })).toBe(false)
+    expect(shouldShowOpsNav({ ...base, workspacesActive: true })).toBe(false)
+    expect(shouldShowOpsNav({ ...base, projectsActive: true })).toBe(false)
+    for (const screen of [81, 82, 83, 84, 85, 86, 96, 97, 98, 99, 100, 117, 118, 123, 128, 129]) {
       expect(shouldShowOpsNav({ ...base, reviewAt: screen })).toBe(false)
     }
+    expect(shouldShowOpsNav({ ...base, reviewAt: 87 })).toBe(true)
   })
 })
 
@@ -365,6 +379,7 @@ describe("screen index components", () => {
       </SuitePages>
     ))
     expect(library).toContain('class="preferences suite-page suite-page--wide"')
+    expect(library).not.toContain("suite-page--centered")
     expect(library).toContain('aria-label="Session tools"')
     expect(library).toContain('placeholder="Find a page"')
     expect(library).toContain('aria-current="page"')
@@ -388,6 +403,7 @@ describe("screen index components", () => {
         <div>Usage overview body</div>
       </SuitePages>
     ))
+    expect(usage).not.toContain("suite-page--centered")
     expect(usage).toContain('aria-label="Usage reports"')
     expect(usage).toContain('aria-current="page"')
     expect(usage).toContain("Usage overview body")
@@ -406,5 +422,170 @@ describe("screen index components", () => {
     expect(audio).toContain("Audio &amp; access")
     expect(audio).toContain("Mac setup")
     expect(audio).toContain("Mac setup body")
+
+    const workspaces = renderToString(() => (
+      <SuitePages
+        screen={81}
+        group="Project coordination"
+        wide
+        hideHeading
+        centered
+        onNavigate={() => {}}
+        onIndex={() => {}}
+        onCommands={() => {}}
+      >
+        <div>Workspaces body</div>
+      </SuitePages>
+    ))
+    expect(workspaces).toContain('class="preferences suite-page suite-page--wide suite-page--centered"')
+    expect(workspaces).toContain('aria-label="Project coordination"')
+    expect(workspaces).toContain('aria-current="page"')
+    expect(workspaces).toContain("Workspaces body")
+
+    const projects = renderToString(() => (
+      <SuitePages
+        screen={82}
+        group="Project coordination"
+        wide
+        hideHeading
+        centered
+        onNavigate={() => {}}
+        onIndex={() => {}}
+        onCommands={() => {}}
+      >
+        <div>Projects body</div>
+      </SuitePages>
+    ))
+    expect(projects).toContain('class="preferences suite-page suite-page--wide suite-page--centered"')
+    expect(projects).toContain('aria-label="Project coordination"')
+    expect(projects).toContain('aria-current="page"')
+    expect(projects).toContain("Projects body")
+
+    const standard = renderToString(() => (
+      <SuitePages
+        screen={71}
+        group="Session tools"
+        onNavigate={() => {}}
+        onIndex={() => {}}
+        onCommands={() => {}}
+      >
+        <div>Standard body</div>
+      </SuitePages>
+    ))
+    expect(standard).toContain('class="preferences suite-page"')
+    expect(standard).not.toContain("preferences--list")
+    expect(standard).toContain("Standard body")
+  })
+
+  test("revealSuiteRailEntry centers the active rail entry inside the rail container and falls back to scrollIntoView when unmeasured", () => {
+    let scrollIntoViewCalls = 0
+    const measuredNav = {
+      scrollTop: 0,
+      scrollHeight: 2400,
+      clientHeight: 700,
+      getBoundingClientRect: () => ({ top: 100, height: 700 }),
+    }
+    const offscreenEntry = {
+      getBoundingClientRect: () => ({ top: 1180, height: 38 }),
+      scrollIntoView: () => {
+        scrollIntoViewCalls += 1
+      },
+    }
+    revealSuiteRailEntry(measuredNav, offscreenEntry)
+    expect(measuredNav.scrollTop).toBe(749)
+    expect(scrollIntoViewCalls).toBe(0)
+
+    const clampedNav = {
+      scrollTop: 0,
+      scrollHeight: 900,
+      clientHeight: 700,
+      getBoundingClientRect: () => ({ top: 100, height: 700 }),
+    }
+    revealSuiteRailEntry(clampedNav, offscreenEntry)
+    expect(clampedNav.scrollTop).toBe(200)
+
+    const unmeasuredNav = {
+      scrollTop: 0,
+      scrollHeight: 0,
+      clientHeight: 0,
+      getBoundingClientRect: () => ({ top: 0, height: 0 }),
+    }
+    revealSuiteRailEntry(unmeasuredNav, offscreenEntry)
+    expect(scrollIntoViewCalls).toBe(1)
+  })
+
+  test("RemoteShell wires #81/#82-86 v3 centered SuitePages without #opsNav and preserves device_id on #04/#71/#73", async () => {
+    const shell = await Bun.file(new URL("shell.tsx", import.meta.url)).text()
+    const css = await Bun.file(new URL("screen-index.css", import.meta.url)).text()
+    expect(shell).toMatch(/shouldShowOpsNav\(\{[\s\S]*?workspacesActive:\s*view\(\)\s*===\s*"\/remote\/workspaces"[\s\S]*?projectsActive:\s*view\(\)\s*===\s*"\/remote\/projects"/)
+    expect(shell).toMatch(/<SuitePages\s+screen=\{activeProjectScreen\(\)\}\s+group="Project coordination"\s+wide\s+hideHeading\s+centered[\s\S]*?<ProjectsPage/)
+    expect(shell).toMatch(/<SuitePages\s+screen=\{81\}\s+group="Project coordination"\s+wide\s+hideHeading\s+centered[\s\S]*?<WorkspacesPage/)
+    expect(shell).toContain("sessionsRouteOptions(")
+    expect(shell).toContain("const sessionsDevice =")
+    expect(css).toContain(".suite-page--centered > .preferences__body")
+    expect(css).toContain("padding: clamp(26px, 4vw, 55px) clamp(22px, 5.1vw, 100px) 72px;")
+    expect(css).toContain("padding: 24px 18px 50px;")
+  })
+
+  test("SuitePages uses distinct icons per entry within each group and full-bleed overlay shell without session chrome", async () => {
+    for (const group of SCREEN_GROUPS.filter((candidate) => candidate.items[0]!.number >= 64)) {
+      const icons = group.items.map((item) => suiteEntryIcon(item.number, group.icon))
+      expect(new Set(icons).size).toBe(group.items.length)
+    }
+
+    const [shell, css] = await Promise.all([
+      Bun.file(new URL("shell.tsx", import.meta.url)).text(),
+      Bun.file(new URL("screen-index.css", import.meta.url)).text(),
+    ])
+    expect(shell).toContain('suitePageActive() ? " app--suite" : ""')
+    expect(shell).toContain("const sessionStatusShown = () => !suitePageActive() && view() === \"/remote/session\"")
+    expect(shell).toContain("const managementPage = () => suitePageActive() || (view() !== \"/remote/session\" && view() !== \"/remote\")")
+    expect(shell).toContain("if (suitePageActive() && scrollHost) scrollHost.scrollTop = 0")
+    expect(shell).toContain("<Show when={settingsVisible() || suitePageActive()} fallback={<>")
+    expect(shell).toContain("!audioScreen() && !composerHostsFooter() && !settingsVisible() && !suitePageActive()")
+    expect(css).toContain(".app .workspace__scroll > .route-panel:has(> .suite-page)")
+    expect(css).toContain("max-inline-size: none;")
+    expect(css).toContain(".app--suite .workspace__scroll > .remote-conversation-view")
+    expect(css).toContain(".app.app--suite:not(.app--meetings) .top-bar")
+  })
+
+  test("voice transition cues play listen on connecting->live, done on live->idle, ignore first render and live->live, and stay silent when off (#30)", async () => {
+    const { playVoiceTransitionCue } = await import("../voice-session")
+    const calls: Array<{ readonly cue: "glass" | "felt" | "off"; readonly moment: "listen" | "done" }> = []
+    const record = (cue: "glass" | "felt" | "off", moment: "listen" | "done") => {
+      calls.push({ cue, moment })
+    }
+
+    const drive = (
+      cue: "glass" | "felt" | "off",
+      states: ReadonlyArray<"idle" | "permission" | "connecting" | "live" | "error">,
+    ) => {
+      let previous: "idle" | "permission" | "connecting" | "live" | "error" | undefined
+      for (const next of states) {
+        playVoiceTransitionCue(next, previous, cue, record)
+        previous = next
+      }
+    }
+
+    drive("glass", ["idle"])
+    expect(calls).toEqual([])
+    drive("glass", ["live"])
+    expect(calls).toEqual([])
+    drive("glass", ["idle", "connecting", "live", "live", "idle"])
+    expect(calls).toEqual([
+      { cue: "glass", moment: "listen" },
+      { cue: "glass", moment: "done" },
+    ])
+
+    calls.length = 0
+    playVoiceTransitionCue("live", "connecting", "off", record)
+    playVoiceTransitionCue("idle", "live", "off", record)
+    expect(calls).toEqual([])
+
+    drive("felt", ["connecting", "live", "idle"])
+    expect(calls).toEqual([
+      { cue: "felt", moment: "listen" },
+      { cue: "felt", moment: "done" },
+    ])
   })
 })

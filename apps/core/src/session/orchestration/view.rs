@@ -8,8 +8,13 @@ use ycoding_schema::{
 use ycoding_store::{Error, session};
 
 pub const TEAM_VIEW_BYTES: usize = 32 * 1024;
+pub const TEAM_OBSERVATION_BYTES: usize = 8 * 1024;
+const MAX_OBSERVED_TERMINAL_CHILDREN: usize = 8;
+const OBSERVED_TERMINAL_DESCRIPTION_CHARS: usize = 120;
 const PREFIX: &str = "Internal orchestration context (JSON). Use it to coordinate work. Do not surface subagent status unless explicitly requested; report a failure only when it blocks the requested outcome:\n";
 const SHELL_GUIDANCE: &str = "Use the latest shell inventory, not historical launch records, to tell which commands are still active. Do not relaunch an active command to recover its result. Background completion is delivered to the owning Session; continue independent work.\n";
+const OMITTED_GUIDANCE: &str =
+    "Omitted terminal children are counted by state; subagent_control list returns them.\n";
 const RESTART_RECOVERY_QUESTION_PREFIX: &str =
     "The service restarted while these tool calls were running:";
 const RESTART_RECOVERY_QUESTION_CUE: &str =
@@ -33,6 +38,20 @@ pub fn is_terminal(state: &State) -> bool {
         state,
         State::Cancelled | State::Completed | State::Failed | State::Lost
     )
+}
+
+fn state_name(state: &State) -> &'static str {
+    match state {
+        State::Starting => "starting",
+        State::Running => "running",
+        State::Waiting => "waiting",
+        State::Supervising => "supervising",
+        State::Cancelling => "cancelling",
+        State::Cancelled => "cancelled",
+        State::Completed => "completed",
+        State::Failed => "failed",
+        State::Lost => "lost",
+    }
 }
 
 pub fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
@@ -146,15 +165,37 @@ pub(crate) fn render_team_observation_with_shells(
     max_bytes: usize,
     shell_jobs: Option<&JsonValue>,
 ) -> Rendered {
-    let mut sorted = tasks.iter().map(observed).collect::<Vec<_>>();
-    sorted.sort_by(|left, right| {
+    let mut active = Vec::new();
+    let mut terminal = Vec::new();
+    for task in tasks {
+        if is_terminal(&task.state) {
+            terminal.push(observed_terminal(task));
+        } else {
+            active.push(observed(task));
+        }
+    }
+    active.sort_by(|left, right| {
         right
             .has_question
             .cmp(&left.has_question)
-            .then_with(|| is_terminal(&left.state).cmp(&is_terminal(&right.state)))
             .then_with(|| left.id.cmp(&right.id))
     });
-    let render = |children: &[&Observed], omitted: usize| {
+    terminal.sort_by(|left, right| {
+        right
+            .updated
+            .cmp(&left.updated)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let omitted_by_state = |included: usize| -> std::collections::BTreeMap<&'static str, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for task in active.iter().chain(terminal.iter()).skip(included) {
+            *counts.entry(state_name(&task.state)).or_insert(0) += 1;
+        }
+        counts
+    };
+    let render = |children: &[&Observed], included: usize, shells: Option<&JsonValue>| {
+        let counts = omitted_by_state(included);
+        let omitted = active.len() + terminal.len() - included;
         let view = ObjectEncoder::new()
             .field(
                 "children",
@@ -164,33 +205,153 @@ pub(crate) fn render_team_observation_with_shells(
                     .collect::<Vec<_>>(),
             )
             .field("omitted", &(omitted as f64));
-        let view = match shell_jobs {
+        let view = if omitted > 0 {
+            let mut by_state = ycoding_schema::JsonObject::new();
+            for (state, count) in counts {
+                by_state.insert(state.into(), JsonValue::Number(count as f64));
+            }
+            view.field("omittedByState", &JsonValue::Object(by_state))
+        } else {
+            view
+        };
+        let view = match shells {
             Some(shells) => view.field("activeShellJobs", shells),
             None => view,
         }
         .finish();
-        let guidance = shell_jobs.map_or("", |_| SHELL_GUIDANCE);
-        let text = format!("{PREFIX}{guidance}{}", canonical_json(&view));
+        let guidance = shells.map_or("", |_| SHELL_GUIDANCE);
+        let omitted_guidance = if omitted > 0 { OMITTED_GUIDANCE } else { "" };
+        let text = format!(
+            "{PREFIX}{guidance}{omitted_guidance}{}",
+            canonical_json(&view)
+        );
         (view, text)
     };
+    let minimal_shells = shell_jobs.map(|shells| match shell_jobs_len(shells) {
+        Some(_) => trim_shell_jobs(shells, 0),
+        None => shells.clone(),
+    });
     let mut children = Vec::<&Observed>::new();
-    for task in &sorted {
+    for task in &active {
         let mut candidate = children.clone();
         candidate.push(task);
-        if render(&candidate, sorted.len() - candidate.len()).1.len() > max_bytes {
+        if render(&candidate, candidate.len(), minimal_shells.as_ref())
+            .1
+            .len()
+            > max_bytes
+        {
             break;
         }
         children.push(task);
     }
-    let (view, text) = render(&children, sorted.len() - children.len());
+    let fitted_shells = shell_jobs.map(|shells| {
+        let Some(total_jobs) = shell_jobs_len(shells) else {
+            return shells.clone();
+        };
+        let mut keep = total_jobs;
+        loop {
+            let candidate = trim_shell_jobs(shells, keep);
+            if keep == 0 || render(&children, children.len(), Some(&candidate)).1.len() <= max_bytes
+            {
+                return candidate;
+            }
+            keep -= 1;
+        }
+    });
+    if children.len() == active.len() {
+        for task in terminal.iter().take(MAX_OBSERVED_TERMINAL_CHILDREN) {
+            let mut candidate = children.clone();
+            candidate.push(task);
+            if render(&candidate, candidate.len(), fitted_shells.as_ref())
+                .1
+                .len()
+                > max_bytes
+            {
+                break;
+            }
+            children.push(task);
+        }
+    }
+    let included = children.len();
+    let (view, text) = render(&children, included, fitted_shells.as_ref());
     Rendered { view, text }
+}
+
+fn shell_jobs_len(shells: &JsonValue) -> Option<usize> {
+    let JsonValue::Object(fields) = shells else {
+        return None;
+    };
+    let JsonValue::Array(jobs) = fields.get(&"jobs".into())? else {
+        return None;
+    };
+    Some(jobs.len())
+}
+
+fn trim_shell_jobs(shells: &JsonValue, keep: usize) -> JsonValue {
+    let JsonValue::Object(fields) = shells else {
+        return shells.clone();
+    };
+    let Some(JsonValue::Array(jobs)) = fields.get(&"jobs".into()) else {
+        return shells.clone();
+    };
+    let kept = jobs.iter().take(keep).cloned().collect::<Vec<_>>();
+    let dropped = jobs.len() - kept.len();
+    let mut next = fields.clone();
+    let previous_omitted = next
+        .get(&"omitted".into())
+        .and_then(|value| match value {
+            JsonValue::Number(value) if value.is_finite() && *value >= 0.0 => Some(*value),
+            _ => None,
+        })
+        .unwrap_or(0.0);
+    next.insert(
+        "omitted".into(),
+        JsonValue::Number(previous_omitted + dropped as f64),
+    );
+    next.insert("jobs".into(), JsonValue::Array(kept));
+    JsonValue::Object(next)
 }
 
 struct Observed {
     id: String,
+    updated: i64,
     state: State,
     has_question: bool,
     json: JsonValue,
+}
+
+fn observed_terminal(task: &Task) -> Observed {
+    let encoded = task.encode();
+    let JsonValue::Object(fields) = &encoded else {
+        return Observed {
+            id: String::new(),
+            updated: task.time.updated.get(),
+            state: task.state.clone(),
+            has_question: false,
+            json: encoded,
+        };
+    };
+    let mut json = ycoding_schema::JsonObject::new();
+    for key in ["sessionID", "agent", "model", "state"] {
+        if let Some(value) = fields.get(&key.into()) {
+            json.insert(key.into(), value.clone());
+        }
+    }
+    let description = task
+        .description
+        .to_utf8()
+        .unwrap_or_default()
+        .chars()
+        .take(OBSERVED_TERMINAL_DESCRIPTION_CHARS)
+        .collect::<String>();
+    json.insert("description".into(), JsonValue::String(description.into()));
+    Observed {
+        id: task.session_id.as_lossless().to_utf8().unwrap_or_default(),
+        updated: task.time.updated.get(),
+        state: task.state.clone(),
+        has_question: false,
+        json: JsonValue::Object(json),
+    }
 }
 
 fn observed(task: &Task) -> Observed {
@@ -198,6 +359,7 @@ fn observed(task: &Task) -> Observed {
     let JsonValue::Object(fields) = &encoded else {
         return Observed {
             id: String::new(),
+            updated: task.time.updated.get(),
             state: task.state.clone(),
             has_question: false,
             json: encoded,
@@ -236,6 +398,7 @@ fn observed(task: &Task) -> Observed {
     }
     Observed {
         id: task.session_id.as_lossless().to_utf8().unwrap_or_default(),
+        updated: task.time.updated.get(),
         state: task.state.clone(),
         has_question: task.question.is_some(),
         json: JsonValue::Object(json),
@@ -307,5 +470,67 @@ mod tests {
         let mut recovery = task_from_row(&recovery_row).unwrap();
         crate::session::review_fold::present_indexed(std::iter::empty(), &mut recovery);
         assert_eq!(recovery.question.unwrap().deferred, Some(true));
+    }
+
+    #[test]
+    fn automatic_team_view_observation_bounds_many_long_shell_jobs_within_8kib() {
+        let long_cmd = "x".repeat(400);
+        let jobs = (0..40)
+            .map(|index| {
+                format!(
+                    r#"{{"sessionID":"ses_parent","shellID":"shl_{index:03}","backgrounded":true,"commandPreview":"{long_cmd}"}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let shells =
+            ycoding_schema::parse_json(&format!(r#"{{"count":40,"omitted":0,"jobs":[{jobs}]}}"#))
+                .unwrap();
+        let active_task = task_from_row(&waiting_row("Still working?")).unwrap();
+        let observed = render_team_observation_with_shells(
+            &[active_task],
+            TEAM_OBSERVATION_BYTES,
+            Some(&shells),
+        );
+        assert!(
+            observed.text.len() <= TEAM_OBSERVATION_BYTES,
+            "observation length {} exceeded {}",
+            observed.text.len(),
+            TEAM_OBSERVATION_BYTES
+        );
+        let JsonValue::Object(fields) = &observed.view else {
+            panic!("expected object");
+        };
+        let JsonValue::Object(shell_fields) = fields.get(&"activeShellJobs".into()).unwrap() else {
+            panic!("expected activeShellJobs");
+        };
+        let JsonValue::Array(kept_jobs) = shell_fields.get(&"jobs".into()).unwrap() else {
+            panic!("expected jobs array");
+        };
+        let JsonValue::Array(children) = fields.get(&"children".into()).unwrap() else {
+            panic!("expected children array");
+        };
+        assert_eq!(children.len(), 1);
+        let JsonValue::Object(child_fields) = &children[0] else {
+            panic!("expected child object");
+        };
+        let JsonValue::Object(question_fields) = child_fields.get(&"question".into()).unwrap()
+        else {
+            panic!("expected question on waiting child");
+        };
+        assert_eq!(
+            question_fields.get(&"text".into()),
+            Some(&JsonValue::String("Still working?".into()))
+        );
+        assert_eq!(fields.get(&"omitted".into()), Some(&JsonValue::Number(0.0)));
+        assert!(kept_jobs.len() < 40);
+        assert_eq!(
+            shell_fields.get(&"count".into()),
+            Some(&JsonValue::Number(40.0))
+        );
+        assert_eq!(
+            shell_fields.get(&"omitted".into()),
+            Some(&JsonValue::Number((40 - kept_jobs.len()) as f64))
+        );
     }
 }
