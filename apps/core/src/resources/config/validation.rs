@@ -362,6 +362,7 @@ const AUTONOMY: Shape = Shape::Object(&[optional(
         optional("permissions", AUTONOMY_MODE),
         optional("guardrails", AUTONOMY_MODE),
         optional("answers", AUTONOMY_MODE),
+        optional("execution", Shape::Enum(&["sandboxed", "full_access"])),
     ]),
 )]);
 const PLUGIN: Shape = Shape::Union(&[

@@ -39,7 +39,7 @@ afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
-})
+}, 30_000)
 
 async function until(page: Page, expression: string, timeout = 8_000) {
   const deadline = performance.now() + timeout
@@ -354,6 +354,8 @@ describe("Workspaces responsive redesign and arbitrary remote/local path picker"
           await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=coordination-projects-${scenarioWidth}&theme=${theme}`)
           await until(page, `document.querySelectorAll('.project-box').length === 2`)
           await page.evaluate(`document.querySelector('.project-box__link--accent').click()`)
+          await until(page, `!!document.querySelector('.project-home')`)
+          await page.evaluate(`[...document.querySelectorAll('.projects button')].find(button => button.textContent.trim() === 'Execution').click()`)
           await until(page, `document.querySelectorAll('.project-card').length === 2 && !!document.querySelector('.projects-detail')`)
           await page.evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}; document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove()`)
           expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)

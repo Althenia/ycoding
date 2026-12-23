@@ -301,13 +301,12 @@ test("Ledger: management pages share serif section headings and frame neither Se
   expect(pages).not.toMatch(/\.project-card[^{]*\{[^}]*(?:background|box-shadow|border-radius)/)
 })
 
-test("Usage has named view controls, a distinct Stats section, no duplicate ManagementIndex rail, and side-by-side totals beside the suite rail", async () => {
+test("Usage has named view controls, a distinct Stats section, no duplicate ManagementIndex rail, and single-column totals below 1024px", async () => {
   const page = await Bun.file(new URL("./usage.tsx", import.meta.url)).text()
   expect(page.includes('aria-label="Usage views"')).toBe(true)
   expect(page.includes('id="usage-stats-title"')).toBe(true)
   expect(page).not.toContain("<ManagementIndex")
   expect(page).not.toContain('class="management-layout"')
   const tablet = css.match(/@container \(max-width: 1023px\) \{([\s\S]*?)\n\}/)?.[1] ?? ""
-  expect(tablet).not.toContain(".usage-tiles { grid-template-columns: minmax(0, 1fr); }")
-  expect(css).toMatch(/@container \(max-width: 560px\) \{[\s\S]*?\.usage-tiles \{ grid-template-columns: minmax\(0, 1fr\); \}/)
+  expect(tablet).toContain(".usage-tiles { grid-template-columns: minmax(0, 1fr); }")
 })

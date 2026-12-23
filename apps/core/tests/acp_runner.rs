@@ -811,6 +811,7 @@ fn an_acp_turn_over_the_measured_window_is_refused_before_it_is_sent_though_the_
                 configured: 100_000,
                 floor,
                 compaction: false,
+                over_prompt_limit: false,
             },
         ));
 }
@@ -826,6 +827,7 @@ struct Expect {
     configured: i64,
     floor: i64,
     compaction: bool,
+    over_prompt_limit: bool,
 }
 
 fn text_tokens(texts: &[&str]) -> i64 {
@@ -886,6 +888,7 @@ fn a_measured_350k_window_without_a_usage_sample_refuses_an_estimated_400k_turn_
                 configured: CONFIGURED_WINDOW,
                 floor: 400_000,
                 compaction: true,
+                over_prompt_limit: true,
             },
         ));
 }
@@ -1002,7 +1005,16 @@ async fn exercise_measured_window(
         }
         match outcome {
             Err(refusal) => {
-                refused_by_the_budget(&refusal, expect.measured, expect.configured, expect.floor);
+                if expect.over_prompt_limit {
+                    assert!(
+                        refusal
+                            .to_string()
+                            .ends_with("the user message exceeds the provider prompt limit"),
+                        "a message over the provider input limit is refused for that reason: {refusal}"
+                    );
+                } else {
+                    refused_by_the_budget(&refusal, expect.measured, expect.configured, expect.floor);
+                }
                 assert!(
                     prompts().len() <= sent + MAX_COMPACTION_RESTARTS,
                     "the refused turn dispatches at most one compaction prompt per restart"

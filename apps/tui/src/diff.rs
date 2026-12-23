@@ -5,18 +5,24 @@ use crate::{
     terminal::{self, Frame, Ink, Key, Line},
 };
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use unicode_segmentation::UnicodeSegmentation as _;
 
-const SOURCES: [(&str, &str, &str); 2] = [
+const SOURCES: [(&str, &str, &str); 4] = [
+    ("turn", "This turn", "Show the changes captured in one turn"),
     ("working", "Working tree", "Show current git changes"),
     (
         "branch",
         "Main branch",
         "Show changes compared to main branch",
     ),
+    (
+        "captured",
+        "Captured",
+        "Show the changes captured in this Session",
+    ),
 ];
-const HELP: [(&str, &str, &str); 12] = [
+const HELP: [(&str, &str, &str); 18] = [
     ("diff_close", "Close viewer", "Quit the diff viewer"),
     (
         "diff_switch_focus",
@@ -52,7 +58,7 @@ const HELP: [(&str, &str, &str); 12] = [
     (
         "diff_switch_source",
         "Switch source",
-        "Choose working tree or main branch changes",
+        "Choose turn, working tree, main branch or captured changes",
     ),
     (
         "diff_toggle_view",
@@ -65,9 +71,31 @@ const HELP: [(&str, &str, &str); 12] = [
         "Open every folder in the file tree",
     ),
     (
-        "",
+        "m",
         "Mark reviewed",
-        "Toggle reviewed state for the selected file",
+        "Record the shown revision of the selected file as reviewed",
+    ),
+    (
+        "w",
+        "Needs work",
+        "Record that the shown revision of the selected file needs work",
+    ),
+    ("u", "Undo", "Clear the selected file's review mark"),
+    ("y", "Copy patch", "Copy the selected file's shown patch"),
+    (
+        "o",
+        "Open file",
+        "Open the selected file in the file viewer",
+    ),
+    (
+        "c",
+        "Open conversation",
+        "Show the message that changed the selected file",
+    ),
+    (
+        "< >",
+        "Change turn",
+        "Show the previous or next turn in the turn source",
     ),
 ];
 
@@ -97,6 +125,78 @@ pub(crate) struct File {
     pub additions: u64,
     pub deletions: u64,
     pub status: String,
+    pub origin: Option<String>,
+}
+
+pub(crate) struct Turn {
+    pub label: String,
+    pub messages: BTreeSet<String>,
+    pub id: String,
+}
+
+fn captured_files(groups: &[Value], within: Option<&BTreeSet<String>>) -> Option<Vec<File>> {
+    let mut files = Vec::<File>::new();
+    for group in groups {
+        let origin = group["placementMessageID"].as_str();
+        if within.is_some_and(|messages| !origin.is_some_and(|id| messages.contains(id))) {
+            continue;
+        }
+        let name = group["path"].as_str().filter(|name| !name.is_empty())?;
+        let status = match group["status"].as_str() {
+            Some("created") => "added",
+            Some("deleted") => "deleted",
+            _ => "modified",
+        };
+        let patch = group["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|file| file["diff"].as_str())
+            .flat_map(|diff| diff.lines().skip_while(|line| !line.starts_with("@@")))
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        let additions = group["additions"].as_u64().unwrap_or_default();
+        let deletions = group["deletions"].as_u64().unwrap_or_default();
+        if let Some(file) = files.iter_mut().find(|file| file.name == name) {
+            file.patch.push_str(&patch);
+            file.additions += additions;
+            file.deletions += deletions;
+            if file.status != "added" || status == "deleted" {
+                status.clone_into(&mut file.status);
+            }
+            file.origin = origin.map(str::to_owned);
+        } else {
+            files.push(File {
+                name: name.to_owned(),
+                patch,
+                additions,
+                deletions,
+                status: status.to_owned(),
+                origin: origin.map(str::to_owned),
+            });
+        }
+    }
+    Some(files)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Reviewed,
+    NeedsWork,
+}
+
+#[derive(Clone)]
+pub(crate) struct Mark {
+    verdict: Option<Verdict>,
+    revision: String,
+}
+
+pub(crate) type Marks = BTreeMap<(String, String), Mark>;
+
+impl File {
+    fn revision(&self) -> Option<String> {
+        (!self.patch.is_empty()).then(|| format!("{}\n{}", self.status, self.patch))
+    }
 }
 
 pub(crate) enum Load {
@@ -109,7 +209,10 @@ pub(crate) struct Diff {
     pub mode: &'static str,
     pub load: Load,
     pub scroll: usize,
-    pub reviewed: BTreeSet<String>,
+    pub marks: Marks,
+    pub turns: Vec<Turn>,
+    pub turn: usize,
+    groups: Vec<Value>,
     tree_visible: bool,
     tree_focused: bool,
     tree_index: usize,
@@ -127,6 +230,10 @@ pub(crate) enum Outcome {
     Close,
     Reload,
     Preference(&'static str, Value),
+    Copy(String),
+    Open(String),
+    Conversation(String, Option<String>),
+    Notice(&'static str),
 }
 
 impl Diff {
@@ -135,7 +242,10 @@ impl Diff {
             mode: "working",
             load: Load::Loading,
             scroll: 0,
-            reviewed: BTreeSet::new(),
+            marks: BTreeMap::new(),
+            turns: Vec::new(),
+            turn: 0,
+            groups: Vec::new(),
             tree_visible: true,
             tree_focused: false,
             tree_index: 0,
@@ -149,13 +259,52 @@ impl Diff {
         }
     }
 
-    pub(crate) fn loaded(&mut self, result: Result<Value, String>) {
+    fn captured(&self) -> bool {
+        matches!(self.mode, "turn" | "captured")
+    }
+
+    fn scope(&self) -> String {
+        match self.turns.get(self.turn) {
+            Some(turn) if self.mode == "turn" => format!("turn:{}", turn.id),
+            _ => self.mode.to_owned(),
+        }
+    }
+
+    fn rewind(&mut self) {
         self.scroll = 0;
         self.single_file = None;
         self.tree_index = 0;
         self.tree_offset = 0;
         self.collapsed.clear();
         self.tree_focused = false;
+    }
+
+    fn show_captured(&mut self) {
+        self.rewind();
+        let files = if self.mode == "turn" {
+            self.turns.get(self.turn).map_or_else(
+                || Some(Vec::new()),
+                |turn| captured_files(&self.groups, Some(&turn.messages)),
+            )
+        } else {
+            captured_files(&self.groups, None)
+        };
+        self.load = files.map_or(Load::Failed, Load::Ready);
+        self.reconcile_marks();
+    }
+
+    pub(crate) fn loaded(&mut self, result: Result<Value, String>) {
+        if self.captured()
+            && let Some(groups) = result
+                .as_ref()
+                .ok()
+                .and_then(|value| value["data"].as_array())
+        {
+            self.groups.clone_from(groups);
+            self.show_captured();
+            return;
+        }
+        self.rewind();
         let files = result.ok().and_then(|value| {
             value["data"]
                 .as_array()?
@@ -171,11 +320,71 @@ impl Diff {
                         additions: item["additions"].as_u64()?,
                         deletions: item["deletions"].as_u64()?,
                         status: item["status"].as_str()?.to_owned(),
+                        origin: None,
                     })
                 })
                 .collect::<Option<Vec<_>>>()
         });
         self.load = files.map_or(Load::Failed, Load::Ready);
+        self.reconcile_marks();
+    }
+
+    fn reconcile_marks(&mut self) {
+        let Load::Ready(files) = &self.load else {
+            return;
+        };
+        let scope = self.scope();
+        self.marks.retain(|(marked, name), mark| {
+            if *marked != scope {
+                return true;
+            }
+            let Some(revision) = files
+                .iter()
+                .find(|file| file.name == *name)
+                .and_then(File::revision)
+            else {
+                return false;
+            };
+            if mark.revision != revision {
+                *mark = Mark {
+                    verdict: None,
+                    revision,
+                };
+            }
+            true
+        });
+    }
+
+    fn verdict(&self, name: &str) -> Option<Verdict> {
+        self.marks
+            .get(&(self.scope(), name.to_owned()))
+            .and_then(|mark| mark.verdict)
+    }
+
+    fn mark_state(&self, name: &str) -> Option<Option<Verdict>> {
+        self.marks
+            .get(&(self.scope(), name.to_owned()))
+            .map(|mark| mark.verdict)
+    }
+
+    fn mark(&mut self, index: usize, verdict: Option<Verdict>) {
+        let Some(file) = self.files().get(index) else {
+            return;
+        };
+        let (name, revision) = (file.name.clone(), file.revision());
+        if self.verdict(&name).is_some() == verdict.is_some() {
+            return;
+        }
+        let key = (self.scope(), name);
+        match (verdict, revision) {
+            (None, _) => {
+                self.marks.remove(&key);
+            }
+            (Some(_), Some(revision)) => {
+                self.marks.insert(key, Mark { verdict, revision });
+            }
+            (Some(_), None) => {}
+        }
     }
 
     fn files(&self) -> &[File] {
@@ -222,11 +431,11 @@ impl Diff {
 
     fn picker_geometry(size: (usize, usize)) -> (usize, usize, usize, usize, usize) {
         let width = dialog::bounded_width(size.0, dialog::PANEL_WIDTH);
-        let capacity = dialog::bounded_height(size.1, 8);
-        let (header, stride, height) = if capacity >= 8 {
-            (3, 2, 8)
+        let capacity = dialog::bounded_height(size.1, 12);
+        let (header, stride, height) = if capacity >= 12 {
+            (3, 2, 12)
         } else {
-            (1, 1, capacity.min(3))
+            (1, 1, capacity.min(SOURCES.len() + 1))
         };
         let (x, y) = dialog::centered_origin(size, width, height);
         (x, y, width, header, stride)
@@ -251,7 +460,7 @@ impl Diff {
             Key::Click { row, col } if *col >= x && *col < x + width => {
                 let Some(choice) = row
                     .checked_sub(y + header)
-                    .filter(|position| header + position < dialog::bounded_height(size.1, 8))
+                    .filter(|position| header + position < dialog::bounded_height(size.1, 12))
                     .map(|position| position / stride)
                     .filter(|index| *index < SOURCES.len())
                 else {
@@ -315,7 +524,7 @@ impl Diff {
         if stride == 2 {
             lines.push(blank());
         }
-        lines.truncate(dialog::bounded_height(size.1, 8));
+        lines.truncate(dialog::bounded_height(size.1, 12));
         Panel {
             x,
             y,
@@ -350,7 +559,7 @@ impl Diff {
             }
             let display = keymap.display(binding);
             let shortcut = match (binding, display.as_str()) {
-                ("", _) => "m",
+                ("m" | "w" | "u" | "y" | "o" | "c" | "< >", _) => binding,
                 ("diff_close", "escape, q") => "q",
                 (_, "") => "-",
                 _ => display.split(", ").next().unwrap_or("-"),
@@ -662,7 +871,18 @@ impl Diff {
                     self.scroll = at.min(max);
                 }
             }
-            Key::Char('m') => {
+            Key::Char(direction @ ('<' | '>')) if self.mode == "turn" => {
+                let turn = if *direction == '<' {
+                    self.turn.saturating_sub(1)
+                } else {
+                    (self.turn + 1).min(self.turns.len().saturating_sub(1))
+                };
+                if turn != self.turn && matches!(self.load, Load::Ready(_)) {
+                    self.turn = turn;
+                    self.show_captured();
+                }
+            }
+            Key::Char(action @ ('y' | 'o' | 'c')) => {
                 let current = if focused {
                     tree.as_ref()
                         .and_then(|tree| tree.get(self.tree_index))
@@ -670,11 +890,36 @@ impl Diff {
                 } else {
                     current_file
                 };
-                if let Some(name) = current.and_then(|index| self.files().get(index)) {
-                    let name = name.name.clone();
-                    if !self.reviewed.remove(&name) {
-                        self.reviewed.insert(name);
+                let Some(file) = current.and_then(|index| self.files().get(index)) else {
+                    return Outcome::Notice("Select a changed file first");
+                };
+                return match action {
+                    'y' if file.patch.is_empty() => {
+                        Outcome::Notice("This file has no patch to copy")
                     }
+                    'y' => Outcome::Copy(file.patch.clone()),
+                    'o' if file.status == "deleted" => {
+                        Outcome::Notice("This file was deleted and cannot be opened")
+                    }
+                    'o' => Outcome::Open(file.name.clone()),
+                    _ => Outcome::Conversation(file.name.clone(), file.origin.clone()),
+                };
+            }
+            Key::Char(action @ ('m' | 'w' | 'u')) => {
+                let current = if focused {
+                    tree.as_ref()
+                        .and_then(|tree| tree.get(self.tree_index))
+                        .and_then(|(_, _, file, _)| *file)
+                } else {
+                    current_file
+                };
+                if let Some(index) = current {
+                    let verdict = match action {
+                        'm' => Some(Verdict::Reviewed),
+                        'w' => Some(Verdict::NeedsWork),
+                        _ => None,
+                    };
+                    self.mark(index, verdict);
                 }
             }
             _ => {}
@@ -716,7 +961,7 @@ impl Diff {
             .iter()
             .zip(texts)
             .map(|(file, lines)| {
-                if self.reviewed.contains(&file.name) {
+                if self.verdict(&file.name) == Some(Verdict::Reviewed) {
                     return None;
                 }
                 crate::highlight::lines(
@@ -858,14 +1103,29 @@ impl Diff {
     ) -> Frame {
         let tree = self.tree_visible(width);
         let mut lines = Vec::new();
-        let label = if self.mode == "branch" {
-            "main branch"
-        } else {
-            "working tree"
+        let label = match self.mode {
+            "branch" => "main branch".to_owned(),
+            "captured" => "captured".to_owned(),
+            "turn" => self.turns.get(self.turn).map_or_else(
+                || "turn".to_owned(),
+                |turn| {
+                    format!(
+                        "turn {}/{} · {}",
+                        self.turn + 1,
+                        self.turns.len(),
+                        terminal::safe(&turn.label)
+                    )
+                },
+            ),
+            _ => "working tree".to_owned(),
         };
         let mut header = vec![
             (1, "Diff".to_owned(), style(TEXT, BACKGROUND, false)),
-            (6, label.to_owned(), style(SUBDUED, BACKGROUND, false)),
+            (
+                6,
+                terminal::trim_cells(&label, width.saturating_sub(18)),
+                style(SUBDUED, BACKGROUND, false),
+            ),
         ];
         if let Load::Ready(files) = &self.load {
             let count = format!(
@@ -913,14 +1173,19 @@ impl Diff {
                 width,
                 vec![(
                     1,
-                    "No changes to show".into(),
+                    match self.mode {
+                        "turn" => "No captured changes in this turn",
+                        "captured" => "No captured changes in this Session",
+                        _ => "No changes to show",
+                    }
+                    .into(),
                     style(SUBDUED, BACKGROUND, false),
                 )],
             )),
             Load::Ready(files) => {
                 let left = if tree { TREE + 1 } else { 0 };
                 let tree_rows = if tree {
-                    tree_rows(files, &self.reviewed, &self.collapsed)
+                    tree_rows(files, &|name| self.mark_state(name), &self.collapsed)
                 } else {
                     Vec::new()
                 };
@@ -977,18 +1242,31 @@ impl Diff {
                         }
                         Some(Row::Header(index)) => {
                             let file = &files[*index];
-                            let reviewed = self.reviewed.contains(&file.name);
+                            let reviewed = self.verdict(&file.name) == Some(Verdict::Reviewed);
                             let fg = |color| if reviewed { SUBDUED } else { color };
                             let add = format!("+{}", file.additions);
                             let del = format!("-{}", file.deletions);
                             let end = width - 1;
                             let del_at = end - del.len();
                             let add_at = del_at - 1 - add.len();
-                            cells.push((
-                                left + 1,
-                                terminal::safe(&file.name),
-                                style(fg(TEXT), BACKGROUND, false),
-                            ));
+                            let mut name = terminal::safe(&file.name);
+                            let mut note = None;
+                            if let Some(state) = self.mark_state(&file.name) {
+                                let (mut label, color) = match state {
+                                    Some(Verdict::Reviewed) => ("Reviewed", ADDED),
+                                    Some(Verdict::NeedsWork) => ("Needs work", REMOVED),
+                                    None => ("File changed since review · mark retired.", NUMBER),
+                                };
+                                if add_at < left + 19 + terminal::cell_width(label) {
+                                    label = "Mark retired";
+                                }
+                                let at = add_at.saturating_sub(terminal::cell_width(label) + 2);
+                                name = terminal::trim_cells(&name, at.saturating_sub(left + 2));
+                                note =
+                                    Some((at, label.to_owned(), style(color, BACKGROUND, false)));
+                            }
+                            cells.push((left + 1, name, style(fg(TEXT), BACKGROUND, false)));
+                            cells.extend(note);
                             cells.push((add_at, add, style(fg(ADDED), BACKGROUND, false)));
                             cells.push((del_at, del, style(fg(REMOVED), BACKGROUND, false)));
                         }
@@ -1067,12 +1345,14 @@ impl Diff {
                     },
                 )
             },
+            ("m".into(), "mark reviewed"),
+            ("w".into(), "needs work"),
+            ("u".into(), "undo"),
             (display("diff_next_file"), "next file"),
             (display("diff_next_hunk"), "next hunk"),
             (display("diff_previous_hunk"), "previous hunk"),
             (display("diff_previous_file"), "previous file"),
             (display("diff_switch_source"), "switch source"),
-            ("m".into(), "mark reviewed"),
             (display("diff_help"), "all"),
         ];
         let mut cells = Vec::new();
@@ -1095,7 +1375,30 @@ impl Diff {
             at += span + 2;
         }
         lines.push(row(width, cells));
-        lines.push(row(width, Vec::new()));
+        let mut actions = vec![
+            ("y", "copy patch"),
+            ("o", "open file"),
+            ("c", "open conversation"),
+        ];
+        if self.mode == "turn" {
+            actions.push(("< >", "turn"));
+        }
+        let mut cells = Vec::new();
+        let mut at = 1;
+        for (key, title) in actions {
+            let span = key.len() + 1 + title.len();
+            if at + span > width {
+                break;
+            }
+            cells.push((at, key.to_owned(), style(TEXT, BACKGROUND, false)));
+            cells.push((
+                at + key.len() + 1,
+                title.to_owned(),
+                style(SUBDUED, BACKGROUND, false),
+            ));
+            at += span + 2;
+        }
+        lines.push(row(width, cells));
         while lines.len() < height {
             lines.push(row(width, Vec::new()));
         }
@@ -1365,7 +1668,7 @@ fn visible_tree(files: &[File], collapsed: &BTreeSet<usize>) -> Vec<TreeRow> {
 
 fn tree_rows(
     files: &[File],
-    reviewed: &BTreeSet<String>,
+    mark: &dyn Fn(&str) -> Option<Option<Verdict>>,
     collapsed: &BTreeSet<usize>,
 ) -> Vec<(Cells, String)> {
     let flat = visible_tree(files, collapsed);
@@ -1407,7 +1710,8 @@ fn tree_rows(
             let prefix = format!("{indentation}{branch}{marker}");
             let at = prefix.chars().count();
             let file = file.map(|index| &files[index]);
-            let faded = directory || file.is_some_and(|file| reviewed.contains(&file.name));
+            let state = file.and_then(|file| mark(&file.name));
+            let faded = directory || state == Some(Some(Verdict::Reviewed));
             let status = file.map_or(String::new(), |file| {
                 let marker = match file.status.as_str() {
                     "added" => "A",
@@ -1415,10 +1719,11 @@ fn tree_rows(
                     "modified" => "M",
                     _ => "?",
                 };
-                let check = if reviewed.contains(&file.name) {
-                    "✓"
-                } else {
-                    " "
+                let check = match state {
+                    Some(Some(Verdict::Reviewed)) => "✓",
+                    Some(Some(Verdict::NeedsWork)) => "!",
+                    Some(None) => "~",
+                    None => " ",
                 };
                 format!("{check}{marker}")
             });
@@ -1494,6 +1799,119 @@ mod tests {
             .iter()
             .map(|line| line.text.trim_end().to_owned())
             .collect()
+    }
+
+    fn captured_groups() -> Value {
+        json!({"data": [
+            {"path": "one.txt", "placementMessageID": "msg_a", "status": "created", "additions": 1, "deletions": 0, "files": [{"diff": "--- a/one.txt\n+++ b/one.txt\n@@ -0,0 +1 @@\n+one"}]},
+            {"path": "two.txt", "placementMessageID": "msg_b", "status": "modified", "additions": 1, "deletions": 1, "files": [{"diff": "@@ -1 +1 @@\n-old\n+two"}]},
+        ]})
+    }
+
+    #[test]
+    fn diff_sources_are_turn_working_branch_and_captured_with_their_own_empty_states() {
+        let size = (110, 50);
+        let mut diff = Diff::new();
+        diff.turns = [
+            ("msg_a", "Add one"),
+            ("msg_b", "Change two"),
+            ("msg_c", "Only talk"),
+        ]
+        .into_iter()
+        .map(|(id, label)| Turn {
+            id: id.into(),
+            label: label.into(),
+            messages: BTreeSet::from([id.to_owned()]),
+        })
+        .collect();
+        diff.turn = 1;
+        diff.loaded(Ok(json!({"data": []})));
+        let shown = |diff: &Diff| text(&diff.render(size, DEFAULT)).join("\n");
+
+        diff.key(&Key::Char('d'), size);
+        let picker = shown(&diff);
+        let order = ["This turn", "Working tree", "Main branch", "Captured"]
+            .map(|label| picker.find(label).unwrap());
+        assert!(order.is_sorted(), "{picker}");
+        diff.key(&Key::Up, size);
+        assert!(matches!(diff.key(&Key::Enter, size), Outcome::Reload));
+        assert_eq!(diff.mode, "turn");
+        diff.loaded(Ok(captured_groups()));
+        let turn = shown(&diff);
+        assert!(
+            turn.contains("Diff turn 2/3 · Change two")
+                && turn.contains("two.txt")
+                && !turn.contains("one.txt"),
+            "{turn}"
+        );
+        diff.key(&Key::Char('<'), size);
+        let first = shown(&diff);
+        assert!(
+            first.contains("turn 1/3 · Add one")
+                && first.contains("one.txt")
+                && !first.contains("two.txt"),
+            "{first}"
+        );
+        diff.key(&Key::Char('>'), size);
+        diff.key(&Key::Char('>'), size);
+        let empty = shown(&diff);
+        assert!(
+            empty.contains("turn 3/3 · Only talk")
+                && empty.contains("No captured changes in this turn"),
+            "{empty}"
+        );
+
+        diff.key(&Key::Char('d'), size);
+        for _ in 0..3 {
+            diff.key(&Key::Down, size);
+        }
+        assert!(matches!(diff.key(&Key::Enter, size), Outcome::Reload));
+        assert_eq!(diff.mode, "captured");
+        diff.loaded(Ok(captured_groups()));
+        let captured = shown(&diff);
+        assert!(
+            captured.contains("Diff captured")
+                && captured.contains("2 files")
+                && captured.contains("one.txt")
+                && captured.contains("two.txt"),
+            "{captured}"
+        );
+        diff.loaded(Ok(json!({"data": []})));
+        let none = shown(&diff);
+        assert!(
+            none.contains("No captured changes in this Session"),
+            "{none}"
+        );
+    }
+
+    #[test]
+    fn diff_actions_copy_open_and_trace_the_selected_file() {
+        let size = (110, 50);
+        let mut diff = Diff::configured(false, false, Some(false));
+        diff.mode = "captured";
+        diff.loaded(Ok(json!({"data": [captured_groups()["data"][1]]})));
+        let footer = text(&diff.render(size, DEFAULT)).join("\n");
+        assert!(
+            footer.contains("y copy patch  o open file  c open conversation"),
+            "{footer}"
+        );
+        assert!(matches!(
+            diff.key(&Key::Char('y'), size),
+            Outcome::Copy(patch) if patch == "@@ -1 +1 @@\n-old\n+two\n"
+        ));
+        assert!(matches!(
+            diff.key(&Key::Char('o'), size),
+            Outcome::Open(path) if path == "two.txt"
+        ));
+        assert!(matches!(
+            diff.key(&Key::Char('c'), size),
+            Outcome::Conversation(path, Some(origin)) if path == "two.txt" && origin == "msg_b"
+        ));
+        diff.loaded(Ok(json!({"data": []})));
+        assert!(matches!(
+            diff.key(&Key::Char('y'), size),
+            Outcome::Notice("Select a changed file first")
+        ));
     }
 
     #[test]
@@ -1775,6 +2193,58 @@ mod tests {
             matches!(diff.key(&Key::Char('s'), size), Outcome::Preference("single", value) if value == false)
         );
         assert!(has(&diff, "src/a.ts") && has(&diff, "src/b.ts"));
+    }
+
+    #[test]
+    fn review_marks_bind_to_the_shown_revision_reject_repeats_and_undo() {
+        for size in [(110, 24), (80, 24)] {
+            let change = |patch: &str| {
+                Ok(json!({"data": [
+                    {"file": "a.txt", "patch": patch, "additions": 1, "deletions": 1, "status": "modified"},
+                ]}))
+            };
+            let header = |diff: &Diff| {
+                text(&diff.render(size, DEFAULT))
+                    .into_iter()
+                    .find(|row| row.contains("a.txt") && row.contains("+1 -1"))
+                    .unwrap_or_else(|| panic!("{size:?}: header"))
+            };
+            let mut diff = Diff::configured(false, false, Some(false));
+            diff.loaded(change("@@ -1 +1 @@\n-one\n+two\n"));
+            diff.key(&Key::Char('w'), size);
+            assert!(header(&diff).contains("Needs work"));
+            diff.key(&Key::Char('m'), size);
+            assert!(
+                header(&diff).contains("Needs work"),
+                "a second decision is refused"
+            );
+            diff.key(&Key::Char('u'), size);
+            assert!(!header(&diff).contains("Needs work"));
+            diff.key(&Key::Char('m'), size);
+            diff.key(&Key::Char('m'), size);
+            assert!(
+                header(&diff).contains("Reviewed"),
+                "a repeated submission keeps the mark"
+            );
+            diff.loaded(change("@@ -1 +1 @@\n-one\n+two\n"));
+            assert!(
+                header(&diff).contains("Reviewed"),
+                "same revision keeps the mark"
+            );
+            diff.loaded(change("@@ -1 +1 @@\n-one\n+three\n"));
+            assert!(header(&diff).contains("File changed since review · mark retired."));
+            diff.loaded(change("@@ -1 +1 @@\n-one\n+two\n"));
+            assert!(
+                header(&diff).contains("File changed since review"),
+                "a retired mark stays retired"
+            );
+            diff.key(&Key::Char('m'), size);
+            assert!(header(&diff).contains("Reviewed"));
+            diff.loaded(change(""));
+            assert!(!header(&diff).contains("Reviewed"), "no revision, no mark");
+            diff.key(&Key::Char('m'), size);
+            assert!(!header(&diff).contains("Reviewed"));
+        }
     }
 
     #[test]

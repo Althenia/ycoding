@@ -53,8 +53,11 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     dispatcher.handle("telemetry.list", crate::telemetry::list)?;
     dispatcher.handle("telemetry.consent.get", crate::telemetry::consent_get)?;
     dispatcher.handle("telemetry.consent.set", crate::telemetry::consent_set)?;
+    dispatcher.handle("update.get", crate::update_state::get)?;
     dispatcher.handle("keepAwake.get", crate::keep_awake::get)?;
     dispatcher.handle("keepAwake.set", crate::keep_awake::set)?;
+    dispatcher.handle("integration.switches.get", crate::integration_switches::get)?;
+    dispatcher.handle("integration.switches.set", crate::integration_switches::set)?;
     dispatcher.handle("autonomyDefaults.get", crate::autonomy_defaults::get)?;
     dispatcher.handle("autonomyDefaults.set", crate::autonomy_defaults::set)?;
     crate::connector::operations::register(&mut dispatcher)?;

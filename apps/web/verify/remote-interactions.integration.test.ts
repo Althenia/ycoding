@@ -183,7 +183,8 @@ describe("remote and public product interactions", () => {
       expect(await enrollment.evaluate(`document.body.innerText.includes('Enrollment code (shown once)')`)).toBe(true)
       await enrollment.evaluate(`[...document.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Hide')?.click()`)
       expect(await enrollment.evaluate(`document.body.innerText.includes('Enrollment code (shown once)')`)).toBe(false)
-      await enrollment.evaluate(`[...document.querySelectorAll('button')].find(button => button.textContent?.includes('Create enrollment code'))?.click()`)
+      await enrollment.evaluate(`[...document.querySelectorAll('button')].find(button => button.textContent?.includes('Replace enrollment code'))?.click()`)
+      await Bun.sleep(100)
       expect(await enrollment.evaluate(`document.body.innerText.includes('Enrollment code (shown once)')`)).toBe(true)
     } finally { await enrollment.close() }
 

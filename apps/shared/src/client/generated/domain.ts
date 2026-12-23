@@ -2240,6 +2240,10 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "3": "auto",
     "4": "approve_for_me",
   },
+  "ycoding.v5.AutonomyDefaults_Execution": {
+    "1": "sandboxed",
+    "2": "full_access",
+  },
   "ycoding.v5.browser_action_Request_payload_actionValue1_type": {
     "1": "navigate",
   },
@@ -2699,6 +2703,8 @@ export const enumLabels: Readonly<Record<string, Readonly<Record<number, string>
     "130": "session.interaction.control",
     "131": "session.interaction.capabilities",
     "132": "session.pending.edit",
+    "133": "coordination.recipients.get",
+    "134": "coordination.recipients.set",
   },
   "ycoding.v5.Telemetry_RequestSample_outcome": {
     "1": "ok",

@@ -89,6 +89,7 @@ pub(crate) fn open(app: &mut App) -> Option<Op> {
 }
 
 pub(crate) fn open_conflict(app: &mut App) -> Option<Op> {
+    app.id.as_ref()?;
     open_mode(app, true)
 }
 
@@ -103,7 +104,7 @@ fn open_mode(app: &mut App, resolving: bool) -> Option<Op> {
 }
 
 fn request(app: &mut App, resolution: Option<[String; 2]>) -> Option<Op> {
-    let session = app.id.clone()?;
+    let session = app.id.clone().unwrap_or_default();
     app.skills.serial = app.skills.serial.wrapping_add(1);
     Some(Op {
         session,
@@ -436,12 +437,18 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
             }
         };
     }
-    let skills = wire::read(
-        client,
-        "session.skills",
-        Scope::Session(op.session.clone()),
-        json!({"params":{"sessionID":op.session}}),
-    );
+    let skills = async {
+        if op.session.is_empty() {
+            return Ok(json!({"data":[]}));
+        }
+        wire::read(
+            client,
+            "session.skills",
+            Scope::Session(op.session.clone()),
+            json!({"params":{"sessionID":op.session}}),
+        )
+        .await
+    };
     let inventory = wire::read(
         client,
         "skill.list",
@@ -452,13 +459,18 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
     let directory = crate::settings::Settings::path_from(|name| std::env::var_os(name))
         .and_then(|file| file.parent().map(Path::to_path_buf));
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    let sessionless = op.session.is_empty();
+    let mut unread = None;
     let (scopes, catalog) = match inventory {
         Ok(value) => {
             let scopes = scopes(&value, home.as_deref(), directory.as_deref());
             let catalog = decode_catalog(&value, &scopes);
             (scopes, catalog)
         }
-        Err(_) => (Vec::new(), Vec::new()),
+        Err(error) => {
+            unread = sessionless.then(|| error.to_string());
+            (Vec::new(), Vec::new())
+        }
     };
     Outcome {
         session: op.session,
@@ -472,7 +484,8 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
                     .as_array_mut()
                     .map(std::mem::take)
                     .ok_or_else(|| "Invalid session skills".to_owned())
-            }),
+            })
+            .and_then(|skills| unread.map_or(Ok(skills), Err)),
         scopes,
         catalog,
     }
@@ -583,7 +596,7 @@ fn scopes(value: &Value, home: Option<&Path>, config: Option<&Path>) -> Vec<(Str
 }
 
 pub(crate) fn apply(app: &mut App, outcome: Outcome) {
-    if app.id.as_ref() != Some(&outcome.session)
+    if app.id.as_deref().unwrap_or_default() != outcome.session
         || app.skills.serial != outcome.serial
         || app.backend_epoch() != outcome.epoch
     {
@@ -1287,6 +1300,23 @@ mod tests {
         app.press(Key::Escape, size);
         assert!(!engaged(&app));
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn installed_skills_can_be_inspected_without_a_session() {
+        let mut app = App::new(
+            Location {
+                directory: "/tmp/ycoding/skills".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Home,
+        );
+        assert!(open(&mut app).is_some());
+        settle(&mut app, Vec::new(), Vec::new());
+        assert!(dialog_open(&app));
+        assert!(panel_for(&app, (80, 24)).is_some());
+        reset(&mut app);
+        assert!(open_conflict(&mut app).is_none());
     }
 
     #[test]

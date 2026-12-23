@@ -427,6 +427,11 @@ pub(super) fn settings() -> State {
         revision: 1,
         value: ui::BackendSettings {
             source: ui::ModelSource::Directory(None),
+            round_trip_ms: Some(12),
+            switches: Read::Ready(ui::IntegrationSwitches {
+                plugins: true,
+                mcp_servers: true,
+            }),
             keep_awake: Read::Ready(ui::KeepAwake {
                 state: "off".into(),
                 manual: Some(false),

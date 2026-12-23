@@ -247,10 +247,10 @@ fn disabling_the_skill_plugin_removes_only_bundled_skills() {
             .collect::<Vec<_>>(),
         [
             "ycoding",
-            "report",
             "chatgpt-connectors",
             "browser-use",
-            "computer-use"
+            "computer-use",
+            "report"
         ]
     );
 }

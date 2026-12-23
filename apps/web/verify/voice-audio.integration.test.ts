@@ -23,8 +23,8 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   throw new Error("Voice fixture did not start")
-})
-afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
+}, 60_000)
+afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited }, 30_000)
 
 async function capture(page: Page, name: string) {
   if (!captures) return
@@ -439,5 +439,65 @@ test("screen 30 preserves unsaved persona and cue Off across initial runtime att
     expect(await pressedState("Persona", "Direct")).toBe("true")
     expect(await pressedState("Live Control sounds", "Off")).toBe("false")
     expect(await pressedState("Live Control sounds", "Glass")).toBe("true")
+  } finally { await page.close() }
+}, 30_000)
+
+test("screen 30 restores the earlier persona and sound cue after a saved change and a reload", async () => {
+  const page = await browser!.openPage()
+  const address = url + "?surface=page"
+  const button = (group: string, text: string) => `[...document.querySelector('[role="group"][aria-label="${group}"]').querySelectorAll('button')].find(element => element.textContent.trim() === '${text}')`
+  const chosen = () => page.evaluate(`[${button("Persona", "Direct")}, ${button("Persona", "Coach")}, ${button("Live Control sounds", "Glass")}, ${button("Live Control sounds", "Felt")}].map(element => element.getAttribute('aria-pressed')).join()`)
+  const load = async () => {
+    await page.navigate(address)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.voice-page [role="group"][aria-label="Persona"]') !== null`); attempt++) await Bun.sleep(25)
+  }
+  const choose = async (persona: string, cue: string) => {
+    await page.evaluate(`${button("Persona", persona)}.click(); ${button("Live Control sounds", cue)}.click()`)
+    await page.evaluate(`[...document.querySelectorAll('.voice-page__actions-group button.voice-page__btn--primary')].find(element => element.getClientRects().length).click()`)
+  }
+  try {
+    await page.setViewport(1440, 900)
+    await load()
+    await page.evaluate(`localStorage.clear()`)
+    await load()
+    await choose("Coach", "Felt")
+    await load()
+    expect(await chosen()).toBe("false,true,false,true")
+    await choose("Direct", "Glass")
+    await load()
+    expect(await chosen()).toBe("true,false,true,false")
+  } finally { await page.close() }
+}, 30_000)
+
+test("screen 30 keeps unsaved persona, cue and source when the same machine reconnects and loads another machine's own", async () => {
+  const page = await browser!.openPage()
+  const address = url + "?surface=page&initialRuntime=rt-1"
+  const button = (group: string, text: string) => `[...document.querySelector('[role="group"][aria-label="${group}"]').querySelectorAll('button')].find(element => element.textContent.trim() === '${text}')`
+  const chosen = () => page.evaluate(`[${button("Persona", "Coach")}, ${button("Live Control sounds", "Felt")}].map(element => element.getAttribute('aria-pressed')).join()`)
+  const device = `[...document.querySelectorAll('.voice-page button')].find(element => element.textContent.trim().startsWith('On this device'))`
+  try {
+    await page.setViewport(1440, 900)
+    await page.navigate(address)
+    await page.evaluate(`localStorage.clear()`)
+    await page.navigate(address)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`typeof window.voiceConnectionDrop === 'function' && document.querySelector('.voice-page') !== null`); attempt++) await Bun.sleep(25)
+    await page.evaluate(`${button("Persona", "Coach")}.click(); ${button("Live Control sounds", "Felt")}.click(); ${device}.click()`)
+    await page.evaluate(`window.voiceConnectionDrop()`)
+    await Bun.sleep(50)
+    expect(await chosen()).toBe("true,true")
+    await page.evaluate(`window.voiceConnectionSet("fixture:1b", "rt-1")`)
+    await Bun.sleep(50)
+    expect(await chosen()).toBe("true,true")
+    expect(await page.evaluate(`${device}.getAttribute('aria-pressed') ?? ${device}.getAttribute('aria-selected') ?? ${device}.getAttribute('aria-checked')`)).toBe("true")
+    await page.evaluate(`[...document.querySelectorAll('.voice-page__actions-group button.voice-page__btn--primary')].find(element => element.getClientRects().length).click()`)
+    expect(await page.evaluate(`(({ persona, cue, source }) => [persona, cue, source].join())(window.voiceSaved())`)).toBe("coach,felt,device")
+
+    await page.evaluate(`window.voiceConnectionDrop()`)
+    await page.evaluate(`window.voiceConnectionSet("fixture:2", "rt-2")`)
+    await Bun.sleep(50)
+    expect(await chosen()).toBe("false,false")
+    await page.evaluate(`window.voiceConnectionSet("fixture:1c", "rt-1")`)
+    await Bun.sleep(50)
+    expect(await chosen()).toBe("true,true")
   } finally { await page.close() }
 }, 30_000)

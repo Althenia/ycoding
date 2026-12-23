@@ -5,11 +5,12 @@ pub(crate) const VERSION: &str = match option_env!("YCODING_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 pub(crate) const USAGE: &str = "\
-Usage: ycoding-tui [--server <url> | --standalone] [-c | -s <session>] [--workspace <id>] [directory]
+Usage: ycoding-tui [--server <url> | --standalone | --managed] [-c | -s <session>] [--workspace <id>] [directory]
 
 Options:
   --server <url>     Connect only to this endpoint (YCODING_PASSWORD if needed)
   --standalone       Own a private sibling runtime for this terminal
+  --managed          Use the managed local backend, ignoring the saved choice
   -c, --continue     Open the most recent root Session in this Location
   -s, --session      Open a specific Session in its saved Location
   --workspace <id>   Select a workspace within the Location
@@ -29,6 +30,8 @@ enum Mode {
     Managed,
     Explicit(String),
     Private,
+    Local,
+    Saved(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,6 +49,18 @@ pub(crate) enum Invocation {
 }
 
 impl Arguments {
+    pub(crate) fn with_saved(mut self, settings: &crate::settings::Settings) -> Self {
+        use crate::controls::backend::{self, Choice};
+        if self.mode == Mode::Managed {
+            self.mode = match backend::saved(settings) {
+                Choice::Managed => Mode::Managed,
+                Choice::Private => Mode::Private,
+                Choice::Machine(url) => Mode::Saved(url),
+            };
+        }
+        self
+    }
+
     #[cfg(unix)]
     pub(crate) fn operator(server: Option<String>, standalone: bool) -> Self {
         Self {
@@ -81,6 +96,12 @@ impl Arguments {
                     .action(ArgAction::SetTrue),
             )
             .arg(
+                Arg::new("managed")
+                    .long("managed")
+                    .action(ArgAction::SetTrue)
+                    .conflicts_with_all(["server", "standalone"]),
+            )
+            .arg(
                 Arg::new("continue")
                     .short('c')
                     .long("continue")
@@ -109,6 +130,8 @@ impl Arguments {
             Mode::Explicit(server.clone())
         } else if matches.get_flag("standalone") {
             Mode::Private
+        } else if matches.get_flag("managed") {
+            Mode::Local
         } else {
             Mode::Managed
         };
@@ -135,6 +158,7 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 pub(crate) enum Target {
     Explicit(ycoding_client::Endpoint, bool),
+    Saved(ycoding_client::Endpoint, bool, String),
     #[cfg(unix)]
     Managed(unix::Managed),
     #[cfg(unix)]
@@ -192,12 +216,12 @@ impl Arguments {
 
 impl Target {
     pub(crate) fn is_remote(&self) -> bool {
-        matches!(self, Self::Explicit(_, true))
+        matches!(self, Self::Explicit(_, true) | Self::Saved(_, true, _))
     }
 
     pub(crate) fn frontend_package_cache(&self) -> Option<std::path::PathBuf> {
         use std::path::PathBuf;
-        if matches!(self, Self::Explicit(_, _)) {
+        if matches!(self, Self::Explicit(_, _) | Self::Saved(..)) {
             return None;
         }
         if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
@@ -224,8 +248,12 @@ impl Target {
             _ = shutdown.as_mut().fuse() => return Ok(None),
             () = std::future::ready(()).fuse() => {},
         }
+        let saved = match &options.mode {
+            Mode::Saved(url) => Some(url.clone()),
+            _ => None,
+        };
         let target = match options.mode {
-            Mode::Explicit(url) => {
+            Mode::Explicit(url) | Mode::Saved(url) => {
                 let remote = url::Url::parse(&url).ok().is_some_and(|parsed| {
                     !matches!(
                         parsed.host(),
@@ -254,10 +282,13 @@ impl Target {
                 } else {
                     endpoint
                 };
-                Self::Explicit(endpoint, remote)
+                match saved {
+                    Some(url) => Self::Saved(endpoint, remote, url),
+                    None => Self::Explicit(endpoint, remote),
+                }
             }
             #[cfg(unix)]
-            Mode::Managed => {
+            Mode::Managed | Mode::Local => {
                 select_biased! {
                     _ = shutdown.as_mut().fuse() => return Ok(None),
                     managed = unix::Managed::resolve().fuse() => Self::Managed(managed?),
@@ -273,17 +304,33 @@ impl Target {
                 Self::Private(Box::new(private))
             }
             #[cfg(not(unix))]
-            Mode::Managed | Mode::Private => {
+            Mode::Managed | Mode::Local | Mode::Private => {
                 return Err(io::Error::other(
                     "a local runtime needs macOS or Linux; connect to a remote runtime with --server <url>",
                 ));
             }
         };
+        crate::controls::backend::started(target.backend());
         Ok(Some((target, location, options.selection)))
+    }
+
+    fn backend(&self) -> String {
+        match self {
+            Self::Saved(_, _, url) => url.clone(),
+            Self::Explicit(_, false) => "Local server given with --server".into(),
+            Self::Explicit(_, true) => "Remote server given with --server".into(),
+            #[cfg(unix)]
+            Self::Managed(_) => crate::controls::backend::MANAGED.into(),
+            #[cfg(unix)]
+            Self::Private(_) => crate::controls::backend::PRIVATE.into(),
+        }
     }
 
     pub(crate) async fn connect(&mut self) -> io::Result<ycoding_client::Client> {
         match self {
+            Self::Saved(endpoint, _, url) => connect(endpoint.clone())
+                .await
+                .map_err(|error| unreachable_machine(url, client_error(error))),
             Self::Explicit(endpoint, _) => connect(endpoint.clone()).await.map_err(client_error),
             #[cfg(unix)]
             Self::Managed(managed) => managed.connect().await,
@@ -296,6 +343,7 @@ impl Target {
         match self {
             #[cfg(unix)]
             Self::Managed(_) | Self::Private(_) => false,
+            Self::Saved(..) => false,
             Self::Explicit(_, _) => {
                 matches!(
                     error.kind(),
@@ -314,6 +362,15 @@ impl Target {
         }
         Ok(())
     }
+}
+
+fn unreachable_machine(url: &str, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!(
+            "The saved machine {url} is unreachable: {error}. YCoding did not switch to another backend. Run `ycoding --managed` to use the managed local backend."
+        ),
+    )
 }
 
 fn explicit_password() -> Option<String> {
@@ -1746,7 +1803,7 @@ mod unix {
 
             let stale_value = serde_json::json!({
                 "id": "stale-incumbent",
-                "version": "0.1.0",
+                "version": format!("{VERSION}-stale"),
                 "pid": 101,
                 "url": "http://127.0.0.1:1",
                 "password": "synthetic"
@@ -2262,7 +2319,8 @@ mod unix {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arguments, Invocation, Mode, Selection};
+    use super::{Arguments, Invocation, Mode, Selection, Target, unreachable_machine};
+    use std::io;
 
     #[test]
     fn reconnect_rejects_terminal_handshake_failures_but_not_link_loss() {
@@ -2327,6 +2385,44 @@ mod tests {
             panic!("directory argument")
         };
         assert_eq!(options.directory, Some(directory));
+    }
+
+    #[test]
+    fn a_saved_machine_applies_only_without_flags_and_says_when_unreachable() {
+        let settings = crate::settings::Settings::with(serde_json::json!({
+            "backend": {"machines": ["https://box.example"], "use": "https://box.example"}
+        }));
+        let mode = |args: &[&str]| {
+            let Ok(Invocation::Run(options)) =
+                Arguments::parse(args.iter().map(|arg| (*arg).into()))
+            else {
+                panic!("run arguments")
+            };
+            options.with_saved(&settings).mode
+        };
+        assert_eq!(mode(&[]), Mode::Saved("https://box.example".into()));
+        assert_eq!(mode(&["--managed"]), Mode::Local);
+        assert_eq!(mode(&["--standalone"]), Mode::Private);
+        assert_eq!(
+            mode(&["--server", "https://other.example"]),
+            Mode::Explicit("https://other.example".into())
+        );
+        let saved = Target::Saved(
+            ycoding_client::Endpoint::explicit("https://box.example", None).unwrap(),
+            true,
+            "https://box.example".into(),
+        );
+        let error = io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "health connection refused",
+        );
+        assert!(!saved.retry_initial_connect(&error));
+        let message = unreachable_machine("https://box.example", error).to_string();
+        assert!(
+            message.contains("https://box.example is unreachable"),
+            "{message}"
+        );
+        assert!(message.contains("did not switch"), "{message}");
     }
 
     #[test]

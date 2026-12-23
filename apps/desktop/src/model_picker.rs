@@ -460,7 +460,10 @@ mod tests {
             choice(model, Some("Work"))
         );
         assert!(!needs_profile(model, &choice(model, Some("Home"))));
-        assert!(rows(&items, &restored, " HOME ").is_empty());
+        let named = rows(&items, &restored, " HOME ");
+        assert_eq!(named.len(), 2);
+        assert!(named.iter().all(|row| row.recent.is_none()));
+        assert!(rows(&items, &restored, "homework").is_empty());
         assert_eq!(rows(&items, &restored, "model").len(), 1);
         assert_eq!(context(listed[0].item, None), "128,512 tokens");
     }

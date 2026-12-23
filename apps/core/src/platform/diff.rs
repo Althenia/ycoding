@@ -216,16 +216,44 @@ fn tokenize_lines(text: &str) -> Vec<String> {
     lines
 }
 
+const MAX_EDIT_DISTANCE: usize = 2000;
+
 fn line_edits<'a>(old: &'a [String], new: &'a [String]) -> Vec<(char, &'a str)> {
+    shortest_edits(old, new).unwrap_or_else(|| replaced_middle(old, new))
+}
+
+fn replaced_middle<'a>(old: &'a [String], new: &'a [String]) -> Vec<(char, &'a str)> {
+    let start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let end = old[start..]
+        .iter()
+        .rev()
+        .zip(new[start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let marked = |marker: char| move |line: &'a String| (marker, line.as_str());
+    old[..start]
+        .iter()
+        .map(marked(' '))
+        .chain(old[start..old.len() - end].iter().map(marked('-')))
+        .chain(new[start..new.len() - end].iter().map(marked('+')))
+        .chain(old[old.len() - end..].iter().map(marked(' ')))
+        .collect()
+}
+
+fn shortest_edits<'a>(old: &'a [String], new: &'a [String]) -> Option<Vec<(char, &'a str)>> {
     let max = old.len() + new.len();
     if max == 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    let offset = max as isize;
-    let mut frontier = vec![0isize; max * 2 + 1];
+    let limit = max.min(MAX_EDIT_DISTANCE);
+    if old.len().abs_diff(new.len()) > limit {
+        return None;
+    }
+    let offset = limit as isize + 1;
+    let mut frontier = vec![0isize; limit * 2 + 3];
     let mut trace = Vec::new();
-    let mut distance = 0;
-    'search: for d in 0..=max as isize {
+    let mut distance = None;
+    'search: for d in 0..=limit as isize {
         for diagonal in (-d..=d).step_by(2) {
             let index = (offset + diagonal) as usize;
             let mut x =
@@ -244,28 +272,28 @@ fn line_edits<'a>(old: &'a [String], new: &'a [String]) -> Vec<(char, &'a str)> 
             }
             frontier[index] = x;
             if x >= old.len() as isize && y >= new.len() as isize {
-                trace.push(frontier.clone());
-                distance = d as usize;
+                distance = Some(d as usize);
                 break 'search;
             }
         }
-        trace.push(frontier.clone());
+        trace.push(frontier[(offset - d) as usize..=(offset + d) as usize].to_vec());
     }
+    let distance = distance?;
     let mut x = old.len() as isize;
     let mut y = new.len() as isize;
     let mut edits = Vec::new();
     for d in (1..=distance).rev() {
         let diagonal = x - y;
         let previous = &trace[d - 1];
-        let index = (offset + diagonal) as usize;
+        let at = |k: isize| previous[(d as isize - 1 + k) as usize];
         let previous_diagonal = if diagonal == -(d as isize)
-            || (diagonal != d as isize && previous[index - 1] < previous[index + 1])
+            || (diagonal != d as isize && at(diagonal - 1) < at(diagonal + 1))
         {
             diagonal + 1
         } else {
             diagonal - 1
         };
-        let previous_x = previous[(offset + previous_diagonal) as usize];
+        let previous_x = at(previous_diagonal);
         let previous_y = previous_x - previous_diagonal;
         while x > previous_x && y > previous_y {
             edits.push((' ', old[(x - 1) as usize].as_str()));
@@ -294,5 +322,5 @@ fn line_edits<'a>(old: &'a [String], new: &'a [String]) -> Vec<(char, &'a str)> 
         y -= 1;
     }
     edits.reverse();
-    edits
+    Some(edits)
 }

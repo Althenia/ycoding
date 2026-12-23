@@ -5,7 +5,7 @@ import { Modal } from "../../ui/modal"
 import type { ModelOption } from "../catalog"
 import type { ModelRefView } from "../projection"
 import { modelEffortNotice } from "../view-model"
-import { defaultVariantForModel, effortLabel, effortLevel, footerModelName, modelSelection, modelSpeeds, orderedModelOptions, orderedVariants, pickModelOption, profileForModel, switchModelSpeed, variantsForModel, type ModelSpeed } from "./composer-logic"
+import { autoModelLabel, defaultVariantForModel, effortLabel, effortLevel, footerModelName, modelSelection, modelSpeeds, orderedModelOptions, orderedVariants, pickModelOption, profileForModel, switchModelSpeed, variantsForModel, type ModelSpeed } from "./composer-logic"
 
 const sparkles = [
   { x: 6, y: 34, delay: 0, size: 2 }, { x: 13, y: 66, delay: 0.7, size: 1.5 }, { x: 21, y: 28, delay: 1.3, size: 2.5 },
@@ -16,7 +16,7 @@ const sparkles = [
 
 const speedDescription = { standard: "Regular request routing", fast: "Faster request routing", ultrafast: "Fastest offered routing" } as const
 
-export function ModelControl(props: { readonly models: readonly ModelOption[]; readonly selected?: ModelRefView; readonly selectionKey?: string; readonly recent?: readonly ModelRefView[]; readonly disabled?: boolean; readonly pending?: boolean; readonly rememberedVariant?: (model: ModelOption, profile?: string) => string | undefined; readonly onChange: (model: ModelRefView) => void }) {
+export function ModelControl(props: { readonly models: readonly ModelOption[]; readonly selected?: ModelRefView; readonly selectionKey?: string; readonly recent?: readonly ModelRefView[]; readonly disabled?: boolean; readonly pending?: boolean; readonly auto?: { readonly active: boolean; readonly using?: ModelRefView; readonly choose: () => void }; readonly rememberedVariant?: (model: ModelOption, profile?: string) => string | undefined; readonly onChange: (model: ModelRefView) => void }) {
   const [view, setView] = createSignal<"models" | "settings" | "settings-models" | "profile" | "speed">()
   const [query, setQuery] = createSignal("")
   const [active, setActive] = createSignal<string>()
@@ -32,7 +32,8 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
   const option = createMemo(() => props.models.find((item) => item.providerID === selected()?.providerID && item.id === selected()?.id))
   const speeds = createMemo(() => modelSpeeds(props.models, selected()))
   const displayOption = () => speeds()?.base ?? option()
-  const name = () => footerModelName(props.selected, displayOption())
+  const autoLabel = () => autoModelLabel(props.models, props.auto?.using)
+  const name = () => props.auto?.active ? autoLabel() : footerModelName(props.selected, displayOption())
   const stops = () => orderedVariants(variantsForModel(option(), selected()?.profile))
   const selectedIndex = () => {
     const variant = selected()?.variant
@@ -54,7 +55,10 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
   })
   const rowKey = (item: ModelOption & { readonly recentSelection?: ModelRefView }) => JSON.stringify([item.providerID, item.id, modelProfile(item), item.recentSelection?.id, item.recentSelection?.variant])
   const activeIndex = createMemo(() => models().findIndex(item => rowKey(item) === active()))
+  const autoShown = () => props.auto !== undefined && "auto".includes(query().trim().toLowerCase())
+  const autoActive = () => autoShown() && active() === "auto"
   const highlight = (index: number) => {
+    if (index < 0) return setActive("auto")
     const item = models()[index]
     setActive(item && rowKey(item))
   }
@@ -102,7 +106,7 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
   }
   const openModels = (invoker?: HTMLButtonElement) => {
     settingsInvoker = invoker
-    highlight(0)
+    highlight(props.auto?.active ? -1 : 0)
     setView(invoker ? "settings-models" : "models")
   }
   const chooseSpeed = (speed: ModelSpeed) => {
@@ -124,6 +128,11 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
     const chosen = pickModelOption(props.models, item, selected(), props.rememberedVariant)
     if (!chosen) return
     props.onChange(chosen)
+    if (view() === "settings-models") returnToSettings()
+    else close(true)
+  }
+  const chooseAuto = () => {
+    if (!props.auto?.active) props.auto?.choose()
     if (view() === "settings-models") returnToSettings()
     else close(true)
   }
@@ -192,7 +201,7 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
   const settingsAction = () => <button type="button" class="button button--ghost button--icon model-control__list-settings" aria-label="Model settings" onClick={returnToSettings}><Icon name="settings" /></button>
   return <div class="model-control">
     <button ref={trigger} type="button" class="model-control__trigger" classList={{ "mini-picker__trigger--pending": props.pending }} aria-label="Model" aria-description={`${name()}${selected()?.profile ? `; profile ${selected()?.profile}` : ""}${props.pending ? "; applies with your next send" : ""}`} aria-expanded={open()} aria-haspopup="dialog" disabled={props.disabled} onClick={() => { if (open()) close(); else openModels() }}>
-      <span class="status-footer__bolt" data-tier={speeds()?.active ?? "standard"} aria-hidden="true">ϟ</span><span class="model-control__name">{name()}</span><Show when={selected()?.profile}><span class="model-control__effort">{selected()?.profile}</span></Show><Show when={stops().length && selected()?.variant !== undefined}><span class="model-control__effort">{effort()}</span></Show><Icon name="chevron-down" />
+      <span class="status-footer__bolt" data-tier={speeds()?.active ?? "standard"} aria-hidden="true">ϟ</span><Show when={props.auto?.active} fallback={<span class="model-control__name">{name()}</span>}><span class="model-control__auto">Auto</span><span class="model-control__name">{name().slice("Auto".length).trim()}</span></Show><Show when={!props.auto?.active && selected()?.profile}><span class="model-control__effort">{selected()?.profile}</span></Show><Show when={!props.auto?.active && stops().length && selected()?.variant !== undefined}><span class="model-control__effort">{effort()}</span></Show><Icon name="chevron-down" />
     </button>
     <Show when={open()}><Portal ref={(portal) => portal.addEventListener("keydown", escape, { capture: true })}>{(() => {
       const content = <div ref={surface} class="mini-picker__surface model-control__surface" classList={{ "mini-picker__surface--sheet": compact(), "model-control__surface--dragging": drag() !== undefined }} data-level={level()} style={compact() ? undefined : { left: `${position().left}px`, top: `${position().top}px`, width: `${position().width}px` }} role={compact() ? undefined : "dialog"} aria-label={compact() ? undefined : panelLabel()} onKeyDown={(event) => {
@@ -241,18 +250,25 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
             <div class="model-control__labels" style={{ "grid-template-columns": `repeat(${stops().length}, minmax(0, 1fr))` }}><For each={stops()}>{(variant) => <span data-active={selected()?.variant === variant ? "" : undefined}>{effortLabel(variant)}</span>}</For></div>
           </div></Show>
         </Show>
-        <Show when={listing()}><input ref={search} class="mini-picker__search" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={`${id}-list`} aria-activedescendant={activeIndex() >= 0 ? `${id}-${activeIndex()}` : undefined} aria-label="Search models" placeholder="Search models…" value={query()} onInput={(event) => { setQuery(event.currentTarget.value); highlight(0) }} onKeyDown={(event) => {
-          if (event.isComposing || !models().length) return
+        <Show when={listing()}><input ref={search} class="mini-picker__search" type="search" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls={`${id}-list`} aria-activedescendant={autoActive() ? `${id}-auto` : activeIndex() >= 0 ? `${id}-${activeIndex()}` : undefined} aria-label="Search models" placeholder="Search models…" value={query()} onInput={(event) => { setQuery(event.currentTarget.value); highlight(props.auto?.active ? -1 : 0) }} onKeyDown={(event) => {
+          const offset = autoShown() ? 1 : 0
+          const count = models().length + offset
+          if (event.isComposing || !count) return
           if (event.key === "ArrowDown" || event.key === "ArrowUp") {
             event.preventDefault()
-            const current = activeIndex() < 0 && event.key === "ArrowUp" ? 0 : activeIndex()
-            highlight((current + (event.key === "ArrowDown" ? 1 : -1) + models().length) % models().length)
-            document.getElementById(`${id}-${activeIndex()}`)?.scrollIntoView({ block: "nearest" })
+            const position = autoActive() ? 0 : activeIndex() < 0 ? 0 : activeIndex() + offset
+            highlight((position + (event.key === "ArrowDown" ? 1 : -1) + count) % count - offset)
+            document.getElementById(autoActive() ? `${id}-auto` : `${id}-${activeIndex()}`)?.scrollIntoView({ block: "nearest" })
           }
-          if (event.key === "Enter") { event.preventDefault(); const item = models()[activeIndex()]; if (item) chooseModel(item) }
-        }} /><div id={`${id}-list`} class="mini-picker__list" role="listbox" aria-label="Models"><For each={models()}>{(item, index) => {
+          if (event.key === "Enter") {
+            event.preventDefault()
+            if (autoActive()) return chooseAuto()
+            const item = models()[activeIndex()]
+            if (item) chooseModel(item)
+          }
+        }} /><div id={`${id}-list`} class="mini-picker__list" role="listbox" aria-label="Models"><Show when={autoShown()}><button id={`${id}-auto`} type="button" role="option" aria-selected={props.auto!.active} class="mini-picker__option model-control__model" classList={{ "mini-picker__option--active": autoActive() }} onPointerMove={() => highlight(-1)} onClick={chooseAuto}>{autoLabel()}<small>Agent's or default model</small></button></Show><For each={models()}>{(item, index) => {
           const profile = () => modelProfile(item)
-          const isSelected = () => displayOption()?.providerID === item.providerID && displayOption()?.id === item.id && selected()?.profile === profile()
+          const isSelected = () => !props.auto?.active && displayOption()?.providerID === item.providerID && displayOption()?.id === item.id && selected()?.profile === profile()
           return <><Show when={index() === 0 || index() === recentCount() || !isRecent(item) && !isRecent(models()[index() - 1]!) && models()[index() - 1]?.providerID !== item.providerID}><div class="mini-picker__group model-control__provider" role="presentation">{isRecent(item) ? "Recent" : item.providerName ?? item.providerID}</div></Show><button id={`${id}-${index()}`} type="button" role="option" aria-label={`${item.name} · ${item.providerName ?? item.providerID} · ${item.speed?.base ?? item.id}${profile() ? ` · profile ${profile()}` : ""}`} aria-description={item.providerName && item.providerName !== item.providerID ? `Provider ID: ${item.providerID}.` : undefined} aria-selected={isSelected()} class="mini-picker__option model-control__model" classList={{ "mini-picker__option--active": activeIndex() === index() }} onPointerMove={() => highlight(index())} onClick={() => chooseModel(item)}>{item.name}<small>{isRecent(item) ? `${item.providerName ?? item.providerID} · ` : ""}{profile() ? `Profile ${profile()} · ` : ""}{item.speed?.base ?? item.id}</small></button></>
         }}</For><Show when={!models().length}><p class="mini-picker__empty">Nothing matches that.</p></Show></div></Show>
       </div>

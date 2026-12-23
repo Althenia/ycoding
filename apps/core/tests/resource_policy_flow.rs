@@ -48,11 +48,21 @@ fn configuration(root: &std::path::Path, content: Option<String>) -> Configurati
     .unwrap()
 }
 
+fn integration_providers(catalog: &Catalog) -> Vec<String> {
+    let mut providers = catalog
+        .integrations()
+        .iter()
+        .map(|integration| integration.provider_id.0.to_utf8().unwrap())
+        .collect::<Vec<_>>();
+    providers.sort();
+    providers
+}
+
 #[test]
 fn policy_uses_reverse_source_order_last_matching_statement_and_reload() {
     let fixture = Fixture::new();
     let path = fixture.write("config/ycoding/ycoding.json", r#"{"experimental":{"policies":[{"action":"provider.use","resource":"*","effect":"deny"},{"action":"provider.use","resource":"loc?l","effect":"allow"}]}}"#);
-    let mut config = configuration(&fixture.0, Some(r#"{"experimental":{"policies":[{"action":"provider.use","resource":"local","effect":"deny"}]},"providers":{"local":{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{"apiKey":"fixture"},"models":{"code":{}}},"other":{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{"apiKey":"fixture"},"models":{"code":{}}}}}"#.into()));
+    let mut config = configuration(&fixture.0, Some(r#"{"experimental":{"policies":[{"action":"provider.use","resource":"local","effect":"deny"}]},"providers":{"local":{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{"apiKey":"fixture","baseURL":"http://127.0.0.1:9/v1"},"models":{"code":{}}},"other":{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{"apiKey":"fixture","baseURL":"http://127.0.0.1:9/v1"},"models":{"code":{}}}}}"#.into()));
     assert!(config.diagnostics.is_empty(), "{:?}", config.diagnostics);
     let mut catalog = Catalog::from_config(Vec::new(), &config).unwrap();
     assert_eq!(
@@ -94,7 +104,17 @@ fn policy_uses_reverse_source_order_last_matching_statement_and_reload() {
     std::fs::write(&path, r#"{"experimental":{"policies":[{"action":"provider.use","resource":"local","effect":"deny"},{"action":"provider.use","resource":"local","effect":"allow"}]}}"#).unwrap();
     config.reload().unwrap();
     catalog = Catalog::from_config(Vec::new(), &config).unwrap();
-    assert_eq!(catalog.integrations().len(), 2);
+    assert_eq!(
+        integration_providers(&catalog),
+        [
+            "anthropic",
+            "antigravity",
+            "local",
+            "openai",
+            "openrouter",
+            "other"
+        ]
+    );
     assert!(catalog.for_connection(&selected, None).is_some());
     catalog.configure(&[]).unwrap();
     assert_eq!(catalog.available(&[]).len(), 2);
@@ -135,7 +155,10 @@ async fn denied_provider_has_no_discovery_or_selected_generation_effects() {
         .await
         .unwrap()
         .catalog;
-    assert!(catalog.integrations().is_empty());
+    assert_eq!(
+        integration_providers(&catalog),
+        ["anthropic", "antigravity", "openai", "openrouter"]
+    );
     let mut draft = integration::Draft::default();
     draft.register_endpoints(&catalog);
     assert!(draft.get(&"local".into()).is_none());

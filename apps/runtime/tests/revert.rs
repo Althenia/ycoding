@@ -56,6 +56,7 @@ fn stage(session: &str, message: &str, files: Option<bool>) -> v5::SessionRevert
         payload: v5::SessionRevertStageRequestPayload {
             message_id: text(message),
             files,
+            staged: None,
         },
     }
 }
@@ -158,6 +159,7 @@ async fn staging_restores_the_project_files_and_clearing_puts_them_back() {
                 params: v5::SessionRevertClearRequestParams {
                     session_id: text("ses_revert"),
                 },
+                payload: None,
             },
         )
         .await;

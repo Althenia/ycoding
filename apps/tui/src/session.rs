@@ -168,7 +168,7 @@ pub(crate) struct App {
     pub(crate) pending_edit: Option<PendingEditDraft>,
     pending_edit_in_flight: BTreeMap<(String, String), PendingEditSubmission>,
     next_pending_edit_id: u64,
-    remote_runtime: bool,
+    pub(crate) remote_runtime: bool,
     pub system_light: bool,
     pub modal: Modal,
     pub(crate) text_dialog_scroll: usize,
@@ -235,6 +235,7 @@ pub(crate) struct App {
     terminal_focused: bool,
     terminal_hidden: bool,
     office_selected: Option<String>,
+    pub(crate) operations: crate::operations::Memory,
     launch_view_applied: bool,
     attention_player: crate::attention::Player,
     attention: crate::attention::Sessions,
@@ -254,6 +255,7 @@ pub(crate) struct App {
     pub pending_target: Option<String>,
     pub decisions: Vec<decision::Pending>,
     pub(crate) decision_history: crate::decision_history::HistoryState,
+    alerts: crate::alerts::Alerts,
     pub(crate) forms_fresh: bool,
     pub(crate) forms_error: Option<String>,
     decision_order: BTreeMap<decision::Identity, u64>,
@@ -269,6 +271,7 @@ pub(crate) struct App {
     upload_attempt: u64,
     parked_uploads: BTreeMap<String, (PendingUpload, Submission, String)>,
     parked_outboxes: BTreeMap<String, VecDeque<Submission>>,
+    stop_requested: Option<String>,
     receipt_refreshed: bool,
     pub(crate) send_error: Option<String>,
     send_retry_at: Option<Instant>,
@@ -314,6 +317,8 @@ pub(crate) struct App {
     pub(crate) interaction: crate::interaction::State,
     pub(crate) sheets: crate::sheet::State,
     pub(crate) saved_answers: crate::answer::SavedAnswers,
+    removed: Option<String>,
+    pub(crate) scenarios_read: Option<String>,
     pub(crate) scrap: Option<crate::dialog::scrap::State>,
     hot_press: Option<crate::atelier::Intent>,
     hot_dragged: bool,
@@ -332,9 +337,12 @@ pub(crate) enum Modal {
     #[default]
     None,
     Commands(crate::dialog::Select),
+    Files(Box<crate::files::State>),
+    Undo(Box<crate::undo::State>),
     Scrap,
+    Shortcuts(crate::shortcuts::State),
     Agents(crate::dialog::Select),
-    Mcp(crate::mcp::Dialog),
+    Mcp(Box<crate::mcp::Dialog>),
     Approval(usize),
     Models {
         selected: usize,
@@ -367,7 +375,7 @@ pub(crate) enum Modal {
         rows: Option<Vec<String>>,
     },
     Update(crate::confirm::Confirm),
-    Context(usize),
+    Context(crate::context_page::Page),
     SessionMemory(crate::session_memory::Memory),
     Attachments(usize),
     AttachmentLoading(u64),
@@ -379,6 +387,7 @@ pub(crate) enum Modal {
     Interaction,
     Projects(Box<crate::projects::Projects>),
     Swarm(crate::swarm::Page),
+    Operations(Box<crate::operations::Page>),
     Meeting,
     Workspaces(Box<crate::workspaces::Workspaces>),
     Usage(Box<crate::usage::Usage>),
@@ -962,6 +971,13 @@ impl Settlement {
 }
 
 enum Reply {
+    Operations(crate::operations::Response),
+    ScenarioSaved(Box<crate::answer::ScenarioSave>, Result<(), String>),
+    Scenarios(String, Result<Value, String>),
+    ContextSource(String, Result<Box<crate::context_page::Child>, String>),
+    ContextHistory(String, Result<Vec<Value>, String>),
+    Undo(u64, io::Result<Value>),
+    Files(u64, io::Result<ycoding_client::Domain>),
     FrontendManifest(u64, Location, Option<crate::frontend_extensions::Manifest>),
     SyncSnapshot(u64, io::Result<(Value, Option<usize>)>),
     SyncAutonomy(u64, io::Result<Value>),
@@ -1036,6 +1052,7 @@ enum Reply {
     Usage(crate::usage::Response),
     Mcp(u64, Result<Vec<Value>, String>),
     McpToggle(u64, String, Result<(), String>),
+    McpCatalog(u64, Result<Value, String>),
     Service(crate::services::Response),
     History(crate::history::Done),
     Todos(u64, String, io::Result<Value>),
@@ -1292,6 +1309,53 @@ async fn accounting(client: &Client, session_gen: u64, id: String, revision: u64
     )
 }
 
+async fn context_history(client: &Client, id: &str) -> Result<Vec<Value>, String> {
+    let mut result = wire::read(
+        client,
+        "session.messages",
+        Scope::Session(id.into()),
+        json!({"params":{"sessionID":id}}),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    match result["data"]["data"].take() {
+        Value::Array(messages) => Ok(messages),
+        _ => Err("Invalid Session history".into()),
+    }
+}
+
+async fn context_child(
+    client: &Client,
+    cache: &ycoding_client::transcript::Cache,
+    epoch: &str,
+    child: &str,
+) -> Result<Box<crate::context_page::Child>, String> {
+    let (snapshot, _) = read_snapshot(client, cache, child, None, None)
+        .await
+        .map_err(|error| error.to_string())?;
+    let (messages, older) = {
+        let mut transcript = Transcript::default();
+        transcript
+            .latest(child, epoch, snapshot)
+            .map_err(|error| error.to_string())?;
+        (transcript.messages, transcript.before.is_some())
+    };
+    let diagnostics = wire::read(
+        client,
+        "session.diagnostics",
+        Scope::Session(child.into()),
+        json!({"params":{"sessionID":child}}),
+    )
+    .await
+    .map_err(|error| error.to_string())?["data"]
+        .take();
+    Ok(Box::new(crate::context_page::Child {
+        messages,
+        older,
+        diagnostics: Some(diagnostics).filter(Value::is_object),
+    }))
+}
+
 struct SessionControls {
     pending: Vec<Value>,
     running: bool,
@@ -1470,6 +1534,11 @@ impl DecisionRead {
 enum Action {
     None,
     Quit,
+    Files(crate::files::Op),
+    Scenario(Box<crate::answer::ScenarioSave>),
+    ContextSource(String),
+    ContextHistory(String),
+    Undo(crate::undo::Op),
     Switch(String),
     List,
     Models,
@@ -1489,12 +1558,14 @@ enum Action {
     RetrySend,
     Control(Identity, Call, &'static str),
     Projects,
+    Operations(crate::operations::Request),
     MemberExecution(Arc<str>, &'static str),
     ProjectWrite(crate::projects::Write),
     InlineProjectWrite(crate::projects::Write),
     Workspaces(crate::workspaces::Load),
     WorkspaceWrite(crate::workspaces::Write, String, String),
     Home(String),
+    Folder(String),
     Landing,
     Act(crate::actions::Op),
     Composer(crate::composer::Op),
@@ -1503,6 +1574,7 @@ enum Action {
     Usage(Vec<crate::usage::Request>),
     Mcp,
     McpToggle(String, &'static str),
+    McpAdd(String, Value),
     Copy(String),
     OpenUrl(String),
     Companion(crate::answer::Link),
@@ -1609,6 +1681,66 @@ impl App {
             kind,
             Some("session.model.selected" | "session.step.rerouted")
         )
+    }
+
+    fn context_history(&mut self, session: &str, result: Result<Vec<Value>, String>) {
+        match std::mem::replace(&mut self.modal, Modal::None) {
+            Modal::Context(mut page) => {
+                page.read(self, session, result);
+                self.modal = Modal::Context(page);
+            }
+            other => self.modal = other,
+        }
+    }
+
+    fn agent_removed(&mut self, session: &str) -> bool {
+        if self.id.as_deref() != Some(session) {
+            return false;
+        }
+        let info = self.session_info();
+        let Some(parent) = wire::field(info, "parentID").map(str::to_owned) else {
+            return false;
+        };
+        let agent = crate::terminal::safe(wire::field(info, "agent").unwrap_or("sub"));
+        crate::actions::toast(
+            self,
+            crate::actions::Variant::Info,
+            None,
+            format!("The {agent} agent was removed · back to its parent"),
+            5000,
+        );
+        self.removed = Some(parent);
+        self.session_sync_error = None;
+        true
+    }
+
+    fn observe_removal(&mut self, event: &Value) {
+        if wire::field(event, "type") == Some("session.deleted")
+            && let Some(session) = wire::field(&event["data"], "sessionID")
+        {
+            self.agent_removed(session);
+        }
+    }
+
+    fn sync_failed(&mut self, session: &str, error: &io::Error) {
+        if error.kind() != io::ErrorKind::NotFound || !self.agent_removed(session) {
+            self.session_sync_error = Some(error.to_string());
+        }
+    }
+
+    fn context_source(
+        &mut self,
+        child: &str,
+        result: Result<Box<crate::context_page::Child>, String>,
+    ) {
+        if let Modal::Context(page) = &mut self.modal
+            && let Some(source) = page
+                .source
+                .as_mut()
+                .filter(|source| source.session == child)
+        {
+            source.data = Some(result);
+        }
     }
 
     fn accept_accounting(
@@ -2084,6 +2216,10 @@ impl App {
         self.submission(id).is_some_and(Submission::is_sending)
     }
 
+    pub(crate) fn send_refused(&self, submission: &Submission) -> bool {
+        submission.state == SendState::Rejected && self.send_retry_at.is_none()
+    }
+
     fn schedule_send_retry(&mut self, now: Instant) {
         let delay = send_retry_backoff(self.send_retries);
         self.send_retries = self.send_retries.saturating_add(1);
@@ -2347,6 +2483,43 @@ impl App {
         }
     }
 
+    fn refuse_submission(&mut self, reason: String) {
+        let Some(receipt) = &mut self.receipt else {
+            return;
+        };
+        if receipt.state == SendState::Uploading {
+            self.busy = None;
+        }
+        receipt.state = SendState::Rejected;
+        let admitted = receipt.admitted.is_some();
+        if let Some(job) = self.upload.take().and_then(|upload| upload.job) {
+            job.abort();
+        }
+        self.send_retry_at = None;
+        self.send_retries = 0;
+        crate::actions::toast(
+            self,
+            crate::actions::Variant::Error,
+            Some(if admitted {
+                "Prompt not started"
+            } else {
+                "Prompt not sent"
+            }),
+            terminal::safe_multiline(&reason),
+            8000,
+        );
+        self.send_error = Some(reason);
+        if !admitted
+            && self.draft.text().is_empty()
+            && self.draft.attachments().is_empty()
+            && let Some(receipt) = self.receipt.take()
+        {
+            self.draft = receipt.prompt.editor;
+            self.send_error = None;
+            self.promote_outbox();
+        }
+    }
+
     fn upload_disconnected(&mut self, now: Instant) {
         let Some(upload) = &mut self.upload else {
             return;
@@ -2446,7 +2619,12 @@ impl App {
                 Some(submission.admission(&upload.session))
             }
             Err(error) => {
-                self.upload_failed(format!("Attachment upload failed: {error}"));
+                let reason = format!("Attachment upload failed: {error}");
+                if error.kind() == io::ErrorKind::InvalidInput {
+                    self.refuse_submission(reason);
+                } else {
+                    self.upload_failed(reason);
+                }
                 None
             }
         }
@@ -2459,6 +2637,7 @@ impl App {
             crate::actions::Next::Autonomy => Action::Autonomy,
             crate::actions::Next::Older => Action::Older,
             crate::actions::Next::Create => Action::Create(None),
+            crate::actions::Next::Review(op) => Action::Undo(op),
         }
     }
 
@@ -2468,6 +2647,7 @@ impl App {
             crate::history::Next::Op(op) => Action::History(op),
             crate::history::Next::Clip(clip) => Action::Clip(clip),
             crate::history::Next::Act(next) => self.act(next),
+            crate::history::Next::Files(op) => Action::Files(op),
         }
     }
 
@@ -2667,6 +2847,7 @@ impl App {
             terminal_focused: false,
             terminal_hidden: false,
             office_selected: None,
+            operations: Default::default(),
             launch_view_applied: false,
             attention_player: crate::attention::Player::default(),
             attention: crate::attention::Sessions::default(),
@@ -2686,6 +2867,7 @@ impl App {
             pending_target: None,
             decisions: Vec::new(),
             decision_history: crate::decision_history::HistoryState::default(),
+            alerts: crate::alerts::Alerts::default(),
             forms_fresh: false,
             forms_error: None,
             decision_order: BTreeMap::new(),
@@ -2701,6 +2883,7 @@ impl App {
             upload_attempt: 0,
             parked_uploads: BTreeMap::new(),
             parked_outboxes: BTreeMap::new(),
+            stop_requested: None,
             receipt_refreshed: false,
             send_error: None,
             send_retry_at: None,
@@ -2746,6 +2929,8 @@ impl App {
             interaction: crate::interaction::State::default(),
             sheets: crate::sheet::State::default(),
             saved_answers: crate::answer::SavedAnswers::default(),
+            removed: None,
+            scenarios_read: None,
             scrap: None,
             hot_press: None,
             hot_dragged: false,
@@ -2856,7 +3041,7 @@ impl App {
 
     pub(crate) fn return_to_models(&mut self) {
         self.modal = Modal::Models {
-            selected: 0,
+            selected: 1,
             filter: Editor::default(),
             stage: crate::model::Stage::List,
         };
@@ -3205,6 +3390,7 @@ impl App {
 
     fn open_session(&mut self, id: String, created: bool) {
         let conversation = matches!(self.modal, Modal::Meeting)
+            || matches!(&self.modal, Modal::Operations(page) if page.transcript.as_deref() == Some(id.as_str()))
             || matches!(&self.modal, Modal::Projects(projects)
             if projects.view == crate::project_views::View::Home
                 && projects.project_ref().is_some_and(|project| project.master.session == id));
@@ -3509,6 +3695,8 @@ impl App {
                 projects: vec![project.clone()],
                 global: snapshot.global.clone(),
                 roots: snapshot.roots.clone(),
+                recipients: Default::default(),
+                adopted: false,
             }),
             now,
         );
@@ -3650,6 +3838,7 @@ impl App {
                     Modal::ShellOutput { .. }
                         | Modal::Projects(_)
                         | Modal::Swarm(_)
+                        | Modal::Operations(_)
                         | Modal::Usage(_)
                         | Modal::Context(_)
                         | Modal::Workspaces(_)
@@ -3661,12 +3850,19 @@ impl App {
     }
 
     fn observe_event(&mut self, event: &Value) {
+        if let Modal::Operations(page) = &mut self.modal
+            && wire::field(event, "type")
+                .is_some_and(|kind| kind == "session.task.updated" || kind.starts_with("shell."))
+        {
+            page.mark();
+        }
         match wire::field(event, "type") {
             Some("session.task.updated") => self.composer.dirty = true,
             Some("shell.created" | "shell.exited" | "shell.deleted") => self.shell_sync.mark(),
             _ => {}
         }
         crate::interaction::observe(self, event);
+        crate::answer::observe(self, event);
     }
 
     fn due_shells(&mut self) -> Option<(String, u64)> {
@@ -3710,6 +3906,9 @@ impl App {
         if crate::switcher::on_active_session_ended(self, session, reason) {
             return;
         }
+        if reason == "track ended" && self.agent_removed(session) {
+            return;
+        }
         self.session_sync_error = Some(format!("Session stream closed: {reason}"));
     }
 
@@ -3739,6 +3938,9 @@ impl App {
     }
 
     fn disconnected(&mut self, reason: &str) {
+        if let Modal::Operations(page) = &mut self.modal {
+            page.disconnected();
+        }
         if let Modal::Projects(state) = &mut self.modal {
             state.home = Default::default();
             state.error = Some(reason.to_owned());
@@ -3825,6 +4027,31 @@ impl App {
         self.status(reason, true);
     }
 
+    pub(crate) fn remote_runtime(&self) -> bool {
+        self.remote_runtime
+    }
+
+    #[cfg(test)]
+    pub(crate) fn files_key(&mut self, key: Key, size: (usize, usize)) -> Option<crate::files::Op> {
+        match self.edit(key, size) {
+            Action::Files(op) => Some(op),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn undo_key(
+        &mut self,
+        key: Key,
+        size: (usize, usize),
+    ) -> (Option<crate::undo::Op>, Option<crate::actions::Op>) {
+        match self.edit(key, size) {
+            Action::Undo(op) => (Some(op), None),
+            Action::Act(op) => (None, Some(op)),
+            _ => (None, None),
+        }
+    }
+
     pub(crate) fn session_directory(&self) -> &str {
         wire::field(&self.transcript.info["location"], "directory")
             .unwrap_or(&self.location.directory)
@@ -3896,6 +4123,31 @@ impl App {
         self.attention.masters.is_some()
     }
 
+    fn operations_key(&mut self, key: &Key) -> Action {
+        let writable = self.can_write();
+        let Modal::Operations(page) = &mut self.modal else {
+            return Action::None;
+        };
+        match page.key(&mut self.operations, key, self.id.as_deref()) {
+            crate::operations::Outcome::Close => {
+                self.modal = Modal::None;
+                Action::None
+            }
+            crate::operations::Outcome::Open(id) => {
+                if page.transcript.as_deref() != Some(id.as_str()) {
+                    self.modal = Modal::None;
+                }
+                Action::Switch(id)
+            }
+            crate::operations::Outcome::Send(crate::operations::Request::Run(_)) if !writable => {
+                page.refuse();
+                Action::None
+            }
+            crate::operations::Outcome::Send(request) => Action::Operations(request),
+            crate::operations::Outcome::None => Action::None,
+        }
+    }
+
     fn swarm_key(&mut self, key: &Key, size: (usize, usize)) -> Action {
         let key = match *key {
             Key::Click { row, col } => match crate::atelier::page_row(row, size, 0) {
@@ -3919,6 +4171,12 @@ impl App {
                 self.office_selected = Some(id.clone());
                 self.modal = Modal::Swarm(page);
                 return Action::Switch(id);
+            }
+            crate::swarm::Outcome::Processes => {
+                self.modal = Modal::Operations(Box::new(crate::operations::Page::open(
+                    crate::operations::View::Tasks,
+                )));
+                return Action::None;
             }
             crate::swarm::Outcome::Retry => {
                 if let Some(swarm) = &mut self.rail_swarm {
@@ -4010,7 +4268,12 @@ impl App {
             Key::PasteEvent
                 if matches!(
                     self.modal,
-                    Modal::Keys(_) | Modal::Voice | Modal::Interaction
+                    Modal::Keys(_)
+                        | Modal::Voice
+                        | Modal::Interaction
+                        | Modal::Shortcuts(_)
+                        | Modal::Files(_)
+                        | Modal::Undo(_)
                 ) =>
             {
                 return Action::None;
@@ -4037,6 +4300,21 @@ impl App {
     }
 
     fn edit_at(&mut self, key: Key, dimensions: (usize, usize), now: Instant) -> Action {
+        if matches!(self.modal, Modal::Files(_)) && crate::files::captures(&key) {
+            self.leader = None;
+            return crate::files::key(self, key, dimensions).map_or(Action::None, Action::Files);
+        }
+        if matches!(self.modal, Modal::Undo(_)) && crate::undo::captures(&key) {
+            self.leader = None;
+            return crate::undo::key(self, key).map_or(Action::None, Action::Undo);
+        }
+        if let Modal::Shortcuts(state) = &self.modal
+            && crate::shortcuts::captures(state, &key)
+        {
+            self.leader = None;
+            crate::shortcuts::key(self, key, dimensions);
+            return Action::None;
+        }
         let key = match key {
             Key::Repeat(_) if matches!(self.modal, Modal::Voice | Modal::Interaction) => {
                 return Action::None;
@@ -4111,6 +4389,7 @@ impl App {
             && self.leader.is_none()
             && self.completion.is_none()
             && self.slash.is_none()
+            && !self.dialog_over_sheet()
             && let Some(action) = self.sheet_key(&key, dimensions)
         {
             return action;
@@ -4962,8 +5241,10 @@ impl App {
                     self.pointer = None;
                     self.hover = None;
                     self.attention.available();
+                    return Action::None;
                 }
-                return Action::None;
+                let next = crate::controls::focused(self);
+                return self.service(next);
             }
             Key::ThemeMode(light) => {
                 self.system_light = light;
@@ -5523,7 +5804,7 @@ impl App {
                     return self.edit(Key::Enter, dimensions);
                 }
                 let body = dimensions.1.saturating_sub(3);
-                let live_decisions = self.live_decisions().count();
+                let inbox = self.alert_rows().len();
                 let (selected, count) = match &mut self.modal {
                     Modal::Terminals(selected) => (selected, self.terminals.len()),
                     Modal::Attachments(selected) => (
@@ -5531,7 +5812,7 @@ impl App {
                         crate::attachment::list(&self.transcript.messages).len(),
                     ),
                     Modal::Shells(selected) => (selected, self.shells.len()),
-                    Modal::Decisions(selected) => (selected, live_decisions),
+                    Modal::Decisions(selected) => (selected, inbox),
                     Modal::Changes {
                         selected,
                         detail: None,
@@ -5774,7 +6055,8 @@ impl App {
             }
             return match key {
                 Key::Char('U') => {
-                    let (usage, requests) = crate::usage::Usage::open();
+                    let (mut usage, requests) = crate::usage::Usage::open();
+                    usage.enable(&self.settings);
                     self.modal = Modal::Usage(Box::new(usage));
                     Action::Usage(requests)
                 }
@@ -5975,6 +6257,7 @@ impl App {
                     Action::None
                 }
                 crate::mcp::Next::Toggle(server, operation) => Action::McpToggle(server, operation),
+                crate::mcp::Next::Add(server, config) => Action::McpAdd(server, config),
                 crate::mcp::Next::Copy(text) => Action::Copy(text),
                 crate::mcp::Next::Authorize(server) => {
                     let next = crate::authorize::mcp(self, &server);
@@ -6011,11 +6294,14 @@ impl App {
         if matches!(self.modal, Modal::Swarm(_)) {
             return self.swarm_key(&key, dimensions);
         }
+        if matches!(self.modal, Modal::Operations(_)) {
+            return self.operations_key(&key);
+        }
         if let Some(action) = self.route(&key, dimensions.0) {
             return action;
         }
-        let live_decisions = if matches!(self.modal, Modal::Decisions(_)) {
-            self.live_decisions().count()
+        let inbox = if matches!(self.modal, Modal::Decisions(_)) {
+            self.alert_rows().len()
         } else {
             0
         };
@@ -6029,6 +6315,7 @@ impl App {
             | Modal::Projects(_)
             | Modal::Meeting
             | Modal::Swarm(_)
+            | Modal::Operations(_)
             | Modal::Workspaces(_) => {
                 unreachable!()
             }
@@ -6099,7 +6386,7 @@ impl App {
             } => {
                 use crate::model::{Pick, Stage, is_antigravity, options};
                 use crate::wire::field;
-                let choices = options(
+                let choices = crate::model::list_options(
                     &self.models,
                     stage,
                     &filter.text(),
@@ -6253,13 +6540,17 @@ impl App {
                             };
                             *selected = next_index;
                             filter.clear();
-                            if let Some(value) = &selection
+                            if selection.as_ref().is_some_and(Value::is_null) {
+                                self.stage_model(Value::Null);
+                                self.modal = Modal::None;
+                                self.status("Auto selected for next prompt", false);
+                            } else if let Some(value) = &selection
                                 && let Some(op) = crate::drafting::chosen(self, value)
                             {
                                 self.modal = Modal::None;
                                 return Action::Drafting(op);
                             }
-                            if let Some(value) = selection {
+                            if let Some(value) = selection.filter(|value| !value.is_null()) {
                                 if self.actions.models.is_some() {
                                     let input = json!({"providerID":value["providerID"],"modelID":value["id"],"profile":value.get("profile").cloned().unwrap_or(Value::Null)});
                                     let variant = value["variant"].as_str().map(str::to_owned);
@@ -6327,6 +6618,7 @@ impl App {
             Modal::Answer(_) => {
                 return match crate::answer::key(self, &key) {
                     crate::answer::Outcome::Companion(link) => Action::Companion(link),
+                    crate::answer::Outcome::Save(save) => Action::Scenario(save),
                     crate::answer::Outcome::Stay | crate::answer::Outcome::Close => Action::None,
                 };
             }
@@ -6395,6 +6687,8 @@ impl App {
                     _ if commands.contains(&"shell_output_kill") && shell.status() == "running" => {
                         return Action::VerifyKill;
                     }
+                    _ if key == Key::End => *back = 0,
+                    _ if key == Key::Home => *back = view::shell_history(text, dimensions),
                     _ if commands.contains(&"shell_output_back") => {
                         self.modal = Modal::None;
                         self.shell_serial += 1;
@@ -6473,6 +6767,10 @@ impl App {
                 }
                 return Action::None;
             }
+            Modal::Help if key == Key::Enter => {
+                self.modal = Modal::Shortcuts(crate::shortcuts::State::default());
+                return Action::None;
+            }
             Modal::Help | Modal::MemberExecution { .. } => {
                 let limit = view::text_dialog_scroll_limit(self, dimensions);
                 let offset = self.text_dialog_scroll.min(limit);
@@ -6498,16 +6796,31 @@ impl App {
                 }
                 return Action::None;
             }
-            Modal::Context(scroll) => {
-                match key {
-                    Key::Escape => self.modal = Modal::None,
-                    Key::Up => *scroll = scroll.saturating_sub(1),
-                    Key::Down => *scroll = scroll.saturating_add(1),
-                    Key::PageUp => *scroll = scroll.saturating_sub(dimensions.1.saturating_sub(3)),
-                    Key::PageDown => {
-                        *scroll = scroll.saturating_add(dimensions.1.saturating_sub(3))
-                    }
-                    _ => {}
+            Modal::Context(_) => {
+                let Modal::Context(mut page) = std::mem::replace(&mut self.modal, Modal::None)
+                else {
+                    return Action::None;
+                };
+                if key == Key::Char('s') {
+                    let child = page.next_source(self);
+                    self.modal = Modal::Context(page);
+                    return child.map_or(Action::None, Action::ContextSource);
+                }
+                if key == Key::Left
+                    && let Some(wanted) = page.wanted(self)
+                {
+                    let action = match wanted {
+                        crate::context_page::Wanted::Page => Action::Older,
+                        crate::context_page::Wanted::All(session) => {
+                            Action::ContextHistory(session)
+                        }
+                    };
+                    self.modal = Modal::Context(page);
+                    return action;
+                }
+                let points = crate::context_page::point_count(self, &page);
+                if page.key(points, &key, dimensions.1.saturating_sub(3)) {
+                    self.modal = Modal::Context(page);
                 }
                 return Action::None;
             }
@@ -6525,25 +6838,39 @@ impl App {
                 return Action::None;
             }
             Modal::Usage(usage) => {
-                return match usage.key(key, &self.keymap) {
+                let handled = usage.key(key, &self.keymap);
+                let zone = usage.take_zone();
+                let action = match handled {
                     Some(requests) => Action::Usage(requests),
                     None => {
                         self.modal = Modal::None;
                         Action::None
                     }
                 };
+                if let Some(zone) = zone
+                    && let Err(error) = self.settings.update(&["usage", "timeZone"], json!(zone))
+                {
+                    self.status(format!("Could not save the time zone: {error}"), true)
+                }
+                return action;
             }
             Modal::Decisions(selected) => {
                 match key {
                     Key::Escape => self.modal = Modal::None,
                     Key::Up => *selected = selected.saturating_sub(1),
-                    Key::Down => *selected = (*selected + 1).min(live_decisions.saturating_sub(1)),
+                    Key::Down => *selected = (*selected + 1).min(inbox.saturating_sub(1)),
                     Key::Enter => {
                         let index = *selected;
-                        let request = self.live_decisions().nth(index).cloned();
-                        if let Some(request) = request {
-                            self.open_decision(request);
+                        return self.open_alert(index);
+                    }
+                    Key::Char('a') => {
+                        for row in self.alert_rows() {
+                            self.alerts.read(row.alert);
                         }
+                    }
+                    Key::Char('d') => {
+                        let index = *selected;
+                        self.dismiss_alert(index);
                     }
                     Key::Char('h') => {
                         self.decision_history.begin_load();
@@ -6638,7 +6965,13 @@ impl App {
                 return Action::None;
             }
             Modal::PendingEdit => return self.edit_pending_edit(key),
-            Modal::Scrap | Modal::Keys(_) | Modal::Voice | Modal::Interaction => {
+            Modal::Scrap
+            | Modal::Files(_)
+            | Modal::Undo(_)
+            | Modal::Shortcuts(_)
+            | Modal::Keys(_)
+            | Modal::Voice
+            | Modal::Interaction => {
                 return Action::None;
             }
             Modal::None => {}
@@ -6664,6 +6997,10 @@ impl App {
             Key::Ctrl('r') => Action::Refresh,
             _ if commands.contains(&"session_interrupt") && self.transcript.running => {
                 self.interrupt_session()
+            }
+            _ if commands.contains(&"session_interrupt") && self.stop_just_sent() => {
+                self.status("Stopping the prompt you just sent…", false);
+                Action::None
             }
             _ if commands.contains(&"messages_page_up")
                 || commands.contains(&"messages_page_down") =>
@@ -7406,7 +7743,8 @@ impl App {
             }
             Command::Approval => self.open_approval(),
             Command::Usage => {
-                let (usage, requests) = crate::usage::Usage::open();
+                let (mut usage, requests) = crate::usage::Usage::open();
+                usage.enable(&self.settings);
                 self.modal = Modal::Usage(Box::new(usage));
                 Action::Usage(requests)
             }
@@ -7439,7 +7777,7 @@ impl App {
             Command::Models => self.open_models(),
             Command::Agents => self.open_agents(),
             Command::Mcp => {
-                self.modal = Modal::Mcp(crate::mcp::Dialog::default());
+                self.modal = Modal::Mcp(Box::default());
                 Action::Mcp
             }
             Command::Subagents => {
@@ -7479,6 +7817,15 @@ impl App {
                 self.terminals.clear();
                 Action::Terminals
             }
+            Command::Running | Command::Processes => {
+                let view = if command == Command::Running {
+                    crate::operations::View::Tasks
+                } else {
+                    crate::operations::View::Projects
+                };
+                self.modal = Modal::Operations(Box::new(crate::operations::Page::open(view)));
+                Action::None
+            }
             Command::Shells => {
                 self.modal = Modal::Shells(0);
                 self.shell_serial += 1;
@@ -7515,6 +7862,7 @@ impl App {
                 Action::None
             }
             Command::Voice => {
+                self.voice.output = ycoding_client::voice_device::output_device_name();
                 self.modal = Modal::Voice;
                 Action::None
             }
@@ -7545,6 +7893,10 @@ impl App {
                 }
                 Action::None
             }
+            Command::Files => {
+                crate::files::open(self);
+                Action::None
+            }
             Command::Scrap => {
                 self.open_scrap();
                 Action::None
@@ -7556,7 +7908,6 @@ impl App {
             Command::Exit => Action::Quit,
             Command::Projects => {
                 let mut projects = crate::projects::Projects::new(self.id.clone(), epoch_millis());
-                projects.notifications = self.settings.coordination_notifications();
                 projects.home_key = self.keymap.label("projects.home", false);
                 self.modal = Modal::Projects(Box::new(projects));
                 Action::Projects
@@ -7571,7 +7922,7 @@ impl App {
             }
             Command::Context => {
                 if self.id.is_some() {
-                    self.modal = Modal::Context(0);
+                    self.modal = Modal::Context(crate::context_page::Page::default());
                 }
                 Action::None
             }
@@ -7582,7 +7933,11 @@ impl App {
                 Action::None
             }
             Command::Workspaces => {
-                let (state, load) = crate::workspaces::Workspaces::new();
+                let (mut state, load) = crate::workspaces::Workspaces::new();
+                state.owner = std::env::var("USER").map_or_else(
+                    |_| "this machine".into(),
+                    |user| format!("{user} · this machine"),
+                );
                 self.modal = Modal::Workspaces(Box::new(state));
                 Action::Workspaces(load)
             }
@@ -7590,6 +7945,7 @@ impl App {
             | Command::Rename
             | Command::GoalToggle
             | Command::GoalSet
+            | Command::GoalStop
             | Command::Compact
             | Command::Undo
             | Command::Redo
@@ -7617,6 +7973,8 @@ impl App {
             Command::Connect
             | Command::Settings
             | Command::Status
+            | Command::Overview
+            | Command::Machines
             | Command::Plugins
             | Command::IsolatedBrowser
             | Command::Pair
@@ -7624,6 +7982,10 @@ impl App {
             | Command::Dots
             | Command::KeepAwake
             | Command::RemoteToggle
+            | Command::MeetingDefaults
+            | Command::MachinePairing
+            | Command::Privacy
+            | Command::StartSource
             | Command::Docs => {
                 let next = crate::services::open(self, command);
                 self.service(next)
@@ -7636,12 +7998,16 @@ impl App {
             | Command::Themes
             | Command::Variants
             | Command::Diff => {
+                if command == Command::Timeline {
+                    crate::navigate::hold(self);
+                }
                 let next = crate::history::run(self, command);
                 self.history(next)
             }
             Command::FirstMessage
             | Command::LastMessage
             | Command::LastUser
+            | Command::ReturnPosition
             | Command::Scrollbar
             | Command::Grouping
             | Command::Background
@@ -7657,6 +8023,7 @@ impl App {
             }
             Command::Find => {
                 if self.id.is_some() {
+                    crate::navigate::hold(self);
                     crate::find::open(self);
                 }
                 Action::None
@@ -7729,6 +8096,8 @@ impl App {
             Next::Editor => Action::Editor,
             Next::Models => self.open_models(),
             Next::Home(directory) => Action::Home(directory),
+            Next::Folders => self.run(Command::Workspaces),
+            Next::Folder(input) => Action::Folder(input),
         }
     }
 
@@ -7738,12 +8107,24 @@ impl App {
             crate::services::Next::Requests(requests) => Action::Service(requests),
             crate::services::Next::AntigravityLogin => Action::AntigravityLogin,
             crate::services::Next::Copy(text) => Action::Copy(text),
+            crate::services::Next::Sandbox => self.run(Command::Sandbox),
+            crate::services::Next::Command(command) => self.run(command),
+            crate::services::Next::Browse(url) => {
+                if let Err(error) = crate::services::browse(&url) {
+                    self.status(format!("Could not open the browser: {error}"), true);
+                }
+                Action::None
+            }
             crate::services::Next::Mcp => {
-                self.modal = Modal::Mcp(crate::mcp::Dialog::default());
+                self.modal = Modal::Mcp(Box::default());
                 Action::Mcp
             }
             crate::services::Next::Voice => {
                 self.modal = Modal::Voice;
+                Action::None
+            }
+            crate::services::Next::Shortcuts => {
+                self.modal = Modal::Shortcuts(crate::shortcuts::State::default());
                 Action::None
             }
             crate::services::Next::Office => {
@@ -7818,22 +8199,6 @@ impl App {
                 projects::Outcome::Open(id) => Action::Switch(id),
                 projects::Outcome::Refresh => Action::Projects,
                 projects::Outcome::Write(write) => Action::ProjectWrite(write),
-                projects::Outcome::Notifications(value) => {
-                    match self
-                        .settings
-                        .update(&["attention", "coordination"], value.clone())
-                    {
-                        Ok(()) => {
-                            if let Modal::Projects(projects) = &mut self.modal {
-                                projects.notifications = value;
-                            }
-                        }
-                        Err(error) => {
-                            self.status(format!("Could not save notifications: {error}"), true)
-                        }
-                    }
-                    Action::None
-                }
             },
             Modal::Workspaces(_) => {
                 return Some(self.workspace_key(key, None, width));
@@ -7859,6 +8224,7 @@ impl App {
                 Action::None
             }
             workspaces::Outcome::Open(directory) => Action::Home(directory),
+            workspaces::Outcome::Choose(input) => Action::Folder(input),
             workspaces::Outcome::Unavailable(directory) => {
                 workspaces::unavailable(self, &directory);
                 Action::None
@@ -7953,6 +8319,80 @@ impl App {
         self.decisions.iter().filter(|request| !request.is_review())
     }
 
+    pub(crate) fn inbox_decisions(&self) -> impl Iterator<Item = &decision::Pending> {
+        self.decisions
+            .iter()
+            .filter(|request| !request.is_review() || request.category() == "recovery")
+    }
+
+    pub(crate) fn alert_rows(&self) -> Vec<crate::alerts::Row> {
+        self.alerts.rows(self.alerts_now())
+    }
+
+    fn alerts_now(&self) -> Vec<crate::alerts::Alert> {
+        let title = wire::field(self.session_info(), "title")
+            .filter(|title| !title.is_empty())
+            .map(crate::terminal::safe);
+        self.inbox_decisions()
+            .map(|request| {
+                let mut alert = crate::alerts::Alert::from(request);
+                if let Some(title) = &title
+                    && self.id.as_deref() == Some(alert.who.as_str())
+                {
+                    alert.who = title.clone();
+                }
+                alert
+            })
+            .collect()
+    }
+
+    fn record_alerts(&mut self) {
+        for alert in self.alerts_now() {
+            self.alerts.record(alert);
+        }
+    }
+
+    fn open_alert(&mut self, index: usize) -> Action {
+        let Some(row) = self.alert_rows().into_iter().nth(index) else {
+            return Action::None;
+        };
+        self.alerts.read(row.alert.clone());
+        if row.status == crate::alerts::Status::Pending {
+            let request = self
+                .inbox_decisions()
+                .find(|request| request.identity == row.alert.identity)
+                .cloned();
+            if let Some(request) = request {
+                self.open_decision(request);
+            }
+            return Action::None;
+        }
+        match row.alert.asker {
+            Some(session) if self.id.as_deref() != Some(session.as_str()) => {
+                self.modal = Modal::None;
+                Action::Switch(session)
+            }
+            _ => {
+                self.status("Already resolved · d dismisses it", false);
+                Action::None
+            }
+        }
+    }
+
+    fn dismiss_alert(&mut self, index: usize) {
+        let Some(row) = self.alert_rows().into_iter().nth(index) else {
+            return;
+        };
+        if row.status == crate::alerts::Status::Pending {
+            self.alerts.read(row.alert);
+            self.status("Still waiting for an answer · marked read", false);
+            return;
+        }
+        self.alerts.dismiss(&row.alert.identity);
+        let last = self.alert_rows().len().saturating_sub(1);
+        self.modal = Modal::Decisions(index.min(last));
+    }
+
     pub(crate) fn decisions_by_arrival(&self) -> Vec<&decision::Pending> {
         let mut requests = self.live_decisions().collect::<Vec<_>>();
         requests.sort_by_key(|request| {
@@ -8012,6 +8452,8 @@ impl App {
     }
 
     fn open_unit(&mut self, unit: &str) {
+        crate::navigate::hold(self);
+        crate::navigate::jumped(self);
         let latest = crate::sheet::spans(&self.transcript.messages.iter().collect::<Vec<_>>())
             .last()
             .is_some_and(|span| span.id == unit);
@@ -8027,6 +8469,8 @@ impl App {
 
     /// Opens the Focus Sheet at one resident message: a Timeline node or a folio-map unit.
     fn open_event(&mut self, message: &str) {
+        crate::navigate::hold(self);
+        crate::navigate::jumped(self);
         let latest = crate::sheet::spans(&self.transcript.messages.iter().collect::<Vec<_>>())
             .last()
             .is_some_and(|span| span.id == message);
@@ -8042,11 +8486,22 @@ impl App {
 
     fn sheet_focus(&mut self, key: crate::sheet::Key, board: &crate::sheet::Board) {
         let last = board.columns.len().checked_sub(1);
-        self.sheets.pinned = key == crate::sheet::Key::Folio || board.column_of(&key) != last;
+        if matches!(key, crate::sheet::Key::Saved(_)) {
+            if !self.sheets.pinned {
+                self.sheets.unit = None;
+            }
+        } else {
+            self.sheets.pinned = key == crate::sheet::Key::Folio || board.column_of(&key) != last;
+        }
         if let Some(unit) = key.unit() {
             self.sheets.unit = Some(unit.to_owned());
         }
         self.sheets.focus = Some(key);
+    }
+
+    pub(crate) fn open_change_origin(&mut self, message: &str) {
+        self.open_event(message);
+        self.sheets.from_board = false;
     }
 
     fn open_sheet(
@@ -8056,6 +8511,14 @@ impl App {
     ) -> Action {
         use crate::sheet::Key as Sheet;
         match focus {
+            Some(Sheet::Saved(index)) => match board.saved.get(index) {
+                Some(crate::sheet::Saved::Scenario(row)) => {
+                    crate::answer::open_scenario(self, row);
+                    Action::None
+                }
+                Some(crate::sheet::Saved::File { .. }) => self.run(Command::Diff),
+                None => Action::None,
+            },
             Some(Sheet::Folio) if self.transcript.before.is_some() && !self.paging => Action::Older,
             Some(Sheet::Folio) => {
                 if let Some(first) = board.units.first() {
@@ -8319,7 +8782,7 @@ impl App {
     /// newest event follows it again, and moving before the first loads older history.
     fn timeline_step(&mut self, step: TimelineStep, size: (usize, usize)) -> Action {
         let board = crate::sheet_view::model(self);
-        let chronology = crate::river::chronology(&board);
+        let chronology = crate::river::chronology_for(self, &board);
         let len = chronology.items.len();
         if len == 0 {
             return Action::None;
@@ -8629,6 +9092,14 @@ impl App {
 
     /// Board, Timeline and Focus-return keys. The composer is not focused on the Board or
     /// Timeline, so their single-key bindings never reach the draft.
+    fn dialog_over_sheet(&self) -> bool {
+        crate::actions::engaged(self)
+            || crate::history::engaged(self)
+            || crate::navigate::engaged(self)
+            || crate::skills::engaged(self)
+            || crate::drafting::dialog_open(self)
+    }
+
     fn sheet_key(&mut self, key: &Key, size: (usize, usize)) -> Option<Action> {
         use crate::sheet::{Direction, Key as Sheet, View};
         let commands = self.keymap.commands(false, key);
@@ -8716,7 +9187,17 @@ impl App {
                 return Some(self.timeline_step(step, size));
             }
             if has("board_open") {
-                let chronology = crate::river::chronology(&board);
+                let chronology = crate::river::chronology_for(self, &board);
+                let at = chronology
+                    .cursor(self, &board)
+                    .or(chronology.items.len().checked_sub(1));
+                if let Some(row) = at.and_then(|at| {
+                    let (unit, row) = chronology.items[at];
+                    chronology.rows[unit][row].scenario.clone()
+                }) {
+                    crate::answer::open_scenario(self, &row);
+                    return Some(Action::None);
+                }
                 let message = chronology
                     .cursor(self, &board)
                     .or(chronology.items.len().checked_sub(1))
@@ -8747,6 +9228,8 @@ impl App {
             });
             if let Some(next) = next {
                 self.sheet_focus(next, &board);
+            } else if direction == Direction::Up && crate::composer::worker(self) {
+                return None;
             } else if direction == Direction::Left
                 && geometry.unit == 0
                 && self.transcript.before.is_some()
@@ -9138,13 +9621,56 @@ impl App {
         };
         Action::Control(
             Identity::Interrupt(id.clone()),
-            Call {
-                operation: "session.interrupt",
-                scope: Scope::Session(id.clone()),
-                request: json!({"params":{"sessionID":id,"signalOnly":true}}),
-            },
+            interrupt_call(id),
             "Interrupt",
         )
+    }
+
+    fn stop_just_sent(&mut self) -> bool {
+        let Some(receipt) = self.receipt.as_ref().filter(|receipt| {
+            receipt.prompt.skill.is_none()
+                && !matches!(receipt.state, SendState::Rejected | SendState::Uncertain)
+        }) else {
+            return false;
+        };
+        if self
+            .transcript
+            .find(&receipt.id)
+            .is_some_and(|message| message["time"]["consumed"].is_number())
+        {
+            return false;
+        }
+        self.stop_requested = Some(receipt.id.clone());
+        true
+    }
+
+    fn due_stop(&mut self) -> Option<(Identity, Call)> {
+        let id = self.stop_requested.clone()?;
+        let sending = self.submission(&id).map(Submission::is_sending);
+        let running = self.transcript.running;
+        if sending.is_none() {
+            let message = self.transcript.find(&id);
+            let consumed = message.is_some_and(|message| message["time"]["consumed"].is_number());
+            if message.is_none() && self.transcript.pending(&id).is_none() {
+                return None;
+            }
+            if consumed && !running {
+                self.stop_requested = None;
+                return None;
+            }
+        }
+        if sending == Some(true) && !running {
+            return None;
+        }
+        let session = self
+            .id
+            .clone()
+            .filter(|session| self.online && !self.interrupt_pending(session))?;
+        self.stop_requested = None;
+        Some((
+            Identity::Interrupt(session.clone()),
+            interrupt_call(&session),
+        ))
     }
 
     fn start_home_copy(
@@ -9462,6 +9988,7 @@ impl App {
             |request| request.location.is_none() && request.identity.kind == kind,
             decisions,
         );
+        self.alerts.resolve_current(kind, self.id.as_deref(), &open);
         let reconciled = self
             .uncertain
             .iter()
@@ -9498,7 +10025,16 @@ impl App {
     fn retire_location_forms(&mut self) {
         self.forms_fresh = false;
         self.forms_error = None;
+        let forms: Vec<_> = self
+            .decisions
+            .iter()
+            .filter(|request| request.location.is_some())
+            .map(|request| request.identity.clone())
+            .collect();
         self.replace_decisions(|request| request.location.is_some(), Vec::new());
+        for identity in &forms {
+            self.alerts.reopen(identity);
+        }
         self.uncertain
             .retain(|identity| !is_location_form_decision(identity));
         if matches!(&self.busy, Some(Mutation::Control(identity, _)) if is_location_form_decision(identity))
@@ -9659,11 +10195,24 @@ impl App {
     ) {
         let selected = match self.modal {
             Modal::Decisions(index) => self
-                .live_decisions()
+                .alert_rows()
+                .into_iter()
                 .nth(index)
-                .map(|request| request.identity.clone()),
+                .map(|row| row.alert.identity),
             _ => None,
         };
+        self.record_alerts();
+        let departed: Vec<_> = self
+            .decisions
+            .iter()
+            .filter(|request| {
+                from_source(request)
+                    && !decisions
+                        .iter()
+                        .any(|next| next.identity == request.identity)
+            })
+            .map(|request| request.identity.clone())
+            .collect();
         self.decisions.retain(|request| !from_source(request));
         for request in &decisions {
             if !self.decision_order.contains_key(&request.identity) {
@@ -9696,11 +10245,14 @@ impl App {
         let current = &self.decisions;
         self.decision_order
             .retain(|identity, _| current.iter().any(|request| request.identity == *identity));
+        self.record_alerts();
+        for identity in &departed {
+            self.alerts.resolve(identity);
+        }
         if let Some(selected) = selected {
-            let index = self
-                .live_decisions()
-                .position(|request| request.identity == selected);
-            let count = self.live_decisions().count();
+            let rows = self.alert_rows();
+            let index = rows.iter().position(|row| row.alert.identity == selected);
+            let count = rows.len();
             if let Modal::Decisions(current) = &mut self.modal {
                 *current = index.unwrap_or_else(|| (*current).min(count.saturating_sub(1)));
             }
@@ -9948,9 +10500,7 @@ impl App {
                 return true;
             }
             Err(Settlement::Rejected(reason)) => {
-                receipt.state = SendState::Rejected;
-                self.send_error = Some(reason);
-                self.schedule_send_retry(Instant::now());
+                self.refuse_submission(reason);
                 return false;
             }
             Err(Settlement::Unsent) => {
@@ -9972,6 +10522,14 @@ impl App {
         self.receipt_refreshed = false;
         self.fresh = false;
         true
+    }
+}
+
+fn interrupt_call(id: &str) -> Call {
+    Call {
+        operation: "session.interrupt",
+        scope: Scope::Session(id.to_owned()),
+        request: json!({"params":{"sessionID":id,"signalOnly":true}}),
     }
 }
 
@@ -10475,6 +11033,7 @@ fn present(
     if app.id.is_some() {
         app.sheets.adapt(size.0);
     }
+    app.rail.wide = size.0 >= crate::sheet::BOARD_MIN_WIDTH;
     let geometry = terminal.geometry();
     app.pictures.cell_px = (geometry.cell_width, geometry.cell_height);
     terminal.mouse(app.settings.mouse())?;
@@ -10512,6 +11071,53 @@ async fn resolve_session_location(client: &Client, id: &str) -> io::Result<(Loca
         workspace_id: wire::field(saved, "workspaceID").map(str::to_owned),
     };
     Ok((location, session))
+}
+
+fn folder_path(input: &str, current: &str, home: Option<&str>) -> String {
+    let expanded = match (input.strip_prefix('~'), home) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
+            format!("{home}{rest}")
+        }
+        _ => input.to_owned(),
+    };
+    let mut path = std::path::PathBuf::new();
+    for part in std::path::Path::new(current).join(expanded).components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                path.pop();
+            }
+            part => path.push(part),
+        }
+    }
+    path.to_string_lossy().into_owned()
+}
+
+async fn find_folder(client: &Client, current: &Location, input: &str) -> io::Result<String> {
+    let home = if input.starts_with('~') {
+        let result = wire::read(
+            client,
+            "location.get",
+            Scope::Location(current.clone()),
+            json!({"query":{"location":{"directory":current.directory}}}),
+        )
+        .await?;
+        wire::field(&result["data"]["backendPaths"], "home").map(str::to_owned)
+    } else {
+        None
+    };
+    let directory = folder_path(input, &current.directory, home.as_deref());
+    wire::read(
+        client,
+        "fs.list",
+        Scope::Location(Location {
+            directory: directory.clone(),
+            workspace_id: None,
+        }),
+        json!({"query":{"location":{"directory":directory}}}),
+    )
+    .await?;
+    Ok(directory)
 }
 
 async fn resolve_location(client: &Client, location: &Location) -> io::Result<Location> {
@@ -10626,7 +11232,7 @@ fn matches_location(session: &Value, location: &Location) -> bool {
         && wire::field(ref_value, "workspaceID") == location.workspace_id.as_deref()
 }
 
-async fn captured_changes(client: &Client, id: &str) -> io::Result<Vec<Value>> {
+pub(crate) async fn captured_changes(client: &Client, id: &str) -> io::Result<Vec<Value>> {
     let mut payload = json!({});
     let mut seen = BTreeSet::new();
     let mut groups = Vec::new();
@@ -10723,6 +11329,14 @@ async fn recover_snapshot(
     Ok((snapshot, recovered_older))
 }
 
+async fn after_snapshot<T>(
+    snapshot_done: futures_channel::oneshot::Receiver<()>,
+    read: impl Future<Output = T>,
+) -> T {
+    let _ = snapshot_done.await;
+    read.await
+}
+
 async fn session_controls(client: &Client, id: &str) -> io::Result<SessionControls> {
     let (pending, running) = futures_util::try_join!(
         wire::read(
@@ -10781,7 +11395,12 @@ impl App {
             self.commit_model(&model);
             return None;
         }
-        let call = session_call("session.switchModel", session, json!({"model":model}));
+        let payload = if model.is_null() {
+            json!({})
+        } else {
+            json!({"model":model})
+        };
+        let call = session_call("session.switchModel", session, payload);
         self.switching_model = Some(model);
         Some(call)
     }
@@ -10862,7 +11481,9 @@ fn begin_session_creation(
         }
     };
     let mut payload = json!({"id":id,"location":location});
-    if let Some(model) = crate::target::model(app) {
+    if !crate::target::is_auto(app)
+        && let Some(model) = crate::target::model(app)
+    {
         payload["model"] = model;
     }
     if let Some(agent) = crate::target::agent(app).and_then(|agent| wire::field(agent, "id")) {
@@ -10878,6 +11499,33 @@ fn begin_session_creation(
     app.busy = Some(mutation.clone());
     write(jobs, client, session_gen, mutation, call);
     Ok(())
+}
+
+fn server_settlement(mutation: &Mutation, type_name: &str, value: &Value) -> Settlement {
+    let prompt = matches!(mutation, Mutation::Admitted | Mutation::Woken);
+    if ((prompt || *mutation == Mutation::SwitchModel)
+        && (type_name == "ycoding.v5.ServiceUnavailableError" || value["kind"] == "unavailable"))
+        || (prompt
+            && matches!(
+                type_name,
+                "ycoding.v5.SessionBusyError" | "ycoding.v5.UnknownError"
+            ))
+        || (matches!(
+            mutation,
+            Mutation::SwitchModel
+                | Mutation::Control(Identity::Autonomy(..) | Identity::AutonomyDefault(..), _)
+        ) && matches!(
+            type_name,
+            "ycoding.v5.UnknownError" | "ycoding.v5.ServiceUnavailableError"
+        ))
+    {
+        return Settlement::Unknown;
+    }
+    Settlement::Rejected(
+        wire::field(value, "message")
+            .unwrap_or("Prompt was refused")
+            .to_owned(),
+    )
 }
 
 fn write(
@@ -10901,34 +11549,11 @@ fn write(
         };
         let result = match response {
             Ok(Ok(value)) => wire::decode(value).map_err(|_| Settlement::Unknown),
-            Ok(Err(Error::Server { type_name, payload })) => {
-                let value = wire::decode(payload).unwrap_or_default();
-                if (matches!(
-                    mutation,
-                    Mutation::Admitted | Mutation::Woken | Mutation::SwitchModel
-                ) && (type_name == "ycoding.v5.ServiceUnavailableError"
-                    || value["kind"] == "unavailable"))
-                    || (matches!(
-                        mutation,
-                        Mutation::SwitchModel
-                            | Mutation::Control(
-                                Identity::Autonomy(..) | Identity::AutonomyDefault(..),
-                                _
-                            )
-                    ) && matches!(
-                        type_name.as_str(),
-                        "ycoding.v5.UnknownError" | "ycoding.v5.ServiceUnavailableError"
-                    ))
-                {
-                    Err(Settlement::Unknown)
-                } else {
-                    Err(Settlement::Rejected(
-                        wire::field(&value, "message")
-                            .unwrap_or("Prompt was refused")
-                            .to_owned(),
-                    ))
-                }
-            }
+            Ok(Err(Error::Server { type_name, payload })) => Err(server_settlement(
+                &mutation,
+                &type_name,
+                &wire::decode(payload).unwrap_or_default(),
+            )),
             Ok(Err(
                 Error::Unsent
                 | Error::RequestRejected(_)
@@ -11204,6 +11829,7 @@ enum Transition {
     Switch(String),
     Created(String),
     Home(String),
+    Folder(String),
     Landing,
     Resume { before_location: Option<Location> },
 }
@@ -11399,8 +12025,36 @@ fn apply_project_snapshot(app: &mut App, snapshot: &crate::projects::Snapshot) {
             .map(|project| project.master.session.clone())
             .collect(),
     );
+    app.attention.quiet = snapshot
+        .projects
+        .iter()
+        .filter_map(|project| Some((project, snapshot.recipients.get(&project.id)?)))
+        .flat_map(|(project, value)| {
+            project.roster().flat_map(move |(_, member)| {
+                ["completion", "failure"]
+                    .into_iter()
+                    .filter(move |kind| {
+                        value["machine"] != true
+                            || (value["scope"] == "master"
+                                && member.session != project.master.session)
+                            || value["categories"]
+                                .as_array()
+                                .is_some_and(|kinds| !kinds.iter().any(|item| item == kind))
+                    })
+                    .map(move |kind| (member.session.clone(), kind))
+            })
+        })
+        .collect();
+    if snapshot.adopted
+        && let Err(error) = app
+            .settings
+            .update(&["attention", "coordination"], Value::Null)
+    {
+        app.status(format!("Could not save notifications: {error}"), true);
+    }
     for attention in app.attention.states.values_mut() {
         attention.masters = app.attention.masters.clone();
+        attention.quiet = app.attention.quiet.clone();
     }
 }
 
@@ -11577,6 +12231,7 @@ fn on_session_switched(
     state.loading_shell = None;
     state.reading_changes = false;
     state.changes_dirty = app.id.is_some();
+    app.scenarios_read = None;
     state.accounting = AccountingRead::default();
     state.needs_sync = app.id.is_some();
     app.fresh = app.id.is_none();
@@ -11617,7 +12272,35 @@ async fn apply_transition(
     transition: Transition,
 ) -> io::Result<Option<Flow>> {
     let created = matches!(transition, Transition::Created(_));
+    let transition = match transition {
+        Transition::Folder(input) => {
+            let current = app.location.clone();
+            let Some(found) =
+                while_waiting(terminal, app, find_folder(client, &current, &input)).await?
+            else {
+                return Ok(Some(Flow::Quit));
+            };
+            match found {
+                Ok(directory) => Transition::Home(directory),
+                Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => {
+                    return Ok(Some(Flow::Lost("connection lost while opening a folder")));
+                }
+                Err(error) => {
+                    crate::actions::toast(
+                        app,
+                        crate::actions::Variant::Error,
+                        Some("Cannot open folder"),
+                        format!("{input}: {error}"),
+                        8000,
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+        other => other,
+    };
     match transition {
+        Transition::Folder(_) => Ok(None),
         Transition::Switch(id) | Transition::Created(id) => {
             if app.id.as_ref() == Some(&id) {
                 if matches!(app.modal, Modal::Meeting) {
@@ -11732,6 +12415,7 @@ async fn apply_transition(
             app.forms_fresh = false;
             state.reading_changes = false;
             state.changes_dirty = app.id.is_some();
+            app.scenarios_read = None;
             state.accounting.active = false;
             state.project_snapshot = None;
             state.project_reads = state.project_reads.wrapping_add(1);
@@ -11929,8 +12613,13 @@ async fn connected(
             }
             let client = client.clone();
             let read = state.project_reads;
+            let old = app.settings.coordination_takeover();
             jobs.spawn(async move {
-                Reply::AttentionProjects(read, crate::projects::load(&client).await)
+                let mut snapshot = crate::projects::load(&client).await;
+                if let (Some(old), Ok(snapshot)) = (old, snapshot.as_mut()) {
+                    crate::projects::take_over(&client, &old, snapshot).await;
+                }
+                Reply::AttentionProjects(read, snapshot)
             });
         }
         if !state.project_read_active
@@ -12107,13 +12796,11 @@ async fn connected(
                     } else {
                         Scope::Session(id.clone())
                     };
-                    let result = wire::read(
-                        &client,
-                        operation,
-                        scope,
-                        json!({"params":{"sessionID":id}}),
-                    )
-                    .await;
+                    let input = match category.as_str() {
+                        "form" | "question" | "guardrail" => json!({"params":{"sessionID":id}}),
+                        _ => decision::list_request(decision::Kind::Permission, &id),
+                    };
+                    let result = wire::read(&client, operation, scope, input).await;
                     let result = match result {
                         Ok(mut value) => {
                             match wire::read(
@@ -12152,12 +12839,19 @@ async fn connected(
             && state.needs_mcp
             && !state.reading_mcp
         {
-            let client = client.clone();
+            let listing = client.clone();
             let location = app.location.clone();
             let location_gen = state.location_gen;
             jobs.spawn(async move {
-                Reply::Mcp(location_gen, crate::mcp::list(&client, &location).await)
+                Reply::Mcp(location_gen, crate::mcp::list(&listing, &location).await)
             });
+            if matches!(app.modal, Modal::Mcp(_)) {
+                let client = client.clone();
+                let location = app.location.clone();
+                jobs.spawn(async move {
+                    Reply::McpCatalog(location_gen, crate::mcp::catalog(&client, &location).await)
+                });
+            }
             state.needs_mcp = false;
             state.reading_mcp = true;
         }
@@ -12230,6 +12924,18 @@ async fn connected(
             state.loading_shell = Some(owner);
         }
         if app.fresh
+            && !defer_background
+            && let Some(id) = app.id.clone()
+            && app.scenarios_read.as_deref() != Some(id.as_str())
+        {
+            app.scenarios_read = Some(id.clone());
+            let client = client.clone();
+            jobs.spawn(async move {
+                let result = crate::answer::read_scenarios(&client, &id).await;
+                Reply::Scenarios(id, result)
+            });
+        }
+        if app.fresh
             && (!defer_background || matches!(app.modal, Modal::Changes { .. }))
             && state.changes_dirty
             && !state.reading_changes
@@ -12277,6 +12983,16 @@ async fn connected(
             let client = client.clone();
             jobs.spawn(async move { Reply::Shells(generation, shell::list(&client, &id).await) });
         }
+        if app.online
+            && let Modal::Operations(page) = &mut app.modal
+            && let Some(request) = page.due()
+        {
+            let client = client.clone();
+            let view = app.id.clone();
+            jobs.spawn(async move {
+                Reply::Operations(crate::operations::respond(&client, view, request).await)
+            });
+        }
         if state.needs_forms && !state.reading_forms && feed.covers_index() {
             let client = client.clone();
             let location = state.bound_location.clone();
@@ -12300,6 +13016,7 @@ async fn connected(
             state.sync_serial = state.sync_serial.wrapping_add(1);
             let serial = state.sync_serial;
             state.buffered = Backlog::default();
+            let (snapshot_read, snapshot_done) = futures_channel::oneshot::channel::<()>();
             {
                 let client = client.clone();
                 let id = id.clone();
@@ -12308,17 +13025,20 @@ async fn connected(
                 let cache = app.snapshot_cache.clone();
                 let coverage = app.transcript.coverage(&id, &app.epoch);
                 jobs.spawn(async move {
-                    Reply::SyncSnapshot(
-                        serial,
-                        recover_snapshot(&client, &cache, &id, head.as_deref(), coverage).await,
-                    )
+                    let snapshot =
+                        recover_snapshot(&client, &cache, &id, head.as_deref(), coverage).await;
+                    let _ = snapshot_read.send(());
+                    Reply::SyncSnapshot(serial, snapshot)
                 });
             }
             {
                 let client = client.clone();
                 let id = id.clone();
                 jobs.spawn(async move {
-                    Reply::SyncControls(serial, session_controls(&client, &id).await)
+                    Reply::SyncControls(
+                        serial,
+                        after_snapshot(snapshot_done, session_controls(&client, &id)).await,
+                    )
                 });
             }
             {
@@ -12407,6 +13127,12 @@ async fn connected(
         }
         if app.resume_upload() {
             spawn_upload(app, &mut jobs, client);
+        }
+        if let Some((identity, call)) = app.due_stop() {
+            app.priority_controls.insert(identity.clone());
+            app.status("Interrupting Session…", false);
+            let mutation = Mutation::Control(identity, "Interrupt");
+            write(&mut jobs, client, state.session_gen, mutation, call);
         }
         if app.can_write() {
             if let Some(id) = app.id.clone()
@@ -12658,6 +13384,8 @@ async fn connected(
                                 if wire::field(&raw, "sourceEpoch").is_some_and(|source| source != app.epoch) {
                                     return Ok(Flow::Lost("runtime source changed"));
                                 }
+                                let descendant_attention = is_index_notice(&raw)
+                                    && descendant_attention(&raw, app.id.as_deref());
                                 let (event, notice_kind, notice_session) = if is_index_notice(&raw) {
                                     let kind = wire::field(&raw, "kind").map(str::to_owned);
                                     let session = wire::field(&raw, "session_id").map(str::to_owned);
@@ -12665,6 +13393,13 @@ async fn connected(
                                 } else {
                                     (raw, None, None)
                                 };
+                                if descendant_attention {
+                                    for (kind, read) in &mut state.decision_reads {
+                                        if matches!(kind, decision::Kind::Permission | decision::Kind::Guardrail) {
+                                            read.invalidate();
+                                        }
+                                    }
+                                }
                                 if !matches!(notice_kind.as_deref(), Some("INDEX_NOTICE_USAGE_UPDATED" | "INDEX_NOTICE_CHROME_INVALIDATED" | "INDEX_NOTICE_MCP_INVALIDATED" | "INDEX_NOTICE_SHELL_CHANGED")) {
                                     terminal.coalesce();
                                 }
@@ -12725,6 +13460,11 @@ async fn connected(
                                     Some("shell.created" | "shell.exited" | "shell.deleted")
                                 ) {
                                     app.shell_sync.mark();
+                                }
+                                if let Modal::Operations(page) = &mut app.modal
+                                    && notice_kind.as_deref() == Some("INDEX_NOTICE_SHELL_CHANGED")
+                                {
+                                    page.mark();
                                 }
                                 if notice_kind.as_deref() == Some("INDEX_NOTICE_CHROME_INVALIDATED") {
                                     crate::interaction::invalidate(app, notice_session.as_deref());
@@ -12853,6 +13593,7 @@ async fn connected(
                                     state.changes_dirty = true;
                                 }
                                 app.observe_event(&event);
+                                app.observe_removal(&event);
                                 if state.sync.is_some() {
                                     if belongs {
                                         state.buffered.hold(event);
@@ -12987,6 +13728,11 @@ async fn connected(
                                 }
                             },
                             Action::Shells=>app.shell_sync.invalidate(),
+                            Action::Operations(request)=>{
+                                let client=client.clone();
+                                let view=app.id.clone();
+                                jobs.spawn(async move {Reply::Operations(crate::operations::respond(&client,view,request).await)});
+                            },
                             Action::VerifyKill if app.can_write()=>if let (Some(id),Modal::ShellOutput{shell,..})=(app.id.clone(),&app.modal) {
                                 let owner=app.shell_serial;
                                 let shell=shell.clone();
@@ -13008,6 +13754,14 @@ async fn connected(
                                 let location_gen=state.location_gen;
                                 jobs.spawn(async move {
                                     let result=crate::mcp::toggle_server(&client,&location,&server,operation).await;
+                                    Reply::McpToggle(location_gen,server,result)
+                                });
+                            }
+                            Action::McpAdd(server,config)=>{
+                                let client=client.clone();let location=app.location.clone();
+                                let location_gen=state.location_gen;
+                                jobs.spawn(async move {
+                                    let result=crate::mcp::add_server(&client,&location,&server,config).await;
                                     Reply::McpToggle(location_gen,server,result)
                                 });
                             }
@@ -13046,6 +13800,20 @@ async fn connected(
                                 app.link_issued+=1;let serial=app.link_issued;
                                 jobs.spawn(async move {Reply::Link(serial,crate::answer::open_companion(&client,link).await)});
                             }
+                            Action::Files(op)=>files_jobs(&mut jobs, client, op),
+                            Action::Scenario(save)=>{
+                                let client=client.clone();
+                                jobs.spawn(async move {let result=crate::answer::save_scenario(&client,&save).await;Reply::ScenarioSaved(save,result)});
+                            },
+                            Action::ContextHistory(id)=>{
+                                let client=client.clone();
+                                jobs.spawn(async move {let result=context_history(&client,&id).await;Reply::ContextHistory(id,result)});
+                            },
+                            Action::ContextSource(child)=>{
+                                let client=client.clone();let cache=app.snapshot_cache.clone();let epoch=app.epoch.clone();
+                                jobs.spawn(async move {let result=context_child(&client,&cache,&epoch,&child).await;Reply::ContextSource(child,result)});
+                            },
+                            Action::Undo(op)=>undo_jobs(&mut jobs, client, op),
                             Action::Attachment(digest,serial)=>if let Some(id)=app.id.clone() {
                                 let client=client.clone();let epoch=app.epoch.clone();
                                 jobs.spawn(async move {let result=crate::attachment::read(&client,&id,&digest).await;Reply::Attachment(id,epoch,serial,result)});
@@ -13135,6 +13903,10 @@ async fn connected(
                             },
                             Action::Home(directory)=>{
                                 transition=Some(Transition::Home(directory));
+                                break;
+                            }
+                            Action::Folder(input)=>{
+                                transition=Some(Transition::Folder(input));
                                 break;
                             }
                             Action::Landing=>{
@@ -13262,6 +14034,17 @@ async fn connected(
                     Reply::Picture(session,digest,result)=>{
                         app.pictures.loaded_for(&session,digest,result);
                     }
+                    Reply::Files(serial,result)=>{
+                        if let Some(op)=crate::files::settle(app,serial,result) { files_jobs(&mut jobs, client, op); }
+                    }
+                    Reply::Undo(serial,result)=>{
+                        if let Some(op)=crate::undo::settle(app,serial,result) && let Some(id)=app.id.clone() {
+                            let client=client.clone();
+                            let generation=state.session_gen;
+                            let version=crate::actions::goal_version(app,&op);
+                            jobs.spawn(async move {let result=crate::actions::perform(&client,&id,&op,version).await;Reply::Act(generation,id,op,result)});
+                        }
+                    }
                     Reply::Attachment(id,epoch,serial,result)=>{
                         if app.id.as_deref()==Some(&id) && app.epoch==epoch && matches!(app.modal,Modal::AttachmentLoading(current) if current==serial) {
                             match result.and_then(|bytes|crate::attachment::save(&bytes)) {
@@ -13270,6 +14053,10 @@ async fn connected(
                             }
                         }
                     }
+                    Reply::ContextSource(child,result)=>app.context_source(&child,result),
+                    Reply::ContextHistory(id,result)=>app.context_history(&id,result),
+                    Reply::ScenarioSaved(save,result)=>crate::answer::saved(app,&save,result),
+                    Reply::Scenarios(session,result)=>crate::answer::listed(app,&session,result),
                     Reply::Accounting(session_gen,id,revision,diagnostics,usage,tree)=>{
                         if session_gen != state.session_gen { continue; }
                         state.accounting.active=false;
@@ -13283,6 +14070,12 @@ async fn connected(
                         match result {
                             Ok(servers)=>app.mcp=servers,
                             Err(error)=>if matches!(app.modal,Modal::Mcp(_)) {crate::actions::toast(app,crate::actions::Variant::Error,None,error,5000);},
+                        }
+                    }
+                    Reply::McpCatalog(location_gen,result)=>{
+                        if location_gen != state.location_gen { continue; }
+                        if let Modal::Mcp(mcp)=&mut app.modal {
+                            mcp.catalog=match result {Ok(value)=>crate::mcp::Catalog::Ready(value),Err(error)=>crate::mcp::Catalog::Failed(error)};
                         }
                     }
                     Reply::Service(response)=>{
@@ -13360,7 +14153,8 @@ async fn connected(
                             Err(_)=>{
                                 state.project_snapshot=None;
                                 app.attention.masters=None;
-                                for attention in app.attention.states.values_mut() {attention.masters=None;}
+                                app.attention.quiet.clear();
+                                for attention in app.attention.states.values_mut() {attention.masters=None; attention.quiet.clear();}
                             }
                         }
                     },
@@ -13445,6 +14239,18 @@ async fn connected(
                     },
                     Reply::Usage(response)=>if let Modal::Usage(usage)=&mut app.modal {
                         usage_jobs(&mut jobs,client,&app.location,usage.apply(response));
+                        match usage.take_jump() {
+                            Some(crate::usage::Jump::Session(id))=>{
+                                app.modal=Modal::None;
+                                if app.id.as_ref()!=Some(&id) {transition=Some(Transition::Switch(id));}
+                            }
+                            Some(crate::usage::Jump::Project(worktree))=>{
+                                let (state,load)=crate::workspaces::Workspaces::searching(worktree);
+                                app.modal=Modal::Workspaces(Box::new(state));
+                                workspace_jobs(&mut jobs,client,load);
+                            }
+                            None=>{}
+                        }
                     },
                     Reply::WorkspaceWrite(write,project,directory,result)=>crate::workspaces::settle(app,write,(&project,&directory),result),
                     Reply::Autonomy(session_gen,owner,result)=>{
@@ -13471,6 +14277,10 @@ async fn connected(
                         match result {Ok(items)=>app.terminals=items,Err(error)=>app.status(error.to_string(),true)}
                     },
                     Reply::Shells(owner,result)=>app.settle_shells(owner,result),
+                    Reply::Operations(response)=>match &mut app.modal {
+                        Modal::Operations(page)=>page.settle(&mut app.operations,response),
+                        _=>crate::operations::settle_closed(&mut app.operations,response),
+                    },
                     Reply::VerifyKill(session_gen,owner,shell,result)=>{
                         if session_gen!=state.session_gen || owner!=app.shell_serial || !matches!(&app.modal,Modal::ShellOutput{shell:current,..} if current.id==shell.id && current.owner==shell.owner) {continue;}
                         if !app.can_write() {app.status("Shell stop was not sent",true);continue;}
@@ -13481,7 +14291,12 @@ async fn connected(
                         app.shell_serial+=1;
                         let mutation=Mutation::Control(identity,"Stop shell");
                         app.busy=Some(mutation.clone());
-                        write(&mut jobs,client,state.session_gen,mutation,Call { operation:"shell.remove",scope:Scope::Location(shell.location),request:json!({"query":{},"params":{"id":shell.id}}) });
+                        let call=if app.transcript.info["scope"]=="standalone" {
+                            Call { operation:"shell.remove",scope:Scope::Location(shell.location),request:json!({"query":{},"params":{"id":shell.id}}) }
+                        } else {
+                            Call { operation:"session.team.shell.control",scope:Scope::Session(shell.owner),request:json!({"payload":{"shellID":shell.id,"action":"stop"}}) }
+                        };
+                        write(&mut jobs,client,state.session_gen,mutation,call);
                     }
                     Reply::Output(session_gen,owner,result)=>{
                         if session_gen != state.session_gen { continue; }
@@ -13537,7 +14352,7 @@ async fn connected(
                             }
                             Err(error)=>{
                                 state.sync=None;
-                                app.session_sync_error=Some(error.to_string());
+                                app.sync_failed(&id,&error);
                                 state.buffered=Backlog::default();
                                 state.sync_retry.failed(Instant::now(), error.kind());
                             }
@@ -13600,6 +14415,7 @@ async fn connected(
                                 let cache = app.snapshot_cache.clone();
                                 jobs.spawn(async move {let result=read_snapshot(&client,&cache,&id,Some(&cursor),None).await.map(|(page,_)|page);Reply::Older(session_gen,cursor,result)});
                             },
+                            crate::actions::Next::Review(op)=>undo_jobs(&mut jobs, client, op),
                             _=>{}
                         }
                         if crate::navigate::paged(app,loaded) && !app.paging && let (Some(id),Some(cursor))=(app.id.clone(),app.transcript.before.clone()) {
@@ -13812,6 +14628,7 @@ async fn connected(
                                         read.invalidate();
                                     }
                                     app.decisions.retain(|request| request.identity != *id);
+                                    app.alerts.resolve(id);
                                     app.decision_settled(id);
                                 }
                                 if matches!(&identity,Identity::Agent(..)) {app.preferred_agents.remove(&app.id);}
@@ -13872,6 +14689,9 @@ async fn connected(
                 }
             }
         }
+        if let Some(parent) = app.removed.take() {
+            transition = Some(Transition::Switch(parent));
+        }
         if let Some(transition) = transition {
             if let Some(flow) =
                 apply_transition(terminal, app, client, &mut jobs, &mut state, transition).await?
@@ -13903,6 +14723,22 @@ fn usage_jobs(
             async move { Reply::Usage(crate::usage::read(&client, &location, request).await) },
         );
     }
+}
+
+fn undo_jobs(jobs: &mut JoinSet<Reply>, client: &Client, op: crate::undo::Op) {
+    let client = client.clone();
+    jobs.spawn(async move {
+        let (serial, result) = crate::undo::perform(&client, op).await;
+        Reply::Undo(serial, result)
+    });
+}
+
+fn files_jobs(jobs: &mut JoinSet<Reply>, client: &Client, op: crate::files::Op) {
+    let client = client.clone();
+    jobs.spawn(async move {
+        let (serial, result) = crate::files::perform(&client, op).await;
+        Reply::Files(serial, result)
+    });
 }
 
 fn service_jobs(
@@ -13978,6 +14814,13 @@ fn strip_event_version(raw: &str) -> &str {
         }
         _ => raw,
     }
+}
+
+fn descendant_attention(notice: &Value, open: Option<&str>) -> bool {
+    wire::field(notice, "kind") == Some("INDEX_NOTICE_ATTENTION")
+        && open.is_some()
+        && wire::field(notice, "root_session_id") == open
+        && wire::field(notice, "session_id") != open
 }
 
 fn normalize_index_notice(notice: &Value, epoch: &str) -> Value {
@@ -14303,6 +15146,10 @@ mod decision_dock_design_tests;
 #[cfg(test)]
 mod answer_tests;
 #[cfg(test)]
+mod attention_tests;
+#[cfg(test)]
+mod context_page_tests;
+#[cfg(test)]
 mod decision_history_tests;
 #[cfg(test)]
 mod sheet_tests;
@@ -14332,6 +15179,24 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn choosing_auto_leaves_no_fixed_model_for_the_next_dispatch() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_auto".into()),
+        );
+        app.id = Some("ses_auto".into());
+        app.transcript.info = json!({"id":"ses_auto","model":{"providerID":"fixture","id":"code"}});
+        app.stage_model(Value::Null);
+        assert!(crate::target::is_auto(&app));
+        let call = app.begin_model_switch("ses_auto").unwrap();
+        assert_eq!(call.operation, "session.switchModel");
+        assert!(call.request["payload"].get("model").is_none());
     }
 
     #[test]
@@ -14689,6 +15554,8 @@ mod tests {
         let first = image_wire(submission.admission("ses_test"));
         app.begin_submission(submission, true);
         app.busy = None;
+        app.fresh = true;
+        app.draft.insert("new draft");
         assert!(!app.settle_prompt(
             false,
             Err(Settlement::Rejected("Image is unavailable".into()))
@@ -14701,18 +15568,120 @@ mod tests {
                 .wake("ses_test", &app.epoch)
                 .is_none()
         );
-        app.draft.insert("new draft");
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now() + Duration::from_secs(60)),
+            OutboxDispatch::None
+        ));
         app.transcript.still = true;
+        let toast = app.actions.toast.take().unwrap();
+        assert_eq!(toast.message, "Image is unavailable");
         let frame = image_frame(&app);
-        assert!(frame.contains("⋯"), "{frame}");
+        assert!(!frame.contains("⋯"), "{frame}");
+        assert!(frame.contains("Not sent · Retry send"), "{frame}");
         assert!(!frame.contains("Image is unavailable"), "{frame}");
-        assert!(!frame.contains("Retry send"), "{frame}");
+        assert_eq!(app.draft.text(), "new draft");
         let retry = app.retry_receipt().unwrap();
         assert_eq!(image_wire(retry.admission("ses_test")), first);
         assert_eq!(retry.prompt.files[0].bytes, IMAGE);
         app.begin_submission(retry, false);
         assert_eq!(app.draft.text(), "new draft");
         assert!(app.retry_receipt().is_none());
+    }
+
+    #[test]
+    fn refused_prompt_returns_text_and_attachments_to_the_composer_and_is_not_resent() {
+        let mut app = image_app("Review ");
+        let text = app.draft.text().to_owned();
+        let files = app.draft.attachments();
+        let submission = Submission {
+            id: "msg_image".into(),
+            prompt: Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap(),
+            state: SendState::Admitting,
+            epoch: app.epoch.clone(),
+            admitted: None,
+        };
+        app.begin_submission(submission, true);
+        app.busy = None;
+        assert!(app.draft.text().is_empty());
+        assert!(!app.settle_prompt(
+            false,
+            Err(Settlement::Rejected("Image data is invalid".into()))
+        ));
+        assert!(app.receipt.is_none());
+        assert_eq!(app.draft.text(), text);
+        assert_eq!(app.draft.attachments(), files);
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now() + Duration::from_secs(60)),
+            OutboxDispatch::None
+        ));
+        app.transcript.still = true;
+        let frame = image_frame(&app);
+        assert!(!frame.contains("⋯"), "{frame}");
+        assert_eq!(frame.matches("Image data is invalid").count(), 1, "{frame}");
+    }
+
+    #[test]
+    fn refused_upload_returns_the_attachments_to_the_composer_and_is_not_resent() {
+        let mut app = image_app("Review ");
+        let text = app.draft.text().to_owned();
+        let files = app.draft.attachments();
+        let mut submission = Submission {
+            id: "msg_image".into(),
+            prompt: Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap(),
+            state: SendState::Admitting,
+            epoch: app.epoch.clone(),
+            admitted: None,
+        };
+        submission.prompt.stage_files = true;
+        submission.prompt.uploaded.clear();
+        app.begin_submission(submission, true);
+        assert!(
+            app.upload_settled(
+                app.upload_attempt,
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Attachment is too large"
+                ))
+            )
+            .is_none()
+        );
+        assert!(app.receipt.is_none());
+        assert!(app.upload.is_none());
+        assert_eq!(app.draft.text(), text);
+        assert_eq!(app.draft.attachments(), files);
+        assert!(app.send_retry_at.is_none());
+        assert_eq!(
+            app.actions.toast.as_ref().unwrap().message,
+            "Attachment upload failed: Attachment is too large"
+        );
+    }
+
+    #[test]
+    fn prompt_refusals_retry_only_when_the_runtime_can_still_accept_them() {
+        let refused = |name: &str, kind: &str| {
+            server_settlement(
+                &Mutation::Admitted,
+                &format!("ycoding.v5.{name}"),
+                &json!({"kind":kind,"message":"reason"}),
+            )
+        };
+        assert!(matches!(
+            refused("InvalidRequestError", "invalid"),
+            Settlement::Rejected(reason) if reason == "reason"
+        ));
+        assert!(matches!(
+            refused("InvalidRequestError", "unavailable"),
+            Settlement::Unknown
+        ));
+        assert!(matches!(
+            refused("ServiceUnavailableError", ""),
+            Settlement::Unknown
+        ));
+        assert!(matches!(
+            refused("SessionBusyError", ""),
+            Settlement::Unknown
+        ));
+        assert!(matches!(refused("UnknownError", ""), Settlement::Unknown));
     }
 
     #[test]
@@ -17906,6 +18875,8 @@ mod tests {
                 projects: Vec::new(),
                 global: None,
                 roots: Vec::new(),
+                recipients: Default::default(),
+                adopted: false,
             },
         );
         assert!(app.project_membership_read());
@@ -18731,6 +19702,36 @@ mod tests {
         app.busy = Some(Mutation::Control(identity, label));
         assert!(matches!(app.edit(Key::Ctrl('g'), size), Action::None));
         assert_eq!(app.draft.text(), "$skill");
+    }
+
+    #[test]
+    fn a_recorded_stop_chord_interrupts_and_the_old_key_no_longer_does() {
+        let mut app = image_app("");
+        let size = (80, 24);
+        app.online = true;
+        app.transcript.running = true;
+        app.modal = Modal::Shortcuts(crate::shortcuts::State::default());
+        for letter in "session_interrupt".chars() {
+            app.edit(Key::Char(letter), size);
+        }
+        let stop = terminal::chord(
+            "s",
+            terminal::Mods {
+                alt: true,
+                ..terminal::Mods::default()
+            },
+        )
+        .unwrap();
+        app.edit(Key::Enter, size);
+        app.edit(stop.clone(), size);
+        app.edit(Key::Escape, size);
+        assert!(matches!(app.modal, Modal::None));
+        assert!(matches!(app.edit(Key::Escape, size), Action::None));
+        assert!(matches!(
+            app.edit(stop, size),
+            Action::Control(Identity::Interrupt(_), call, _)
+                if call.operation == "session.interrupt"
+        ));
     }
 
     #[test]
@@ -21170,6 +22171,62 @@ mod tests {
         );
     }
 
+    fn just_sent_app() -> (App, Value) {
+        let mut app = transcript_app("ses_stop", Vec::new());
+        app.draft.insert("stop me");
+        assert!(matches!(app.edit(Key::Enter, (80, 24)), Action::Send(_)));
+        let receipt = app.receipt.as_mut().unwrap();
+        receipt.state = SendState::Admitting;
+        let admission = json!({"data":{"id":receipt.id,"sessionID":"ses_stop","type":"user",
+            "delivery":"steer","admittedSeq":1,"timeCreated":1,"data":{"text":"stop me"}}});
+        (app, admission)
+    }
+
+    #[test]
+    fn one_escape_during_admission_stops_that_turn_once_it_starts_and_keeps_the_draft() {
+        let (mut app, admission) = just_sent_app();
+        app.draft.insert("next words");
+        assert!(matches!(app.edit(Key::Escape, (80, 24)), Action::None));
+        assert_eq!(app.draft.text(), "next words");
+        assert!(app.due_stop().is_none());
+        app.busy = None;
+        assert!(app.settle_prompt(false, Ok(admission.clone())));
+        assert!(app.due_stop().is_none());
+        app.receipt.as_mut().unwrap().state = SendState::Waking;
+        assert!(app.settle_prompt(true, Ok(admission)));
+        let (identity, call) = app.due_stop().expect("the stop is sent after the wake");
+        assert!(matches!(identity, Identity::Interrupt(id) if id == "ses_stop"));
+        assert_eq!(call.operation, "session.interrupt");
+        assert_eq!(call.request["params"]["sessionID"], "ses_stop");
+        assert!(app.due_stop().is_none());
+    }
+
+    #[test]
+    fn escape_before_the_wake_reply_stops_as_soon_as_the_turn_is_running() {
+        let (mut app, _) = just_sent_app();
+        app.edit(Key::Escape, (80, 24));
+        app.transcript.running = true;
+        assert!(app.due_stop().is_some());
+        assert!(app.due_stop().is_none());
+    }
+
+    #[test]
+    fn a_requested_stop_never_reaches_another_session() {
+        let (mut app, _) = just_sent_app();
+        app.edit(Key::Escape, (80, 24));
+        app.switch("ses_other".into());
+        app.transcript.running = true;
+        assert!(app.due_stop().is_none());
+    }
+
+    #[test]
+    fn escape_with_nothing_just_sent_requests_no_stop() {
+        let mut app = transcript_app("ses_stop", Vec::new());
+        app.edit(Key::Escape, (80, 24));
+        app.transcript.running = true;
+        assert!(app.due_stop().is_none());
+    }
+
     #[test]
     fn unconfirmed_model_switch_retains_prompt_and_never_replays() {
         let mut app = transcript_app("ses_model", Vec::new());
@@ -22404,7 +23461,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("Context breakdown"));
-        assert!(text.contains("System"));
+        assert!(text.contains("Instructions"));
         assert!(text.contains("120"));
         assert!(text.contains("1,000"));
         app.edit(Key::Escape, (100, 40));
@@ -23930,6 +24987,83 @@ mod tests {
     }
 
     #[test]
+    fn diff_viewer_starts_at_the_viewed_turn_and_acts_on_its_change() {
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Exact("ses_root".into()),
+        );
+        app.id = Some("ses_root".into());
+        app.online = true;
+        app.transcript.messages = vec![
+            json!({"id":"msg_one","type":"user","text":"Add one","time":{"created":1,"consumed":1}}),
+            json!({"id":"msg_reply","type":"assistant","content":[{"type":"text","text":"Done"}],"time":{"created":2,"completed":3}}),
+            json!({"id":"msg_two","type":"user","text":"Talk","time":{"created":4,"consumed":4}}),
+        ];
+        app.transcript.anchor = Some(crate::transcript::Anchor {
+            id: "msg_reply".into(),
+            line: 0,
+        });
+        let groups = json!({"data":[{"path":"one.txt","placementMessageID":"msg_reply","status":"created","additions":1,"deletions":0,"files":[{"diff":"@@ -0,0 +1 @@\n+one"}]}]});
+        let size = (110, 50);
+        let open_turn = |app: &mut App| {
+            app.draft.insert("/diff");
+            app.edit(Key::Enter, size);
+            app.edit(Key::Char('d'), size);
+            app.edit(Key::Up, size);
+            assert!(matches!(
+                app.edit(Key::Enter, size),
+                Action::History(crate::history::Op::Diff { mode: "turn", .. })
+            ));
+            app.history
+                .diff
+                .as_mut()
+                .unwrap()
+                .loaded(Ok(groups.clone()));
+        };
+
+        open_turn(&mut app);
+        let shown = view::frame(&app, size)
+            .lines
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            shown.contains("turn 1/2 · Add one") && shown.contains("one.txt"),
+            "{shown}"
+        );
+        assert!(matches!(
+            app.edit(Key::Char('y'), size),
+            Action::Clip(clip) if clip.text == "@@ -0,0 +1 @@\n+one\n"
+        ));
+        app.transcript.anchor = None;
+        app.edit(Key::Char('c'), size);
+        assert!(app.history.diff.is_none());
+        assert_eq!(
+            app.transcript
+                .anchor
+                .as_ref()
+                .map(|anchor| anchor.id.as_str()),
+            Some("msg_reply")
+        );
+
+        open_turn(&mut app);
+        assert!(matches!(
+            app.edit(Key::Char('o'), size),
+            Action::Files(crate::files::Op::Call {
+                operation: "session.artifact.resolve",
+                request,
+                ..
+            }) if request["params"]["path"] == "one.txt"
+        ));
+        assert!(app.history.diff.is_none());
+        assert!(matches!(app.modal, Modal::Files(_)));
+    }
+
+    #[test]
     fn diff_route_uses_named_keys_and_keeps_the_source_prompt_separate() {
         let mut app = App::new(
             Location {
@@ -24525,6 +25659,56 @@ mod tests {
     }
 
     #[test]
+    fn a_child_held_after_restart_is_listed_as_a_pending_decision_and_opens() {
+        for size in [(80, 24), (140, 42)] {
+            let mut app = transcript_app("ses_root", Vec::new());
+            app.establish_decisions(
+                decision::Kind::Review,
+                vec![decision::Pending::parse(
+                    decision::Kind::Review,
+                    "ses_root",
+                    &json!({"itemID":"rvw_held", "sessionID":"ses_child", "rootSessionID":"ses_root",
+                        "sessionTitle":"Build agent", "kind":"recovery", "reason":"restart",
+                        "created": epoch_millis() - 300_000,
+                        "payload":{"type":"recovery","tools":[{"name":"shell"}]}}),
+                ).unwrap()],
+            );
+            app.run(Command::Reviews);
+            let shown =
+                crate::testing::encode(&crate::view::frame(&app, size), (0, 0, size.0, size.1));
+            for text in ["Restart recovery", "5m ago", "Build agent"] {
+                assert!(shown.contains(text), "{text}: {shown}");
+            }
+            app.edit(Key::Enter, size);
+            assert!(matches!(app.modal, Modal::Decision));
+            let request = &app.decision_draft.as_ref().unwrap().request;
+            assert_eq!(request.identity.owner_session(), Some("ses_child"));
+            assert_eq!(request.actions, ["Continue", "Stop"]);
+        }
+    }
+
+    #[test]
+    fn a_guardrail_card_shows_why_the_review_stayed_with_a_person() {
+        let mut app = transcript_app("ses_root", Vec::new());
+        app.establish_decisions(
+            decision::Kind::Guardrail,
+            vec![decision::Pending::parse(
+                decision::Kind::Guardrail,
+                "ses_root",
+                &json!({"id":"grq_1", "sessionID":"ses_root", "rootSessionID":"ses_root",
+                    "action":"shell", "resources":["git push"], "ruleIDs":["push"], "reason":"Pushes code",
+                    "escalation":{"reason":"unsupported-output"}}),
+            ).unwrap()],
+        );
+        app.run(Command::Reviews);
+        app.edit(Key::Enter, (140, 42));
+        let shown = crate::testing::encode(&crate::view::frame(&app, (140, 42)), (0, 0, 140, 42));
+        for text in ["Escalation", "strict structured"] {
+            assert!(shown.contains(text), "{text}: {shown}");
+        }
+    }
+
+    #[test]
     fn home_can_open_the_location_decision_picker() {
         let mut app = App::new(
             Location {
@@ -25086,6 +26270,49 @@ mod tests {
         ));
         app.edit(Key::Ctrl('b'), size);
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn home_cd_and_choose_folder_offer_the_session_folder_choice_without_sending() {
+        let size = (110, 50);
+        let mut app = App::new(
+            Location {
+                directory: "/work/app".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.online = true;
+        app.fresh = true;
+        app.draft.insert("half written idea");
+        assert!(matches!(
+            app.run(Command::Workspaces),
+            Action::Workspaces(_)
+        ));
+        app.edit(Key::Escape, size);
+        assert_eq!(app.draft.text(), "half written idea");
+        app.draft.clear();
+        app.draft.insert("/cd ");
+        assert!(matches!(app.edit(Key::Enter, size), Action::Workspaces(_)));
+        assert!(matches!(app.modal, Modal::Workspaces(_)));
+        app.edit(Key::Escape, size);
+        app.draft.clear();
+        app.draft.insert("/cd ../unregistered");
+        assert!(
+            matches!(app.edit(Key::Enter, size), Action::Folder(input) if input == "../unregistered")
+        );
+        assert_eq!(app.id, None);
+    }
+
+    #[test]
+    fn a_typed_folder_is_resolved_against_the_current_folder_and_backend_home() {
+        assert_eq!(folder_path("../other", "/work/app", None), "/work/other");
+        assert_eq!(folder_path("./sub", "/work/app", None), "/work/app/sub");
+        assert_eq!(
+            folder_path("~/code", "/work/app", Some("/home/u")),
+            "/home/u/code"
+        );
+        assert_eq!(folder_path("/srv/new", "/work/app", None), "/srv/new");
     }
 
     #[test]
@@ -26905,7 +28132,7 @@ mod tests {
         );
 
         app.modal = Modal::Models {
-            selected: 0,
+            selected: 1,
             filter: Default::default(),
             stage: crate::model::Stage::List,
         };
@@ -26923,7 +28150,7 @@ mod tests {
         assert!(app.preferred_models.is_empty());
 
         app.modal = Modal::Models {
-            selected: 0,
+            selected: 1,
             filter: Default::default(),
             stage: crate::model::Stage::List,
         };
@@ -26994,6 +28221,80 @@ mod tests {
         app.epoch = source;
         app.reconcile_autonomy_defaults(&requested);
         assert!(!app.uncertain.contains(&identity));
+    }
+
+    #[test]
+    fn activity_is_read_only_after_the_snapshot_so_a_finished_turn_cannot_stay_cooking() {
+        use futures_util::FutureExt;
+        let (snapshot_read, snapshot_done) = futures_channel::oneshot::channel::<()>();
+        let sampled = std::cell::Cell::new(false);
+        let mut controls = Box::pin(after_snapshot(snapshot_done, async { sampled.set(true) }));
+        assert!((&mut controls).now_or_never().is_none());
+        assert!(!sampled.get(), "activity was sampled before the snapshot");
+        snapshot_read.send(()).unwrap();
+        assert!((&mut controls).now_or_never().is_some());
+        assert!(sampled.get());
+    }
+
+    fn offline_prompt() -> App {
+        let mut app = image_app("");
+        app.transcript.info = json!({"id": "ses_test"});
+        app.draft.insert("offline prompt");
+        let prompt = Prompt::from_draft(&app.draft, Delivery::Steer, &[], &[]).unwrap();
+        let submission = Submission {
+            id: "msg_offline".into(),
+            prompt,
+            state: SendState::Admitting,
+            epoch: app.epoch.clone(),
+            admitted: None,
+        };
+        app.begin_submission(submission, true);
+        app.busy = None;
+        app
+    }
+
+    #[test]
+    fn a_prompt_that_was_not_admitted_stays_unsent_and_is_admitted_once_after_reconnect() {
+        let mut app = offline_prompt();
+        assert!(!app.settle_prompt(false, Err(Settlement::Unsent)));
+        app.online = false;
+        assert!(!app.transcript.running);
+        assert_ne!(view::session_status(&app, 0).label, "cooking");
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now() + Duration::from_secs(60)),
+            OutboxDispatch::None
+        ));
+        app.online = true;
+        app.fresh = true;
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now() + Duration::from_secs(60)),
+            OutboxDispatch::AdmitHead(_)
+        ));
+    }
+
+    #[test]
+    fn a_prompt_whose_admission_is_unknown_is_checked_before_it_is_sent_again() {
+        let mut app = offline_prompt();
+        assert!(app.settle_prompt(false, Err(Settlement::Unknown)));
+        app.fresh = true;
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now() + Duration::from_secs(60)),
+            OutboxDispatch::Sync
+        ));
+    }
+
+    #[test]
+    fn an_admitted_prompt_is_not_sent_a_second_time() {
+        let mut app = offline_prompt();
+        app.receipt.as_mut().unwrap().state = SendState::Sent;
+        app.fresh = true;
+        for _ in 0..2 {
+            assert!(matches!(
+                app.prepare_retry_head(Instant::now() + Duration::from_secs(60)),
+                OutboxDispatch::None
+            ));
+        }
+        assert!(!app.can_retry_send());
     }
 
     #[test]

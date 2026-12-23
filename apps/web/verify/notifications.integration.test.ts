@@ -22,12 +22,13 @@ beforeAll(async () => {
   }
   throw new Error("Notifications fixture did not start")
 }, 30_000)
-afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
+afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited }, 30_000)
 
 async function open(width: number, theme: "light" | "dark", initial = "seeded", extra = "") {
   if (!browser) throw new Error("Browser not started")
   const page = await browser.openPage()
   await page.setViewport(width, 844)
+  await page.injectOnNewDocument(`localStorage.clear()`)
   await page.navigate(`http://127.0.0.1:${port}/verify/notifications-fixture.html?theme=${theme}&initial=${initial}${extra}`)
   const deadline = Date.now() + 8_000
   while (Date.now() < deadline) {
@@ -194,11 +195,12 @@ describe("notification center and live toasts", () => {
             return interval(callback, delay, ...args);
           };
           window.advanceNoticeMinutes = (count) => { offset += count * 60000; minutes.forEach(tick => tick()); };
+          localStorage.clear();
         })()`)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=${theme}`)
         for (let attempt = 0; attempt < 80 && !await page.evaluate(`(window.remoteOperationReport?.().operations['session.status'] ?? 0) > 0 && document.querySelector('.yc-notification-center__trigger') !== null`); attempt += 1) await Bun.sleep(50)
         await page.evaluate(`window.remoteStatus(['ses_fixture','ses_a','ses_b','ses_c'], []); window.remoteStatus(['ses_a','ses_b','ses_c'], []); window.advanceNoticeMinutes(2); window.remoteStatus(['ses_b','ses_c'], []); window.advanceNoticeMinutes(2); window.remoteStatus(['ses_c'], []); window.advanceNoticeMinutes(1); window.remoteStatus([], []); window.advanceNoticeMinutes(3)`)
-        expect(await page.evaluate(`Number(document.querySelector('.yc-notification-center__badge')?.textContent)`)).toBe(4)
+        expect(await page.evaluate(`Number(document.querySelector('.yc-notification-center__badge')?.textContent)`)).toBe(7)
         await page.evaluate(`(() => {
           window.addedNoticeRows = new Set(); window.removedNoticeRows = new Set();
           new MutationObserver(records => records.forEach(record => {
@@ -240,7 +242,7 @@ describe("notification center and live toasts", () => {
         await page.evaluate(`[...document.querySelectorAll('.fixture__controls button')].find(button => button.textContent?.includes('Simulate disconnect and reconnect')).click()`)
         for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.remote-connection-label')?.textContent?.trim() === 'Connected' && document.querySelector('.status-strip') === null`); attempt += 1) await Bun.sleep(50)
         const reconnect = await page.evaluate(sample, (value: unknown) => { const record = decodeRecord(value); return { ...record, retained: (decodeBoolean)(record["retained"]), panelSame: (decodeBoolean)(record["panelSame"]), activeRows: (decodeNumber)(record["activeRows"]), rect: (decodeArray(decodeNumber))(record["rect"]), added: (decodeNumber)(record["added"]), removed: (decodeNumber)(record["removed"]) } })
-        expect(initial).toEqual({ added: 4, removed: 0, ages: ["3m", "4m", "6m", "8m"], label: "4 new", unread: 4 })
+        expect(initial).toEqual({ added: 7, removed: 0, ages: ["3m", "4m", "6m", "8m", "8m", "8m", "8m"], label: "7 new", unread: 7 })
         for (const update of [status, tick, newNotice, reconnect]) {
           expect(update.retained).toBe(true)
           expect(update.panelSame).toBe(true)
@@ -248,13 +250,13 @@ describe("notification center and live toasts", () => {
         }
         expect(status.rect).toEqual(before.rect)
         expect(tick.rect).toEqual(before.rect)
-        expect(before.badge).toBe("4")
-        expect(newNotice.badge).toBe("5")
+        expect(before.badge).toBe("7")
+        expect(newNotice.badge).toBe("8")
         expect(reconnect.rect).toEqual(newNotice.rect)
-        expect(reconnect.added).toBe(5)
+        expect(reconnect.added).toBe(8)
         expect(reconnect.removed).toBe(0)
         expect(await page.evaluate(`window.remoteOperationReport().operations['session.snapshot'] ?? 0`)).toBeGreaterThan(snapshotReads)
-        expect(tick.age).toEqual(["4m", "5m", "7m", "9m"])
+        expect(tick.age).toEqual(["4m", "5m", "7m", "9m", "9m", "9m", "9m"])
       } finally { await page.close() }
     }
   }, 60_000)
@@ -328,7 +330,10 @@ describe("notification center and live toasts", () => {
         expect(opened).toEqual({ rows: 2, badge: "2", actions: 1, label: "Read all", icon: true })
         await page.evaluate(`document.querySelector('.yc-notification-panel__action').click()`)
         expect(await page.evaluate(`({ rows: document.querySelectorAll('.yc-notification').length, badge: document.querySelector('.yc-notification-center__badge') !== null, empty: document.querySelector('.yc-notification-panel__empty strong')?.textContent ?? '' })`))
-          .toEqual({ rows: 0, badge: false, empty: "You're all caught up" })
+          .toEqual({ rows: 1, badge: false, empty: "" })
+        expect(await page.evaluate(`document.querySelector('.yc-notification').dataset.read`)).toBe("true")
+        await page.evaluate(`document.querySelector('.yc-notification__dismiss').click()`)
+        expect(await page.evaluate(`document.querySelector('.yc-notification-panel__empty strong')?.textContent ?? ''`)).toBe("You're all caught up")
       } finally { await page.close() }
     }
   }, 15_000)
@@ -656,5 +661,37 @@ test("an open group keeps its focused notice while counts, title and membership 
       return {title, retained, count, opened: remoteOpened()}
     })()`)
     expect(result).toEqual({ title: "Release", retained: true, count: 3, opened: ["ses_alpha"] })
+  } finally { await page.close() }
+}, 30_000)
+
+test("opening one of two grouped approval alerts keeps both listed, one read, until it is dismissed", async () => {
+  const page = await open(1440, "light", "empty")
+  try {
+    const rows = `[...document.querySelectorAll('.yc-notification')].map(row => row.dataset.read).sort().join()`
+    const badge = `document.querySelector('.yc-notification-center__badge')?.textContent ?? ''`
+    const openPanel = `document.querySelector('.yc-notification-center__trigger').click()`
+    await page.evaluate(`remoteNotify('approval-requested', 'ses_alpha', true, true); remoteNotify('approval-requested', 'ses_alpha', true, true); ${openPanel}`)
+    await page.evaluate(`document.querySelector('.yc-notification__open').click()`)
+    await page.evaluate(openPanel)
+    expect(await page.evaluate(rows)).toBe("false,true")
+    expect(await page.evaluate(badge)).toBe("1")
+    await page.evaluate(`document.querySelector('.yc-notification[data-read="true"] .yc-notification__dismiss').click()`)
+    expect(await page.evaluate(rows)).toBe("false")
+    await page.evaluate(`document.querySelector('.yc-notification-panel__action[aria-label="Read all"]').click()`)
+    expect(await page.evaluate(rows)).toBe("true")
+    expect(await page.evaluate(badge)).toBe("")
+  } finally { await page.close() }
+}, 30_000)
+
+test("a relay approval alert is marked Resolved once its Session no longer waits for an answer", async () => {
+  const page = await open(1440, "light", "empty")
+  try {
+    const state = `(() => { const row = document.querySelector('.yc-notification'); return [row.dataset.resolved ?? 'open', row.querySelector('.yc-notification__status')?.textContent ?? ''].join() })()`
+    await page.evaluate(`remoteNotify('approval-requested', 'ses_alpha', true, true); document.querySelector('.yc-notification-center__trigger').click()`)
+    expect(await page.evaluate(state)).toBe("open,")
+    await page.evaluate(`remoteWaiting(['ses_alpha'])`)
+    expect(await page.evaluate(state)).toBe("open,")
+    await page.evaluate(`remoteWaiting([])`)
+    expect(await page.evaluate(state)).toBe("true,Resolved")
   } finally { await page.close() }
 }, 30_000)

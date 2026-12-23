@@ -5,6 +5,7 @@ import { Icon, type IconName } from "../../ui/icon"
 import { useRemote } from "../context"
 import { formatElapsedClock, type MeetingRecentItem, type MeetingWorkspace } from "../meeting"
 import type { ReadingRoom } from "./reading-room"
+import { SessionDefaultSwitches } from "./session-defaults"
 import { isActiveSubagent, shellOwnerLabel, type TeamPanelData } from "./team-model"
 import { isDocumentCurrentlyVisible, machineNameOf, projectNameOf, resolveOpsProjectID, shouldPollOpsShells, startOpsShellRefreshLoop, type OpsMachineRef, type OpsProjectRef } from "./team-ops"
 import type { TeamOpsDetailRef } from "./team-view"
@@ -61,12 +62,6 @@ export function macAccessStatusLabel(
 
 export function QuickSettings(props: {
   readonly scopeLabel?: string
-  readonly autonomyLabel: string
-  readonly autonomyDisabled: boolean
-  readonly onToggleAutonomy: () => void
-  readonly sandboxLabel: string
-  readonly sandboxDisabled: boolean
-  readonly onToggleSandbox: () => void
   readonly goalLabel: string
   readonly agentLabel: string
   readonly reasoningLabel: string
@@ -77,15 +72,13 @@ export function QuickSettings(props: {
 }) {
   return <>
     <QuickAction icon="settings" label="All settings" run={() => props.jump(49)} more />
-    <h3>Session controls</h3>
-    <Show when={props.scopeLabel}>{(scope) => <p class="companion__note">{scope()}</p>}</Show>
-    <QuickAction icon="shield" label={`Autonomy · ${props.autonomyLabel}`} disabled={props.autonomyDisabled} run={props.onToggleAutonomy} />
-    <QuickAction icon="monitor" label={`Sandbox · ${props.sandboxLabel}`} disabled={props.sandboxDisabled} run={props.onToggleSandbox} />
+    <h3>Workspace defaults</h3>
+    <SessionDefaultSwitches />
+    <Show when={props.scopeLabel}>{(scope) => <p class="companion__note">{`Goal, agent and reasoning apply to ${scope()}.`}</p>}</Show>
     <QuickAction icon="target" label={`Goal · ${props.goalLabel}`} run={() => props.jump(76)} more />
     <QuickAction icon="user" label={props.agentLabel} run={props.onOpenAgent} more />
     <QuickAction icon="cpu" label={`Reasoning · ${props.reasoningLabel}`} run={() => props.jump(35)} more />
     <h3>Preferences</h3>
-    <QuickAction icon="settings" label="Workspace defaults" run={() => props.jump(50)} more />
     <QuickAction icon="audio-lines" label="Voice & audio" run={() => props.jump(56)} more />
     <QuickAction icon="crosshair" label="Live Control" run={() => props.jump(58)} more />
     <QuickAction icon="shield" label="Privacy & permissions" run={() => props.jump(61)} more />

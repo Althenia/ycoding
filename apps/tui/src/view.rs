@@ -1142,7 +1142,7 @@ fn shell_frame(
             if shell.status() == "running" {
                 "⌃x k kill · Esc back"
             } else {
-                "Esc back"
+                "End latest · Esc back"
             },
             width,
         ),
@@ -1639,6 +1639,10 @@ pub(crate) fn frame(app: &App, size: (usize, usize)) -> Frame {
     let now = std::time::Instant::now();
     let mut frame = if let Modal::Image(preview) = &app.modal {
         crate::image_view::preview_frame(app, preview, size)
+    } else if let Modal::Files(files) = &app.modal {
+        crate::files::frame(app, files, size)
+    } else if let Modal::Undo(state) = &app.modal {
+        crate::undo::frame(state, size)
     } else if let Modal::Answer(explore) = &app.modal {
         crate::answer::frame(app, explore, size)
     } else {
@@ -1923,7 +1927,7 @@ fn text_dialog(
         _ => (
             "Keyboard shortcuts",
             help_options(app, cols),
-            "Esc close · Ctrl+C quit",
+            "Enter edit shortcuts · Esc close · Ctrl+C quit",
         ),
     };
     let show = |options| {
@@ -2033,13 +2037,44 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
             ));
         }
         Modal::Decisions(selected) => {
-            let options: Vec<_> = app
-                .live_decisions()
-                .map(|item| crate::dialog::CompactOption {
-                    title: item.title.clone(),
-                    description: item.list_preview(),
-                    value: None,
-                    detail: None,
+            let now = crate::session::epoch_millis();
+            let rows = app.alert_rows();
+            let title = crate::atelier::title_of(app);
+            let groups: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let who = &row.alert.who;
+                    match &title {
+                        Some(title) if app.id.as_ref() == Some(who) => format!("{title} · {who}"),
+                        _ => who.clone(),
+                    }
+                })
+                .collect();
+            let options: Vec<_> = rows
+                .into_iter()
+                .map(|row| {
+                    let state = match row.status {
+                        crate::alerts::Status::Pending => row.alert.created.map_or_else(
+                            || "wait not reported".to_owned(),
+                            |created| {
+                                format!(
+                                    "asked {}",
+                                    crate::projects::age_label(now.saturating_sub(created))
+                                )
+                            },
+                        ),
+                        crate::alerts::Status::Resolved => "resolved".to_owned(),
+                        crate::alerts::Status::Elsewhere => "open its Session".to_owned(),
+                    };
+                    crate::dialog::CompactOption {
+                        title: format!("{} {}", if row.read { " " } else { "●" }, row.alert.title),
+                        description: Some(match row.alert.preview {
+                            Some(preview) => format!("{state} · {preview}"),
+                            None => state,
+                        }),
+                        value: None,
+                        detail: None,
+                    }
                 })
                 .collect();
             let empty = if !app.fresh {
@@ -2055,11 +2090,12 @@ fn legacy_dialog(app: &App, size: (usize, usize)) -> Option<crate::dialog::Compa
             {
                 footer.push(format!("Location Forms: {}", terminal::safe(error)));
             }
-            footer
-                .push("↑↓ select · Enter inspect · h history · Ctrl+R refresh · Esc close".into());
-            return Some(crate::dialog::compact_panel(
+            footer.push("↑↓ select · Enter open · a read all · d dismiss".into());
+            footer.push("h history · Ctrl+R refresh · Esc close".into());
+            return Some(crate::dialog::grouped_panel(
                 "Pending decisions",
                 &options,
+                &groups,
                 selected,
                 empty,
                 &footer,
@@ -2187,6 +2223,7 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
             | Modal::Chrome(_)
             | Modal::Keys(_)
             | Modal::Scrap
+            | Modal::Shortcuts(_)
             | Modal::PendingEdit
             | Modal::Meeting
             | Modal::Voice
@@ -2257,6 +2294,9 @@ fn workspace_frame(app: &App, size: (usize, usize)) -> Frame {
                 &mut frame,
                 crate::dialog::keys::panel(state, &entries, size),
             );
+        }
+        Modal::Shortcuts(state) => {
+            crate::dialog::overlay(&mut frame, crate::shortcuts::panel(app, state, size).panel)
         }
         Modal::Scrap => {
             let panel = match &app.scrap {
@@ -2386,6 +2426,12 @@ fn page_name(app: &App) -> Option<&'static str> {
             Dialog::Dots(_) => "Dots",
             Dialog::Connect(_) => "Providers",
             Dialog::Pair(_) => "Remote",
+            Dialog::Account(_) => "Remote",
+            Dialog::Controls(_) => "Settings",
+            Dialog::Manage(manage) => match manage.view {
+                crate::manage::View::Overview => "System",
+                crate::manage::View::Machines => "Machines",
+            },
             Dialog::IsolatedBrowser(_) => "Browser",
         },
         Modal::None if crate::skills::dialog_open(app) => "Skills",
@@ -2554,6 +2600,15 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             };
             return crate::atelier::page_frame(app, size, title, page_tick, body, 0);
         }
+        Modal::Operations(page) => {
+            let body = crate::operations::render(
+                page,
+                &app.operations,
+                crate::atelier::page_body(size, 0),
+                now,
+            );
+            return crate::atelier::page_frame(app, size, "Running", tick, body, 0);
+        }
         Modal::Workspaces(state) => {
             let home = std::env::var("HOME").ok();
             let body = state.render_with_keys(
@@ -2661,7 +2716,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             let body = usage.frame(body, now as f64, &app.keymap);
             return crate::atelier::page_frame(app, size, "Usage", tick, body, skip);
         }
-        Modal::Context(scroll) => {
+        Modal::Context(page) => {
             let diagnostics = app.diagnostics.as_ref().unwrap_or(&Value::Null);
             let info = &app.transcript.info;
             let model = if diagnostics["model"].is_object() {
@@ -2752,14 +2807,13 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                     .iter()
                     .filter(|message| message["type"] == kind)
                     .count();
-                rows.push(format!(
-                    "{}{kind} messages       {count}",
-                    if app.transcript.before.is_some() {
-                        "Loaded "
-                    } else {
-                        ""
-                    }
-                ));
+                let label = match (kind, app.transcript.before.is_some()) {
+                    ("user", false) => "User messages",
+                    ("user", true) => "Loaded user messages",
+                    (_, false) => "Assistant messages",
+                    (_, true) => "Loaded assistant messages",
+                };
+                rows.push(format!("{label:23} {count}"));
             }
             let summary = app.usage_summary();
             let label = summary.and_then(crate::rail::usage_scope).map_or_else(
@@ -2772,69 +2826,15 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
                     .and_then(crate::usage::session_cost)
                     .unwrap_or_else(|| "—".into())
             ));
-            for (label, key) in [
-                ("Created (Unix ms)", "created"),
-                ("Last activity (Unix ms)", "active"),
-            ] {
-                rows.push(format!("{label:23} {}", number(&info["time"][key])));
+            let now = crate::session::epoch_millis();
+            for (label, key) in [("Created", "created"), ("Last activity", "active")] {
+                let age = info["time"][key].as_f64().map_or_else(
+                    || "—".to_owned(),
+                    |at| crate::projects::age_label(now.saturating_sub(at as u64)),
+                );
+                rows.push(format!("{label:23} {age}"));
             }
-            rows.push(String::new());
-            rows.push("Context breakdown".into());
-            let breakdown = &diagnostics["contextBreakdown"];
-            if breakdown.is_object() {
-                let categories = [
-                    ("System", "system"),
-                    ("Tools", "tools"),
-                    ("User", "user"),
-                    ("Assistant", "assistant"),
-                    ("Reasoning", "reasoning"),
-                    ("Tool calls", "toolCalls"),
-                    ("Other", "other"),
-                ];
-                let total = categories
-                    .iter()
-                    .filter_map(|(_, key)| breakdown[*key].as_u64())
-                    .fold(0_u64, u64::saturating_add);
-                for (label, key) in categories {
-                    let value = breakdown[key].as_u64();
-                    let percent = value.map_or("—".into(), |value| {
-                        format!(
-                            "{:.1}%",
-                            if total == 0 {
-                                0.0
-                            } else {
-                                value as f64 * 100.0 / total as f64
-                            }
-                        )
-                    });
-                    rows.push(format!("{label:23} {}  {percent}", number(&breakdown[key])));
-                }
-                rows.push(format!(
-                    "{:23} {}  {}",
-                    "Total",
-                    number(&Value::from(total)),
-                    if total == 0 { "0.0%" } else { "100.0%" }
-                ));
-            } else {
-                rows.push("The breakdown appears after this Session's next model step.".into());
-            }
-            let room = height.saturating_sub(3);
-            let start = (*scroll).min(rows.len().saturating_sub(room));
-            let mut lines = vec![
-                Line::new("Context breakdown", Ink::Chrome),
-                Line::new("", Ink::Normal),
-            ];
-            lines.extend(
-                rows.into_iter()
-                    .skip(start)
-                    .take(room)
-                    .map(|line| Line::new(terminal::trim_cells(&line, width), Ink::Normal)),
-            );
-            if height >= 3 {
-                lines.resize_with(height - 1, || Line::new("", Ink::Normal));
-                lines.push(Line::new("↑↓ scroll · Esc back", Ink::Subdued));
-            }
-            lines.truncate(height);
+            let lines = crate::context_page::lines(app, page, rows, width, height);
             return Frame {
                 width,
                 lines,
@@ -3008,6 +3008,8 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         | Modal::Attachments(_)
         | Modal::AttachmentLoading(_)
         | Modal::Image(_)
+        | Modal::Files(_)
+        | Modal::Undo(_)
         | Modal::Answer(_)
         | Modal::Terminals(_)
         | Modal::Shells(_)
@@ -3046,11 +3048,13 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
         | Modal::Chrome(_)
         | Modal::Keys(_)
         | Modal::Scrap
+        | Modal::Shortcuts(_)
         | Modal::Voice
         | Modal::Interaction
         | Modal::Projects(_)
         | Modal::Meeting
         | Modal::Swarm(_)
+        | Modal::Operations(_)
         | Modal::Workspaces(_)
         | Modal::Sessions(_)
         | Modal::DotThreads(_)
@@ -3089,7 +3093,9 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             Modal::ShellOutput { shell, .. } if shell.status() == "running" => {
                 "↑↓ scroll · Ctrl+X k kill · r retry · Esc back"
             }
-            Modal::ShellOutput { .. } => "↑↓ scroll · PgUp/PgDn page · r retry · Esc back",
+            Modal::ShellOutput { .. } => {
+                "↑↓ scroll · PgUp/PgDn page · End latest · r retry · Esc back"
+            }
             Modal::Changes {
                 detail: Some(_), ..
             } => "↑↓ scroll · Home/End jump · Ctrl+R retry · Esc back",
@@ -3104,9 +3110,11 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Projects(_)
             | Modal::Meeting
             | Modal::Swarm(_)
+            | Modal::Operations(_)
             | Modal::Workspaces(_)
             | Modal::Usage(_)
             | Modal::Scrap
+            | Modal::Shortcuts(_)
             | Modal::Sessions(_)
             | Modal::DotThreads(_)
             | Modal::Approval(_)
@@ -3114,6 +3122,8 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::Attachments(_)
             | Modal::AttachmentLoading(_)
             | Modal::Image(_)
+            | Modal::Files(_)
+            | Modal::Undo(_)
             | Modal::Answer(_)
             | Modal::Shells(_)
             | Modal::Changes { .. }
@@ -3125,7 +3135,7 @@ fn frame_for(app: &App, modal: &Modal, size: (usize, usize)) -> Frame {
             | Modal::MemberExecution { .. }
             | Modal::Update(_) => "",
             Modal::SessionMemory(_) => "",
-            Modal::Context(_) => "↑↓ scroll · Esc back",
+            Modal::Context(_) => "↑↓ select · Enter expand · ←→ turn · Esc back",
             Modal::DecisionHistory(_) => crate::decision_history::FOOTER,
         };
         let history = if app.transcript.checkpoint {
@@ -3358,9 +3368,16 @@ pub(crate) fn chosen(app: &App) -> crate::atelier::Chosen {
                 chrome::agent_color(&app.agents, id),
             ))
         }),
-        model: model
-            .as_ref()
-            .and_then(|model| chrome::model_label(model, &app.models, &app.providers)),
+        model: {
+            let label = model
+                .as_ref()
+                .and_then(|model| chrome::model_label(model, &app.models, &app.providers));
+            if crate::target::is_auto(app) {
+                Some(label.map_or_else(|| "Auto".into(), |label| format!("Auto · {label}")))
+            } else {
+                label
+            }
+        },
         speed: model
             .as_ref()
             .and_then(|model| chrome::model_speed_ink(model, &app.models)),
@@ -3648,6 +3665,7 @@ impl SessionGeometry {
             && dock.is_none()
             && economics.is_empty()
             && app.clipboard_notice.is_none()
+            && crate::undo::notice(app).is_none()
             && app.offered_editor_selection().is_none()
             && !answering
             && !crate::composer::worker(app);
@@ -4362,7 +4380,24 @@ fn board_screen(
         spots.extend(sheet_spots.into_iter().map(|spot| spot.shifted(tray.end)));
         lines.extend(sheet);
     }
-    let (footer, footer_spots) = crate::atelier::footer(app, size, None);
+    let back = if crate::composer::worker(app) {
+        field(&app.transcript.info, "parentID").map(|parent| {
+            (
+                "↑ parent".to_owned(),
+                Some(crate::atelier::Intent::Switch(parent.to_owned())),
+            )
+        })
+    } else {
+        project_identity_label(app, width).map(|label| {
+            let target = crate::composer::project_identity(app).and_then(|(_, master)| master);
+            let intent = target.map_or(
+                crate::atelier::Intent::Run(Command::Projects),
+                crate::atelier::Intent::Switch,
+            );
+            (label, Some(intent))
+        })
+    };
+    let (footer, footer_spots) = crate::atelier::footer(app, size, back);
     spots.extend(
         footer_spots
             .into_iter()
@@ -4662,6 +4697,8 @@ fn session_body(
             if !compact {
                 body.push(if app.clipboard_notice.is_some() {
                     clipboard_notice(app, main)
+                } else if let Some(notice) = crate::undo::notice(app) {
+                    chrome::body(&notice, chrome::INFO, crate::atelier::TEXT_COLUMN, main)
                 } else if let Some(editor) = app
                     .offered_editor_selection()
                     .filter(|_| !crate::composer::worker(app) && answer.is_none())
@@ -6917,7 +6954,7 @@ mod tests {
     #[test]
     fn home_slash_popup_cells_match_the_bun_oracle() {
         let entries = bun_home_catalog();
-        assert_eq!(entries.len(), 33);
+        assert_eq!(entries.len(), 34);
         let cases = [
             ("home-slash-all-110x50", (110, 50), "/", 0),
             ("home-slash-all-80x24", (80, 24), "/", 0),
@@ -6945,6 +6982,27 @@ mod tests {
             ));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn an_ended_shell_names_the_key_that_returns_to_the_latest_line() {
+        let shell = crate::shell::Shell {
+            owner: "ses_lead".into(),
+            label: "Main chat".into(),
+            id: "sh_ended".into(),
+            location: ycoding_client::Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            info: json!({"command":"seq 3","status":"killed","pid":7,"time":{"started":0,"completed":1000}}),
+        };
+        let frame = shell_frame(&shell, "1\n2\n3", "", 0, (140, 42), 2000);
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("End latest · Esc back"))
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ import {
   type MeetingScreen,
   type MeetingSource,
   type MeetingWorkspace,
+  createMeetingScreenLoad,
 } from "../meeting"
 import { setVoiceReadiness } from "../voice-preference"
 import { onScreenEvent } from "./intelligent/screen-events"
@@ -122,7 +123,7 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
     onCleanup(() => window.removeEventListener("keydown", onKeyDown))
   })
 
-  createEffect(on([screen, () => props.connected, () => props.generation, () => props.deviceID, () => props.workspaceID], () => {
+  createMeetingScreenLoad([screen, () => props.connected, () => props.generation, () => props.deviceID, () => props.workspaceID, () => !!props.meeting.pending()], () => {
     const current = screen()
     if (!current || !props.connected || props.meeting.pending()) return
     const room = activeRoom()
@@ -142,7 +143,7 @@ export function MeetingScreenHost(props: MeetingScreenHostProps) {
       void props.meeting.listRecent({ deviceID: props.deviceID, generation: props.generation }, props.workspaceID)
     }
     onCleanup(() => { cancelled = true })
-  }))
+  })
 
   const ownsHistory = () => !!props.deviceID && !!props.workspaceID && props.meeting.historyMatches(
     { deviceID: props.deviceID, generation: props.generation }, props.workspaceID,

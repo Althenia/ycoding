@@ -422,29 +422,28 @@ async fn quiet_handback_wakes_once_and_leaves_the_goal_waiting_for_its_supervisi
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let handback = updates[0].metadata.as_ref().unwrap();
+        let source = ycoding_schema::JsonValue::String("subagent_notification".into());
+        let (notices_seen, views): (Vec<_>, Vec<_>) = updates.into_iter().partition(|update| {
+            update
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.get(&"source".into()) == Some(&source))
+        });
+        assert_eq!(notices_seen.len(), 1);
         assert_eq!(
-            handback.get(&"source".into()),
-            Some(&ycoding_schema::JsonValue::String(
-                "subagent_notification".into()
-            ))
-        );
-        assert_eq!(
-            handback.get(&"type".into()),
-            Some(&ycoding_schema::JsonValue::String("handback".into()))
-        );
-        assert_eq!(
-            updates[1].description.as_ref().unwrap().as_str(),
-            Some("TeamView update")
-        );
-        assert!(
-            updates[1]
+            notices_seen[0]
                 .metadata
                 .as_ref()
                 .unwrap()
-                .get(&"source".into())
-                .is_none()
+                .get(&"type".into()),
+            Some(&ycoding_schema::JsonValue::String("handback".into()))
         );
+        assert_eq!(views.len(), 2);
+        assert!(views.iter().all(|view| {
+            view.description
+                .as_ref()
+                .is_some_and(|description| description.as_str() == Some("TeamView update"))
+        }));
         let goal = autonomy.get(&parent).unwrap().goal.unwrap();
         assert_eq!(
             (goal.phase(), goal.wait),
@@ -455,7 +454,6 @@ async fn quiet_handback_wakes_once_and_leaves_the_goal_waiting_for_its_supervisi
         );
         assert!(goal.failure.is_none() && goal.rework.is_none());
         assert_eq!((goal.iteration, goal.no_progress), (0, 0));
-        assert_eq!(updates.len(), 2);
         assert!(!world.steers.requests.lock().unwrap().contains_key(&parent));
         assert!(requests.try_recv().is_err());
     })
@@ -471,7 +469,7 @@ async fn quiet_progress_during_a_user_request_cannot_reset_text_only_recovery() 
         let sessions = Service::new(store.client());
         let (release, gate) = oneshot::channel();
         let (endpoint, requests, _server) = server_replies(vec![
-            Reply::Held(gate, EMPTY), Reply::Status(200, EMPTY), Reply::Status(200, TEXT),
+            Reply::Held(gate, EMPTY), Reply::Status(200, EMPTY), Reply::Status(200, EMPTY), Reply::Status(200, EMPTY), Reply::Status(200, TEXT),
         ]).await;
         let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
         admit(&sessions, "ses_one", "ask", "Review the work", "steer").await;
@@ -483,9 +481,12 @@ async fn quiet_progress_during_a_user_request_cannot_reset_text_only_recovery() 
         sessions.admit(request("ses_one", "msg_progress", r#"{"type":"synthetic","data":{"text":"Checkpoint","metadata":{"source":"subagent_notification","type":"progress"}},"delivery":"steer"}"#, "evt_progress")).await.unwrap();
         release.send(()).unwrap();
         run.await.unwrap().unwrap();
-        let recovery = ycoding_schema::stringify_json(&requests.try_recv().unwrap());
-        assert!(recovery.contains("Checkpoint") && !recovery.contains("\"tools\""));
-        assert!(requests.try_recv().is_err());
+        let recoveries: Vec<String> = std::iter::from_fn(|| requests.try_recv().ok())
+            .map(|request| ycoding_schema::stringify_json(&request))
+            .collect();
+        assert_eq!(recoveries.len(), 3);
+        assert!(recoveries.iter().all(|request| request.contains("Checkpoint")));
+        assert!(!recoveries[2].contains("\"tools\""));
         let Some(ycoding_schema::session_message::Info::Assistant(last)) = sessions.latest(&goal_id(), "assistant").unwrap() else { panic!() };
         assert_eq!(last.error.unwrap().r#type.as_str(), Some("provider.invalid-output"));
         coordinator.shutdown().await.unwrap();

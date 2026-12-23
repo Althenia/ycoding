@@ -18,7 +18,7 @@ export { rowKey } from "./transcript-rows"
 import { LoadingPlaceholder } from "./loading"
 import { createRowVirtualizer, sameKeys } from "./virtual-rows"
 import { transcriptSelectionText } from "./transcript-copy"
-import { JumpControls, PromptRail, followState, type FolioDot, jumpBehavior, navigationTargets, pillClearance, promptTicks, type PromptTick, promptsInView, sameSet } from "./transcript-rail"
+import { JumpControls, PromptRail, followState, type FolioDot, jumpBehavior, navigationTargets, pillClearance, pillObstacles, promptTicks, type PromptTick, promptsInView, sameSet } from "./transcript-rail"
 import { spineLive, spineMark } from "./focus-spine"
 import { SpineNode } from "./spine-node"
 import { createDocumentVisibility } from "./visibility"
@@ -154,7 +154,7 @@ export function TranscriptNavigation(props: { readonly messages: () => readonly 
     const bottom = bounds.top + controls.offsetTop + controls.offsetHeight + clearance()
     const left = bounds.left + controls.offsetLeft
     const gap = Number.parseFloat(getComputedStyle(controls).bottom)
-    setClearance(pillClearance({ left, width: controls.offsetWidth, bottom, height: controls.offsetHeight, gap }, [...scrollRoot.querySelectorAll<HTMLElement>(".request__actions, .transcript-message__receipt")].map((row) => row.getBoundingClientRect())))
+    setClearance(pillClearance({ left, width: controls.offsetWidth, bottom, height: controls.offsetHeight, gap }, [...scrollRoot.querySelectorAll<HTMLElement>(pillObstacles)].map((row) => row.getBoundingClientRect())))
   }
   const visibility = createThrottler(showPromptsInView, { wait: 100 })
   const settle = createDebouncer(() => {

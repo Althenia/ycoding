@@ -14,7 +14,7 @@ export type TeamTaskView = {
   readonly updatedAt: number
   readonly pinnedAt?: number
   readonly startedAt?: number
-  readonly question?: { readonly id: string; readonly text: string; readonly deferred?: true }
+  readonly question?: { readonly id: string; readonly text: string; readonly deferred?: true; readonly created?: number }
   readonly stoppedRecovery?: RemoteStoppedRecovery
   readonly cacheHitRatio?: number
   readonly cacheRead?: number
@@ -35,6 +35,10 @@ const optionalString = (value: unknown, key: string): string | undefined => {
   return typeof field === "string" && field.length > 0 ? field : undefined
 }
 
+export function restartMessage(childID: string, revision: number) {
+  return { childID, messageID: `msg_restart_${childID}_${revision}`, text: "Restart the task.", delivery: "steer" as const }
+}
+
 export function readTeamTask(value: unknown): TeamTaskView | undefined {
   if (typeof value !== "object" || value === null) return undefined
   const sessionID = Reflect.get(value, "sessionID")
@@ -47,6 +51,7 @@ export function readTeamTask(value: unknown): TeamTaskView | undefined {
   const question = Reflect.get(value, "question")
   const questionID = typeof question === "object" && question !== null ? Reflect.get(question, "id") : undefined
   const questionText = typeof question === "object" && question !== null ? Reflect.get(question, "text") : undefined
+  const questionTime = typeof question === "object" && question !== null ? Reflect.get(question, "time") : undefined
   const startedAt = typeof time === "object" && time !== null ? Reflect.get(time, "created") : undefined
   const updatedAt = typeof time === "object" && time !== null ? Reflect.get(time, "updated") : undefined
   const pinnedAt = Reflect.get(value, "pinnedAt")
@@ -75,7 +80,7 @@ export function readTeamTask(value: unknown): TeamTaskView | undefined {
     ...(machineName === undefined ? {} : { machineName }),
     ...(projectID === undefined ? {} : { projectID }),
     ...(isRemoteReviewItemID(stoppedItemID) ? { stoppedRecovery: { itemID: stoppedItemID } } : {}),
-    ...(typeof questionID === "string" && typeof questionText === "string" && state === "waiting" ? { question: { id: questionID, text: questionText, ...(questionDeferred ? { deferred: true as const } : {}) } } : {}) }
+    ...(typeof questionID === "string" && typeof questionText === "string" && state === "waiting" ? { question: { id: questionID, text: questionText, ...(questionDeferred ? { deferred: true as const } : {}), ...(typeof questionTime === "number" && Number.isFinite(questionTime) ? { created: questionTime } : {}) } } : {}) }
 }
 
 export function readTeamChildren(value: unknown, parentID: string) {

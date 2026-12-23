@@ -100,6 +100,8 @@ fn perm_request(
         source: None,
         escalation: None,
         coordination_escalation: None,
+        root_session_id: None,
+        created: None,
     }
 }
 
@@ -1988,7 +1990,7 @@ async fn test022_decision_real_model_usage_refusal_errors_cancel_and_privacy() {
             assert_eq!(system["role"], "system");
             let instruction = system["content"].as_str().unwrap();
             assert_eq!(instruction.trim(), agent::prompts::DECISION.trim());
-            assert!(instruction.contains("Every confidence is a finite self-reported estimate from 0 to 1 inclusive, not a calibrated probability."));
+            assert!(instruction.contains("Confidence is self-reported and uncalibrated."));
             if case == "cancel" {
                 cancellation.cancel();
             }

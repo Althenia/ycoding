@@ -60,6 +60,7 @@ Object.assign(window, {
     const copy = quotaCopy(milestone)
     publish([{ id: `quota_${deviceID}_${++serial}`, category: "quota-pace" as const, at: Date.now(), deviceID, synced: false, live: true, ...copy }, ...base.state().notifications].slice(0, 50))
   },
+  remoteWaiting: (ids: readonly string[]) => base.container.setState((state) => ({ ...state, sessionStatus: { running: new Set(), attention: new Set(ids), outstanding: new Set(), failed: new Set(), lost: new Set() } })),
   remoteOpened: () => opened.slice(),
   remoteOpenedUsage: () => openedUsage.slice(),
 })

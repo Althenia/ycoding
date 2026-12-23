@@ -1,5 +1,6 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <CoreAudio/CoreAudio.h>
 #import <stdatomic.h>
 #import <stdint.h>
 
@@ -175,6 +176,86 @@ void yc_voice_request_permission(void) {
     }
 }
 
+static NSString *preferred_output_uid = nil;
+
+void yc_voice_prefer_output(const char *uid) {
+    @autoreleasepool {
+        NSString *next = uid && *uid ? [NSString stringWithUTF8String:uid] : nil;
+        @synchronized([YCVoiceAudio class]) {
+            preferred_output_uid = next;
+        }
+    }
+}
+
+static AudioObjectID preferred_output_device(void) {
+    NSString *uid = nil;
+    @synchronized([YCVoiceAudio class]) {
+        uid = preferred_output_uid;
+    }
+    if (!uid) return kAudioObjectUnknown;
+    AudioObjectPropertyAddress address = {kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, 0};
+    CFStringRef key = (__bridge CFStringRef)uid;
+    AudioObjectID device = kAudioObjectUnknown;
+    UInt32 length = sizeof device;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, sizeof key, &key, &length, &device) != noErr) return kAudioObjectUnknown;
+    return device;
+}
+
+static NSString *device_string(AudioObjectID device, AudioObjectPropertySelector selector) {
+    AudioObjectPropertyAddress address = {selector, kAudioObjectPropertyScopeGlobal, 0};
+    CFStringRef value = NULL;
+    UInt32 length = sizeof value;
+    if (AudioObjectGetPropertyData(device, &address, 0, NULL, &length, &value) != noErr || !value) return nil;
+    return (__bridge_transfer NSString *)value;
+}
+
+static BOOL offers_output(AudioObjectID device) {
+    AudioObjectPropertyAddress address = {kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput, 0};
+    UInt32 length = 0;
+    if (AudioObjectGetPropertyDataSize(device, &address, 0, NULL, &length) != noErr || length == 0) return NO;
+    address = (AudioObjectPropertyAddress){kAudioDevicePropertyIsHidden, kAudioObjectPropertyScopeGlobal, 0};
+    UInt32 hidden = 0;
+    length = sizeof hidden;
+    return AudioObjectGetPropertyData(device, &address, 0, NULL, &length, &hidden) != noErr || hidden == 0;
+}
+
+bool yc_voice_outputs(char *buffer, uint32_t size) {
+    @autoreleasepool {
+        AudioObjectPropertyAddress address = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, 0};
+        UInt32 length = 0;
+        if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &address, 0, NULL, &length) != noErr) return false;
+        NSMutableData *storage = [NSMutableData dataWithLength:length];
+        AudioObjectID *devices = storage.mutableBytes;
+        if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &length, devices) != noErr) return false;
+        NSMutableString *lines = [NSMutableString string];
+        NSCharacterSet *breaks = [NSCharacterSet characterSetWithCharactersInString:@"\t\n\r"];
+        for (UInt32 index = 0; index < length / sizeof *devices; index++) {
+            if (!offers_output(devices[index])) continue;
+            NSString *uid = device_string(devices[index], kAudioDevicePropertyDeviceUID);
+            NSString *name = device_string(devices[index], kAudioObjectPropertyName);
+            if (!uid || !name || [uid hasPrefix:@"VPAUAggregate"]) continue;
+            [lines appendFormat:@"%@\t%@\n", uid, [[name componentsSeparatedByCharactersInSet:breaks] componentsJoinedByString:@" "]];
+        }
+        return [lines getCString:buffer maxLength:size encoding:NSUTF8StringEncoding];
+    }
+}
+
+bool yc_voice_preferred_output(char *buffer, uint32_t size) {
+    @autoreleasepool {
+        AudioObjectID device = preferred_output_device();
+        if (device == kAudioObjectUnknown) return false;
+        NSString *uid = device_string(device, kAudioDevicePropertyDeviceUID);
+        return uid && [uid getCString:buffer maxLength:size encoding:NSUTF8StringEncoding];
+    }
+}
+
+static void use_preferred_output(AVAudioEngine *engine) {
+    AudioObjectID device = preferred_output_device();
+    if (device == kAudioObjectUnknown) return;
+    AudioUnit unit = engine.outputNode.audioUnit;
+    if (unit) AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &device, sizeof device);
+}
+
 static void prefer_io_frames(AVAudioIONode *node, UInt32 frames) {
     AudioUnit unit = node.audioUnit;
     if (unit) AudioUnitSetProperty(unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0, &frames, sizeof frames);
@@ -205,6 +286,7 @@ static BOOL configure_engine(YCVoiceAudio *audio, double rate, AVAudioFrameCount
             return NO;
         }
 
+        use_preferred_output(engine);
         player = [AVAudioPlayerNode new];
         AVAudioFormat *renderFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:rate channels:1];
         [engine attachNode:player];
@@ -269,6 +351,7 @@ void *yc_voice_open_output(void) {
         audio->cursor = [YCVoiceCursor new];
         @try {
             audio->engine = [AVAudioEngine new];
+            use_preferred_output(audio->engine);
             audio->player = [AVAudioPlayerNode new];
             audio->renderFormat = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:24000 channels:1];
             [audio->engine attachNode:audio->player];
@@ -372,4 +455,18 @@ void yc_voice_close(void *handle) {
         YCVoiceAudio *audio = (__bridge_transfer YCVoiceAudio *)handle;
         [audio close];
     }
+}
+
+bool yc_voice_output_name(char *buffer, uint32_t size) {
+    AudioObjectPropertyAddress address = {kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, 0};
+    AudioObjectID device = kAudioObjectUnknown;
+    UInt32 length = sizeof device;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, NULL, &length, &device) != noErr || device == kAudioObjectUnknown) return false;
+    AudioObjectID preferred = preferred_output_device();
+    if (preferred != kAudioObjectUnknown) device = preferred;
+    address.mSelector = kAudioObjectPropertyName;
+    CFStringRef name = NULL;
+    length = sizeof name;
+    if (AudioObjectGetPropertyData(device, &address, 0, NULL, &length, &name) != noErr || !name) return false;
+    return [(__bridge_transfer NSString *)name getCString:buffer maxLength:size encoding:NSUTF8StringEncoding];
 }

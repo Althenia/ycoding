@@ -65,3 +65,6 @@
   .artifact-preview, .artifact-preview__chip[aria-pressed="true"], .artifact-preview__search { border:1px solid CanvasText; }
   .artifact-preview__row:focus-visible, .artifact-preview__chip:focus-visible { outline:2px solid Highlight; outline-offset:-2px; }
 }
+
+.artifact-preview[data-inline="true"] { position: static; inline-size: auto; max-block-size: 60vh; box-shadow: none; border-color: var(--yc-line-divider); }
+.artifact-preview__download { margin: var(--yc-space-3); justify-content: center; gap: var(--yc-space-2); overflow-wrap: anywhere; }

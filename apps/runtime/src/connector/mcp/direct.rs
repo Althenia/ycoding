@@ -349,6 +349,16 @@ fn control_input(spec: &catalog::Spec, input: &JsonValue) -> JsonValue {
 mod tests {
     use super::*;
     use crate::connector::mcp::json::{get, object, string};
+
+    #[test]
+    fn a_direct_only_location_tool_keeps_its_location_scope_when_the_relay_gains_a_role() {
+        for name in ["vcs_status", "vcs_branch", "vcs_diff"] {
+            assert!(
+                catalog::direct_spec(name).unwrap().scope == catalog::Scope::Location,
+                "{name}"
+            );
+        }
+    }
     use std::collections::BTreeSet;
 
     #[test]

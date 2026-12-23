@@ -106,6 +106,7 @@ pub mod skill;
 pub mod telemetry;
 pub mod tool_invocation;
 pub mod tui_event;
+pub mod update_record;
 pub mod usage_dashboard;
 pub mod usage_reports;
 pub mod vcs;

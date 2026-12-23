@@ -39,6 +39,35 @@ pub(crate) enum Icon {
     PieChart,
     Chart,
     Activity,
+    PanelsTopLeft,
+    UserRound,
+    UsersRound,
+    Monitor,
+    Radio,
+    Command,
+    FolderOpen,
+    Send,
+    Goal,
+    Map,
+    Layers,
+    FolderGit,
+    FolderKanban,
+    Briefcase,
+    ListChecks,
+    Help,
+    Eye,
+    Clock,
+    GitCompare,
+    Image,
+    Cube,
+    Cpu,
+    CloudOff,
+    Globe,
+    Download,
+    Languages,
+    EarOff,
+    Pointer,
+    ChevronRight,
 }
 
 fn circle(path: &mut gpui::PathBuilder, origin: gpui::Point<Pixels>, x: f32, y: f32, radius: f32) {
@@ -57,6 +86,8 @@ pub(crate) fn icon(icon: Icon, dimension: f32, color: u32) -> impl IntoElement {
             let scale = dimension / 16.;
             let p = |x: f32, y: f32| origin + point(px(x * scale), px(y * scale));
             let radii = |r: f32| point(px(r * scale), px(r * scale));
+            let q = |x: f32, y: f32| p(x * 2. / 3., y * 2. / 3.);
+            let arc = |r: f32| radii(r * 2. / 3.);
             let mut path = gpui::PathBuilder::stroke(px(1.4 * scale.max(0.75)));
             match icon {
                 Icon::Folder => {
@@ -132,28 +163,28 @@ pub(crate) fn icon(icon: Icon, dimension: f32, color: u32) -> impl IntoElement {
                         (22., 3., 19.)
                     };
                     let at = |x: f32, y: f32| p(x * 2. / 3., y * 2. / 3.);
-                    let arc = radii(4. / 3.);
+                    let corner = radii(4. / 3.);
                     path = gpui::PathBuilder::stroke(px(1.85 * dimension / 24.));
                     path.move_to(at(right, bottom - 2.));
-                    path.arc_to(arc, px(0.), false, true, at(right - 2., bottom));
+                    path.arc_to(corner, px(0.), false, true, at(right - 2., bottom));
                     path.line_to(at(6.83, bottom));
-                    path.arc_to(arc, px(0.), false, false, at(5.41, bottom + 0.59));
+                    path.arc_to(corner, px(0.), false, false, at(5.41, bottom + 0.59));
                     path.line_to(at(3.21, bottom + 2.79));
                     path.arc_to(radii(0.473), px(0.), false, true, at(2., bottom + 2.29));
                     path.line_to(at(2., top + 2.));
-                    path.arc_to(arc, px(0.), false, true, at(4., top));
+                    path.arc_to(corner, px(0.), false, true, at(4., top));
                     path.line_to(at(right - 2., top));
-                    path.arc_to(arc, px(0.), false, true, at(right, top + 2.));
+                    path.arc_to(corner, px(0.), false, true, at(right, top + 2.));
                     path.close();
                     if stacked {
                         path.move_to(at(20., 9.));
-                        path.arc_to(arc, px(0.), false, true, at(22., 11.));
+                        path.arc_to(corner, px(0.), false, true, at(22., 11.));
                         path.line_to(at(22., 21.29));
                         path.arc_to(radii(0.473), px(0.), false, true, at(20.79, 21.79));
                         path.line_to(at(18.59, 19.59));
-                        path.arc_to(arc, px(0.), false, false, at(17.17, 19.));
+                        path.arc_to(corner, px(0.), false, false, at(17.17, 19.));
                         path.line_to(at(10., 19.));
-                        path.arc_to(arc, px(0.), false, true, at(8., 17.));
+                        path.arc_to(corner, px(0.), false, true, at(8., 17.));
                         path.line_to(at(8., 16.));
                     }
                 }
@@ -389,6 +420,369 @@ pub(crate) fn icon(icon: Icon, dimension: f32, color: u32) -> impl IntoElement {
                     path.line_to(p(8., 12.5));
                     path.arc_to(radii(3.2), px(0.), false, true, p(3.5, 8.));
                     path.line_to(p(8., 3.5));
+                }
+                Icon::PanelsTopLeft => {
+                    path.move_to(q(3.0, 3.0));
+                    path.line_to(q(21.0, 3.0));
+                    path.line_to(q(21.0, 21.0));
+                    path.line_to(q(3.0, 21.0));
+                    path.close();
+                    path.move_to(q(3.0, 9.0));
+                    path.line_to(q(21.0, 9.0));
+                    path.move_to(q(9.0, 21.0));
+                    path.line_to(q(9.0, 9.0));
+                }
+                Icon::UserRound => {
+                    path.move_to(q(17.0, 8.0));
+                    path.arc_to(arc(5.0), px(0.), true, true, q(7.0, 8.0));
+                    path.arc_to(arc(5.0), px(0.), true, true, q(17.0, 8.0));
+                    path.move_to(q(20.0, 21.0));
+                    path.arc_to(arc(8.0), px(0.), false, false, q(4.0, 21.0));
+                }
+                Icon::UsersRound => {
+                    path.move_to(q(15.0, 8.0));
+                    path.arc_to(arc(5.0), px(0.), true, true, q(5.0, 8.0));
+                    path.arc_to(arc(5.0), px(0.), true, true, q(15.0, 8.0));
+                    path.move_to(q(18.0, 21.0));
+                    path.arc_to(arc(8.0), px(0.), false, false, q(2.0, 21.0));
+                    path.move_to(q(17.5, 3.7));
+                    path.arc_to(arc(5.0), px(0.), false, true, q(18.0, 12.0));
+                    path.arc_to(arc(9.0), px(0.), false, true, q(22.0, 20.0));
+                }
+                Icon::Monitor => {
+                    path.move_to(q(2.0, 3.0));
+                    path.line_to(q(22.0, 3.0));
+                    path.line_to(q(22.0, 17.0));
+                    path.line_to(q(2.0, 17.0));
+                    path.close();
+                    path.move_to(q(8.0, 21.0));
+                    path.line_to(q(16.0, 21.0));
+                    path.move_to(q(12.0, 17.0));
+                    path.line_to(q(12.0, 21.0));
+                }
+                Icon::Radio => {
+                    path.move_to(q(14.0, 12.0));
+                    path.arc_to(arc(2.0), px(0.), true, true, q(10.0, 12.0));
+                    path.arc_to(arc(2.0), px(0.), true, true, q(14.0, 12.0));
+                    path.move_to(q(16.25, 7.76));
+                    path.arc_to(arc(6.0), px(0.), false, true, q(16.25, 16.24));
+                    path.move_to(q(19.08, 4.93));
+                    path.arc_to(arc(10.0), px(0.), false, true, q(19.08, 19.07));
+                    path.move_to(q(4.93, 19.07));
+                    path.arc_to(arc(10.0), px(0.), false, true, q(4.93, 4.93));
+                    path.move_to(q(7.75, 16.24));
+                    path.arc_to(arc(6.0), px(0.), false, true, q(7.75, 7.76));
+                }
+                Icon::Command => {
+                    path.move_to(q(15.0, 6.0));
+                    path.line_to(q(15.0, 18.0));
+                    path.arc_to(arc(3.0), px(0.), true, false, q(18.0, 15.0));
+                    path.line_to(q(6.0, 15.0));
+                    path.arc_to(arc(3.0), px(0.), true, false, q(9.0, 18.0));
+                    path.line_to(q(9.0, 6.0));
+                    path.arc_to(arc(3.0), px(0.), true, false, q(6.0, 9.0));
+                    path.line_to(q(18.0, 9.0));
+                    path.arc_to(arc(3.0), px(0.), true, false, q(15.0, 6.0));
+                }
+                Icon::FolderOpen => {
+                    path.move_to(q(6.0, 14.0));
+                    path.line_to(q(7.5, 11.0));
+                    path.line_to(q(9.2, 10.0));
+                    path.line_to(q(22.0, 10.0));
+                    path.line_to(q(20.0, 20.0));
+                    path.line_to(q(3.0, 20.0));
+                    path.line_to(q(2.0, 18.0));
+                    path.line_to(q(2.0, 4.0));
+                    path.line_to(q(3.0, 3.0));
+                    path.line_to(q(8.0, 3.0));
+                    path.line_to(q(10.5, 6.0));
+                    path.line_to(q(20.0, 6.0));
+                    path.line_to(q(20.0, 10.0));
+                }
+                Icon::Send => {
+                    path.move_to(q(22.0, 2.0));
+                    path.line_to(q(15.0, 22.0));
+                    path.line_to(q(11.0, 13.0));
+                    path.line_to(q(2.0, 9.0));
+                    path.close();
+                    path.move_to(q(22.0, 2.0));
+                    path.line_to(q(11.0, 13.0));
+                }
+                Icon::Goal => {
+                    path.move_to(q(12.0, 13.0));
+                    path.line_to(q(12.0, 2.0));
+                    path.line_to(q(20.0, 6.0));
+                    path.line_to(q(12.0, 10.0));
+                    path.move_to(q(20.56, 10.22));
+                    path.arc_to(arc(9.0), px(0.), true, true, q(8.01, 4.93));
+                    path.move_to(q(8.0, 10.0));
+                    path.arc_to(arc(5.0), px(0.), true, false, q(16.9, 12.02));
+                }
+                Icon::Map => {
+                    path.move_to(q(3.0, 6.0));
+                    path.line_to(q(9.0, 3.0));
+                    path.line_to(q(15.0, 6.0));
+                    path.line_to(q(21.0, 3.0));
+                    path.line_to(q(21.0, 18.0));
+                    path.line_to(q(15.0, 21.0));
+                    path.line_to(q(9.0, 18.0));
+                    path.line_to(q(3.0, 21.0));
+                    path.close();
+                    path.move_to(q(9.0, 3.0));
+                    path.line_to(q(9.0, 18.0));
+                    path.move_to(q(15.0, 6.0));
+                    path.line_to(q(15.0, 21.0));
+                }
+                Icon::Layers => {
+                    path.move_to(q(12.0, 2.0));
+                    path.line_to(q(22.0, 7.0));
+                    path.line_to(q(12.0, 12.0));
+                    path.line_to(q(2.0, 7.0));
+                    path.close();
+                    path.move_to(q(2.0, 12.0));
+                    path.line_to(q(12.0, 17.0));
+                    path.line_to(q(22.0, 12.0));
+                    path.move_to(q(2.0, 17.0));
+                    path.line_to(q(12.0, 22.0));
+                    path.line_to(q(22.0, 17.0));
+                }
+                Icon::FolderGit => {
+                    path.move_to(q(9.0, 20.0));
+                    path.line_to(q(2.0, 20.0));
+                    path.line_to(q(2.0, 3.0));
+                    path.line_to(q(8.0, 3.0));
+                    path.line_to(q(10.5, 6.0));
+                    path.line_to(q(22.0, 6.0));
+                    path.line_to(q(22.0, 11.0));
+                    path.move_to(q(15.0, 12.0));
+                    path.arc_to(arc(2.0), px(0.), true, true, q(11.0, 12.0));
+                    path.arc_to(arc(2.0), px(0.), true, true, q(15.0, 12.0));
+                    path.move_to(q(22.0, 19.0));
+                    path.arc_to(arc(2.0), px(0.), true, true, q(18.0, 19.0));
+                    path.arc_to(arc(2.0), px(0.), true, true, q(22.0, 19.0));
+                    path.move_to(q(18.0, 19.0));
+                    path.arc_to(arc(5.0), px(0.), false, true, q(13.0, 14.0));
+                    path.line_to(q(13.0, 22.0));
+                }
+                Icon::FolderKanban => {
+                    path.move_to(q(2.0, 3.0));
+                    path.line_to(q(8.0, 3.0));
+                    path.line_to(q(10.5, 6.0));
+                    path.line_to(q(22.0, 6.0));
+                    path.line_to(q(22.0, 20.0));
+                    path.line_to(q(2.0, 20.0));
+                    path.close();
+                    path.move_to(q(8.0, 10.0));
+                    path.line_to(q(8.0, 14.0));
+                    path.move_to(q(12.0, 10.0));
+                    path.line_to(q(12.0, 12.0));
+                    path.move_to(q(16.0, 10.0));
+                    path.line_to(q(16.0, 16.0));
+                }
+                Icon::Briefcase => {
+                    path.move_to(q(2.0, 6.0));
+                    path.line_to(q(22.0, 6.0));
+                    path.line_to(q(22.0, 20.0));
+                    path.line_to(q(2.0, 20.0));
+                    path.close();
+                    path.move_to(q(8.0, 20.0));
+                    path.line_to(q(8.0, 4.0));
+                    path.line_to(q(16.0, 4.0));
+                    path.line_to(q(16.0, 20.0));
+                }
+                Icon::ListChecks => {
+                    path.move_to(q(13.0, 5.0));
+                    path.line_to(q(21.0, 5.0));
+                    path.move_to(q(13.0, 12.0));
+                    path.line_to(q(21.0, 12.0));
+                    path.move_to(q(13.0, 19.0));
+                    path.line_to(q(21.0, 19.0));
+                    path.move_to(q(3.0, 7.0));
+                    path.line_to(q(5.0, 9.0));
+                    path.line_to(q(9.0, 5.0));
+                    path.move_to(q(3.0, 17.0));
+                    path.line_to(q(5.0, 19.0));
+                    path.line_to(q(9.0, 15.0));
+                }
+                Icon::Help => {
+                    path.move_to(q(22.0, 12.0));
+                    path.arc_to(arc(10.0), px(0.), true, true, q(2.0, 12.0));
+                    path.arc_to(arc(10.0), px(0.), true, true, q(22.0, 12.0));
+                    path.move_to(q(9.1, 9.0));
+                    path.arc_to(arc(3.0), px(0.), false, true, q(14.9, 10.0));
+                    path.line_to(q(12.0, 13.0));
+                    path.move_to(q(12.0, 16.5));
+                    path.line_to(q(12.0, 17.5));
+                }
+                Icon::Eye => {
+                    path.move_to(q(2.0, 12.0));
+                    path.arc_to(arc(11.0), px(0.), false, true, q(22.0, 12.0));
+                    path.arc_to(arc(11.0), px(0.), false, true, q(2.0, 12.0));
+                    path.move_to(q(15.0, 12.0));
+                    path.arc_to(arc(3.0), px(0.), true, true, q(9.0, 12.0));
+                    path.arc_to(arc(3.0), px(0.), true, true, q(15.0, 12.0));
+                }
+                Icon::Clock => {
+                    path.move_to(q(22.0, 12.0));
+                    path.arc_to(arc(10.0), px(0.), true, true, q(2.0, 12.0));
+                    path.arc_to(arc(10.0), px(0.), true, true, q(22.0, 12.0));
+                    path.move_to(q(12.0, 6.0));
+                    path.line_to(q(12.0, 12.0));
+                    path.line_to(q(16.0, 14.0));
+                }
+                Icon::GitCompare => {
+                    path.move_to(q(8.0, 6.0));
+                    path.arc_to(arc(3.0), px(0.), true, true, q(2.0, 6.0));
+                    path.arc_to(arc(3.0), px(0.), true, true, q(8.0, 6.0));
+                    path.move_to(q(22.0, 18.0));
+                    path.arc_to(arc(3.0), px(0.), true, true, q(16.0, 18.0));
+                    path.arc_to(arc(3.0), px(0.), true, true, q(22.0, 18.0));
+                    path.move_to(q(12.0, 6.0));
+                    path.line_to(q(19.0, 6.0));
+                    path.line_to(q(19.0, 15.0));
+                    path.move_to(q(12.0, 18.0));
+                    path.line_to(q(5.0, 18.0));
+                    path.line_to(q(5.0, 9.0));
+                    path.move_to(q(15.0, 3.0));
+                    path.line_to(q(12.0, 6.0));
+                    path.line_to(q(15.0, 9.0));
+                    path.move_to(q(9.0, 15.0));
+                    path.line_to(q(12.0, 18.0));
+                    path.line_to(q(9.0, 21.0));
+                }
+                Icon::Image => {
+                    path.move_to(q(3.0, 3.0));
+                    path.line_to(q(21.0, 3.0));
+                    path.line_to(q(21.0, 21.0));
+                    path.line_to(q(3.0, 21.0));
+                    path.close();
+                    path.move_to(q(11.0, 9.0));
+                    path.arc_to(arc(2.0), px(0.), true, true, q(7.0, 9.0));
+                    path.arc_to(arc(2.0), px(0.), true, true, q(11.0, 9.0));
+                    path.move_to(q(21.0, 15.0));
+                    path.line_to(q(16.0, 10.0));
+                    path.line_to(q(5.0, 21.0));
+                }
+                Icon::Cube => {
+                    path.move_to(q(12.0, 2.0));
+                    path.line_to(q(21.0, 7.0));
+                    path.line_to(q(21.0, 17.0));
+                    path.line_to(q(12.0, 22.0));
+                    path.line_to(q(3.0, 17.0));
+                    path.line_to(q(3.0, 7.0));
+                    path.close();
+                    path.move_to(q(3.0, 7.0));
+                    path.line_to(q(12.0, 12.0));
+                    path.line_to(q(21.0, 7.0));
+                    path.move_to(q(12.0, 12.0));
+                    path.line_to(q(12.0, 22.0));
+                }
+                Icon::Cpu => {
+                    path.move_to(q(5.0, 5.0));
+                    path.line_to(q(19.0, 5.0));
+                    path.line_to(q(19.0, 19.0));
+                    path.line_to(q(5.0, 19.0));
+                    path.close();
+                    path.move_to(q(9.0, 9.0));
+                    path.line_to(q(15.0, 9.0));
+                    path.line_to(q(15.0, 15.0));
+                    path.line_to(q(9.0, 15.0));
+                    path.close();
+                    path.move_to(q(9.0, 2.0));
+                    path.line_to(q(9.0, 5.0));
+                    path.move_to(q(9.0, 19.0));
+                    path.line_to(q(9.0, 22.0));
+                    path.move_to(q(2.0, 9.0));
+                    path.line_to(q(5.0, 9.0));
+                    path.move_to(q(19.0, 9.0));
+                    path.line_to(q(22.0, 9.0));
+                    path.move_to(q(15.0, 2.0));
+                    path.line_to(q(15.0, 5.0));
+                    path.move_to(q(15.0, 19.0));
+                    path.line_to(q(15.0, 22.0));
+                    path.move_to(q(2.0, 15.0));
+                    path.line_to(q(5.0, 15.0));
+                    path.move_to(q(19.0, 15.0));
+                    path.line_to(q(22.0, 15.0));
+                }
+                Icon::CloudOff => {
+                    path.move_to(q(7.0, 19.0));
+                    path.arc_to(arc(5.0), px(0.), false, true, q(7.0, 9.0));
+                    path.arc_to(arc(6.0), px(0.), false, true, q(18.5, 9.5));
+                    path.arc_to(arc(4.75), px(0.), false, true, q(18.0, 19.0));
+                    path.close();
+                    path.move_to(q(3.0, 3.0));
+                    path.line_to(q(21.0, 21.0));
+                }
+                Icon::Globe => {
+                    path.move_to(q(22.0, 12.0));
+                    path.arc_to(arc(10.0), px(0.), true, true, q(2.0, 12.0));
+                    path.arc_to(arc(10.0), px(0.), true, true, q(22.0, 12.0));
+                    path.move_to(q(2.0, 12.0));
+                    path.line_to(q(22.0, 12.0));
+                    path.move_to(q(12.0, 2.0));
+                    path.arc_to(
+                        point(arc(4.5).x, arc(10.0).y),
+                        px(0.),
+                        false,
+                        true,
+                        q(12.0, 22.0),
+                    );
+                    path.arc_to(
+                        point(arc(4.5).x, arc(10.0).y),
+                        px(0.),
+                        false,
+                        true,
+                        q(12.0, 2.0),
+                    );
+                }
+                Icon::Download => {
+                    path.move_to(q(21.0, 15.0));
+                    path.line_to(q(21.0, 21.0));
+                    path.line_to(q(3.0, 21.0));
+                    path.line_to(q(3.0, 15.0));
+                    path.move_to(q(12.0, 3.0));
+                    path.line_to(q(12.0, 15.0));
+                    path.move_to(q(7.0, 10.0));
+                    path.line_to(q(12.0, 15.0));
+                    path.line_to(q(17.0, 10.0));
+                }
+                Icon::Languages => {
+                    path.move_to(q(5.0, 8.0));
+                    path.line_to(q(11.0, 14.0));
+                    path.move_to(q(4.0, 14.0));
+                    path.line_to(q(10.0, 8.0));
+                    path.line_to(q(12.0, 5.0));
+                    path.move_to(q(2.0, 5.0));
+                    path.line_to(q(14.0, 5.0));
+                    path.move_to(q(7.0, 2.0));
+                    path.line_to(q(8.0, 2.0));
+                    path.move_to(q(12.0, 22.0));
+                    path.line_to(q(17.0, 12.0));
+                    path.line_to(q(22.0, 22.0));
+                    path.move_to(q(14.0, 18.0));
+                    path.line_to(q(20.0, 18.0));
+                }
+                Icon::EarOff => {
+                    path.move_to(q(6.0, 8.5));
+                    path.arc_to(arc(6.25), px(0.), false, true, q(18.5, 8.5));
+                    path.line_to(q(15.0, 14.0));
+                    path.line_to(q(13.0, 18.0));
+                    path.arc_to(arc(3.5), px(0.), false, true, q(6.5, 18.0));
+                    path.move_to(q(2.0, 2.0));
+                    path.line_to(q(22.0, 22.0));
+                }
+                Icon::Pointer => {
+                    path.move_to(q(4.0, 4.0));
+                    path.line_to(q(11.0, 20.5));
+                    path.line_to(q(13.0, 13.0));
+                    path.line_to(q(20.5, 11.0));
+                    path.close();
+                }
+                Icon::ChevronRight => {
+                    path.move_to(q(9.0, 18.0));
+                    path.line_to(q(15.0, 12.0));
+                    path.line_to(q(9.0, 6.0));
                 }
                 Icon::Microphone => {
                     path.move_to(p(6., 4.5));

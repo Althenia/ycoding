@@ -92,6 +92,9 @@ pub(crate) fn page_title(kicker: &str, title: &str, palette: ShellPalette) -> Di
         )
         .child(
             div()
+                .id(gpui::SharedString::from(format!("page-title-{title}")))
+                .role(gpui::Role::Heading)
+                .aria_label(title.to_owned())
                 .font_family(SERIF)
                 .text_size(px(tokens::PAGE_TITLE.size))
                 .line_height(px(tokens::PAGE_TITLE.line))

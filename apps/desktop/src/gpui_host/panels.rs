@@ -4,7 +4,7 @@ use super::*;
 use presentation::ShellPalette;
 
 mod session_library;
-pub(super) use session_library::LibraryFilter;
+pub(super) use session_library::{LibraryFilter, RAIL_SEARCH_FIELD};
 
 const MONO: &str = crate::fonts::MONO_FAMILY;
 
@@ -210,105 +210,83 @@ impl Desktop {
             "Connect"
         };
 
-        let mut rows = column().gap(px(8.));
-        for (mode, name, label) in [
-            (Mode::Shared, "Shared backend", "Use a shared backend"),
-            (Mode::Own, "Own backend", "Start my own backend"),
-        ] {
-            let selected = self.connection.mode == mode;
-            let (state_label, state_tone) = if mode == active_mode {
-                (status_label, status_tone)
-            } else {
-                ("Available", Tone::Neutral)
-            };
-            let sender = self.sender.clone();
-            let identity = gpui_view::action_button_with_body(
-                label.into(),
-                column()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .line_height(px(22.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.ink))
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .child(state_text(state_label, state_tone, palette)),
+        let selected = self.connection.mode;
+        let (state_label, state_tone) = if selected == active_mode {
+            (status_label, status_tone)
+        } else {
+            ("Available", Tone::Neutral)
+        };
+        let closing = match selected {
+            Mode::Own => "Closing Desktop stops its private backend.",
+            Mode::Shared => "Closing Desktop leaves its shared backend running.",
+        };
+        let choice = backend_choice(
+            &self.sender,
+            selected,
+            &self.mode_focus,
+            format!("{state_label}. {closing}"),
+            palette,
+        );
+        let mut controls = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .w_full()
+            .child(state_text(state_label, state_tone, palette));
+        if !matches!(phase, ui::ConnectionPhase::Disconnecting) && (!pending || changed) {
+            controls = controls.child(
+                primary(
+                    self.button("connect", connect, None, Action::Connect),
+                    palette,
+                )
+                .h(px(44.)),
+            );
+        }
+        if !matches!(
+            phase,
+            ui::ConnectionPhase::Idle | ui::ConnectionPhase::Disconnecting
+        ) {
+            controls = controls.child(
+                secondary(
+                    self.button(
+                        "disconnect",
+                        "Disconnect",
+                        None,
+                        Action::Intent(Intent::Disconnect),
                     ),
-                label.into(),
-                Some(selected),
-                Rc::new(move || {
-                    let _ = sender.try_send(Action::Mode(mode));
-                }),
-            )
-            .min_w(px(168.))
-            .flex_none()
-            .rounded(px(6.))
-            .font_weight(FontWeight::NORMAL)
-            .when(selected, |button| {
-                button
-                    .track_focus(&self.mode_focus)
-                    .aria_description(format!(
-                        "{state_label}. {}",
-                        match mode {
-                            Mode::Own => "Closing Desktop stops its private backend.",
-                            Mode::Shared => "Closing Desktop leaves its shared backend running.",
-                        }
-                    ))
-            });
-            let mut row = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_3()
-                .w_full()
-                .pl(px(if selected { 13. } else { 16. }))
-                .pr_3()
-                .py_2()
-                .when(selected, |row| {
-                    row.border_l(px(3.))
-                        .border_color(rgb(palette.accent_graphic))
-                })
-                .child(identity);
-            if selected {
-                if !matches!(phase, ui::ConnectionPhase::Disconnecting) && (!pending || changed) {
-                    row = row.child(
-                        primary(
-                            self.button("connect", connect, None, Action::Connect),
-                            palette,
-                        )
-                        .h(px(44.)),
-                    );
-                }
-                if !matches!(
-                    phase,
-                    ui::ConnectionPhase::Idle | ui::ConnectionPhase::Disconnecting
-                ) {
-                    row = row.child(
-                        secondary(
-                            self.button(
-                                "disconnect",
-                                "Disconnect",
-                                None,
-                                Action::Intent(Intent::Disconnect),
-                            ),
-                            palette,
-                        )
-                        .h(px(44.)),
-                    );
-                }
-            }
-            rows = rows.child(row);
+                    palette,
+                )
+                .h(px(44.)),
+            );
         }
 
         let mut machine = column()
             .gap(px(12.))
-            .child(hint("Choose where Desktop runs its Sessions.", palette))
-            .child(rows);
+            .child(settings_pages::pref_row(
+                "Active machine",
+                "The machine this window runs its Sessions on.",
+                self.appearance.compact,
+                palette,
+                settings_pages::pref_value_badge(
+                    "settings-active-machine",
+                    active_machine(
+                        state.connection.revision().is_some(),
+                        active_mode,
+                        state.settings.shared_endpoint.as_deref(),
+                    ),
+                    palette.current_ink,
+                    palette,
+                ),
+            ))
+            .child(settings_pages::pref_row(
+                "Backend",
+                "Use a shared runtime or start a dedicated one.",
+                self.appearance.compact,
+                palette,
+                choice,
+            ))
+            .child(controls);
         if view::shared_endpoint_visible(state.page, self.connection.mode) {
             let endpoint = self.connection.endpoint.clone();
             let field = self.field(
@@ -339,9 +317,46 @@ impl Desktop {
         let compact = self.appearance.compact;
         let system_visible = view::visible(&state.system, state.connection.revision())
             .filter(|view| view.source == self.system_source());
-        let machine = flat_settings_section("settings-machine", "Machine", true, palette, machine);
-        let updates_body = column()
+        let machine =
+            flat_settings_section("settings-machine", "Connection", true, palette, machine);
+        let app = self.app_preferences;
+        let toggle = |next: preferences::App| -> Rc<dyn Fn()> {
+            let sender = self.sender.clone();
+            Rc::new(move || {
+                let _ = sender.try_send(Action::AppPreferences(next));
+            })
+        };
+        let mut updates_body = column()
             .w_full()
+            .child(settings_pages::pref_row(
+                "App mode",
+                "",
+                compact,
+                palette,
+                settings_pages::pref_value_badge(
+                    "settings-app-mode",
+                    "Desktop app",
+                    palette.secondary_ink,
+                    palette,
+                ),
+            ))
+            .child(settings_pages::pref_switch_row(
+                "settings-automatic-updates".to_owned(),
+                "Automatic update checks",
+                if crate::updates::supported() {
+                    "Look for releases and apply them when no Session is working."
+                } else {
+                    "Saved for signed installations. This build checks only when you ask."
+                },
+                app.automatic_updates,
+                true,
+                compact,
+                palette,
+                toggle(preferences::App {
+                    automatic_updates: !app.automatic_updates,
+                    ..app
+                }),
+            ))
             .child(desktop_update_panel(
                 &state.desktop_update,
                 &state.connection.phase,
@@ -353,7 +368,24 @@ impl Desktop {
                 self.sender.clone(),
                 palette,
             ))
-            .child(settings_pages::pref_row(
+            .child(settings_pages::pref_switch_row(
+                "settings-connection-details".to_owned(),
+                "Show connection details",
+                "Display the backend connection and its address.",
+                app.connection_details,
+                true,
+                compact,
+                palette,
+                toggle(preferences::App {
+                    connection_details: !app.connection_details,
+                    ..app
+                }),
+            ));
+        if let Some(notice) = &self.app_preferences_notice {
+            updates_body = updates_body.child(caption(view::safe_text(notice), palette));
+        }
+        if app.connection_details {
+            updates_body = updates_body.child(settings_pages::pref_row(
                 "Connection",
                 match self.connection.mode {
                     Mode::Shared => {
@@ -375,8 +407,14 @@ impl Desktop {
                     palette,
                 ),
             ));
-        let updates =
-            flat_settings_section("settings-updates", "Updates", true, palette, updates_body);
+        }
+        let updates = flat_settings_section(
+            "settings-updates",
+            "Application",
+            true,
+            palette,
+            updates_body,
+        );
         let selected = self.settings_page;
         let link = |id: &'static str, _: &'static str, section: Stateful<Div>| {
             let target = match id {
@@ -520,39 +558,15 @@ impl Desktop {
             page = page.child(attention_page);
         }
 
-        let saved = &self.voice.prefs;
         page = page.children(link(
             "settings-voice",
             "Voice & audio",
-            settings_section(
+            flat_settings_section(
                 "settings-voice",
-                "Voice & audio",
+                "Current voice",
+                true,
                 palette,
-                column()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .scene_probe("settings-voice-summary")
-                            .text_color(rgb(palette.ink))
-                            .child(format!(
-                                "{} · {} · {} · {} · Sounds: {}",
-                                saved.source.label(),
-                                saved.voice().unwrap_or("No voice chosen"),
-                                saved.persona.label(),
-                                saved.speed.label(),
-                                saved.cue.label()
-                            )),
-                    )
-                    .child(
-                        self.button(
-                            "voice-lab-open",
-                            "Voice & audio…",
-                            None,
-                            Action::Voice(voice::Action::Lab(super::voice_lab::Action::Open)),
-                        )
-                        .hover(move |style| style.bg(rgb(palette.hover))),
-                    )
-                    .child(hint(saved.chat_summary(), palette)),
+                self.voice_rows(compact, palette),
             ),
         ));
 
@@ -732,7 +746,32 @@ impl Desktop {
                     .flex()
                     .flex_col()
                     .w_full()
-                    .child(settings_pages::pref_heading("Providers", true, palette))
+                    .child({
+                        let revision = self.state.connection.revision();
+                        let source = self.model_source();
+                        let read = match &self.state.models {
+                            Read::Ready(catalog)
+                                if Some(catalog.revision) == revision
+                                    && catalog.value.source == source =>
+                            {
+                                Ok(&catalog.value)
+                            }
+                            Read::Ready(_) | Read::Loading => Err("Loading models…".to_owned()),
+                            Read::Failed(message) => Err(view::safe_text(message)),
+                            Read::Unavailable => {
+                                Err("Connect to a backend to choose these.".to_owned())
+                            }
+                        };
+                        conversation_section(
+                            read,
+                            self.staged_model_choice(),
+                            self.conversation_menu,
+                            compact,
+                            &self.sender,
+                            palette,
+                        )
+                    })
+                    .child(settings_pages::pref_heading("Providers", false, palette))
                     .child(settings_pages::pref_row(
                         "Providers & accounts",
                         "Manage configured providers, accounts, and models.",
@@ -754,6 +793,9 @@ impl Desktop {
             );
         }
 
+        if let Some(integrations) = backend.integrations {
+            page = page.children(link("settings-mcp", "Integrations", integrations));
+        }
         page = page.children(link(
             "settings-mcp",
             "MCP",
@@ -929,14 +971,9 @@ impl Desktop {
                     palette,
                 ))
             }
-            57 => page.child(self.meeting_defaults(palette)),
-            58 => page
-                .child(self.button(
-                    "settings-live",
-                    "Live Control",
-                    None,
-                    Action::Live(live_control::Action::Toggle),
-                ))
+            57 => page.child(self.meeting_defaults(compact, palette)),
+            58 => self
+                .live_settings_page(page, compact, palette)
                 .child(self.button(
                     "settings-control-browser",
                     "Browser targets",
@@ -1025,13 +1062,38 @@ impl Desktop {
                     ),
                 ))
             }
+            62 => APP_RELATED_PAGES.iter().fold(
+                page.child(settings_pages::pref_heading(
+                    "Related pages",
+                    false,
+                    palette,
+                )),
+                |page, (id, label, target)| {
+                    let sender = self.sender.clone();
+                    let target = *target;
+                    page.child(settings_pages::pref_link_row(
+                        (*id).to_owned(),
+                        label,
+                        "",
+                        label,
+                        compact,
+                        palette,
+                        Rc::new(move || {
+                            let _ = sender.try_send(Action::Management(
+                                management_console::Action::Open(target),
+                            ));
+                        }),
+                    ))
+                },
+            ),
             63 => {
+                let account = self.account_devices(false, compact, window, cx, palette);
                 let endpoint = self.connection.endpoint.trim();
                 let endpoint_opt = (!endpoint.is_empty()).then_some(endpoint);
                 let pairing_present = system_visible
                     .and_then(|view| view.pairing.as_ref())
                     .is_some();
-                page.child(account_devices_section(
+                page.child(account).child(account_devices_section(
                     self.connection.mode,
                     status_label,
                     endpoint_opt,
@@ -1137,6 +1199,24 @@ impl Desktop {
                             )
                             .when(settings_pages::is_flat_settings_page(selected), |row| {
                                 let action: Option<AnyElement> = match selected {
+                                    62 => {
+                                        let sender = self.sender.clone();
+                                        Some(
+                                            settings_pages::pref_header_action(
+                                                "reset-app".to_owned(),
+                                                "Reset",
+                                                Some(icons::Icon::Undo),
+                                                palette,
+                                                Rc::new(move || {
+                                                    let _ =
+                                                        sender.try_send(Action::AppPreferences(
+                                                            preferences::App::default(),
+                                                        ));
+                                                }),
+                                            )
+                                            .into_any_element(),
+                                        )
+                                    }
                                     49 => {
                                         let sender = self.sender.clone();
                                         Some(
@@ -1393,92 +1473,6 @@ impl Desktop {
         }
     }
 
-    /// A setting row: the label, then `On / Off` as text with the current value bold in accent
-    /// ink; the whole value is one switch.
-    fn switch_row(
-        &self,
-        id: &str,
-        label: &str,
-        on: bool,
-        enabled: bool,
-        action: Action,
-        palette: ShellPalette,
-    ) -> Div {
-        let value = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .font_family(MONO)
-            .text_size(px(13.))
-            .children([("On", on), ("Off", !on)].into_iter().enumerate().map(
-                |(index, (word, active))| {
-                    div()
-                        .flex()
-                        .gap_2()
-                        .when(index > 0, |word| {
-                            word.child(div().text_color(rgb(palette.divider)).child("/"))
-                        })
-                        .child(
-                            div()
-                                .text_color(rgb(if active {
-                                    palette.accent_graphic
-                                } else {
-                                    palette.secondary_ink
-                                }))
-                                .when(active, |word| word.font_weight(FontWeight::BOLD))
-                                .child(word),
-                        )
-                },
-            ));
-        let toggle = if enabled {
-            let sender = self.sender.clone();
-            gpui_view::action_button_with_body(
-                id.into(),
-                value,
-                label.into(),
-                Some(on),
-                Rc::new(move || {
-                    let _ = sender.try_send(action.clone());
-                }),
-            )
-            .role(Role::Switch)
-            .px_1()
-            .py_0()
-            .h(px(28.))
-            .flex()
-            .items_center()
-            .rounded(px(6.))
-            .font_weight(FontWeight::NORMAL)
-            .hover(move |style| crate::gpui_host::shell::raise(style, palette))
-            .focus_visible(|style| style.shadow(shell::glow(palette)))
-            .into_any_element()
-        } else {
-            div()
-                .id(format!("disabled-{id}"))
-                .scene_probe(&format!("disabled-{id}"))
-                .role(Role::Switch)
-                .aria_label(format!("{label}, unavailable"))
-                .px_1()
-                .opacity(0.55)
-                .child(value)
-                .into_any_element()
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .min_h(px(36.))
-            .child(
-                div()
-                    .w(px(200.))
-                    .flex_none()
-                    .text_size(px(14.))
-                    .text_color(rgb(palette.secondary_ink))
-                    .child(label.to_owned()),
-            )
-            .child(toggle)
-    }
-
     fn backend_settings_sections(&self, state: &State, palette: ShellPalette) -> BackendSections {
         use ui::BackendSettingsChange;
         let mut machine = column().gap(px(12.));
@@ -1525,6 +1519,7 @@ impl Desktop {
                     .child(refresh),
                 diagnostics: None,
                 permissions: None,
+                integrations: None,
             };
         };
 
@@ -1538,25 +1533,25 @@ impl Desktop {
                     (_, Some(false)) => "Manual keep awake is off.",
                     (_, None) => "Keep awake is unavailable.",
                 };
-                let toggle = value
+                let usable = value
                     .manual
                     .filter(|_| enabled && matches!(value.state.as_str(), "on" | "off"));
-                let mut region = column().gap(px(4.)).child(match toggle {
-                    Some(manual) => self.switch_row(
-                        "manual-keep-awake",
-                        "Manual keep awake",
-                        manual,
-                        true,
-                        Action::BackendSettingsChange(BackendSettingsChange::KeepAwake(!manual)),
-                        palette,
-                    ),
-                    None => div().min_h(px(36.)).flex().items_center().child(
-                        div()
-                            .text_size(px(14.))
-                            .text_color(rgb(palette.ink))
-                            .child("Keep machine awake"),
-                    ),
-                });
+                let manual = value.manual.unwrap_or(false);
+                let sender = self.sender.clone();
+                let mut region = column().gap(px(4.)).child(settings_pages::pref_switch_row(
+                    "manual-keep-awake".to_owned(),
+                    "Keep machine awake",
+                    "While this machine is connected.",
+                    manual,
+                    usable.is_some(),
+                    self.appearance.compact,
+                    palette,
+                    Rc::new(move || {
+                        let _ = sender.try_send(Action::BackendSettingsChange(
+                            BackendSettingsChange::KeepAwake(!manual),
+                        ));
+                    }),
+                ));
                 region = region.child(caption(summary, palette));
                 if let Some(message) = &value.message {
                     region = region.child(caption(view::safe_text(message), palette));
@@ -1817,6 +1812,7 @@ impl Desktop {
 
         BackendSections {
             machine,
+            integrations: Some(self.integration_switches(&current.switches, enabled, palette)),
             diagnostics: Some(flat_settings_section(
                 "settings-diagnostics",
                 "Diagnostics",
@@ -1875,6 +1871,33 @@ impl Desktop {
             draft_directory: self.draft.directory.as_deref(),
             viewport_width,
         })
+    }
+
+    pub(super) fn pages_rail(
+        &mut self,
+        current: usize,
+        window: &mut Window,
+        cx: &mut App,
+        palette: ShellPalette,
+    ) -> Option<AnyElement> {
+        let search = self.field(
+            session_library::RAIL_SEARCH_FIELD,
+            "Find a page",
+            "",
+            None,
+            window,
+            cx,
+        );
+        let query = self.field_text(session_library::RAIL_SEARCH_FIELD);
+        session_library::coordination_rail(
+            search,
+            &query,
+            current,
+            &self.sender,
+            palette,
+            window,
+            cx,
+        )
     }
 
     pub(super) fn dot_threads_panel(
@@ -2202,7 +2225,11 @@ impl Desktop {
             facts.push(format!("current {}", identity(&current.identity)));
         }
         if let Some(default) = &catalog.default {
-            facts.push(format!("backend default {}", identity(&default.identity)));
+            let label = match source {
+                ui::ModelSource::Session(_) => "backend default",
+                ui::ModelSource::Directory(_) => "new chat default",
+            };
+            facts.push(format!("{label} {}", identity(&default.identity)));
         }
         let staged = self
             .staged_model_choice()
@@ -2214,7 +2241,33 @@ impl Desktop {
             });
             facts.push(format!("new chat {}{variant}", identity(&choice.identity)));
         }
-        let facts = (!facts.is_empty()).then(|| {
+        let auto = Some({
+            let new_chat = matches!(source, ui::ModelSource::Directory(_));
+            let active = if new_chat {
+                self.staged_model_choice().is_none()
+            } else {
+                catalog.current.is_none()
+            };
+            let using = self
+                .footer_facts()
+                .model
+                .filter(|_| active)
+                .unwrap_or_else(|| "Auto".into());
+            secondary(
+                self.button(
+                    "auto-model",
+                    using,
+                    Some(active),
+                    if new_chat {
+                        Action::DefaultModel
+                    } else {
+                        Action::AutoModel
+                    },
+                ),
+                palette,
+            )
+        });
+        let facts = (!facts.is_empty() || auto.is_some()).then(|| {
             div()
                 .flex()
                 .flex_wrap()
@@ -2227,18 +2280,8 @@ impl Desktop {
                 .font_family(MONO)
                 .text_size(px(11.5))
                 .text_color(rgb(palette.tertiary_ink))
+                .when_some(auto, |line, auto| line.child(auto))
                 .child(facts.join("  ·  "))
-                .when(staged.is_some(), |line| {
-                    line.child(secondary(
-                        self.button(
-                            "default-model",
-                            "Use server default",
-                            None,
-                            Action::DefaultModel,
-                        ),
-                        palette,
-                    ))
-                })
         });
         if let Some(field) = field {
             let profile = prior
@@ -4778,10 +4821,243 @@ fn agents_settings_section(
         ))
 }
 
+fn active_machine(connected: bool, mode: Mode, shared_endpoint: Option<&str>) -> String {
+    if !connected {
+        return "Not connected".to_owned();
+    }
+    let remote_host = match mode {
+        Mode::Own => None,
+        Mode::Shared => shared_endpoint
+            .and_then(|endpoint| url::Url::parse(endpoint.trim()).ok())
+            .and_then(|endpoint| endpoint.host_str().map(str::to_owned))
+            .filter(|host| !matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")),
+    };
+    remote_host.map_or_else(|| "This Mac".to_owned(), |host| view::safe_text(&host))
+}
+
+impl Desktop {
+    fn integration_switches(
+        &self,
+        switches: &Read<ui::IntegrationSwitches>,
+        enabled: bool,
+        palette: ShellPalette,
+    ) -> Stateful<Div> {
+        let compact = self.appearance.compact;
+        let rows = match switches {
+            Read::Ready(current) => {
+                let row = |id: &str,
+                           label: &'static str,
+                           hint: &'static str,
+                           on: bool,
+                           change: ui::BackendSettingsChange| {
+                    let sender = self.sender.clone();
+                    settings_pages::pref_switch_row(
+                        id.to_owned(),
+                        label,
+                        hint,
+                        on,
+                        enabled,
+                        compact,
+                        palette,
+                        Rc::new(move || {
+                            let _ = sender.try_send(Action::BackendSettingsChange(change.clone()));
+                        }),
+                    )
+                };
+                column()
+                    .w_full()
+                    .child(row(
+                        "integration-plugins",
+                        "Plugins",
+                        "Load configured extensions. Built-in tools stay.",
+                        current.plugins,
+                        ui::BackendSettingsChange::Plugins(!current.plugins),
+                    ))
+                    .child(row(
+                        "integration-mcp-servers",
+                        "MCP servers",
+                        "Connect configured servers. Their settings are kept.",
+                        current.mcp_servers,
+                        ui::BackendSettingsChange::McpServers(!current.mcp_servers),
+                    ))
+                    .child(integration_related_rows(&self.sender, compact, palette))
+            }
+            Read::Failed(error) => column().child(hint(view::safe_text(error), palette)),
+            Read::Loading => column().child(hint("Reading status…", palette)),
+            Read::Unavailable => column().child(hint("Switches unavailable.", palette)),
+        };
+        flat_settings_section("settings-integrations", "Connections", true, palette, rows)
+    }
+}
+
+impl Desktop {
+    fn voice_output_row(&self, compact: bool, palette: ShellPalette) -> Div {
+        use crate::voice_audio::{OutputChoice, missing_output_note};
+        let present = ycoding_client::voice_device::output_devices();
+        let chosen = self.voice.prefs.output.as_ref();
+        let missing = missing_output_note(chosen, &present);
+        let active = chosen
+            .filter(|_| missing.is_none())
+            .map(|output| output.uid.as_str());
+        let option = |id: String, label: String, choice: Option<OutputChoice>| {
+            let selected = active == choice.as_ref().map(|output| output.uid.as_str());
+            settings_pages::pref_option_button(
+                self.button(
+                    id,
+                    label,
+                    Some(selected),
+                    Action::Voice(voice::Action::Output(choice)),
+                ),
+                palette,
+            )
+            .when(selected, |button| button.font_weight(FontWeight::SEMIBOLD))
+        };
+        let mut devices = div().flex().flex_wrap().gap_2().child(option(
+            "voice-output-default".to_owned(),
+            "System default".to_owned(),
+            None,
+        ));
+        for (index, device) in present.iter().enumerate() {
+            devices = devices.child(option(
+                format!("voice-output-{index}"),
+                device.name.clone(),
+                Some(OutputChoice {
+                    uid: device.uid.clone(),
+                    name: device.name.clone(),
+                }),
+            ));
+        }
+        settings_pages::pref_row(
+            "Output device",
+            missing.unwrap_or_else(|| "Plays voice samples, cues and voice chat.".to_owned()),
+            compact,
+            palette,
+            devices,
+        )
+    }
+
+    fn voice_rows(&self, compact: bool, palette: ShellPalette) -> Div {
+        use crate::voice_audio::{Cue, Persona};
+        let saved = &self.voice.prefs;
+        let (persona, cue) = (saved.persona, saved.cue);
+        let voice = saved.voice().unwrap_or("No voice chosen").to_owned();
+        let open = |id: &'static str, label: &'static str| {
+            settings_pages::pref_option_button(
+                self.button(
+                    id,
+                    label,
+                    None,
+                    Action::Voice(voice::Action::Lab(super::voice_lab::Action::Open)),
+                ),
+                palette,
+            )
+        };
+        let segment = |id: String, label: String, selected: bool, next: (Persona, Cue)| {
+            let sender = self.sender.clone();
+            settings_pages::pref_segment_button(
+                gpui_view::action_button(
+                    id,
+                    label.clone(),
+                    label,
+                    Some(selected),
+                    Rc::new(move || {
+                        let _ =
+                            sender.try_send(Action::Voice(voice::Action::Prefer(next.0, next.1)));
+                    }),
+                ),
+                selected,
+                palette,
+            )
+        };
+        let mut personas = settings_pages::pref_segmented_group(
+            "voice-persona",
+            Role::Group,
+            "Persona",
+            216.,
+            palette,
+        );
+        for option in Persona::ALL {
+            let label = option.label().to_owned();
+            personas = personas.child(segment(
+                format!("voice-persona-{label}"),
+                label,
+                option == persona,
+                (option, cue),
+            ));
+        }
+        let mut sounds = settings_pages::pref_segmented_group(
+            "voice-sounds",
+            Role::Group,
+            "Sounds",
+            216.,
+            palette,
+        );
+        for option in Cue::ALL {
+            let label = option.label().to_owned();
+            sounds = sounds.child(segment(
+                format!("voice-sounds-{label}"),
+                label,
+                option == cue,
+                (persona, option),
+            ));
+        }
+        column()
+            .w_full()
+            .child(
+                div()
+                    .scene_probe("settings-voice-summary")
+                    .child(settings_pages::pref_row(
+                        format!("{voice} · {}", persona.label()),
+                        format!("{} · {}", saved.speed.label(), saved.chat_summary()),
+                        compact,
+                        palette,
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(settings_pages::pref_option_button(
+                                self.button(
+                                    "voice-sample-play",
+                                    "Play sample",
+                                    None,
+                                    Action::Voice(voice::Action::Sample),
+                                ),
+                                palette,
+                            ))
+                            .child(open("voice-lab-open", "Voice & audio…")),
+                    )),
+            )
+            .child(settings_pages::pref_row(
+                "Choose a voice",
+                format!("{} · {voice}", saved.source.label()),
+                compact,
+                palette,
+                open("voice-choose", "Choose"),
+            ))
+            .child(settings_pages::pref_row(
+                "Persona",
+                "For voice chat and Live Control.",
+                compact,
+                palette,
+                personas,
+            ))
+            .child(settings_pages::pref_row(
+                "Sounds",
+                "Start, pause and end cues.",
+                compact,
+                palette,
+                sounds,
+            ))
+            .child(settings_pages::pref_heading("Output", false, palette))
+            .child(self.voice_output_row(compact, palette))
+    }
+}
+
 struct BackendSections {
     machine: Div,
     diagnostics: Option<Stateful<Div>>,
     permissions: Option<Stateful<Div>>,
+    integrations: Option<Stateful<Div>>,
 }
 
 #[derive(Clone, Copy)]
@@ -4805,7 +5081,7 @@ fn state_text(label: impl Into<gpui::SharedString>, tone: Tone, palette: ShellPa
     shell::state_mark(label, ink, dot)
 }
 
-pub(super) fn caps(text: &str, palette: ShellPalette) -> Div {
+pub(super) fn caps_label(text: &str, palette: ShellPalette) -> Div {
     div()
         .font_family(MONO)
         .text_size(px(11.))
@@ -4813,6 +5089,17 @@ pub(super) fn caps(text: &str, palette: ShellPalette) -> Div {
         .text_color(rgb(palette.secondary_ink))
         .child(text.to_uppercase())
 }
+
+pub(super) fn caps(text: &str, palette: ShellPalette) -> Div {
+    div()
+        .font_family(MONO)
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .text_color(rgb(palette.secondary_ink))
+        .child(spoken(Role::Heading, text.to_owned(), text.to_uppercase()))
+}
+
+pub(super) use crate::gpui_view::spoken;
 
 fn segmented(id: &'static str, label: &'static str) -> Stateful<Div> {
     div()
@@ -4868,12 +5155,13 @@ fn backend_status(phase: &ui::ConnectionPhase) -> (&'static str, Tone) {
 }
 
 fn hint(text: impl Into<gpui::SharedString>, palette: ShellPalette) -> Div {
+    let text = text.into();
     div()
         .max_w(px(584.))
         .text_size(px(13.))
         .line_height(px(20.))
         .text_color(rgb(palette.secondary_ink))
-        .child(text.into())
+        .child(spoken(Role::Label, text.clone(), text))
 }
 
 /// An opaque paper sheet that groups a page's rows.
@@ -4915,6 +5203,109 @@ fn skill_comparison(source: &str, content: &str, palette: ShellPalette) -> Div {
         )
 }
 
+const APP_RELATED_PAGES: [(&str, &str, management_console::Page); 2] = [
+    (
+        "settings-app-system-overview",
+        "System overview",
+        management_console::Page::Overview,
+    ),
+    (
+        "settings-app-updates",
+        "Updates",
+        management_console::Page::Updates,
+    ),
+];
+
+fn integration_related_rows(sender: &Sender<Action>, compact: bool, palette: ShellPalette) -> Div {
+    let link = |id: &str,
+                label: &'static str,
+                hint: &'static str,
+                action_label: &'static str,
+                action: fn() -> Action| {
+        let sender = sender.clone();
+        settings_pages::pref_link_row(
+            id.to_owned(),
+            label,
+            hint,
+            action_label,
+            compact,
+            palette,
+            Rc::new(move || {
+                let _ = sender.try_send(action());
+            }),
+        )
+    };
+    column()
+        .w_full()
+        .child(link(
+            "settings-integrations-dots",
+            "Dots",
+            "Personal assistants in the workspace. Access is granted on the Dots page.",
+            "Manage Dots",
+            || Action::System(management::Tab::Dots),
+        ))
+        .child(settings_pages::pref_heading("Browser", false, palette))
+        .child(settings_pages::pref_row(
+            "Browser profile",
+            "An isolated or current profile is chosen when control starts on the machine.",
+            compact,
+            palette,
+            settings_pages::pref_value_badge(
+                "settings-browser-profile",
+                "Set on the machine",
+                palette.secondary_ink,
+                palette,
+            ),
+        ))
+        .child(link(
+            "settings-saved-permissions",
+            "Saved permissions",
+            "Review access on this device.",
+            "Review permissions",
+            || Action::SettingsPage(61),
+        ))
+}
+
+fn backend_choice(
+    sender: &Sender<Action>,
+    selected: Mode,
+    focus: &gpui::FocusHandle,
+    description: String,
+    palette: ShellPalette,
+) -> Stateful<Div> {
+    let mut group = settings_pages::pref_segmented_group(
+        "settings-backend-choice",
+        Role::Group,
+        "Backend",
+        220.,
+        palette,
+    );
+    for (mode, text, label) in [
+        (Mode::Shared, "Shared", "Use a shared backend"),
+        (Mode::Own, "Own", "Start my own backend"),
+    ] {
+        let chosen = mode == selected;
+        let sender = sender.clone();
+        let button = gpui_view::action_button(
+            label.to_owned(),
+            text.to_owned(),
+            label.to_owned(),
+            Some(chosen),
+            Rc::new(move || {
+                let _ = sender.try_send(Action::Mode(mode));
+            }),
+        );
+        group = group.child(
+            settings_pages::pref_segment_button(button, chosen, palette).when(chosen, |button| {
+                button
+                    .track_focus(focus)
+                    .aria_description(description.clone())
+            }),
+        );
+    }
+    group
+}
+
 /// One reported fact: the label in secondary ink, the value in mono ink.
 fn fact_row(label: &str, value: String, palette: ShellPalette) -> Div {
     div()
@@ -4942,13 +5333,13 @@ fn fact_row(label: &str, value: String, palette: ShellPalette) -> Div {
         )
 }
 
-fn caption(text: impl Into<gpui::SharedString>, palette: ShellPalette) -> Div {
-    div()
+fn caption(text: impl Into<gpui::SharedString>, palette: ShellPalette) -> Stateful<Div> {
+    let text = text.into();
+    spoken(Role::Label, text.clone(), text)
         .max_w(px(584.))
         .text_size(px(12.))
         .line_height(px(18.))
         .text_color(rgb(palette.secondary_ink))
-        .child(text.into())
 }
 
 fn page_column(_palette: ShellPalette) -> Div {
@@ -5029,38 +5420,6 @@ fn index_link(
         })
 }
 
-fn settings_section(
-    id: &'static str,
-    label: &'static str,
-    palette: ShellPalette,
-    body: impl IntoElement,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .scene_probe(id)
-        .role(Role::Group)
-        .aria_label(label)
-        .flex()
-        .flex_col()
-        .min_w_0()
-        .gap(px(12.))
-        .p(px(20.))
-        .rounded(px(8.))
-        .bg(shell::sheen(palette))
-        .shadow(shell::paper_shadow(palette))
-        .border_1()
-        .border_color(rgb(palette.divider))
-        .child(
-            div()
-                .font_family(crate::fonts::SANS_FAMILY)
-                .text_size(px(18.))
-                .line_height(px(28.))
-                .text_color(rgb(palette.ink))
-                .child(label),
-        )
-        .child(body)
-}
-
 fn flat_settings_section(
     id: &'static str,
     label: &'static str,
@@ -5120,10 +5479,10 @@ fn account_devices_section(
     };
     column()
         .w_full()
-        .child(settings_pages::pref_heading("This device", true, palette))
+        .child(settings_pages::pref_heading("This device", false, palette))
         .child(settings_pages::pref_row(
-            "Profile",
-            "Personal · Local Desktop client",
+            "Connection status",
+            "This Desktop client and its backend.",
             compact,
             palette,
             settings_pages::pref_value_badge(
@@ -6310,6 +6669,55 @@ mod appearance_tests {
             actions.try_recv(),
             Ok(office::OfficeAction::RetrySave)
         ));
+    }
+
+    #[gpui::test]
+    fn the_workspaces_settings_page_gives_every_text_its_own_accessibility_id(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Fixture(Sender<Action>);
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                gpui_view::spoken_log::take();
+                let dirs = ["/work/a/app", "/work/b/app"].map(|path| ui::Directory {
+                    path: path.into(),
+                    name: "app".into(),
+                });
+                workspace_settings_section(
+                    WorkspaceSettingsInput {
+                        connected: true,
+                        session: None,
+                        policy: None,
+                        policy_error: None,
+                        defaults: None,
+                        session_busy: false,
+                        draft_autonomy: None,
+                        draft_goal: None,
+                        draft_directory: None,
+                        draft_locked: false,
+                        directories: Some(&dirs),
+                        directories_unavailable: None,
+                        compact: false,
+                    },
+                    self.0.clone(),
+                    presentation::shell_palette("dark", true),
+                )
+            }
+        }
+
+        let (sender, _actions) = async_channel::unbounded();
+        let (_, cx) = cx.add_window_view(move |_, _| Fixture(sender));
+        cx.run_until_parked();
+        let ids = gpui_view::spoken_log::take();
+        let shown = |text: &str| {
+            let tail = format!("-{text}");
+            ids.iter().filter(|id| id.ends_with(&tail)).count()
+        };
+        assert_eq!(shown("Server default workspace"), 2);
+        assert_eq!(shown("app"), 2);
+        let distinct: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!(distinct.len(), ids.len(), "{ids:?}");
     }
 
     #[gpui::test]
@@ -7850,6 +8258,378 @@ mod appearance_tests {
                 session_id,
                 archived: false,
             })) if session_id == "ses_arch_2"
+        ));
+    }
+}
+
+#[cfg(test)]
+mod spoken_tests {
+    use super::*;
+
+    #[test]
+    fn loose_text_is_exposed_with_the_role_it_is_given() {
+        use gpui::{Element as _, IntoElement as _};
+        for role in [Role::Heading, Role::Label] {
+            assert_eq!(
+                spoken(role, "Decision queue", "DECISION QUEUE")
+                    .into_element()
+                    .a11y_role(),
+                Some(role)
+            );
+        }
+    }
+
+    #[test]
+    fn a_settings_status_line_is_exposed_to_accessibility() {
+        use gpui::{Element as _, IntoElement as _};
+        let palette = presentation::shell_palette("dark", true);
+        assert_eq!(
+            caption("Manual keep awake is off.", palette)
+                .into_element()
+                .a11y_role(),
+            Some(Role::Label)
+        );
+    }
+}
+
+pub(super) fn conversation_section(
+    read: Result<&ui::ModelCatalog, String>,
+    staged: Option<&ui::ModelChoice>,
+    menu: bool,
+    compact: bool,
+    sender: &Sender<Action>,
+    palette: ShellPalette,
+) -> Div {
+    let group =
+        column()
+            .w_full()
+            .child(settings_pages::pref_heading("Conversation", true, palette));
+    let catalog = match read {
+        Ok(catalog) => catalog,
+        Err(message) => {
+            return group.child(
+                div()
+                    .id("settings-conversation-status")
+                    .role(Role::Status)
+                    .aria_label(message.clone())
+                    .py_2()
+                    .text_color(rgb(palette.tertiary_ink))
+                    .child(message),
+            );
+        }
+    };
+    let choose = |id: String, label: String, selected: bool, action: Action| {
+        let tx = sender.clone();
+        gpui_view::action_button(
+            id,
+            label.clone(),
+            label,
+            Some(selected),
+            Rc::new(move || {
+                let _ = tx.try_send(action.clone());
+            }),
+        )
+    };
+    let pinned = staged.or(catalog.current.as_ref());
+    let choice = pinned.or(catalog.default.as_ref());
+    let item = choice.and_then(|choice| {
+        catalog
+            .items
+            .iter()
+            .find(|item| item.identity == choice.identity)
+    });
+    let name = item.map_or_else(|| "Auto".to_owned(), |item| view::safe_text(&item.name));
+    let value = if pinned.is_none() && item.is_some() {
+        format!("Auto · {name}")
+    } else {
+        name
+    };
+    let mut group = group.child(settings_pages::pref_row(
+        "Default model",
+        "Independent of the selected voice.",
+        compact,
+        palette,
+        choose(
+            "conversation-model".into(),
+            format!("{value} ⌄"),
+            menu,
+            Action::ConversationMenu,
+        ),
+    ));
+    if menu {
+        let mut list = div()
+            .id("conversation-model-list")
+            .role(Role::Group)
+            .aria_label("Models")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(240.))
+            .overflow_y_scroll()
+            .child(choose(
+                "conversation-model-auto".into(),
+                "Auto".into(),
+                pinned.is_none(),
+                Action::ConversationAuto,
+            ));
+        for (index, item) in catalog.items.iter().filter(|item| item.enabled).enumerate() {
+            list = list.child(choose(
+                format!("conversation-model-{index}"),
+                view::safe_text(&item.name),
+                pinned.is_some_and(|choice| choice.identity == item.identity),
+                Action::ConversationModel(ui::ModelChoice {
+                    identity: item.identity.clone(),
+                    profile: None,
+                    variant: None,
+                }),
+            ));
+        }
+        group = group.child(list);
+    }
+    let variants = choice
+        .zip(item)
+        .and_then(|(choice, item)| view::variants(item, choice.profile.as_deref()))
+        .unwrap_or_default();
+    let mut efforts = settings_pages::pref_segmented_group(
+        "conversation-reasoning",
+        Role::Group,
+        "Reasoning",
+        230.,
+        palette,
+    );
+    if let Some(choice) = choice {
+        for variant in std::iter::once(None).chain(variants.iter().cloned().map(Some)) {
+            let label = variant.clone().unwrap_or_else(|| "default".into());
+            let selected = choice.variant == variant;
+            efforts = efforts.child(settings_pages::pref_segment_button(
+                choose(
+                    format!("conversation-reasoning-{label}"),
+                    label,
+                    selected,
+                    Action::ConversationModel(ui::ModelChoice {
+                        identity: choice.identity.clone(),
+                        profile: choice.profile.clone(),
+                        variant,
+                    }),
+                ),
+                selected,
+                palette,
+            ));
+        }
+    }
+    let group = group.child(settings_pages::pref_row(
+        "Reasoning",
+        if variants.is_empty() {
+            "The active model has no reasoning effort setting."
+        } else {
+            "Choose an effort for the active model."
+        },
+        compact,
+        palette,
+        if variants.is_empty() {
+            div().child("—").into_any_element()
+        } else {
+            efforts.into_any_element()
+        },
+    ));
+    let names = item
+        .map(|item| {
+            item.profiles
+                .iter()
+                .map(|profile| profile.name.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut profiles = settings_pages::pref_segmented_group(
+        "conversation-profile",
+        Role::Group,
+        "Provider profile",
+        230.,
+        palette,
+    );
+    if let Some(choice) = choice {
+        for (index, profile) in std::iter::once(None)
+            .chain(names.iter().cloned().map(Some))
+            .enumerate()
+        {
+            let selected = choice.profile == profile;
+            let label = profile
+                .as_deref()
+                .map_or_else(|| "default".to_owned(), view::safe_text);
+            profiles = profiles.child(settings_pages::pref_segment_button(
+                choose(
+                    format!("conversation-profile-{index}"),
+                    label,
+                    selected,
+                    Action::ConversationModel(ui::ModelChoice {
+                        identity: choice.identity.clone(),
+                        profile,
+                        variant: None,
+                    }),
+                ),
+                selected,
+                palette,
+            ));
+        }
+    }
+    group.child(settings_pages::pref_row(
+        "Provider profile",
+        if names.is_empty() {
+            "The active model has no provider profiles."
+        } else {
+            "Use this profile for new requests."
+        },
+        compact,
+        palette,
+        if names.is_empty() {
+            div().child("—").into_any_element()
+        } else {
+            profiles.into_any_element()
+        },
+    ))
+}
+
+#[cfg(test)]
+mod integration_rows_tests {
+    use super::*;
+
+    struct Rows(Sender<Action>);
+
+    impl gpui::Render for Rows {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let palette = presentation::shell_palette("dark", true);
+            gpui_view::begin_frame(palette, false);
+            integration_related_rows(&self.0, false, palette)
+        }
+    }
+
+    #[gpui::test]
+    fn integrations_offers_dots_the_browser_profile_and_saved_permissions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (sender, actions) = async_channel::unbounded();
+        let (_, cx) = cx.add_window_view(move |_, _| Rows(sender));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("settings-browser-profile").is_some());
+
+        let dots = cx.debug_bounds("settings-integrations-dots").unwrap();
+        cx.simulate_click(dots.center(), gpui::Modifiers::none());
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::System(management::Tab::Dots))
+        ));
+
+        let saved = cx.debug_bounds("settings-saved-permissions").unwrap();
+        cx.simulate_click(saved.center(), gpui::Modifiers::none());
+        assert!(matches!(actions.try_recv(), Ok(Action::SettingsPage(61))));
+    }
+}
+
+#[cfg(test)]
+mod backend_choice_tests {
+    use super::*;
+
+    struct Choice(Sender<Action>, gpui::FocusHandle);
+
+    impl gpui::Render for Choice {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let palette = presentation::shell_palette("dark", true);
+            gpui_view::begin_frame(palette, false);
+            backend_choice(&self.0, Mode::Shared, &self.1, String::new(), palette)
+        }
+    }
+
+    #[gpui::test]
+    fn machine_and_pairing_offers_the_backend_as_one_shared_or_own_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (sender, actions) = async_channel::unbounded();
+        let (_, cx) = cx.add_window_view(move |_, cx| Choice(sender, cx.focus_handle()));
+        cx.run_until_parked();
+        let shared = cx.debug_bounds("Use a shared backend").unwrap();
+        let own = cx.debug_bounds("Start my own backend").unwrap();
+        assert_eq!(shared.origin.y, own.origin.y);
+        cx.simulate_click(own.center(), gpui::Modifiers::none());
+        assert!(matches!(actions.try_recv(), Ok(Action::Mode(Mode::Own))));
+    }
+}
+
+#[cfg(test)]
+mod app_page_tests {
+    use super::*;
+
+    #[test]
+    fn app_and_diagnostics_links_to_the_system_overview_and_updates() {
+        let targets: Vec<_> = APP_RELATED_PAGES
+            .iter()
+            .map(|(_, label, page)| (*label, page.screen_id()))
+            .collect();
+        assert_eq!(targets, [("System overview", 101), ("Updates", 111)]);
+    }
+}
+
+#[cfg(test)]
+mod conversation_section_tests {
+    use super::*;
+
+    struct Section(Sender<Action>);
+
+    impl gpui::Render for Section {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let palette = presentation::shell_palette("dark", true);
+            gpui_view::begin_frame(palette, false);
+            let identity = ui::ModelIdentity {
+                id: "scripted".into(),
+                provider_id: "fixture".into(),
+            };
+            let catalog = ui::ModelCatalog {
+                source: ui::ModelSource::Directory(None),
+                items: vec![ui::ModelItem {
+                    identity: identity.clone(),
+                    name: "Scripted".into(),
+                    enabled: true,
+                    context_limit: 200_000,
+                    variants: vec!["low".into(), "high".into()],
+                    profiles: Vec::new(),
+                    speed: None,
+                }],
+                current: Some(ui::ModelChoice {
+                    identity,
+                    profile: None,
+                    variant: Some("low".into()),
+                }),
+                default: None,
+                running: false,
+            };
+            conversation_section(Ok(&catalog), None, false, false, &self.0, palette)
+        }
+    }
+
+    #[gpui::test]
+    fn choosing_a_reasoning_effort_on_models_and_providers_asks_for_that_model_choice(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (sender, actions) = async_channel::unbounded();
+        let (_, cx) = cx.add_window_view(move |_, _| Section(sender));
+        cx.run_until_parked();
+        let high = cx.debug_bounds("conversation-reasoning-high").unwrap();
+        cx.simulate_click(high.center(), gpui::Modifiers::none());
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::ConversationModel(choice))
+                if choice.variant.as_deref() == Some("high") && choice.identity.id == "scripted"
         ));
     }
 }

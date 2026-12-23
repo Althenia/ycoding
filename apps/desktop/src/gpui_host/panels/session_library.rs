@@ -1,8 +1,8 @@
-use gpui::FontWeight;
+use gpui::{FontWeight, ScrollHandle};
 
 use super::*;
 
-pub(super) const RAIL_SEARCH_FIELD: &str = "session-library-rail-search";
+pub(in crate::gpui_host) const RAIL_SEARCH_FIELD: &str = "session-library-rail-search";
 const STATUS_LABELS: [&str; 5] = ["All", "Waiting", "Running", "Idle", "Unknown"];
 const SESSION_LIBRARY_SCREEN_ID: usize = 71;
 const NARROW_BREAKPOINT: f32 = 760.;
@@ -83,12 +83,15 @@ fn current_repo_directory<'a>(
         .filter(|dir| !dir.trim().is_empty())
 }
 
-fn rail_pages(query: &str) -> Vec<&'static screen_index::ScreenEntry> {
+fn rail_pages(query: &str, current: usize) -> Vec<&'static screen_index::ScreenEntry> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return screen_index::GROUPS
             .iter()
-            .filter(|group| matches!(group.title, "Access & navigation" | "Session tools"))
+            .filter(|group| {
+                matches!(group.title, "Access & navigation" | "Session tools")
+                    || group.items.iter().any(|entry| entry.id == current)
+            })
             .flat_map(|group| group.items.iter())
             .collect();
     }
@@ -100,13 +103,6 @@ fn rail_pages(query: &str) -> Vec<&'static screen_index::ScreenEntry> {
                 || entry.group.to_lowercase().contains(&needle)
         })
         .collect()
-}
-
-fn rail_icon(group_title: &str) -> icons::Icon {
-    screen_index::GROUPS
-        .iter()
-        .find(|group| group.title == group_title)
-        .map_or(icons::Icon::Grid, |group| group.icon)
 }
 
 fn connection_context_label(connection: &ui::Connection) -> Option<&'static str> {
@@ -147,15 +143,61 @@ fn group_active_rows<'a>(
         .collect()
 }
 
+fn rail_row_of(query: &str, current: usize) -> Option<usize> {
+    let pages = rail_pages(query, current);
+    let position = pages.iter().position(|entry| entry.id == current)?;
+    let mut groups: Vec<_> = pages[..=position].iter().map(|entry| entry.group).collect();
+    groups.dedup();
+    Some(position + groups.len())
+}
+
+pub(super) fn coordination_rail(
+    rail_search: AnyElement,
+    rail_query: &str,
+    current: usize,
+    sender: &Sender<Action>,
+    palette: ShellPalette,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let width = f32::from(window.viewport_size().width);
+    if width > 0. && width < NARROW_BREAKPOINT {
+        return None;
+    }
+    let row = rail_row_of(rail_query, current);
+    let scroll = window
+        .use_keyed_state(("coordination-rail", current), cx, |window, cx| {
+            let scroll = ScrollHandle::new();
+            if let Some(row) = row {
+                scroll.scroll_to_item(row);
+                office::begin_rail_on_whole_row(scroll.clone(), window, cx);
+            }
+            scroll
+        })
+        .read(cx)
+        .clone();
+    let rail = render_tools_rail(
+        Some(rail_search),
+        rail_query,
+        false,
+        (current, Some(&scroll)),
+        sender,
+        palette,
+    );
+    Some(rail.into_any_element())
+}
+
 fn render_tools_rail(
     rail_search: Option<AnyElement>,
     rail_query: &str,
     narrow: bool,
+    (current, scroll): (usize, Option<&ScrollHandle>),
     sender: &Sender<Action>,
     palette: ShellPalette,
 ) -> impl IntoElement {
     let mut nav = div()
         .id("session-library-navigation")
+        .debug_selector(|| "session-library-navigation".into())
         .role(Role::Group)
         .aria_label("Session tools navigation")
         .flex()
@@ -163,9 +205,10 @@ fn render_tools_rail(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
+        .when_some(scroll, |nav, scroll| nav.track_scroll(scroll))
         .gap(px(2.));
     let mut current_group = None;
-    for entry in rail_pages(rail_query) {
+    for entry in rail_pages(rail_query, current) {
         if current_group != Some(entry.group) {
             current_group = Some(entry.group);
             nav = nav.child(
@@ -181,7 +224,7 @@ fn render_tools_rail(
                     .child(entry.group.to_uppercase()),
             );
         }
-        let selected = entry.id == SESSION_LIBRARY_SCREEN_ID;
+        let selected = entry.id == current;
         let color = if selected {
             palette.current_ink
         } else {
@@ -197,7 +240,7 @@ fn render_tools_rail(
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(icons::icon(rail_icon(entry.group), 16., color))
+                    .child(icons::icon(screen_index::entry_icon(entry), 16., color))
                     .child(entry.label),
                 entry.label.into(),
                 None,
@@ -235,10 +278,16 @@ fn render_tools_rail(
         "session-library-screen-index".into(),
         div()
             .flex()
+            .w_full()
             .items_center()
             .gap(px(10.))
             .child(icons::icon(icons::Icon::Grid, 16., palette.secondary_ink))
-            .child("Screen index"),
+            .child(div().flex_1().child("Screen index"))
+            .child(
+                div()
+                    .debug_selector(|| "session-library-screen-index-chevron".into())
+                    .child(settings_pages::chevron_right(16., palette.secondary_ink)),
+            ),
         "Screen index".into(),
         None,
         Rc::new(move || {
@@ -273,14 +322,20 @@ fn render_tools_rail(
     let rail = if narrow {
         rail.w_full().max_h(px(320.)).border_b_1()
     } else {
-        rail.w(px(240.)).h_full().border_r_1()
+        rail.w(gpui::relative(0.22))
+            .min_w(px(240.))
+            .max_w(px(304.))
+            .h_full()
+            .border_r_1()
     };
 
     rail.when_some(rail_search, |rail, field| {
         rail.child(
             div()
+                .debug_selector(|| "session-library-rail-search".into())
                 .flex()
                 .flex_none()
+                .mb(px(12.))
                 .h(px(38.))
                 .gap(px(8.))
                 .items_center()
@@ -290,7 +345,22 @@ fn render_tools_rail(
                 .border_color(rgb(palette.divider))
                 .bg(rgb(palette.canvas))
                 .child(icons::icon(icons::Icon::Search, 15., palette.secondary_ink))
-                .child(div().flex_1().min_w_0().child(field)),
+                .child(div().flex_1().min_w_0().child(field))
+                .child(
+                    div()
+                        .debug_selector(|| "session-library-rail-key".into())
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(rgb(palette.divider))
+                        .text_size(px(12.))
+                        .text_color(rgb(palette.secondary_ink))
+                        .child("/"),
+                ),
         )
     })
     .child(nav)
@@ -1020,6 +1090,7 @@ fn wrap_with_rail(
             rail_search,
             rail_query,
             narrow,
+            (SESSION_LIBRARY_SCREEN_ID, None),
             sender,
             palette,
         ));
@@ -1103,8 +1174,20 @@ mod tests {
     }
 
     #[test]
+    fn the_rail_on_a_coordination_page_lists_that_page_under_its_own_group() {
+        let pages = rail_pages("", 81);
+        assert!(pages.iter().any(|entry| entry.id == 81));
+        assert!(pages.iter().any(|entry| entry.group == "Session tools"));
+        assert!(
+            rail_pages("", SESSION_LIBRARY_SCREEN_ID)
+                .iter()
+                .all(|entry| entry.id != 81)
+        );
+    }
+
+    #[test]
     fn rail_pages_defaults_to_access_and_session_tools_and_filters_globally_on_query() {
-        let default_pages = rail_pages("");
+        let default_pages = rail_pages("", SESSION_LIBRARY_SCREEN_ID);
         assert!(default_pages.iter().any(|entry| entry.id == 71));
         assert!(default_pages.iter().any(|entry| entry.id == 73));
         assert!(default_pages.iter().any(|entry| entry.id == 69));
@@ -1114,9 +1197,108 @@ mod tests {
                 .all(|entry| matches!(entry.group, "Access & navigation" | "Session tools"))
         );
 
-        let filtered = rail_pages("usage overview");
+        let filtered = rail_pages("usage overview", SESSION_LIBRARY_SCREEN_ID);
         assert!(filtered.iter().any(|entry| entry.id == 117));
-        assert!(rail_pages("zzz-nonexistent-page").is_empty());
+        assert!(rail_pages("zzz-nonexistent-page", SESSION_LIBRARY_SCREEN_ID).is_empty());
+    }
+
+    #[test]
+    fn a_coordination_rail_shows_a_different_icon_for_each_entry_except_where_v3_repeats_one() {
+        let shown = rail_pages("", 81);
+        for (position, left) in shown.iter().enumerate() {
+            let icon = screen_index::entry_icon(left);
+            assert_ne!(
+                icon,
+                icons::Icon::Chat,
+                "{} shows the chat icon",
+                left.label
+            );
+            for right in &shown[position + 1..] {
+                assert!(
+                    icon != screen_index::entry_icon(right)
+                        || matches!((left.id, right.id), (64, 87) | (68, 70)),
+                    "{} and {} share an icon",
+                    left.label,
+                    right.label
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn a_coordination_rail_opened_on_workspaces_can_be_read_and_pressed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Rail {
+            sender: Sender<Action>,
+            open: bool,
+        }
+
+        impl Render for Rail {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().flex().children(
+                    self.open
+                        .then(|| {
+                            coordination_rail(
+                                div().into_any_element(),
+                                "",
+                                81,
+                                &self.sender,
+                                presentation::shell_palette("dark", true),
+                                window,
+                                cx,
+                            )
+                        })
+                        .flatten(),
+                )
+            }
+        }
+
+        let (sender, actions) = async_channel::unbounded();
+        let (rail, cx) = cx.add_window_view(move |_, _| Rail {
+            sender,
+            open: false,
+        });
+        cx.simulate_resize(gpui::size(px(1280.), px(560.)));
+        rail.update(cx, |rail, cx| {
+            rail.open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let search = cx.debug_bounds("session-library-rail-search").unwrap();
+        let key = cx.debug_bounds("session-library-rail-key").unwrap();
+        assert!(
+            search.contains(&key.center()),
+            "the / key sits in the search box"
+        );
+        let list = cx.debug_bounds("session-library-navigation").unwrap();
+        assert!(list.top() - search.bottom() >= px(12.));
+        for id in 64..=87 {
+            let selector = format!("session-library-rail-page-{id}").leak();
+            if let Some(entry) = cx.debug_bounds(selector) {
+                assert!(
+                    entry.top() >= list.top() || entry.bottom() <= list.top(),
+                    "entry {id} is cut in half under the search box"
+                );
+            }
+        }
+
+        let workspaces = cx.debug_bounds("session-library-rail-page-81").unwrap();
+        assert!(workspaces.top() >= list.top() && workspaces.bottom() <= list.bottom());
+        cx.simulate_click(workspaces.center(), Default::default());
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::Office(office::OfficeAction::Navigate(81)))
+        ));
+        let chevron = cx
+            .debug_bounds("session-library-screen-index-chevron")
+            .unwrap();
+        cx.simulate_click(chevron.center(), Default::default());
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(Action::ScreenIndex(screen_index::Action::OpenIndex))
+        ));
     }
 
     #[test]

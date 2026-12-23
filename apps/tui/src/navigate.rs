@@ -25,6 +25,33 @@ pub(crate) struct State {
     pub dialog: Option<StashDialog>,
     pub aligned: Option<String>,
     paging: Option<Jump>,
+    origin: Option<Position>,
+    returns: Option<Position>,
+}
+
+struct Position {
+    session: Option<String>,
+    anchor: Option<Anchor>,
+}
+
+pub(crate) fn hold(app: &mut App) {
+    app.navigation.origin = Some(Position {
+        session: app.id.clone(),
+        anchor: app.transcript.anchor.clone(),
+    });
+}
+
+pub(crate) fn jumped(app: &mut App) {
+    if let Some(origin) = app.navigation.origin.take() {
+        app.navigation.returns = Some(origin);
+    }
+}
+
+pub(crate) fn can_return(app: &App) -> bool {
+    app.navigation
+        .returns
+        .as_ref()
+        .is_some_and(|position| position.session == app.id)
 }
 
 impl State {
@@ -80,14 +107,34 @@ pub(crate) enum Next {
 
 pub(crate) fn run(app: &mut App, command: Command) -> Next {
     match command {
-        Command::FirstMessage => first(app),
+        Command::FirstMessage => {
+            hold(app);
+            jumped(app);
+            first(app)
+        }
         Command::LastMessage => {
+            hold(app);
+            jumped(app);
             app.transcript.anchor = None;
             app.navigation.aligned = None;
             app.navigation.paging = None;
             Next::None
         }
-        Command::LastUser => last_user(app),
+        Command::LastUser => {
+            hold(app);
+            jumped(app);
+            last_user(app)
+        }
+        Command::ReturnPosition => {
+            if can_return(app)
+                && let Some(position) = app.navigation.returns.take()
+            {
+                app.transcript.anchor = position.anchor;
+                app.navigation.aligned = None;
+                app.navigation.paging = None;
+            }
+            Next::None
+        }
         Command::Scrollbar => {
             let next = !app.settings.scrollbar();
             save(app, "scrollbar", json!(next));

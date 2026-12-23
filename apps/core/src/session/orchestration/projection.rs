@@ -23,6 +23,33 @@ const TERMINAL: [&str; 4] = ["cancelled", "completed", "failed", "lost"];
 const RESUMED_EXCERPT: &str =
     "The service restarted while this subagent was working; it resumed with one recovery step.";
 
+pub(crate) fn run_key(child: &LosslessString) -> LosslessString {
+    format!(
+        "task-run:{}",
+        ycoding_schema::stringify_json(&ycoding_schema::JsonValue::String(child.clone()))
+    )
+    .into()
+}
+
+pub(crate) fn run_number(value: Option<&ycoding_schema::JsonValue>) -> u64 {
+    match value {
+        Some(ycoding_schema::JsonValue::Number(run)) => *run as u64,
+        _ => 1,
+    }
+}
+
+fn raise_run(tx: &mut Write<'_>, child: &LosslessString, now: i64) -> Result<(), Error> {
+    let name = run_key(child);
+    let current = tx.get::<ycoding_store::resources::KvTable>(&key(&name))?;
+    let next = run_number(current.as_ref().map(|row| row.value.value())) + 1;
+    ycoding_store::resources::set_kv(
+        tx,
+        &name,
+        &Document::new(ycoding_schema::JsonValue::Number(next as f64))?,
+        now,
+    )
+}
+
 pub fn apply(
     tx: &mut Write<'_>,
     event: &Event,
@@ -96,6 +123,9 @@ pub fn apply(
     match change {
         Change::Launched { .. } => return Err(Error::Rejected("Task launch repeated")),
         Change::Started => {
+            if TERMINAL.contains(&state.as_str()) {
+                raise_run(tx, &event.aggregate_id, event.created)?;
+            }
             if state != "starting" {
                 if state != "supervising" && !TERMINAL.contains(&state.as_str()) {
                     return Err(invalid);

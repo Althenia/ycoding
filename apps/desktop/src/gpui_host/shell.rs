@@ -1073,15 +1073,23 @@ impl Desktop {
         animate: bool,
     ) -> Stateful<Div> {
         let header = crate::presentation::shell_header_height(width);
-        let session = state.chat.session.as_ref().filter(|_| {
-            state.page == Page::Chat && state.dot_thread.is_none() && self.system.is_none()
-        });
-        let chat = state.page == Page::Chat && self.system.is_none();
+        let chat = chat_page_shown(
+            state.page,
+            self.system.is_some(),
+            self.management_console.open.is_some(),
+        );
+        let session = state
+            .chat
+            .session
+            .as_ref()
+            .filter(|_| chat && state.dot_thread.is_none());
         let title = match (&state.dot_thread, session) {
             _ if self.system.is_some() => self.system.map(|tab| tab.page().to_owned()),
+            _ if self.management_console.open.is_some() => Some("System".to_owned()),
             (Some(dot), _) if chat => Some(view::safe_text(dot.title())),
             (None, Some(row)) => Some(view::safe_text(&row.title)),
             _ if chat => Some("Sessions".to_owned()),
+            _ if state.page == Page::Workspaces => Some("Project coordination".to_owned()),
             _ => Some(state.page.label().to_owned()),
         };
         let workspace = session
@@ -2647,6 +2655,23 @@ mod gate_glow_tests {
         assert_eq!(gate_edge(palette, 0.), palette.warning_graphic);
         assert_eq!(gate_edge(palette, 1.), palette.warning_solid_hover);
         assert_ne!(gate_edge(palette, 0.5), gate_edge(palette, 0.));
+    }
+}
+
+pub(super) fn chat_page_shown(page: Page, system: bool, management: bool) -> bool {
+    page == Page::Chat && !system && !management
+}
+
+#[cfg(test)]
+mod chat_page_tests {
+    use super::*;
+
+    #[test]
+    fn a_management_page_over_the_conversation_hides_its_header_and_inspector() {
+        assert!(chat_page_shown(Page::Chat, false, false));
+        assert!(!chat_page_shown(Page::Chat, false, true));
+        assert!(!chat_page_shown(Page::Chat, true, false));
+        assert!(!chat_page_shown(Page::Sessions, false, false));
     }
 }
 

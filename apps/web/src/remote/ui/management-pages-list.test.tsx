@@ -240,10 +240,10 @@ describe("management pages layout (#101/#105/#106/#109)", () => {
   })
 
   test("runtime diagnostics (#110) uses plain titles, leads with round-trip chart and empty state, and renders memory/CPU or unreported", () => {
-    expect(formatMemoryBytes(undefined)).toBe("Unreported")
+    expect(formatMemoryBytes(undefined)).toBe("Memory not reported")
     expect(formatMemoryBytes(0)).toBe("0 B")
     expect(formatMemoryBytes(402_653_184)).toBe("384.0 MiB")
-    expect(formatCpuPercent(undefined)).toBe("Unreported")
+    expect(formatCpuPercent(undefined)).toBe("CPU not reported")
     expect(formatCpuPercent(0)).toBe("0.0%")
     expect(formatCpuPercent(6.8)).toBe("6.8%")
 
@@ -297,8 +297,8 @@ describe("management pages layout (#101/#105/#106/#109)", () => {
         },
       })
     })
-    expect(unreportedHtml).toContain("<dt>Memory</dt><dd>Unreported</dd>")
-    expect(unreportedHtml).toContain("<dt>CPU</dt><dd>Unreported</dd>")
+    expect(unreportedHtml).toContain("<dt>Memory</dt><dd>Memory not reported</dd>")
+    expect(unreportedHtml).toContain("<dt>CPU</dt><dd>CPU not reported</dd>")
   })
 
   test("machine manager renders KPIs, full-width device search, status filter, refresh, pair, settings, and compact rows", () => {
@@ -334,7 +334,7 @@ describe("management pages layout (#101/#105/#106/#109)", () => {
     expect(idleHtml).toContain('data-management-page="111"')
     expect(idleHtml).toContain("Web client update")
     expect(idleHtml).toContain("No update waiting")
-    expect(idleHtml).toContain("Managed on the connected machine.")
+    expect(idleHtml).toContain("happen on the machine")
     expect(idleHtml).not.toContain("remote Web protocol")
     expect(idleHtml).not.toContain("Up to date")
     expect(idleHtml).not.toContain("Rollback")

@@ -26,7 +26,7 @@ test("summary sparklines never overlap the exact spend and token totals", async 
     try {
       await page.setViewport(width, 900)
       await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html`)
-      await wait(page, `document.querySelectorAll('.usage-tile').length === 3`)
+      await wait(page, `document.querySelectorAll('.usage-tile').length === 5`)
       await page.evaluate(`document.fonts.ready`)
       expect(await page.evaluate(`(() => {
         const chart=document.querySelector('.usage-tile svg'),tile=chart.closest('.usage-tile'),box=chart.getBoundingClientRect(),bounds=tile.getBoundingClientRect();
@@ -169,7 +169,7 @@ test("provider allowances, spend, chart and breakdown reflow without overflow ac
           expect(await page.evaluate(`document.querySelectorAll('.usage-donut__arc').length`)).toBe(3)
           expect(await page.evaluate(`document.querySelectorAll('.usage-distribution__legend li').length`)).toBe(3)
           expect(await page.evaluate(`document.querySelectorAll('.usage-distribution table, .usage-distribution__table-toggle').length`)).toBe(0)
-          expect(await page.evaluate(`document.querySelector('.usage-head p')?.textContent ?? ''`)).toContain("Studio Mac")
+          expect(await page.evaluate(`document.querySelector('.usage-head__title p:not(.usage-head__eyebrow)')?.textContent ?? ''`)).toContain("Studio Mac")
           expect(await page.evaluate(`document.querySelectorAll('.usage-tile svg').length`)).toBe(1)
           await page.evaluate(`document.querySelector('.usage-chart__head [aria-controls="usage-daily-table"]')?.click()`)
           expect(await page.evaluate(`document.querySelectorAll('#usage-daily-table tbody tr').length`)).toBe(30)
@@ -483,7 +483,7 @@ test("accounting renders while quota is preparing, and quota arrival fills provi
   try {
     await page.setViewport(1024, 768)
     await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?quota-preparing`)
-    await wait(page, `document.querySelectorAll('.usage-breakdown tbody tr').length === 25 && document.querySelectorAll('.usage-tile').length === 3 && document.querySelectorAll('.usage-donut__arc').length === 2`)
+    await wait(page, `document.querySelectorAll('.usage-breakdown tbody tr').length === 25 && document.querySelectorAll('.usage-tile').length === 5 && document.querySelectorAll('.usage-donut__arc').length === 2`)
     expect(await page.evaluate(`({ providers: document.querySelectorAll('.usage-provider').length, labels: [...document.querySelectorAll('.usage-page .loading-placeholder')].map((item) => item.textContent.trim()) })`)).toEqual({ providers: 0, labels: ["Preparing provider quotas…", "Preparing recorded consumption…"] })
     await page.evaluate(`window.usageNodes = { header: document.querySelector('.usage-head'), tiles: document.querySelector('.usage-tiles'), charts: document.querySelector('.usage-visuals'), table: document.querySelector('.usage-breakdown table') }; document.querySelector('.usage-breakdown button[aria-label="Sort by Cost"]')?.click()`)
     await wait(page, `window.usageRequests().some(item => item.input?.breakdown?.order === 'asc')`)
@@ -503,7 +503,7 @@ test("a quota error replaces the provider and consumption content with its messa
   try {
     await page.setViewport(1024, 768)
     await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?quota-error`)
-    await wait(page, `document.querySelectorAll('.usage-breakdown tbody tr').length === 25 && document.querySelectorAll('.usage-tile').length === 3 && document.querySelectorAll('.usage-donut__arc').length === 2`)
+    await wait(page, `document.querySelectorAll('.usage-breakdown tbody tr').length === 25 && document.querySelectorAll('.usage-tile').length === 5 && document.querySelectorAll('.usage-donut__arc').length === 2`)
     await wait(page, `[...document.querySelectorAll('.usage-page [role="alert"]:not(.usage-provider *)')].filter((item) => item.textContent.includes('Provider quotas are unavailable right now.')).length === 2`)
     expect(await page.evaluate(`({ providers: document.querySelectorAll('.usage-provider').length, placeholders: document.querySelectorAll('.usage-page .loading-placeholder').length, refreshDisabled: document.querySelector('.usage-refresh').disabled, consumption: document.querySelector('.usage-consumption')?.textContent?.includes('Provider quotas are unavailable right now.') === true })`)).toEqual({ providers: 0, placeholders: 0, refreshDisabled: false, consumption: true })
     const before = await page.evaluate(`window.usageRequests().length`)
@@ -610,7 +610,7 @@ test("four explicit refreshes update values without removing cards or replaying 
     try {
       await page.setViewport(width!, height!)
       await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?refresh-cycle`)
-      await wait(page, `document.querySelectorAll('.usage-provider').length === 8 && document.querySelectorAll('.usage-tile').length === 3 && document.querySelectorAll('.usage-donut__arc').length === 2`)
+      await wait(page, `document.querySelectorAll('.usage-provider').length === 8 && document.querySelectorAll('.usage-tile').length === 5 && document.querySelectorAll('.usage-donut__arc').length === 2`)
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
       await Bun.sleep(900)
       const refresh = await page.evaluate(`(() => {
@@ -703,7 +703,7 @@ test("a device switch, explicit disconnect, or sign-out clears the previous mach
     const page = await browser!.openPage()
     try {
       await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?refresh-cycle`)
-      await wait(page, `document.querySelectorAll('.usage-provider').length === 8 && document.querySelectorAll('.usage-tile').length === 3`)
+      await wait(page, `document.querySelectorAll('.usage-provider').length === 8 && document.querySelectorAll('.usage-tile').length === 5`)
       await page.evaluate(`window.${action}()`)
       await wait(page, `document.querySelectorAll('.usage-provider').length === 0 && document.querySelectorAll('.usage-tile').length === 0`)
       expect(await page.evaluate(`document.querySelector('.usage-quotas')?.textContent ?? ''`)).toContain("Connect to a machine")
@@ -764,7 +764,7 @@ test("unknown Usage reads keep staged panels while recovery settles, even when r
     try {
       await page.setViewport(width, 844)
       await page.navigate(`http://127.0.0.1:${port}/verify/usage-fixture.html?unknown-usage`)
-      await wait(page, `document.querySelectorAll('.usage-provider').length === 8 && document.querySelectorAll('.usage-tile').length === 3 && document.querySelectorAll('.usage-donut__arc').length === 2`)
+      await wait(page, `document.querySelectorAll('.usage-provider').length === 8 && document.querySelectorAll('.usage-tile').length === 5 && document.querySelectorAll('.usage-donut__arc').length === 2`)
       await page.evaluate(`window.usageOutage()`)
       expect(await page.evaluate(`({
         providers: document.querySelectorAll('.usage-provider').length, tiles: document.querySelectorAll('.usage-tile').length,
@@ -803,8 +803,8 @@ test("first Usage reads reserve visible placeholders without replacing settled c
           monthlyReserve: document.querySelectorAll('.usage-distribution .loading-placeholder__shape')[0]?.getBoundingClientRect().height ?? 0,
           overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth };
       })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, kinds: (decodeArray(decodeString))(record["kinds"]), labels: (decodeArray(decodeString))(record["labels"]), statuses: (decodeNumber)(record["statuses"]), heights: (decodeArray(decodeNumber))(record["heights"]), cards: (decodeArray(decodeNumber))(record["cards"]), monthlyReserve: (decodeNumber)(record["monthlyReserve"]), overflow: (decodeBoolean)(record["overflow"]) } })
-      expect(pending.kinds).toEqual(["loading-placeholder--usage", "loading-placeholder--usage", "loading-placeholder--usage", "loading-placeholder--chart", "loading-placeholder--chart", "loading-placeholder--usage", "loading-placeholder--usage"])
-      expect(pending.labels).toEqual(["Loading spend…", "Loading generation overview…", "Loading provider quotas…", "Loading daily spend…", "Loading monthly usage…", "Loading recorded consumption…", "Loading breakdown…"])
+      expect(pending.kinds).toEqual(["loading-placeholder--usage", "loading-placeholder--usage", "loading-placeholder--chart", "loading-placeholder--chart", "loading-placeholder--usage", "loading-placeholder--usage", "loading-placeholder--usage"])
+      expect(pending.labels).toEqual(["Loading spend…", "Loading provider quotas…", "Loading daily spend…", "Loading monthly usage…", "Loading generation overview…", "Loading recorded consumption…", "Loading breakdown…"])
       expect(pending.statuses).toBe(8)
       expect(pending.heights.every((height) => height >= 64)).toBe(true)
       expect(pending.monthlyReserve).toBeGreaterThanOrEqual(width === 390 ? 400 : 280)

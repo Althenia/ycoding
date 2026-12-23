@@ -43,11 +43,21 @@ async function open(width: 390 | 1440, theme: "light" | "dark", setup = "") {
   if (width === 390) await page.setCoarsePointer(true)
   await page.injectOnNewDocument(`localStorage.setItem('ycoding.theme', ${JSON.stringify(theme)}); ${setup}`)
   await page.navigate(`${origin}/verify/remote.html?view=settings`)
-  for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('[aria-labelledby="app-settings"]') !== null`); attempt += 1) await Bun.sleep(50)
+  await openAppSettings(page)
   expect(await page.evaluate(`document.querySelector('[aria-labelledby="app-settings"]') !== null`)).toBe(true)
   expect(await page.evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`)).toBe(true)
   expect(await page.evaluate(`document.documentElement.dataset.theme ?? ''`)).toBe(theme)
   return page
+}
+
+async function openAppSettings(page: Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>) {
+  const preferences = `document.querySelector('.route-panel--active > .preferences')`
+  for (let attempt = 0; attempt < 600 && !await page.evaluate(`${preferences} !== null`); attempt += 1) await Bun.sleep(50)
+  await page.evaluate(`${preferences}?.querySelector('.preferences__back')?.click()`)
+  const entry = `[...document.querySelectorAll('.route-panel--active .preferences__rail nav button')].find(item => item.textContent.trim() === 'App & diagnostics' && item.getClientRects().length > 0)`
+  for (let attempt = 0; attempt < 80 && !await page.evaluate(`${entry} !== undefined`); attempt += 1) await Bun.sleep(50)
+  await page.evaluate(`${entry}?.click()`)
+  for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('[aria-labelledby="app-settings"]') !== null`); attempt += 1) await Bun.sleep(50)
 }
 
 const button = `[aria-labelledby="app-settings"] button`
@@ -59,7 +69,7 @@ describe("Settings installation in a real Chrome render", () => {
     const page = await browser!.openPage()
     try {
       await page.navigate(`${origin}/verify/remote.html?view=sessions`)
-      for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('a[href="/remote/settings"]') !== null`); attempt += 1) await Bun.sleep(50)
+      for (let attempt = 0; attempt < 600 && !await page.evaluate(`document.querySelector('.top-bar') !== null`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`document.querySelector('[aria-labelledby="app-settings"]') !== null`)).toBe(false)
       expect(await page.evaluate(`(() => {
         const event = Object.assign(new Event('beforeinstallprompt', { cancelable: true }), {
@@ -68,7 +78,10 @@ describe("Settings installation in a real Chrome render", () => {
         window.dispatchEvent(event);
         return event.defaultPrevented;
       })()`)).toBe(true)
-      await page.evaluate(`document.querySelector('a[href="/remote/settings"]')?.click()`)
+      await page.evaluate(`document.querySelector('.top-bar__switcher')?.click()`)
+      for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('a[href="/remote/settings"]') !== null`); attempt += 1) await Bun.sleep(50)
+      await page.evaluate(`document.querySelector('a[href="/remote/settings"]').click()`)
+      await openAppSettings(page)
       for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelector('${button}') !== null`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`document.querySelector('${button}') !== null`)).toBe(true)
     } finally { await page.close() }

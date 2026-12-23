@@ -4,7 +4,6 @@ use compio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
-use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -70,22 +69,10 @@ impl Server {
         let task = ycoding_core::exec::spawn_local(async move {
             let mut connections = JoinSet::new();
             loop {
-                let incoming = if connections.is_empty() {
-                    listener.accept().await
-                } else {
-                    let next = futures_util::select! {
-                        incoming = listener.accept().fuse() => Some(incoming),
-                        done = connections.join_next().fuse() => {
-                            done.unwrap().unwrap();
-                            None
-                        }
-                    };
-                    let Some(incoming) = next else {
-                        continue;
-                    };
-                    incoming
-                };
-                let (stream, _) = incoming.unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                while let Some(done) = connections.try_join_next() {
+                    done.unwrap();
+                }
                 connections.spawn_local(serve(stream, observed.clone(), base.clone()));
             }
         });

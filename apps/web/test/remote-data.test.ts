@@ -172,7 +172,7 @@ describe("remote data", () => {
     } finally { await test.stop() }
   })
 
-  test("a rejected upload never admits a prompt and keeps the send retrying under its message ID", async () => {
+  test("a refused upload never admits a prompt and holds it under its message ID with the machine's reason", async () => {
     const test = await setup((request) => request.operation === "session.attachment.upload"
       ? { ok: false, code: "message_too_large", message: "Attachment rejected" } : "default")
     const uploads = () => test.relay.requests.filter((request) => request.operation === "session.attachment.upload")
@@ -181,9 +181,10 @@ describe("remote data", () => {
       await waitFor(() => test.store.state().sessions.length === 2)
       await test.store.selectSession("ses_a")
       expect(await test.store.sendPrompt({ text: "Review", delivery: "steer", files: [{ uri: "data:image/png;base64,AAAA", name: "capture.png" }] })).toBe(true)
-      await waitFor(() => uploads().length >= 2)
+      await waitFor(() => test.store.state().mutations.some((entry) => entry.state === "failed"))
+      expect(uploads()).toHaveLength(1)
       expect(test.relay.requests.some((request) => request.operation === "session.prompt")).toBe(false)
-      expect(test.store.state().mutations).toMatchObject([{ id: "msg_local_1", kind: "prompt", state: "sending" }])
+      expect(test.store.state().mutations).toMatchObject([{ id: "msg_local_1", kind: "prompt", state: "failed", detail: "Attachment rejected" }])
       expect(test.store.state().mutationToasts ?? []).toEqual([])
     } finally { await test.stop() }
   })

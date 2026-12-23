@@ -2293,6 +2293,7 @@ message Form_Info {
   required Form_Fields fields = 5;
   optional Coordination_Escalation coordinationEscalation = 6;
   optional Form_Assessment assessment = 7;
+  optional uint64 created = 8 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
 }
 
 message Form_Metadata {
@@ -2382,6 +2383,8 @@ message Permission_Request {
   optional Permission_Source source = 7;
   optional Guardrail_Escalation escalation = 8;
   optional Coordination_Escalation coordinationEscalation = 9;
+  optional LosslessString rootSessionID = 10;
+  optional uint64 created = 11 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
 }
 
 message Permission_Request_resources {
@@ -5183,8 +5186,13 @@ message session_permission_list_Request_params {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/permission.ts#makePermissionGroup" }];
 }
 
+message session_permission_list_Request_query {
+  optional bool family = 1;
+}
+
 message session_permission_list_Request {
   required session_permission_list_Request_params params = 1;
+  optional session_permission_list_Request_query query = 2;
 }
 
 message session_permission_list_Result {
@@ -5574,8 +5582,13 @@ message session_revert_clear_Request_params {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
 }
 
+message session_revert_clear_Request_payload {
+  optional LosslessString staged = 1;
+}
+
 message session_revert_clear_Request {
   required session_revert_clear_Request_params params = 1;
+  optional session_revert_clear_Request_payload payload = 2;
 }
 
 message session_revert_clear_Result {
@@ -5607,6 +5620,7 @@ message session_revert_stage_Request_params {
 message session_revert_stage_Request_payload {
   required LosslessString messageID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
   optional bool files = 2;
+  optional LosslessString staged = 3;
 }
 
 message session_revert_stage_Request {
@@ -6097,6 +6111,7 @@ message SessionOrchestration_Task {
   required SessionOrchestration_Task_time time = 11;
   optional uint64 pinnedAt = 12 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/session-orchestration.ts#SessionOrchestration.Task" integer_min: "0" integer_max: "9007199254740991" }];
   optional SessionOrchestration_Task_stoppedRecovery stoppedRecovery = 13;
+  optional uint64 run = 14 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "9007199254740991" }];
 }
 
 message SessionOrchestration_Progress {
@@ -6124,6 +6139,7 @@ message SessionOrchestration_Task_stoppedRecovery {
 message session_subagent_cancel_Request_params {
   required LosslessString parentID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
   required LosslessString childID = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  optional uint64 expectedRun = 3 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "9007199254740991" }];
 }
 
 message session_subagent_cancel_Request {
@@ -6206,6 +6222,7 @@ message SessionSubagentMessage {
   required LosslessString messageID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
   required LosslessString text = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" utf16_max: 65536 }];
   required SessionSubagentMessage_delivery delivery = 3;
+  optional uint64 expectedRun = 4 [(ycoding.v5.constraints) = { integer_min: "1" integer_max: "9007199254740991" }];
 }
 
 message session_subagent_message_Request {
@@ -6283,7 +6300,7 @@ message session_switchModel_Request_params {
 }
 
 message session_switchModel_Request_payload {
-  required Model_Ref model = 1;
+  optional Model_Ref model = 1;
 }
 
 message session_switchModel_Request {
@@ -6710,7 +6727,7 @@ message SessionLogItemValue3_durable {
 
 message SessionLogItemValue3_data {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
-  required Model_Ref model = 2;
+  optional Model_Ref model = 2;
 }
 
 message SessionLogItemValue4 {
@@ -11186,10 +11203,13 @@ service server_session {
       diagnostic_name: "session.revert.clear"
       error_types: "ycoding.v5.SessionNotFoundError"
       error_types: "ycoding.v5.SessionBusyError"
+      error_types: "ycoding.v5.ConflictError"
       error_types: "ycoding.v5.UnknownError"
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
       scope: SESSION
       mutation: MUTATION
       settlement: COMPLETED
@@ -11223,10 +11243,13 @@ service server_session {
       error_types: "ycoding.v5.HistoryPrunedError"
       error_types: "ycoding.v5.SessionNotFoundError"
       error_types: "ycoding.v5.SessionBusyError"
+      error_types: "ycoding.v5.ConflictError"
       error_types: "ycoding.v5.UnknownError"
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
       scope: SESSION
       mutation: MUTATION
       settlement: COMPLETED

@@ -1222,3 +1222,82 @@ fn transcript_channel_switching_filters_original_translated_and_both() {
     assert!(wrapped.contains("Original · Launch on Monday"), "{wrapped}");
     assert!(wrapped.contains("Translated · เปิดตัววันจันทร์"), "{wrapped}");
 }
+
+fn settings(meeting: Value) -> crate::settings::Settings {
+    crate::settings::Settings::with(json!({"meeting": meeting}))
+}
+
+fn join_link(app: &mut App, link: &str) {
+    press(app, Item::Join);
+    app.meeting.link.clear();
+    app.press(Key::Paste(link.into()), SIZE);
+    app.press(Key::Enter, SIZE);
+}
+
+#[test]
+fn joining_a_link_starts_once_sends_saved_source_and_mic_and_retries_the_same_meeting() {
+    for size in [(80, 24), (140, 42)] {
+        let mut app = idle();
+        app.apply_settings(settings(
+            json!({"source":"system-audio","include_mic":true}),
+        ));
+        join_link(&mut app, "not a link");
+        assert!(due(&mut app, Instant::now()).is_none());
+        let text = testing::grid(&view::frame(&app, size)).rows().join("\n");
+        assert!(text.contains("Expected a Google Meet code"), "{text}");
+        app.press(Key::Escape, SIZE);
+        join_link(&mut app, "abc-defg-hij");
+        let start = take(&mut app, "meeting.start");
+        reply(&mut app, start, room("ready", 1));
+        let join = take(&mut app, "meeting.join");
+        let first = join.call.request["request_id"].clone();
+        assert_eq!(join.call.request["meeting_id"], "meet_1");
+        assert_eq!(
+            join.call.request["meet"],
+            "https://meet.google.com/abc-defg-hij"
+        );
+        assert_eq!(join.call.request["source"], "system-audio");
+        assert_eq!(join.call.request["include_mic"], true);
+        apply(
+            &mut app,
+            Outcome {
+                serial: join.serial,
+                result: Err("meeting.join refused: host is away".into()),
+            },
+        );
+        let snapshot = take(&mut app, "meeting.snapshot");
+        reply(&mut app, snapshot, room("ready", 1));
+        let text = testing::grid(&view::frame(&app, size)).rows().join("\n");
+        assert!(text.contains("host is away"), "{text}");
+        press(&mut app, Item::Join);
+        app.press(Key::Enter, SIZE);
+        let retry = take(&mut app, "meeting.join");
+        assert_eq!(retry.call.request["meeting_id"], "meet_1");
+        assert_eq!(retry.call.request["source"], "system-audio");
+        assert_ne!(retry.call.request["request_id"], first);
+    }
+}
+
+#[test]
+fn saved_transcript_language_changes_the_visible_transcript() {
+    let shown = |preference: Value| {
+        let mut app = live();
+        app.apply_settings(settings(preference));
+        press(&mut app, Item::Transcript);
+        let job = take(&mut app, "meeting.intelligence");
+        reply(
+            &mut app,
+            job,
+            json!({"meeting_id":"meet_1","segments":[{"id":"seg_1","source":"remote","text":"Launch on Monday","original_text":"Launch on Monday","translated_text":"เปิดตัววันจันทร์","target_language":"th"}],"findings":[],"proposals":[]}),
+        );
+        frame(&app)
+    };
+    let recorded = shown(json!({}));
+    assert!(recorded.contains("Launch on Monday"), "{recorded}");
+    assert!(recorded.contains("Translated ·"), "{recorded}");
+    let english = shown(json!({"language":"en"}));
+    assert!(english.contains("Launch on Monday"), "{english}");
+    assert!(!english.contains("Translated ·"), "{english}");
+    let thai = shown(json!({"language":"th"}));
+    assert!(!thai.contains("Launch on Monday"), "{thai}");
+}

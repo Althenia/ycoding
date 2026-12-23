@@ -64,7 +64,7 @@ describe("transcript rendering", () => {
             if (!nodes.length) throw new Error('Missing reply block: ' + selector)
             return [...nodes]
           })
-          const tools = row.querySelectorAll('.transcript-tool')
+          const tools = [...row.querySelectorAll('.transcript-tool, .transcript-tool-group')].filter(node => !node.parentElement.closest('.transcript-tool-group'))
           if (!tools.length) throw new Error('Missing reply tools')
           const bounds = node => {
             const box = node.getBoundingClientRect()
@@ -86,7 +86,7 @@ describe("transcript rendering", () => {
           return { left, right, boxes, fullWidth, start, end, rail, railFits, prompt, bounded, clips }
         })`)
         expect(measure, `${width}px ${theme} ${JSON.stringify(measure)}`).toMatchObject({ fullWidth: true, railFits: true, bounded: true, clips: false })
-        expect(decodeRecord(measure).boxes).toHaveLength(11)
+        expect(decodeRecord(measure).boxes).toHaveLength(10)
         const dir = process.env.YCODING_WEB_CAPTURE_DIR
         if (dir) {
           const stem = `${dir}/focus-width-${width}-${theme}`

@@ -1,6 +1,6 @@
 # Cloudflare Worker guide
 
-`infra/cloudflare` is the `ycoding-cloud` Worker: Google sign-in, device enrollment, Web Push, invites, the `DeviceRelay` Durable Object that routes frames between a runtime's connector and its owner's browser, the `PreviewDirectory` Durable Object, and the static asset layer for `apps/web/dist`. It must never become a place that holds Session content, runs a tool, reads a repository or chooses a Location.
+`infra/cloudflare` is the `ycoding-cloud` Worker: Google sign-in, native app sign-in, device enrollment, Web Push, invites, the `DeviceRelay` Durable Object that routes frames between a runtime's connector and its owner's browser, the `PreviewDirectory` Durable Object, and the static asset layer for `apps/web/dist`. It must never become a place that holds Session content, runs a tool, reads a repository or chooses a Location.
 
 ## Owns
 

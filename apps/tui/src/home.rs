@@ -455,7 +455,7 @@ pub(crate) fn frame(
     }
     if let Some(row) = geometry.picker {
         let row = sheet_row(row);
-        let place = terminal::trim_cells(&format!("▸ {} ▾", place(app)), inner);
+        let place = terminal::trim_cells(&format!("▸ Choose folder · {} ▾", place(app)), inner);
         let cells = terminal::cell_width(&place);
         canvas.text(left, row, width, &place, INFO, false);
         spots.push(Hotspot {

@@ -1,4 +1,5 @@
 use super::super::Error;
+use crate::session::autonomy::ExecutionMode;
 use std::{future::Future as StdFuture, pin::Pin, sync::Arc};
 use ycoding_schema::{
     DomainEncode, JsonValue, LosslessString, Nullable, ObjectEncoder, agent, coordination as c,
@@ -572,6 +573,9 @@ pub struct CreateContext {
     pub invocation_id: LosslessString,
 }
 pub trait MemberCreator: Send + Sync {
+    fn default_execution(&self) -> Future<'_, ExecutionMode> {
+        Box::pin(async { Ok(ExecutionMode::Sandboxed) })
+    }
     fn agent_permissions(
         &self,
         caller: session::Id,

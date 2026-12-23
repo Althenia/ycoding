@@ -41,11 +41,12 @@ test("decision-first admission still leaves the shared pool available, and settl
     for (let i = 0; i < 4; i++) void f.transport.request("session.prompt", { sessionID, input: { text: "hello" } })
     for (let i = 0; i < 24; i++) void f.transport.request("session.list")
     expect(socket.dispatches).toHaveLength(32)
-    expect(await f.transport.request("session.interrupt", { sessionID })).toEqual(full)
-    socket.result(socket.dispatches[0]!, { data: {} })
-    expect(await f.transport.request("session.list")).toEqual(full)
+    void f.transport.request("session.list")
     void f.transport.request("session.interrupt", { sessionID })
+    expect(socket.dispatches).toHaveLength(32)
+    socket.result(socket.dispatches[0]!, { data: {} })
     expect(socket.dispatches).toHaveLength(33)
+    expect(socket.dispatches.at(-1)?.operation.diagnosticName).toBe("session.interrupt")
   } finally { f.transport.close() }
 })
 
@@ -69,7 +70,8 @@ test("project delete overtakes stalled ordinary work and a retry is sent once mo
   const socket = f.sockets[0]!
   try {
     const ordinary = Array.from({ length: 24 }, () => f.transport.request("session.list"))
-    expect(await f.transport.request("session.permission.list", { sessionID })).toEqual(full)
+    const waiting = f.transport.request("session.permission.list", { sessionID })
+    expect(socket.dispatches).toHaveLength(24)
     const sent = () => socket.requests().map((r) => r.operation).filter((name) => name === "coordination.delete")
     const remove = f.transport.request("coordination.delete", { input: { groupID: "cgrp_1" } })
     expect(sent()).toEqual(["coordination.delete"])
@@ -77,7 +79,7 @@ test("project delete overtakes stalled ordinary work and a retry is sent once mo
     expect((await remove).status).toBe("ok")
     void f.transport.request("coordination.delete", { input: { groupID: "cgrp_1" } })
     expect(sent()).toEqual(["coordination.delete", "coordination.delete"])
-    expect(ordinary.map((pending) => Bun.peek.status(pending))).toEqual(Array(24).fill("pending"))
+    expect([...ordinary, waiting].map((pending) => Bun.peek.status(pending))).toEqual(Array(25).fill("pending"))
   } finally { f.transport.close() }
 })
 
@@ -89,7 +91,6 @@ for (const [index, [operation, input]] of decisions.entries()) {
       for (let i = 0; i < 24; i++) void f.transport.request("session.list")
       const extra = f.transport.request("session.permission.list", { sessionID })
       expect(socket.dispatches).toHaveLength(24)
-      expect(await extra).toEqual(full)
       for (let i = 0; i < 4; i++) {
         const [name, payload] = intent[(index + i) % intent.length]!
         void f.transport.request(name, { sessionID: `ses_intent_${i}`, input: payload })
@@ -97,14 +98,15 @@ for (const [index, [operation, input]] of decisions.entries()) {
       expect(socket.dispatches).toHaveLength(28)
       const overflow = f.transport.request("session.switchModel", { sessionID, input: model })
       expect(socket.dispatches).toHaveLength(28)
-      expect(await overflow).toEqual(full)
       for (let i = 0; i < 3; i++) void f.transport.request("session.interrupt", { sessionID })
       const write = f.transport.request(operation, { sessionID, input })
       expect(socket.dispatches).toHaveLength(32)
       expect(socket.dispatches.at(-1)?.operation.diagnosticName).toBe(operation)
-      expect(await f.transport.request("session.interrupt", { sessionID })).toEqual(full)
+      const last = f.transport.request("session.interrupt", { sessionID })
+      expect(socket.dispatches).toHaveLength(32)
       socket.drop(1012, "restart")
       expect((await write).status).toBe("unknown")
+      for (const waiting of [extra, overflow, last]) expect(await waiting).toEqual({ status: "unavailable", reason: "connection-changed" })
       f.advance(2)
       f.sockets[1]!.open()
       expect(f.sockets[1]!.requests()).toEqual([])
@@ -181,10 +183,11 @@ test("large paced prompts leave byte capacity for a decision without dropping th
     await fillWindow(f, offset)
     const input = { text: "x".repeat(64_900) }
     void f.transport.request("session.prompt", { sessionID, input })
-    expect(await f.transport.request("session.prompt", { sessionID, input })).toEqual(full)
+    void f.transport.request("session.prompt", { sessionID, input })
     void f.transport.request("session.interrupt", { sessionID: "ses_other" })
+    expect(socket.dispatches).toHaveLength(offset)
     f.advance(WireLimit.RATE_WINDOW_MS)
-    expect(socket.requests().slice(offset).map((r) => r.operation)).toEqual(["session.interrupt", "session.prompt"])
+    expect(socket.requests().slice(offset).map((r) => r.operation)).toEqual(["session.interrupt", "session.prompt", "session.prompt"])
     expect(socket.closes).toEqual([])
   } finally { f.transport.close() }
 })
@@ -249,9 +252,10 @@ test("independent same-Session decisions bypass switch-fenced prompts and satura
   try {
     for (let i = 0; i < 24; i++) void saturated.transport.request("session.list")
     const pin = saturated.transport.request("session.pin", { sessionID })
-    expect(await pin).toEqual(full)
+    expect(satSocket.dispatches).toHaveLength(24)
     void saturated.transport.request("session.permission.reply", { sessionID, input: { requestID: "per_1", reply: "once" } })
     expect(satSocket.dispatches).toHaveLength(25)
+    expect(Bun.peek.status(pin)).toBe("pending")
     expect(satSocket.dispatches.at(-1)?.operation.diagnosticName).toBe("session.permission.reply")
   } finally { saturated.transport.close() }
 })
@@ -295,7 +299,7 @@ test("session.autonomy.set is a top-priority decision and interrupt/remove bypas
       .slice(offset)
       .filter((r) => r.sessionID === sessionID)
       .map((r) => r.operation)
-    expect(sent).toEqual(["session.interrupt", "session.remove"])
+    expect(sent).toEqual(["session.interrupt", "session.remove", "session.subagent.answer"])
   } finally { f.transport.close() }
 })
 
@@ -342,5 +346,46 @@ test("workspace capability opt-in preserves route choices with and without a rev
       socket.result(socket.dispatches.at(-1)!, value)
       expect(await read).toEqual({ status: "ok", value })
     }
+  } finally { f.transport.close() }
+})
+
+test("a full waiting queue refuses at once, and what waited is sent exactly once", async () => {
+  const f = transportFixture({ mode: "legacy", maxInFlight: 4 })
+  const socket = f.sockets[0]!
+  try {
+    const burst = Array.from({ length: 8 }, () => f.transport.request("session.list"))
+    expect(socket.dispatches).toHaveLength(4)
+    expect(await f.transport.request("session.list")).toEqual(full)
+    expect(socket.dispatches).toHaveLength(4)
+    for (let i = 0; i < 8; i++) socket.result(socket.dispatches[i]!, { data: { data: [], cursor: {} } })
+    expect((await Promise.all(burst)).map((outcome) => outcome.status)).toEqual(Array(8).fill("ok"))
+    expect(socket.dispatches).toHaveLength(8)
+  } finally { f.transport.close() }
+})
+
+test("a request whose time runs out while waiting was never sent, and says so", async () => {
+  const f = transportFixture({ mode: "legacy", maxInFlight: 1 })
+  const socket = f.sockets[0]!
+  try {
+    void f.transport.request("session.list")
+    const waiting = f.transport.request("session.pin", { sessionID, timeoutMs: 10 })
+    f.advance(11)
+    expect(await waiting).toEqual({ status: "failed", error: { code: "timeout", message: "The request timed out before it was sent." } })
+    socket.result(socket.dispatches[0]!, { data: { data: [], cursor: {} } })
+    expect(socket.requests().map((r) => r.operation)).toEqual(["session.list"])
+  } finally { f.transport.close() }
+})
+
+test("a decision goes at once when reads and ordinary writes fill the window and the waiting queue", async () => {
+  const f = transportFixture()
+  const socket = f.sockets[0]!
+  try {
+    for (let i = 0; i < 24; i++) void f.transport.request("session.list")
+    for (let i = 0; i < 4; i++) void f.transport.request("session.prompt", { sessionID: `ses_sent_${i}`, input: { text: "hello" } })
+    for (let i = 0; i < 2; i++) void f.transport.request("session.prompt", { sessionID: `ses_wait_${i}`, input: { text: "x".repeat(60_000) } })
+    expect(socket.dispatches).toHaveLength(28)
+    void f.transport.request("session.subagent.answer", { sessionID, input: { childID: "ses_child", questionID: "qst_1", text: "x".repeat(16_000) } })
+    expect(socket.dispatches).toHaveLength(29)
+    expect(socket.dispatches.at(-1)?.operation.diagnosticName).toBe("session.subagent.answer")
   } finally { f.transport.close() }
 })

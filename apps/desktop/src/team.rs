@@ -168,6 +168,13 @@ pub struct OpsFilters {
     pub project_id: Option<String>,
     pub machine_id: Option<String>,
     pub state: StateFilter,
+    pub folder: Option<FolderScope>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FolderScope {
+    pub children: BTreeSet<String>,
+    pub shells: BTreeSet<String>,
 }
 
 impl OpsFilters {
@@ -402,6 +409,11 @@ pub fn filter_children<'a>(
             if !ops.filters.state.matches_child(&child.status) {
                 return false;
             }
+            if let Some(folder) = &ops.filters.folder
+                && !folder.children.contains(&child.session_id)
+            {
+                return false;
+            }
             if let Some(machine_filter) = ops.filters.machine_id.as_deref()
                 && active_machine_id != Some(machine_filter)
             {
@@ -428,6 +440,11 @@ pub fn filter_shells<'a>(
         .iter()
         .filter(|shell| {
             if !ops.filters.state.matches_shell(&shell.status) {
+                return false;
+            }
+            if let Some(folder) = &ops.filters.folder
+                && !folder.shells.contains(&shell.id)
+            {
                 return false;
             }
             if let Some(machine_filter) = ops.filters.machine_id.as_deref()

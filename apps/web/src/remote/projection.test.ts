@@ -12,6 +12,7 @@ test("snapshot and live transcript projection hide internal envelopes without hi
   expect(visibleTranscriptMessages(view.messages)).toEqual([])
 })
 
+import { validRemoteInput } from "../../../shared/src/remote"
 import {
   readPendingInputs,
   readProjectedMessage,
@@ -513,6 +514,22 @@ test("projects the per-category context breakdown from snapshot and live diagnos
 
   const variantOnly = apply(live, "session.model.selected", { sessionID: "ses_a", model: { ...selected, variant: "low" } }, 7)
   expect(variantOnly.contextWindow?.breakdown).toEqual(breakdown)
+})
+
+test("a staged undo follows the snapshot and the revert events", () => {
+  const session = { id: "ses_a", projectID: "prj_a", title: "A", location: { directory: "/w" }, cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, time: { created: 1, updated: 1 } }
+  const revert = { messageID: "msg_2", files: [{ file: "src/a.ts", patch: "", additions: 1, deletions: 0, status: "modified" }] }
+  expect(readSnapshot({ session: { ...session, revert }, messages: [] })?.revert).toEqual({ messageID: "msg_2", files: ["src/a.ts"] })
+  const cleared = readSnapshot({ session, messages: [] })
+  expect(cleared && "revert" in cleared).toBe(true)
+  expect(cleared?.revert).toBeUndefined()
+
+  const view = createSessionView("ses_a")
+  const staged = applySessionEvent(view, { type: "session.revert.staged", data: { sessionID: "ses_a", revert } }, 1)
+  expect(staged.revert).toEqual({ messageID: "msg_2", files: ["src/a.ts"] })
+  expect(applySessionEvent(staged, { type: "session.revert.cleared", data: { sessionID: "ses_a" } }, 2).revert).toBeUndefined()
+  expect(applySessionEvent(staged, { type: "session.revert.committed", data: { sessionID: "ses_a", to: "msg_1" } }, 3).revert).toBeUndefined()
 })
 
 test("labels model-wide estimates across profiles and leaves empty populations blank", () => {
@@ -1095,7 +1112,7 @@ describe("session state", () => {
     view = apply(view, "session.execution.started", {})
     expect(view.status).toBe("running")
     view = apply(view, "session.retry.scheduled", { assistantMessageID: "msg_1", attempt: 2, at: 10, error: { code: "rate_limited", message: "slow down" } })
-    expect(view.messages.find((message) => message.kind === "assistant")?.retry).toEqual({ attempt: 2, at: 10, code: "rate_limited" })
+    expect(view.messages.find((message) => message.kind === "assistant")?.retry).toEqual({ attempt: 2, at: 10, code: "rate_limited", message: "slow down" })
     view = apply(view, "session.execution.failed", { error: { code: "provider_error", message: "boom" } })
     expect(view.status).toBe("failed")
     expect(view.lastError).toEqual({ code: "provider_error", message: "boom" })
@@ -2150,4 +2167,42 @@ test("a reply's thumbs rating arrives with the snapshot and follows rating event
   view = apply(view, "session.message.rated", { messageID: "msg_reply" })
   expect(view.messages[0]?.kind === "assistant" ? view.messages[0].rating : "missing").toBeUndefined()
   expect(apply(view, "session.message.rated", { messageID: "msg_missing", rating: "up" }).messages).toEqual(view.messages)
+})
+
+test("a pending request read again after a reconnect keeps the time it was first seen", async () => {
+  const { createSessionView, readPermissionRequests, replaceRequests } = await import("./projection")
+  const listed = (ids: readonly string[], now: number) => readPermissionRequests({ data: ids.map((id) => ({ id, action: "shell", resources: ["ls"] })) }, now)
+  const first = replaceRequests(createSessionView("ses_alpha"), listed(["per_old"], 1_000))
+  const reread = replaceRequests(first, listed(["per_old", "per_new"], 90_000))
+  expect(reread.requests.map((request) => [request.id, request.askedAt])).toEqual([["per_old", 1_000], ["per_new", 90_000]])
+})
+
+test("a Session returned to Auto drops the pinned model", () => {
+  const pinned = apply(createSessionView("ses_a"), "session.model.selected", { model: { providerID: "openai", id: "gpt" } })
+  const auto = applySessionEvent(pinned, {
+    ...event("session.model.selected", { sessionID: "ses_a", model: { providerID: "openai", id: "gpt" } }),
+    metadata: { "ycoding.automaticModel": true },
+  }, 1)
+  expect(auto.model).toBeUndefined()
+  expect(auto.autoModel).toBe(true)
+})
+
+test("a model switch with no model is a valid request and other empty values are not", () => {
+  expect(validRemoteInput("session.switchModel", {})).toBe(true)
+  expect(validRemoteInput("session.switchModel", { model: null })).toBe(false)
+  expect(validRemoteInput("session.switchModel", { other: true })).toBe(false)
+})
+
+test("a session opened after a compaction keeps it in the context history", () => {
+  const model = { providerID: "openai", id: "model-a" }
+  const tokens = { input: 10, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }
+  const assistant = (id: string, created: number) => ({ id, type: "assistant", model, tokens, content: [], time: { created, completed: created + 1 } })
+  const compaction = (id: string, status: string, created: number) => ({ id, type: "compaction", status, jobID: `cmp_${id}`, trigger: "manual",
+    metrics: { excludedMessages: 1, excludedParts: 0, inputTokens: 5490, retainedTokens: 4884 }, time: { created } })
+  const snapshot = readSnapshot({ messages: [assistant("msg_a", 1), compaction("msg_b", "completed", 3), compaction("msg_c", "failed", 4), assistant("msg_d", 5)] })
+  expect(snapshot?.contextHistory?.map((point) => ({ at: point.at, compaction: point.compaction === true, jobID: point.jobID }))).toEqual([
+    { at: 2, compaction: false, jobID: undefined },
+    { at: 3, compaction: true, jobID: "cmp_msg_b" },
+    { at: 6, compaction: false, jobID: undefined },
+  ])
 })

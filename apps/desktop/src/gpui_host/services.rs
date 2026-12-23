@@ -396,7 +396,7 @@ impl Desktop {
     }
 
     /// A service action as accent text with no frame or fill.
-    fn service_button(
+    pub(super) fn service_button(
         &self,
         id: &str,
         label: &str,

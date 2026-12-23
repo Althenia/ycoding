@@ -753,6 +753,24 @@ impl Pending {
             .then_some((&self.identity.id, &self.identity.owner))
     }
 
+    pub(crate) fn created(&self) -> Option<u64> {
+        self.source["created"].as_u64()
+    }
+
+    pub(crate) fn asker(&self) -> (Option<String>, String) {
+        match self.identity.child_session() {
+            Some(child) => (
+                Some(child.to_owned()),
+                field(&self.source, "sessionTitle")
+                    .map_or_else(|| child.to_owned(), |title| format!("{title} · {child}")),
+            ),
+            None => match self.identity.owner_session() {
+                Some(owner) => (Some(owner.to_owned()), self.session.clone()),
+                None => (None, "Location".into()),
+            },
+        }
+    }
+
     pub(crate) fn list_preview(&self) -> Option<String> {
         let raw = ["Command", "Resources", "Question", "Reason"]
             .into_iter()
@@ -950,7 +968,9 @@ impl Pending {
         let session = field(item, "sessionID")?;
         let owner = match kind {
             Kind::ChildQuestion if field(item, "parentID") == Some(owner) => owner,
-            Kind::Guardrail | Kind::Review if field(item, "rootSessionID") == Some(owner) => {
+            Kind::Guardrail | Kind::Permission | Kind::Review
+                if field(item, "rootSessionID") == Some(owner) =>
+            {
                 session
             }
             _ if kind != Kind::ChildQuestion && session == owner => session,
@@ -1065,6 +1085,14 @@ impl Pending {
             }
             _ => return None,
         };
+        if matches!(
+            (kind, category),
+            (Kind::Guardrail | Kind::Permission, _) | (Kind::Review, "guardrail" | "permission")
+        ) && let Some(held) = held_reason(&content["escalation"])
+            .or_else(|| (kind == Kind::Review).then(|| held_reason(item)).flatten())
+        {
+            detail.push(("Escalation", held));
+        }
         if kind == Kind::Review {
             append_escalation(item, &mut detail);
         }
@@ -1088,6 +1116,27 @@ impl Pending {
 
 fn list(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn held_reason(source: &Value) -> Option<String> {
+    let cause = match field(source, "reason")? {
+        "unavailable" => "The decision model or its signed-in route is unavailable",
+        "invalid-request" => "The decision request was invalid",
+        "provider-failed" => "The decision model's provider request failed",
+        "timeout" => "The decision model timed out",
+        "input-too-large" => "The request is too large for the decision model",
+        "invalid-output" => "The decision model's answer failed validation",
+        "refused" => "The decision model refused to judge this request",
+        "truncated-output" => "The decision model's answer was cut off",
+        "unsupported-output" => {
+            "The decision model's route does not support strict structured decisions; choose a decision model on a supported route"
+        }
+        "escalated" => "The decision model passed this request to you",
+        "low_confidence" => "The decision model was not confident enough to approve",
+        "conflicting_grades" => "The decision model both favoured and opposed approval",
+        _ => return None,
+    };
+    Some(format!("{cause}. Nothing was approved automatically."))
 }
 
 fn append_escalation(source: &Value, detail: &mut Vec<(&'static str, String)>) {
@@ -1326,6 +1375,14 @@ pub(crate) fn location_forms(location: &Location, result: &Value) -> io::Result<
     Ok(forms)
 }
 
+pub(crate) fn list_request(kind: Kind, id: &str) -> Value {
+    let mut request = json!({"params":{"sessionID":id}});
+    if kind == Kind::Permission {
+        request["query"] = json!({"family":true});
+    }
+    request
+}
+
 pub(crate) async fn read(client: &Client, id: &str, kind: Kind) -> io::Result<Vec<Pending>> {
     let operation = match kind {
         Kind::Guardrail => Some("session.guardrail.request.list"),
@@ -1341,8 +1398,7 @@ pub(crate) async fn read(client: &Client, id: &str, kind: Kind) -> io::Result<Ve
         } else {
             Scope::Session(id.to_owned())
         };
-        wire::read(client, operation, scope, json!({"params":{"sessionID":id}})).await?["data"]
-            .take()
+        wire::read(client, operation, scope, list_request(kind, id)).await?["data"].take()
     } else {
         children(client, id).await?
     };
@@ -1385,6 +1441,41 @@ async fn children(client: &Client, id: &str) -> io::Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_review_kept_for_a_person_says_why_in_plain_words() {
+        let held = |kind: super::Kind, item: serde_json::Value| {
+            super::Pending::parse(kind, "ses_root", &item)
+                .unwrap()
+                .detail
+                .into_iter()
+                .filter(|(label, _)| *label == "Escalation")
+                .map(|(_, value)| value)
+                .collect::<Vec<_>>()
+        };
+        let request = serde_json::json!({"id":"grq_1", "sessionID":"ses_root", "rootSessionID":"ses_root",
+            "action":"shell", "resources":["git push"], "ruleIDs":["push"], "reason":"Pushes code",
+            "escalation":{"reason":"unsupported-output"}});
+        for kind in [super::Kind::Guardrail, super::Kind::Permission] {
+            let shown = held(kind, request.clone());
+            assert_eq!(shown.len(), 1, "{kind:?}");
+            assert!(
+                shown[0].contains("does not support strict structured decisions"),
+                "{shown:?}"
+            );
+            assert!(
+                shown[0].contains("Nothing was approved automatically"),
+                "{shown:?}"
+            );
+        }
+        let deferred = serde_json::json!({"itemID":"rvw_1", "sessionID":"ses_root", "rootSessionID":"ses_root",
+            "kind":"guardrail", "reason":"low_confidence",
+            "payload":{"type":"guardrail", "action":"shell", "resources":["git push"]}});
+        assert!(held(super::Kind::Review, deferred)[0].contains("not confident enough"));
+        let mut manual = request;
+        manual.as_object_mut().unwrap().remove("escalation");
+        assert!(held(super::Kind::Guardrail, manual).is_empty());
+    }
+
     use super::*;
 
     #[test]
@@ -1624,6 +1715,25 @@ mod tests {
         );
         result["data"][0]["sessionID"] = json!("ses_other");
         assert!(location_forms(&location, &result).is_err());
+    }
+
+    #[test]
+    fn a_descendant_permission_docks_under_its_root_and_replies_to_the_child() {
+        let item = json!({"id":"per_child","sessionID":"ses_child","rootSessionID":"ses_root","action":"shell","resources":["ls"]});
+        let pending = Pending::parse(Kind::Permission, "ses_root", &item).unwrap();
+        assert_eq!(
+            pending.control(1, "").unwrap().request["params"],
+            json!({"sessionID":"ses_child","requestID":"per_child"})
+        );
+        assert!(Pending::parse(Kind::Permission, "ses_other", &item).is_none());
+        assert_eq!(
+            list_request(Kind::Permission, "ses_root"),
+            json!({"params":{"sessionID":"ses_root"},"query":{"family":true}})
+        );
+        assert_eq!(
+            list_request(Kind::Question, "ses_root"),
+            json!({"params":{"sessionID":"ses_root"}})
+        );
     }
 
     #[test]

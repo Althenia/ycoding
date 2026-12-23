@@ -1,4 +1,5 @@
 import type { AssistantPart, RemoteMessageView } from "../projection"
+import { answerProse } from "../ui/intelligent/answer"
 import type { RemoteStoreState } from "../store"
 import type { OfficeActivity, OfficeInput, SessionSummary } from "./types"
 
@@ -16,7 +17,7 @@ export function officeInputFromRemote(state: RemoteStoreState): OfficeInput {
   const runningTool = unfinished?.parts.findLast(isActiveTool)
   const excerpt = assistants
     .findLast((message) => message.completed !== undefined)
-    ?.parts.flatMap((part) => (part.kind === "text" ? [part.text] : []))
+    ?.parts.flatMap((part) => (part.kind === "text" ? [answerProse(part.text)] : []))
     .join(" ")
     .trim()
   return {

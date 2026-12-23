@@ -4,6 +4,7 @@ use super::{
     configuration::{self, Definitions},
     instructions,
 };
+use crate::resources::switches::Switches;
 use crate::{
     exec::JoinSet,
     resources::{auth::integration, config::Entry},
@@ -71,6 +72,7 @@ struct State {
     config: ServerConfig,
     client: Option<Arc<Connection>>,
     removed: bool,
+    held: bool,
     registration: Option<integration::Registration>,
 }
 #[derive(Clone, Default)]
@@ -97,6 +99,7 @@ struct Inner {
     closed: AtomicBool,
     apps: Mutex<app::Registry>,
     app_reads: Semaphore,
+    switches: Arc<Switches>,
 }
 #[derive(Clone)]
 pub struct Service(Arc<Inner>);
@@ -115,6 +118,23 @@ impl Service {
         version: String,
         environment: BTreeMap<String, String>,
         hooks: Hooks,
+    ) -> Result<Self, Error> {
+        Self::with_switches(
+            entries,
+            directory,
+            version,
+            environment,
+            hooks,
+            Arc::default(),
+        )
+    }
+    pub fn with_switches(
+        entries: &[Entry],
+        directory: PathBuf,
+        version: String,
+        environment: BTreeMap<String, String>,
+        hooks: Hooks,
+        switches: Arc<Switches>,
     ) -> Result<Self, Error> {
         let definitions = configuration::from_entries(entries)
             .map_err(|_| Error::Connect("Invalid MCP configuration".into()))?;
@@ -148,6 +168,7 @@ impl Service {
             closed: AtomicBool::new(false),
             apps: Mutex::default(),
             app_reads: Semaphore::new(8),
+            switches,
         }));
         if let Some(registry) = &service.0.hooks.integrations {
             let mut events = registry.subscribe();
@@ -271,6 +292,37 @@ impl Service {
         servers.sort_by(|a, b| compare(&a.name, &b.name));
         Ok(servers)
     }
+    pub async fn runs_command(&self, name: &str) -> Result<bool, Error> {
+        let slot = self
+            .0
+            .slots
+            .lock()
+            .map_err(|_| Error::Closed)?
+            .get(name)
+            .cloned();
+        let Some(slot) = slot else {
+            return Ok(false);
+        };
+        let state = slot.state.lock().await;
+        Ok(!state.removed && matches!(state.config, ServerConfig::Local(_)))
+    }
+    pub async fn apply_switches(&self) -> Result<(), Error> {
+        for (name, slot) in self.slots()? {
+            let mut state = slot.state.lock().await;
+            if state.removed || disabled(&state.config) {
+                continue;
+            }
+            if !self.0.switches.mcp_servers() {
+                stop(&self.0, &name, &slot, &mut state).await?;
+                let _ = slot.view.send_replace(empty_view(Status::Disabled));
+                let _ = slot.ready.send_replace(true);
+                self.0.publish(Event::StatusChanged(name));
+            } else if !state.held && state.client.is_none() {
+                start(&self.0, &name, &slot, &mut state).await;
+            }
+        }
+        Ok(())
+    }
     pub async fn add(&self, name: &str, config: ServerConfig) -> Result<(), Error> {
         if self.0.closed.load(Ordering::Acquire) {
             return Err(Error::Closed);
@@ -293,6 +345,7 @@ impl Service {
         }
         state.config = config;
         state.removed = false;
+        state.held = false;
         let _ = slot.ready.send_replace(false);
         let registered = if self.0.definitions.capabilities.mcp.allows(&name.into()) {
             registration(name, &state.config, &self.0.hooks)
@@ -329,6 +382,7 @@ impl Service {
         if state.removed {
             return Err(Error::NotFound(name.into()));
         }
+        state.held = false;
         stop(&self.0, name, &slot, &mut state).await?;
         start(&self.0, name, &slot, &mut state).await;
         Ok(())
@@ -339,6 +393,7 @@ impl Service {
         if state.removed {
             return Err(Error::NotFound(name.into()));
         }
+        state.held = true;
         stop(&self.0, name, &slot, &mut state).await?;
         let _ = slot.view.send_replace(empty_view(Status::Disabled));
         self.0.publish(Event::StatusChanged(name.into()));
@@ -1071,6 +1126,7 @@ fn slot(
             config,
             client: None,
             removed: false,
+            held: false,
             registration,
         }),
         view,
@@ -1171,7 +1227,7 @@ async fn start(inner: &Arc<Inner>, name: &str, slot: &Arc<Slot>, state: &mut Sta
         let _ = slot.ready.send_replace(true);
         return;
     }
-    if !inner.definitions.capabilities.mcp.allows(&name.into()) {
+    if !inner.switches.mcp_servers() || !inner.definitions.capabilities.mcp.allows(&name.into()) {
         let _ = slot.view.send_replace(empty_view(Status::Disabled));
         let _ = slot.ready.send_replace(true);
         inner.publish(Event::StatusChanged(name.into()));

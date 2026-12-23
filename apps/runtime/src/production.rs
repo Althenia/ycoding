@@ -141,6 +141,7 @@ pub(crate) struct Factory {
     locations: std::sync::OnceLock<crate::locations::WeakLocations>,
     orchestration: std::sync::OnceLock<orchestration::Service>,
     generations: std::sync::atomic::AtomicU64,
+    switches: Arc<ycoding_core::resources::switches::Switches>,
 }
 
 struct Bootstrap {
@@ -449,6 +450,18 @@ impl Core {
             .state
             .join("keep-awake-lid.json");
         let remote_state_dir = production.configuration.roots.state.clone();
+        let switches_path = production
+            .configuration
+            .roots
+            .state
+            .join(ycoding_core::resources::switches::FILE);
+        let switches = Arc::new(
+            ycoding_core::exec::spawn_blocking(move || {
+                ycoding_core::resources::switches::Switches::open(switches_path)
+            })
+            .await
+            .map_err(|_| unavailable("integration switches"))?,
+        );
         let catalog_fut = async {
             let catalog_started = Instant::now();
             globals.catalog.get().await.map_err(|error| {
@@ -584,6 +597,7 @@ impl Core {
             locations: Default::default(),
             orchestration: Default::default(),
             generations: Default::default(),
+            switches,
         });
         let global_writer = Arc::new((*global).clone().with_mutation_policy(
             config::MutationPolicy(Arc::new(|mutation| {
@@ -667,6 +681,7 @@ impl Core {
             execution,
             locations: locations.downgrade(),
             settings: crate::coordination::configured_settings(global.clone()),
+            configuration: Some(global_writer.clone()),
         });
         factory
             .globals
@@ -1150,6 +1165,7 @@ impl Core {
                 factory.settings.reload.clone(),
             ),
             keep_awake,
+            switches: factory.switches.clone(),
             provider_usage: Some(provider_usage),
             refresh_quota_schedule: Some(Arc::new(move |global| {
                 if schedule.reload_configuration(global) {
@@ -2201,7 +2217,8 @@ impl Factory {
                         })),
                     }),
                 },
-            );
+            )
+            .with_switches(self.switches.clone());
             let activation = match &self.parent_plugins {
                 Some(parent) => activation.with_parent_plugins(parent.clone()),
                 None => activation,
@@ -4609,6 +4626,14 @@ async fn reconcile_autonomy(consumers: &AutonomyConsumers, id: &session::Id) {
 }
 
 impl Composed {
+    pub(crate) async fn apply_mcp_switch(&self) -> Result<(), Failure> {
+        self.mcp_owner
+            .mcp
+            .apply_switches()
+            .await
+            .map_err(|_| unavailable("MCP switch"))
+    }
+
     pub(crate) fn stop_watch(&self) {
         let _ = self.watch_stop.send_replace(true);
     }

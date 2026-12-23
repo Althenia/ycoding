@@ -95,7 +95,7 @@ fn main() {
     println!("cargo:rustc-env=YCODING_SPEECH_DYLIB={}", dylib.display());
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=ycoding_voice_device");
-    for framework in ["AVFoundation", "AudioToolbox", "Foundation"] {
+    for framework in ["AVFoundation", "AudioToolbox", "CoreAudio", "Foundation"] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
     println!("cargo:rustc-link-lib=objc");

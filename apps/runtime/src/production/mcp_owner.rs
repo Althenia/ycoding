@@ -192,7 +192,7 @@ impl Factory {
             .await
             .map_err(|_| unavailable("wellknown integrations"))?;
         let mcp = Arc::new(
-            mcp::Service::new(
+            mcp::Service::with_switches(
                 &prepared.disk.entries,
                 directory.into(),
                 env!("CARGO_PKG_VERSION").into(),
@@ -202,6 +202,7 @@ impl Factory {
                     integrations: Some(integrations.clone()),
                     ..Default::default()
                 },
+                self.switches.clone(),
             )
             .map_err(|_| unavailable("MCP service"))?,
         );

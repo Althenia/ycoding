@@ -1635,7 +1635,7 @@ impl Application for Fixture {
                         session_id.clone(),
                         ui::ModelChange {
                             revision: *revision,
-                            choice: choice.clone(),
+                            choice: Some(choice.clone()),
                             failure: None
                         }
                     )

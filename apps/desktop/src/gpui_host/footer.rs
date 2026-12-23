@@ -141,6 +141,12 @@ pub(crate) struct Facts<'a> {
     pub update: Option<ui::UpdateNotice>,
 }
 
+fn auto_model_suffix(value: &str) -> Option<&str> {
+    value
+        .strip_prefix("Auto ")
+        .filter(|rest| rest.starts_with('·'))
+}
+
 pub(crate) fn items(facts: &Facts<'_>) -> (Vec<Item>, Vec<Item>) {
     let mut left = vec![Item::new(
         "composer-agent",
@@ -448,7 +454,7 @@ impl Desktop {
             });
         let change = selected.and_then(|id| state.model_changes.get(id));
         let choice = if let Some(change) = change {
-            Some(&change.choice)
+            change.choice.as_ref().or(reported.as_ref())
         } else if selected.is_some() {
             catalog
                 .and_then(|catalog| catalog.current.as_ref())
@@ -493,6 +499,17 @@ impl Desktop {
                     Some(_) => "Not applied · Retry",
                 };
                 Some(format!("{label}: {name}"))
+            }
+            (_, name)
+                if catalog.is_some_and(|catalog| {
+                    if selected.is_some() {
+                        catalog.current.is_none()
+                    } else {
+                        self.staged_model_choice().is_none()
+                    }
+                }) =>
+            {
+                Some(name.map_or_else(|| "Auto".into(), |name| format!("Auto · {name}")))
             }
             (_, name) => name,
         };
@@ -595,23 +612,31 @@ impl Desktop {
                         .child("ϟ"),
                 )
             })
-            .child(
-                div()
-                    .when(item.id == "companion-context", |value| {
-                        value.scene_probe("companion-context-values")
-                    })
-                    .when(
-                        matches!(item.id, "footer-subagents" | "footer-shells"),
-                        |value| value.scene_probe(&format!("{}-{}", item.id, item.value)),
-                    )
-                    .when_some(compact_item_max(item.id, compact), |value, max| {
-                        let text_max = if item.bolt.is_some() { max - 18. } else { max };
-                        value.min_w_0().max_w(px(text_max)).truncate()
-                    })
-                    .text_color(rgb(value_ink))
-                    .when(strong, |value| value.font_weight(FontWeight::SEMIBOLD))
-                    .child(item.value.clone()),
-            );
+            .map(|row| {
+                let max = compact_item_max(item.id, compact)
+                    .map(|max| if item.bolt.is_some() { max - 18. } else { max });
+                let auto = item.bolt.and_then(|_| auto_model_suffix(&item.value));
+                let row = row.when(auto.is_some(), |row| {
+                    row.child(div().flex_none().text_color(rgb(value_ink)).child("Auto"))
+                });
+                row.child(
+                    div()
+                        .when(item.id == "companion-context", |value| {
+                            value.scene_probe("companion-context-values")
+                        })
+                        .when(
+                            matches!(item.id, "footer-subagents" | "footer-shells"),
+                            |value| value.scene_probe(&format!("{}-{}", item.id, item.value)),
+                        )
+                        .when_some(max, |value, max| {
+                            let max = if auto.is_some() { max - 34. } else { max };
+                            value.min_w_0().max_w(px(max)).truncate()
+                        })
+                        .text_color(rgb(value_ink))
+                        .when(strong, |value| value.font_weight(FontWeight::SEMIBOLD))
+                        .child(auto.map_or_else(|| item.value.clone(), str::to_owned)),
+                )
+            });
         let label = match item.bolt {
             Some(_) => format!("Model: {}", item.value),
             None if item.id == "footer-subagents" => {
@@ -1439,5 +1464,18 @@ mod tests {
                 "Execution mode (Sandboxed) must stay accessible at 950px: {ids:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod auto_model_label_tests {
+    #[test]
+    fn only_an_auto_label_is_split_so_auto_stays_whole() {
+        assert_eq!(
+            super::auto_model_suffix("Auto · fixture/code high"),
+            Some("· fixture/code high")
+        );
+        assert_eq!(super::auto_model_suffix("Automatic/code"), None);
+        assert_eq!(super::auto_model_suffix("fixture/code"), None);
     }
 }

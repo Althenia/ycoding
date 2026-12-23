@@ -40,16 +40,18 @@ pub async fn list(
         .map_err(failure)?;
     let count = |value: ycoding_core::ycoding_schema::schema::NonNegativeInt| value.get() as u64;
     let link = |anchor: &ListAnchor| convert::text(&cursor::encode_subagent(&parent, anchor));
+    let items = page
+        .data
+        .iter()
+        .map(|task| {
+            let mut wire = convert::task(task).map_err(|_| unrepresentable())?;
+            wire.run = Some(orchestration.run_of(&task.session_id).map_err(failure)?);
+            Ok(wire)
+        })
+        .collect::<Result<_, Failure>>()?;
     Ok(v5::SessionSubagentListResult {
         data: v5::SessionOrchestrationPage {
-            data: v5::SessionOrchestrationPageData {
-                items: page
-                    .data
-                    .iter()
-                    .map(convert::task)
-                    .collect::<Result<_, _>>()
-                    .map_err(|_| unrepresentable())?,
-            },
+            data: v5::SessionOrchestrationPageData { items },
             summary: v5::SessionOrchestrationSummary {
                 total: count(page.summary.total),
                 active: count(page.summary.active),
@@ -82,11 +84,19 @@ pub async fn message(
         .map_err(|_| Failure::Invalid("message text is not valid UTF-8".into()))?;
     let task = core
         .orchestration
-        .send(&parent, &child, &message_id, &text, delivery)
+        .send_expected(
+            &parent,
+            &child,
+            &message_id,
+            &text,
+            delivery,
+            &ycoding_core::session::usage_attribution::Attribution::Unset,
+            request.payload.expected_run,
+        )
         .await
         .map_err(failure)?;
     Ok(v5::SessionSubagentMessageResult {
-        data: convert::task(&task).map_err(|_| unrepresentable())?,
+        data: numbered(&core.orchestration, &task)?,
     })
 }
 
@@ -123,7 +133,7 @@ pub async fn answer(
         .await
         .map_err(failure)?;
     Ok(v5::SessionSubagentAnswerResult {
-        data: convert::task(&task).map_err(|_| unrepresentable())?,
+        data: numbered(&core.orchestration, &task)?,
     })
 }
 
@@ -136,11 +146,11 @@ pub async fn cancel(
     let child = convert::identifier::<session::Id>(&request.params.child_id)?;
     let task = core
         .orchestration
-        .cancel(&parent, &child)
+        .cancel_expected(&parent, &child, request.params.expected_run)
         .await
         .map_err(failure)?;
     Ok(v5::SessionSubagentCancelResult {
-        data: convert::task(&task).map_err(|_| unrepresentable())?,
+        data: numbered(&core.orchestration, &task)?,
     })
 }
 
@@ -157,8 +167,17 @@ pub async fn resume(
         .await
         .map_err(failure)?;
     Ok(v5::SessionSubagentResumeResult {
-        data: convert::task(&task).map_err(|_| unrepresentable())?,
+        data: numbered(&core.orchestration, &task)?,
     })
+}
+
+pub(crate) fn numbered(
+    orchestration: &ycoding_core::session::orchestration::Service,
+    task: &ycoding_core::ycoding_schema::session_orchestration::Task,
+) -> Result<v5::SessionOrchestrationTask, Failure> {
+    let mut wire = convert::task(task).map_err(|_| unrepresentable())?;
+    wire.run = Some(orchestration.run_of(&task.session_id).map_err(failure)?);
+    Ok(wire)
 }
 
 pub(crate) fn failure(error: Error) -> Failure {

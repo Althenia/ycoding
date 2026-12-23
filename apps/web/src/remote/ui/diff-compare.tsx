@@ -60,10 +60,10 @@ export function resolveRevisionAvailability(
   if (source?.status === "loading") return { available: true }
   if (source?.reason) return { available: false, reason: source.reason }
   if (revision === "working") {
-    return { available: false, reason: "Working tree diffs require a local client connection (vcs.diff is local-only)." }
+    return { available: false, reason: "Working tree diff not read." }
   }
   if (revision === "branch") {
-    return { available: false, reason: "Branch diffs require a local client connection (vcs.branch is local-only)." }
+    return { available: false, reason: "Branch diff not read." }
   }
   return { available: true }
 }
@@ -79,6 +79,7 @@ export type DiffCompareProps = {
   readonly branch?: RevisionDiffSource
   readonly defaultRevision?: RevisionKind
   readonly defaultLayout?: DiffLayoutMode
+  readonly onSelectRevision?: (revision: RevisionKind) => void
   readonly onOpenFile?: (path: string) => void
   readonly onOpenReview?: () => void
   readonly onOpenRestore?: () => void
@@ -99,6 +100,11 @@ export function DiffCompare(props: DiffCompareProps): JSX.Element {
     turnScope: props.turnScope,
     revision: revision(),
   }))
+
+  const choose = (next: RevisionKind) => {
+    setRevision(next)
+    props.onSelectRevision?.(next)
+  }
 
   let alive = true
   onCleanup(() => {
@@ -166,7 +172,7 @@ export function DiffCompare(props: DiffCompareProps): JSX.Element {
     event.preventDefault()
     const next = revisionTabs[targetIndex]
     if (!next) return
-    setRevision(next.id)
+    choose(next.id)
     tabRefs.get(next.id)?.focus()
   }
 
@@ -194,7 +200,7 @@ export function DiffCompare(props: DiffCompareProps): JSX.Element {
               aria-selected={revision() === tab.id}
               tabindex={revision() === tab.id ? 0 : -1}
               onKeyDown={(event) => handleTabKeyDown(event, index())}
-              onClick={() => setRevision(tab.id)}
+              onClick={() => choose(tab.id)}
             >
               {tab.label}
             </button>

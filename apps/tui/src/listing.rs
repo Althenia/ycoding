@@ -530,13 +530,7 @@ pub(crate) fn prompt(
         ),
         blank(),
         blank(),
-        row(
-            panel,
-            vec![
-                (3, "▌".into(), style(crate::chrome::ACTIVE, PANEL, false)),
-                (6, "Search".into(), style(SUBDUED, PANEL, false)),
-            ],
-        ),
+        blank(),
         blank(),
     ];
     if let Some(error) = error {
@@ -563,7 +557,13 @@ pub(crate) fn prompt(
         lines = compact;
     }
     let line = lines.len();
-    lines.push(row(panel, vec![value]));
+    lines.push(row(
+        panel,
+        vec![
+            (3, "▌".into(), style(crate::chrome::ACTIVE, PANEL, false)),
+            value,
+        ],
+    ));
     if capacity >= 12 {
         lines.resize_with(capacity.min(11).saturating_sub(2).max(lines.len()), blank);
     }
@@ -654,5 +654,27 @@ mod tests {
                 "{size:?}: the rule is a hairline"
             );
         }
+    }
+
+    #[test]
+    fn a_text_prompt_shows_its_value_without_a_search_label() {
+        let panel = prompt(
+            "Name this OpenAI profile",
+            "profile-2",
+            &Default::default(),
+            false,
+            None,
+            (140, 42),
+        );
+        let text = panel
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("profile-2") && !text.contains("Search"),
+            "{text}"
+        );
     }
 }

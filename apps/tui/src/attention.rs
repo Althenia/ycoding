@@ -29,6 +29,7 @@ pub(crate) struct Sessions {
     quota_order: std::collections::VecDeque<String>,
     quota_ready: BTreeSet<String>,
     pub(crate) masters: Option<Vec<String>>,
+    pub(crate) quiet: Vec<(String, &'static str)>,
 }
 
 impl Sessions {
@@ -107,6 +108,7 @@ impl Sessions {
                 state.set_location(event["location"].clone());
             }
             state.masters = self.masters.clone();
+            state.quiet = self.quiet.clone();
             state.event(owner, settings, event, focused, effect);
         }
         false
@@ -156,6 +158,7 @@ pub(crate) struct State {
     pub(crate) location: Value,
     pub(crate) child: bool,
     pub(crate) masters: Option<Vec<String>>,
+    pub(crate) quiet: Vec<(String, &'static str)>,
     requests: BTreeMap<(String, String), Request>,
     completion_calls: BTreeSet<String>,
     completed: bool,
@@ -201,6 +204,11 @@ fn external_allowed(
 }
 
 impl State {
+    fn quieted(&self, kind: &str) -> bool {
+        self.quiet
+            .iter()
+            .any(|(session, quiet)| *session == self.session && *quiet == kind)
+    }
     pub(crate) fn set_location(&mut self, location: Value) {
         if self.location != location {
             self.location = location;
@@ -343,6 +351,10 @@ impl State {
             data["form"]["sessionID"].as_str()
         } else if category == "guardrail" {
             data["rootSessionID"].as_str()
+        } else if category == "permission" {
+            data["rootSessionID"]
+                .as_str()
+                .or(data["sessionID"].as_str())
         } else {
             data["sessionID"].as_str()
         };
@@ -454,6 +466,7 @@ impl State {
             && session["id"].as_str() == Some(&self.session)
             && !session["parentID"].is_string()
             && external_allowed(settings, self.masters.as_deref(), &self.session, "failure")
+            && !self.quieted("failure")
         {
             dispatch(settings, event, focused, effect);
         }
@@ -507,16 +520,14 @@ impl State {
         } else {
             ("done", "Session done")
         };
-        if !external_allowed(
-            settings,
-            self.masters.as_deref(),
-            &self.session,
-            if sound == "error" {
-                "failure"
-            } else {
-                "completion"
-            },
-        ) {
+        let kind = if sound == "error" {
+            "failure"
+        } else {
+            "completion"
+        };
+        if self.quieted(kind)
+            || !external_allowed(settings, self.masters.as_deref(), &self.session, kind)
+        {
             return;
         }
         if settings["enabled"] == false {

@@ -2336,7 +2336,7 @@ mod tests {
             relaunched.inspection("msg_t-tower").selected.as_deref(),
             Some("base")
         );
-        assert!((relaunched.inspection("msg_t-tower").explode - 1.0).abs() < 1e-6);
+        assert!(relaunched.inspection("msg_t-tower").explode.abs() < 1e-6);
         relaunched.view_saved("msg_t-tower", Some(1));
         let preview = relaunched.inspection("msg_t-tower");
         assert_eq!(preview.selected.as_deref(), Some("cap"));

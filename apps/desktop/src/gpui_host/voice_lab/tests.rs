@@ -244,3 +244,40 @@ fn opening_a_voice_screen_fences_old_audio_without_changing_the_voice() {
     assert!(lab.playing().is_none());
     assert_eq!(lab.draft, lab.saved);
 }
+
+#[test]
+fn the_cues_note_under_the_sounds_list_is_exposed_to_accessibility() {
+    assert_eq!(
+        cues_note().into_element().a11y_role(),
+        Some(gpui::Role::Status)
+    );
+}
+
+#[test]
+fn a_provider_screen_shows_that_providers_voices_without_a_route() {
+    let source = VoiceScreen::OpenaiRealtime.source().unwrap();
+    assert_eq!(source, Source::OpenaiRealtime);
+    let mut lab = Lab::new(Default::default());
+    lab.choose_source(source);
+    assert_eq!(lab.draft.source, Source::OpenaiRealtime);
+    assert_eq!(VoiceScreen::PersonaAndSounds.source(), None);
+}
+
+#[test]
+fn settings_voice_opens_as_a_page_with_every_section_and_narrow_windows_keep_tabs() {
+    let pages = [
+        None,
+        Some(VoiceScreen::GeminiLive),
+        Some(VoiceScreen::OpenaiRealtime),
+        Some(VoiceScreen::PersonaAndSounds),
+    ];
+    for screen in pages {
+        assert!(is_page(screen), "{screen:?}");
+        assert_eq!(sections(screen, 1363., Tab::Voice), Tab::ALL.to_vec());
+        assert_eq!(sections(screen, 800., Tab::Persona), vec![Tab::Persona]);
+    }
+    for screen in [VoiceScreen::VoiceBusy, VoiceScreen::VoiceConversation] {
+        assert!(!is_page(Some(screen)));
+        assert_eq!(sections(Some(screen), 1363., Tab::Voice), vec![Tab::Voice]);
+    }
+}

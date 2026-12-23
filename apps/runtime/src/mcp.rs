@@ -281,12 +281,88 @@ fn failure(error: Error, server: LosslessString) -> Failure {
     }
 }
 
+const COMMAND_SERVER: &str =
+    "A server that runs a command must be added or changed on the machine itself";
+
+fn remote_config(config: &v5::McpAddRequestPayloadConfig) -> Result<(), Failure> {
+    use v5::mcp_add_request_payload_config::Kind;
+    match config.kind.as_ref() {
+        Some(Kind::Value1(_)) => Err(Failure::Forbidden(COMMAND_SERVER.into())),
+        Some(Kind::Value2(remote)) => {
+            let url = name(&remote.url)?.1;
+            let host = url
+                .strip_prefix("https://")
+                .map(|rest| rest.split(['/', '?', '#']).next().unwrap_or_default());
+            match host {
+                Some(host) if !host.is_empty() && !host.contains('@') => Ok(()),
+                _ => Err(Failure::Forbidden(
+                    "Remote servers need an HTTPS URL without a user name or password".into(),
+                )),
+            }
+        }
+        None => Err(Failure::Forbidden(
+            "Missing MCP server configuration".into(),
+        )),
+    }
+}
+
+fn redact(status: &mut v5::McpServerStatus) {
+    use v5::mcp_server_status::Kind;
+    let error = match status.kind.as_mut() {
+        Some(Kind::Value4(failed)) => &mut failed.error,
+        Some(Kind::Value6(failed)) => &mut failed.error,
+        _ => return,
+    };
+    let Some(text) = convert::domain(error)
+        .ok()
+        .and_then(|value| value.to_utf8().ok())
+    else {
+        *error = convert::text("The server failed; open it on the connected machine.");
+        return;
+    };
+    let safe: Vec<String> = text
+        .split_whitespace()
+        .map(|word| match word.find("://") {
+            Some(scheme) => {
+                let (head, rest) = word.split_at(scheme + 3);
+                let rest = rest.split(['?', '#']).next().unwrap_or_default();
+                let end = rest.find('/').unwrap_or(rest.len());
+                let start = rest[..end].rfind('@').map_or(0, |at| at + 1);
+                format!("{head}{}", &rest[start..])
+            }
+            None => word.to_owned(),
+        })
+        .collect();
+    *error = convert::text(&safe.join(" ").chars().take(512).collect::<String>());
+}
+
+fn switched_on(invocation: &Invocation) -> Result<(), Failure> {
+    if invocation.core()?.switches.mcp_servers() {
+        return Ok(());
+    }
+    Err(Failure::Forbidden(
+        "MCP servers are switched off on this machine".into(),
+    ))
+}
+
 pub async fn add(
     invocation: Invocation,
     request: v5::McpAddRequest,
 ) -> Result<v5::McpAddResult, Failure> {
+    if invocation.remote {
+        remote_config(&request.payload.config)?;
+    }
+    switched_on(&invocation)?;
     let (_, service) = resolve(&invocation, &request.query).await?;
     let (server, scalar) = name(&request.params.server)?;
+    if invocation.remote
+        && service
+            .runs_command(&scalar)
+            .await
+            .map_err(|error| failure(error, server.clone()))?
+    {
+        return Err(Failure::Forbidden(COMMAND_SERVER.into()));
+    }
     service
         .add(&scalar, mcp_convert::config(&request.payload.config)?)
         .await
@@ -298,6 +374,7 @@ pub async fn connect(
     invocation: Invocation,
     request: v5::McpConnectRequest,
 ) -> Result<v5::McpConnectResult, Failure> {
+    switched_on(&invocation)?;
     let (_, service) = resolve(&invocation, &request.query).await?;
     let (server, scalar) = name(&request.params.server)?;
     service
@@ -344,7 +421,16 @@ pub async fn list(
     Ok(v5::McpListResult {
         location,
         data: v5::McpListResultData {
-            items: servers.iter().map(mcp_convert::server).collect(),
+            items: servers
+                .iter()
+                .map(|server| {
+                    let mut server = mcp_convert::server(server);
+                    if invocation.remote {
+                        redact(&mut server.status);
+                    }
+                    server
+                })
+                .collect(),
         },
     })
 }
@@ -362,4 +448,29 @@ pub async fn resource_catalog(
         location,
         data: mcp_convert::catalog(&catalog),
     })
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_reason_crosses_the_relay_without_url_credentials_or_query() {
+        let mut status = v5::McpServerStatus {
+            kind: Some(v5::mcp_server_status::Kind::Value4(v5::McpStatusFailed {
+                status: 1,
+                error: convert::text(
+                    "connect https://user:secret@example.test/mcp?token=abc failed: refused",
+                ),
+            })),
+        };
+        redact(&mut status);
+        let Some(v5::mcp_server_status::Kind::Value4(failed)) = status.kind else {
+            panic!("status kind changed");
+        };
+        assert_eq!(
+            convert::domain(&failed.error).unwrap().to_utf8().unwrap(),
+            "connect https://example.test/mcp failed: refused"
+        );
+    }
 }

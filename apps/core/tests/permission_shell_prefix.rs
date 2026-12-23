@@ -87,6 +87,8 @@ fn shell_request(session: &SessionId, id: &str, command: &str) -> permission::Re
         source: None,
         escalation: None,
         coordination_escalation: None,
+        root_session_id: None,
+        created: None,
     }
 }
 
@@ -428,6 +430,8 @@ async fn auto_permissions_settle_explicit_decision_and_ignore_prior_human_reject
             source: None,
             escalation: None,
             coordination_escalation: None,
+            root_session_id: None,
+            created: None,
         }
     };
 

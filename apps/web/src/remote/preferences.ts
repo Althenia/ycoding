@@ -57,10 +57,14 @@ export function rememberRecentModel(storage: StorageLike | null | undefined = br
   return recent
 }
 
-export function defaultComposerModel(catalog: CatalogView | undefined, preferred: ModelRefView | undefined): ModelRefView | undefined {
+export function forgetPreferredModel(storage: StorageLike | null | undefined = browserStorage()): boolean {
+  return writeStored(storage, PREFERRED_MODEL_KEY, "")
+}
+
+export function preferredComposerModel(catalog: CatalogView | undefined, preferred: ModelRefView | undefined): ModelRefView | undefined {
   const option = catalog?.models.find((item) => item.providerID === preferred?.providerID && item.id === preferred.id)
   if (option && (preferred?.variant === undefined || option.variants.includes(preferred.variant))) return preferred
-  return catalog?.defaultModel
+  return undefined
 }
 
 export const NOTIFICATION_STORAGE_KEY = "ycoding.notifications"

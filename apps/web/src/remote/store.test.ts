@@ -974,7 +974,7 @@ test("open-connection unknown prompt admission holds in admitting without auto-r
   } finally { f.cleanup() }
 })
 
-test("#134 loss before prompt send holds the message out of sending and never auto-sends on reconnect", async () => {
+test("#134 a prompt sent while the connection is lost stays sending and is delivered once on reconnect", async () => {
   const submitted: string[] = []
   const f = storeTracksFixture({ respond: (request, dispatch, peer) => {
     if (request.operation !== "session.prompt") return false
@@ -993,26 +993,17 @@ test("#134 loss before prompt send holds the message out of sending and never au
     await f.advance(0)
     const id = f.store.state().mutations.find((entry) => entry.kind === "prompt")?.id
     expect(id).toBeDefined()
-    const pending = () => f.store.state().mutations.find((entry) => entry.id === id)
-    expect(pending()?.state).toBe("failed")
-    expect(pending()?.phase).toBe("preparing")
-    expect(promptReceipt(undefined, "steer", pending()).state).toBe("failed")
+    expect(f.store.state().mutations.find((entry) => entry.id === id)?.state).toBe("sending")
     expect(submitted).toEqual([])
 
     await f.advance(100)
     f.sockets[1]!.open()
     await f.advance(5000)
-    expect(submitted).toEqual([])
-    expect(pending()?.state).toBe("failed")
-    expect(pending()?.phase).toBe("preparing")
-
-    await f.store.retryMutation(id!)
-    await f.advance(0)
     expect(submitted).toEqual([id!])
   } finally { f.cleanup() }
 })
 
-test("#134 loss during preparation holds the message out of sending and never auto-sends on reconnect", async () => {
+test("#134 a connection lost during preparation keeps the prompt sending and delivers it once on reconnect", async () => {
   const submitted: string[] = []
   let agentCalls = 0
   let dropOnAgent = true
@@ -1039,26 +1030,82 @@ test("#134 loss during preparation holds the message out of sending and never au
     expect(await f.store.sendPrompt({ text: "Lost during prep", delivery: "steer", agent: "build" })).toBe(true)
     await f.advance(0)
     expect(agentCalls).toBe(1)
-    expect(submitted).toEqual([])
     const id = f.store.state().mutations.find((entry) => entry.kind === "prompt")?.id
     expect(id).toBeDefined()
-    const pending = () => f.store.state().mutations.find((entry) => entry.id === id)
-    expect(pending()?.state).toMatch(/^(failed|unknown)$/)
-    expect(pending()?.phase).toBe("preparing")
-    expect(promptReceipt(undefined, "steer", pending()).state).toMatch(/^(failed|unknown)$/)
+    expect(f.store.state().mutations.find((entry) => entry.id === id)?.state).toBe("sending")
+    expect(submitted).toEqual([])
 
     dropOnAgent = false
     await f.advance(100)
     f.sockets[1]!.open()
     await f.advance(5000)
-    expect(agentCalls).toBe(1)
-    expect(submitted).toEqual([])
-
-    await f.store.retryMutation(id!)
-    await f.advance(0)
     expect(agentCalls).toBe(2)
     expect(submitted).toEqual([id!])
   } finally { f.cleanup() }
+})
+
+test("#134 a refused prompt becomes failed, is not re-sent on its own and retries under the same ID", async () => {
+  const submitted: string[] = []
+  let refuse = true
+  const f = storeTracksFixture({ respond: (request, dispatch, peer) => {
+    if (request.operation !== "session.prompt") return false
+    submitted.push(String(request.input?.id))
+    if (refuse) peer.error(dispatch, "ycoding.v5.InvalidRequestError", { _tag: "InvalidRequestError", kind: "invalid", message: "Prompt refused" })
+    else peer.result(dispatch, { data: { id: request.input?.id } })
+    return true
+  } })
+  try {
+    await f.flushMicrotasks()
+    const selecting = f.store.selectSession("ses_a")
+    await f.advance(0)
+    await selecting
+    expect(await f.store.sendPrompt({ text: "Refused", delivery: "steer" })).toBe(true)
+    await f.advance(5000)
+    const id = submitted[0]!
+    const pending = () => f.store.state().mutations.find((entry) => entry.id === id)
+    expect(pending()?.state).toBe("failed")
+    expect(promptReceipt(undefined, "steer", pending()).state).toBe("failed")
+    expect(submitted).toEqual([id])
+
+    refuse = false
+    await f.store.retryMutation(id)
+    await f.advance(0)
+    expect(submitted).toEqual([id, id])
+  } finally { f.cleanup() }
+})
+
+test("a child's permission reaches the root view on an attention notice and is answered as the child", async () => {
+  const lists: unknown[] = []
+  const replies: string[] = []
+  let pending = false
+  const transportHandlers: RemoteTransportHandlers[] = []
+  const child = { id: "per_child", sessionID: "ses_child", rootSessionID: "ses_a", action: "bash", resources: ["ls"], created: 1 }
+  const f = storeTracksFixture({ onHandlers: (handlers) => { transportHandlers.push(handlers) }, respond: (request, dispatch, peer) => {
+    if (request.operation === "session.permission.list" && request.sessionID === "ses_a") {
+      lists.push(request.input)
+      return peer.result(dispatch, { data: pending ? [child] : [] }), true
+    }
+    if (request.operation === "session.permission.reply") replies.push(request.sessionID ?? "")
+    return false
+  } })
+  try {
+    await f.flushMicrotasks()
+    const selected = f.store.selectSession("ses_a")
+    await f.advance(0)
+    await selected
+    expect(lists).toContainEqual({ family: true })
+    expect(f.store.state().view?.requests).toEqual([])
+    pending = true
+    const notice = encodeStrict(IndexNoticeSchema, create(IndexNoticeSchema, { kind: IndexNoticeKind.INDEX_NOTICE_ATTENTION, sessionId: "ses_child", rootSessionId: "ses_a" }))
+    transportHandlers.at(-1)?.onIndexNotices?.([readWireMessage(IndexNoticeSchema, decodeCompatible(IndexNoticeSchema, notice))])
+    await f.advance(0)
+    expect(f.store.state().view?.requests.map((request) => request.id)).toEqual(["per_child"])
+    await f.store.replyPermission("per_child", "once")
+    await f.advance(0)
+    expect(replies).toEqual(["ses_child"])
+  } finally {
+    f.cleanup()
+  }
 })
 
 test("Session reads that settle before the first snapshot keep their requests and autonomy after it applies", async () => {

@@ -3,8 +3,8 @@ use crate::interaction::{
     Cleanup, Command, Generation, Mutation, Owner, PauseReason, Platform, Status, StopReason, View,
 };
 use crate::live_control::{
-    Access, AnchorStore, Capability, ENTRY_LABEL, Escapes, Ink, Listening, Mode, PillAnchor,
-    PillGeometry, PillPaletteV3, PillTiming, Point, Transcript,
+    Access, AnchorStore, Capability, ENTRY_LABEL, Escapes, HighlightHelper, Ink, Listening, Mode,
+    PillAnchor, PillGeometry, PillPaletteV3, PillTiming, Point, Report, Transcript,
 };
 use ycoding_client::voice_device::LiveVoiceEvent;
 
@@ -53,7 +53,7 @@ impl Default for MacSetupFeatures {
     fn default() -> Self {
         Self {
             mac_control: true,
-            voice: false,
+            voice: true,
             chrome: false,
         }
     }
@@ -215,6 +215,9 @@ pub(super) enum Action {
     ToggleSetupFeature(SetupFeature),
     RecheckAccess,
     OpenSettings(&'static str),
+    OpenPane(Capability),
+    ToggleHighlights,
+    RecenterPill,
     SubmitCommand,
     Pause(Owner, Generation),
     StopStep(Owner, Generation),
@@ -268,6 +271,9 @@ pub(super) struct Panel {
     pub(super) ink: Ink,
     pub(super) anchors: AnchorStore,
     drag: Option<DragState>,
+    anchors_path: Option<std::path::PathBuf>,
+    helper: Option<HighlightHelper>,
+    helper_supports_highlights: bool,
     pub(super) setup_features: MacSetupFeatures,
     pill_draft_nonempty: bool,
     last_grant: Option<Generation>,
@@ -277,6 +283,28 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    pub(super) fn load(path: std::path::PathBuf) -> Self {
+        let helper = HighlightHelper(HighlightHelper::DOMAIN.to_owned());
+        let mut panel = Self::default();
+        panel.anchors = AnchorStore::load(&path);
+        panel.anchors_path = Some(path);
+        panel.helper_supports_highlights = helper.supports();
+        panel.helper = Some(helper);
+        panel
+    }
+
+    fn send_highlights(&mut self) -> Option<String> {
+        let helper = self.helper.as_ref()?;
+        self.helper_supports_highlights = helper.supports();
+        (!helper.apply(self.anchors.highlights()))
+            .then(|| "The Mac helper did not receive the screen highlight setting.".to_owned())
+    }
+
+    fn save_anchors(&self) -> Option<String> {
+        let path = self.anchors_path.as_ref()?;
+        self.anchors.save(path).err().map(|error| error.to_string())
+    }
+
     pub(super) fn end_voice(&mut self) {
         if let Some(active) = self.active.take() {
             active.listening.end();
@@ -362,6 +390,20 @@ pub(super) fn missing_capability_notice(view: &View) -> Option<(String, Option<&
         format!("Mac access is off: {labels}. Last uncertain action is not replayed."),
         url,
     ))
+}
+
+fn system_access_summary(report: &Report) -> String {
+    [Capability::Accessibility, Capability::ScreenRecording]
+        .into_iter()
+        .map(|capability| {
+            format!(
+                "{}: {}",
+                capability.label(),
+                access_label(report.access(capability))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn capability_detail(capability: Capability) -> &'static str {
@@ -625,6 +667,9 @@ impl Desktop {
                 self.live.end_voice();
             }
         }
+        if grant_changed && current_grant.is_some() && !self.live.anchors.highlights() {
+            self.notice = self.live.send_highlights();
+        }
         self.live.last_owner = current_owner;
         self.live.last_grant = current_grant;
         self.live.last_paused = current_paused;
@@ -777,7 +822,25 @@ impl Desktop {
                     .map(|display| format!("{:?}", display.id()))
                     .unwrap_or_else(|| "default".into());
                 self.live.anchors.reset(&key);
+                self.notice = self.live.save_anchors();
                 cx.notify();
+            }
+            Action::RecenterPill => {
+                self.live.anchors.recenter();
+                self.notice = self.live.save_anchors();
+                cx.notify();
+            }
+            Action::ToggleHighlights => {
+                let on = !self.live.anchors.highlights();
+                self.live.anchors.set_highlights(on);
+                let saved = self.live.save_anchors();
+                self.notice = self.live.send_highlights().or(saved);
+                cx.notify();
+            }
+            Action::OpenPane(capability) => {
+                if let Some(url) = capability.settings_url() {
+                    cx.open_url(url);
+                }
             }
             Action::ToggleSetupFeature(feature) => {
                 match feature {
@@ -1306,6 +1369,9 @@ impl Desktop {
             window,
             cx,
         );
+        if let Some(input) = self.inputs.get(PILL_INPUT_FIELD) {
+            input.on_glass(placeholder);
+        }
 
         let rim: AnyElement = match visual {
             PillVisual::Active if animate => super::motion::cycle(
@@ -1823,7 +1889,11 @@ impl Desktop {
                             let Some(desktop) = &mut root.0 else {
                                 return;
                             };
-                            if desktop.live.drag.take().is_some() || desktop.live.ink.drawing {
+                            let dragged = desktop.live.drag.take();
+                            if dragged.as_ref().is_some_and(|drag| drag.moved) {
+                                desktop.notice = desktop.live.save_anchors();
+                            }
+                            if dragged.is_some() || desktop.live.ink.drawing {
                                 desktop.live.ink.end();
                                 cx.notify();
                             }
@@ -2015,6 +2085,138 @@ impl Desktop {
         )
     }
 
+    pub(super) fn live_settings_page(
+        &self,
+        page: gpui::Div,
+        compact: bool,
+        palette: presentation::ShellPalette,
+    ) -> gpui::Div {
+        use super::settings_pages::{pref_heading, pref_row};
+        let report = self
+            .live_view()
+            .and_then(|view| view.report.clone())
+            .unwrap_or_default();
+        let button = |id: &'static str, label: &'static str, action: Action| {
+            let tx = self.sender.clone();
+            super::shell::text_action(
+                gpui_view::action_button(
+                    id.into(),
+                    label.into(),
+                    label.into(),
+                    None,
+                    Rc::new(move || {
+                        let _ = tx.try_send(HostAction::Live(action.clone()));
+                    }),
+                ),
+                palette,
+            )
+            .into_any_element()
+        };
+        let value = |text: &'static str| {
+            div()
+                .text_size(px(12.))
+                .text_color(rgb(palette.secondary_ink))
+                .child(text)
+                .into_any_element()
+        };
+        let row = |id: &'static str,
+                   label: &'static str,
+                   state: &'static str,
+                   hint: &'static str,
+                   control: AnyElement| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .role(Role::Group)
+                .aria_label(format!("{label}: {state}. {hint}"))
+                .child(pref_row(label, hint, compact, palette, control))
+        };
+        let position = self.live.anchors.position_label();
+        let highlights = self.live.anchors.highlights();
+        let highlight_state = if highlights { "On" } else { "Off" };
+        let highlight_hint = if self.live.helper_supports_highlights {
+            "Marks on Mac apps that show where YCoding is working."
+        } else {
+            "This Mac helper has not reported this setting. An older helper keeps showing highlights until it is updated."
+        };
+        let tx_highlights = self.sender.clone();
+        let page = page
+            .child(pref_heading("Control pill", true, palette))
+            .child(row(
+                "live-pill-position",
+                "Pill position",
+                position,
+                position,
+                button("live-recenter", "Recenter", Action::RecenterPill),
+            ))
+            .child(row(
+                "live-takeover",
+                "Pause when I take over",
+                "Always on",
+                "Input to the controlled app always pauses automation. This safety rule cannot be turned off.",
+                value("Always on"),
+            ))
+            .child(row(
+                "live-highlights",
+                "Screen highlights",
+                highlight_state,
+                highlight_hint,
+                super::panels::choice(
+                    gpui_view::action_button(
+                        "live-highlights-switch".into(),
+                        highlight_state.into(),
+                        "Screen highlights".into(),
+                        Some(highlights),
+                        Rc::new(move || {
+                            let _ = tx_highlights
+                                .try_send(HostAction::Live(Action::ToggleHighlights));
+                        }),
+                    ),
+                    highlights,
+                    palette,
+                )
+                .into_any_element(),
+            ))
+            .child(row(
+                "live-stop",
+                "Stop immediately",
+                "Esc twice",
+                "Press Escape twice while Live Control is active.",
+                value("Esc twice"),
+            ))
+            .child(pref_heading("On this Mac", false, palette));
+        let access = system_access_summary(&report);
+        let setup = self.sender.clone();
+        let panel = self.sender.clone();
+        page.child(
+            div()
+                .id("live-system-access")
+                .debug_selector(|| "live-system-access".into())
+                .child(super::settings_pages::pref_link_row(
+                    "live-system-access-link".to_owned(),
+                    "System access",
+                    access,
+                    "System access",
+                    compact,
+                    palette,
+                    Rc::new(move || {
+                        let _ = setup.try_send(HostAction::Live(Action::OpenScreen(115)));
+                    }),
+                )),
+        )
+        .child(super::settings_pages::pref_link_row(
+            "settings-live".to_owned(),
+            "Open Live Control",
+            "Move the pill and start or stop control.",
+            "Open Live Control",
+            compact,
+            palette,
+            Rc::new(move || {
+                let _ = panel.try_send(HostAction::Live(Action::Toggle));
+            }),
+        ))
+    }
+
     fn mac_setup_card(
         &self,
         view: Option<&View>,
@@ -2078,14 +2280,26 @@ impl Desktop {
                     .child(toggle("Chrome extension", SetupFeature::Chrome, f.chrome)),
             );
         if rows.is_empty() {
+            let empty = "Select a feature to see its required capabilities.";
             card = card.child(
                 div()
+                    .id("mac-setup-empty")
+                    .role(Role::Group)
+                    .aria_label(empty)
                     .text_color(rgb(palette.secondary_ink))
-                    .child("Select a feature to see its required capabilities."),
+                    .child(empty),
             );
         } else {
             for (capability, access) in rows {
                 let mut row = div()
+                    .id(capability.label())
+                    .role(Role::Group)
+                    .aria_label(format!(
+                        "{}: {}. {}",
+                        capability.label(),
+                        access_label(access),
+                        capability_detail(capability)
+                    ))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2140,11 +2354,26 @@ impl Desktop {
                         ),
                         palette,
                     ));
+                } else if access != Access::Granted && capability.settings_url().is_some() {
+                    let tx = sender.clone();
+                    row = row.child(super::shell::text_action(
+                        gpui_view::action_button(
+                            format!("mac-setup-pane-{}", capability.label()),
+                            "Open Settings".into(),
+                            format!("Open {} settings", capability.label()),
+                            None,
+                            Rc::new(move || {
+                                let _ = tx.try_send(HostAction::Live(Action::OpenPane(capability)));
+                            }),
+                        ),
+                        palette,
+                    ));
                 }
                 card = card.child(row);
             }
         }
         let tx_open = sender.clone();
+        let tx_privacy = sender.clone();
         let tx_recheck = sender.clone();
         let tx_close = sender.clone();
         div()
@@ -2167,6 +2396,20 @@ impl Desktop {
                                 Rc::new(move || {
                                     let _ =
                                         tx_open.try_send(HostAction::Live(Action::OpenScreen(31)));
+                                }),
+                            ),
+                            palette,
+                        ))
+                        .child(super::shell::text_action(
+                            gpui_view::action_button(
+                                "mac-setup-privacy".into(),
+                                "Privacy settings".into(),
+                                "Privacy settings".into(),
+                                None,
+                                Rc::new(move || {
+                                    let _ =
+                                        tx_privacy.try_send(HostAction::Live(Action::CloseSurface));
+                                    let _ = tx_privacy.try_send(HostAction::OpenScreen(61));
                                 }),
                             ),
                             palette,
@@ -2507,3 +2750,37 @@ pub(super) fn live_entry(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod system_access_tests {
+    use super::*;
+
+    #[test]
+    fn the_system_access_link_states_both_grants_without_inventing_one() {
+        assert_eq!(
+            system_access_summary(&Report::default()),
+            format!(
+                "Accessibility: {} · {}: {}",
+                access_label(Access::Unknown),
+                Capability::ScreenRecording.label(),
+                access_label(Access::Unknown)
+            )
+        );
+    }
+}
+
+#[cfg(test)]
+mod mac_setup_tests {
+    use super::*;
+
+    #[test]
+    fn mac_setup_lists_the_microphone_before_any_feature_is_chosen() {
+        let features = MacSetupFeatures::default();
+        let rows =
+            Report::default().rows_for(features.mac_control, features.voice, features.chrome);
+        assert!(
+            rows.iter()
+                .any(|(capability, _)| *capability == Capability::Microphone)
+        );
+    }
+}

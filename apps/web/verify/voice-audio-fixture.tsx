@@ -59,6 +59,7 @@ Object.assign(window, {
   voiceStarts: () => starts,
   voiceSent: () => sent,
   voiceReadinessSet: (name: string) => setVoiceReadiness(readiness[name]),
+  voiceConnectionDrop: () => setVoiceConnection(undefined),
   voiceConnectionSet: (key: string, runtime?: string) => setVoiceConnection({ key, machine: "Fixture Mac", ...(runtime ? { runtime } : {}) }),
 })
 render(() => surface === "page"

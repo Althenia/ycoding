@@ -70,6 +70,14 @@
 .file-change-card.file-change-card--transcript .file-change-card__title { color:var(--yc-ink-secondary); font-weight:var(--yc-weight-regular); }
 .file-change-card.file-change-card--transcript .file-change-card__totals { margin-inline-start:0; font-weight:var(--yc-weight-semibold); }
 .file-change-card.file-change-card--transcript .file-change-card__view { flex:none; margin:0; min-block-size:var(--yc-hit-min); padding-inline:var(--yc-space-2); border:0; border-radius:var(--yc-radius-control); background:transparent; color:var(--yc-ink-secondary); font:inherit; text-decoration:underline; text-underline-offset:2px; }
+.file-change-card.file-change-card--transcript { display:grid; grid-template-columns:minmax(0,max-content) max-content; justify-content:start; }
+.file-change-card.file-change-card--transcript[data-open] { grid-template-columns:minmax(0,1fr) max-content; }
+.file-change-card.file-change-card--transcript > .file-change-card__files { grid-column:1 / -1; min-inline-size:0; }
+.file-change-card--transcript .file-change-card__path { display:flex; }
+.file-change-card--transcript .file-change-card__directory { min-inline-size:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.file-change-card--transcript .file-change-card__basename { flex:none; max-inline-size:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.file-change-card--transcript .file-change-card__file-toggle[aria-expanded="true"] .file-change-card__path { display:block; white-space:normal; overflow-wrap:anywhere; }
+.file-change-card--transcript .file-change-card__file-toggle[aria-expanded="true"] :is(.file-change-card__directory, .file-change-card__basename) { white-space:normal; }
 @media (hover: hover) { .file-change-card.file-change-card--transcript:not([data-open]) .file-change-card__summary:hover { border-radius:0; background:transparent; color:var(--yc-ink); } .file-change-card.file-change-card--transcript .file-change-card__view:hover { color:var(--yc-ink); } }
 .file-change-card.file-change-card--transcript .file-change-card__view:focus-visible { outline:2px solid var(--yc-focus); outline-offset:-2px; }
 .file-change-card.file-change-card--transcript[data-open] { background:var(--yc-plane-recess); border-radius:var(--yc-radius-card); }

@@ -3664,8 +3664,11 @@ fn retired(id: &provider::Id) -> bool {
 }
 
 fn label(provider: &provider::Id) -> String {
-    if provider.0 == "anthropic".into() {
-        return "Anthropic".into();
+    match provider.0.as_str() {
+        Some("anthropic") => return "Anthropic".into(),
+        Some("openai") => return "OpenAI".into(),
+        Some("openrouter") => return "OpenRouter".into(),
+        _ => {}
     }
     provider
         .0
@@ -4400,5 +4403,19 @@ mod pure_read_tests {
             assert!(service.read_prepared(&b, 1).unwrap().is_some());
             assert!(!held.is_finished(), "{stalled_in}: a stays held");
         }
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    #[test]
+    fn quota_rows_spell_provider_names_as_the_providers_do() {
+        let named = |id: &str| label(&provider::Id(id.into()));
+        assert_eq!(named("openai"), "OpenAI");
+        assert_eq!(named("openrouter"), "OpenRouter");
+        assert_eq!(named("anthropic"), "Anthropic");
+        assert_eq!(named("google"), "Google");
     }
 }

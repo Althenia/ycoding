@@ -192,14 +192,9 @@
   .usage-distribution .loading-placeholder--chart .loading-placeholder__shape { min-block-size: 280px; }
 }
 @container (max-width: 1023px) {
+  .usage-tiles { grid-template-columns: minmax(0, 1fr); }
   .usage-tile svg { display: none; }
   .usage-tile strong { font-size: var(--yc-size-2xl); line-height: var(--yc-leading-2xl); }
-}
-@container (max-width: 560px) {
-  .usage-tiles { grid-template-columns: minmax(0, 1fr); }
-  .usage-tile { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: var(--yc-space-1) var(--yc-space-3); }
-  .usage-tile > strong { min-block-size: 0; text-align: end; }
-  .usage-tile__meta { grid-column: 1 / -1; font-size: var(--yc-size-2xs); line-height: var(--yc-leading-2xs); }
 }
 @container (max-width: 767px) {
   .usage-consumption__list { grid-template-columns: minmax(0, 1fr) auto; }
@@ -258,3 +253,28 @@
   .usage-refresh[aria-busy="true"] svg { animation: none; }
   .usage-toggle button { transition: none; }
 }
+
+.usage-head__eyebrow { color: var(--yc-ink-tertiary); font: var(--yc-weight-medium) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); letter-spacing: var(--yc-tracking-wide); text-transform: uppercase; }
+.usage-controls { flex: 1 1 100%; min-width: 0; }
+.usage-controls > summary { display: inline-flex; align-items: center; min-height: var(--yc-hit-min); padding-inline: var(--yc-space-3); border: var(--yc-border-width) solid var(--yc-line-field); border-radius: var(--yc-radius-control); font-size: var(--yc-size-sm); }
+.usage-controls__body { display: flex; flex-wrap: wrap; align-items: center; gap: var(--yc-space-3); padding-block: var(--yc-space-3); }
+.usage-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: var(--yc-space-3); margin-block: var(--yc-space-4); }
+.usage-summary__heading { margin-block: var(--yc-space-4) var(--yc-space-3); }
+.usage-activity { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--yc-space-3); padding: var(--yc-space-4); border: var(--yc-border-width) solid var(--yc-line-divider); border-radius: var(--yc-radius-card); background: var(--yc-plane-chrome); }
+.usage-activity > .usage-toggle { justify-self: start; }
+.usage-activity__bars { display: flex; gap: var(--yc-space-1); margin: 0; padding: 0; list-style: none; }
+.usage-activity__bars li { flex: 1 1 0; min-width: 0; }
+.usage-activity__bars button { display: grid; gap: var(--yc-space-1); width: 100%; padding: var(--yc-space-1); border: 0; border-radius: var(--yc-radius-detail); background: transparent; color: var(--yc-ink-secondary); }
+.usage-activity__bars button[aria-pressed="true"] { background: var(--yc-plane-hover); color: var(--yc-ink); }
+.usage-activity__track { display: flex; align-items: flex-end; justify-content: center; height: 120px; }
+.usage-activity__bar { width: min(100%, 48px); min-height: 2px; border-radius: var(--yc-radius-detail) var(--yc-radius-detail) 0 0; background: var(--yc-accent-graphic); }
+.usage-activity__label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); }
+.usage-activity__readout { display: flex; flex-wrap: wrap; justify-content: space-between; gap: var(--yc-space-2); overflow-wrap: anywhere; }
+.usage-page .usage-breakdown__mobile { display: grid; }
+.usage-page .usage-breakdown__table { display: none; }
+.usage-page .usage-breakdown__table--open { display: block; margin-top: var(--yc-space-2); }
+.usage-page .usage-breakdown__table-toggle { display: flex; width: 100%; min-height: var(--yc-hit-min); margin-top: var(--yc-space-3); border: var(--yc-border-width) solid var(--yc-line-field); border-radius: var(--yc-radius-control); background: transparent; color: var(--yc-ink); }
+.usage-page .usage-mobile-row { padding: var(--yc-space-3); border-block-end: var(--yc-border-width) solid var(--yc-line-divider); }
+.usage-page .usage-mobile-row__top { display: flex; justify-content: space-between; gap: var(--yc-space-2); overflow-wrap: anywhere; }
+@media (forced-colors: active) { .usage-activity__bar { background: CanvasText; } }
+.usage-page [tabindex="-1"]:focus { outline: none; }

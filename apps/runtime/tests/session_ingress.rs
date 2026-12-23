@@ -16,8 +16,8 @@ use ycoding_core::{
     session::{compaction_policy, generate, runner, skill, store::Service},
     tools::{policy::helper, registry::Registry},
     ycoding_schema::{
-        DomainDecode, LosslessString, ObjectEncoder, parse_json, session, session_skill_status,
-        skill as skill_schema,
+        DomainDecode, DomainEncode, JsonValue, LosslessString, ObjectEncoder, parse_json, session,
+        session_skill_status, skill as skill_schema,
     },
 };
 use ycoding_protocol::v5;
@@ -316,12 +316,12 @@ mod live_decision {
                 session_id: text(id),
             },
             payload: v5::SessionSwitchModelRequestPayload {
-                model: v5::ModelRef {
+                model: Some(v5::ModelRef {
                     provider_id: text(provider),
                     id: text(model),
                     profile: None,
                     variant: (provider == "antigravity").then(|| text("low")),
-                },
+                }),
             },
         }
         .encode_to_vec()
@@ -1458,12 +1458,12 @@ async fn command_admits_on_prior_model_when_switch_is_blocked_without_a_notice()
                 session_id: text(&id),
             },
             payload: v5::SessionSwitchModelRequestPayload {
-                model: v5::ModelRef {
+                model: Some(v5::ModelRef {
                     provider_id: text("fixture"),
                     id: text("large"),
                     variant: None,
                     profile: None,
-                },
+                }),
             },
         },
     )
@@ -1600,12 +1600,12 @@ async fn switching_models_keeps_live_subscriptions_and_the_local_connection() {
                     session_id: text(&id),
                 },
                 payload: v5::SessionSwitchModelRequestPayload {
-                    model: v5::ModelRef {
+                    model: Some(v5::ModelRef {
                         provider_id: text("fixture"),
                         id: text(name),
                         variant: None,
                         profile: None,
-                    },
+                    }),
                 },
             },
         )
@@ -1652,7 +1652,11 @@ async fn switching_models_keeps_live_subscriptions_and_the_local_connection() {
                                 }
                             };
                             units(&selected.data.session_id) == id
-                                && units(&selected.data.model.id) == name
+                                && selected
+                                    .data
+                                    .model
+                                    .as_ref()
+                                    .is_some_and(|model| units(&model.id) == name)
                         })
                 };
                 if observed(&v5::PublicEvent::full_name())
@@ -1679,6 +1683,80 @@ async fn switching_models_keeps_live_subscriptions_and_the_local_connection() {
 }
 
 #[compio::test]
+async fn switching_without_a_model_returns_the_session_to_auto_durably() {
+    let fixture = fixture("http://127.0.0.1:1").await;
+    let id = fixture.root.clone();
+    let (server, mut client) = open(&fixture).await;
+    for model in [
+        Some(v5::ModelRef {
+            provider_id: text("fixture"),
+            id: text("code"),
+            variant: None,
+            profile: None,
+        }),
+        None,
+        None,
+    ] {
+        let expected = model.is_some();
+        let _: v5::SessionSwitchModelResult = ask(
+            &mut client,
+            "session.switchModel",
+            scope(&id),
+            v5::SessionSwitchModelRequest {
+                params: v5::SessionSwitchModelRequestParams {
+                    session_id: text(&id),
+                },
+                payload: v5::SessionSwitchModelRequestPayload { model },
+            },
+        )
+        .await;
+        let stored = world().core.sessions.get(&sid(&id)).unwrap().unwrap();
+        assert_eq!(stored.model.is_some(), expected);
+    }
+    let selections = world()
+        .core
+        .sessions
+        .log(&sid(&id), None, 512)
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|entry| entry.event.0.event_type.as_str() == Some("session.model.selected"))
+        .map(|entry| entry.event.0.data.encode())
+        .collect::<Vec<_>>();
+    for data in &selections {
+        let JsonValue::Object(data) = data else {
+            panic!("model selection data is not an object")
+        };
+        assert!(data.get(&"sessionID".into()).is_some());
+        ycoding_core::ycoding_schema::model::Ref::decode(
+            data.get(&"model".into())
+                .expect("0.4.2 requires a model on every selection"),
+        )
+        .unwrap();
+    }
+    let Some(JsonValue::Object(automatic)) = selections.last() else {
+        panic!("model selection data is not an object")
+    };
+    assert!(automatic.get(&"automatic".into()).is_some());
+    server.shutdown().await.unwrap();
+
+    let (restarted, mut reconnected) = open(&fixture).await;
+    let session: v5::SessionGetResult = ask(
+        &mut reconnected,
+        "session.get",
+        scope(&id),
+        v5::SessionGetRequest {
+            params: v5::SessionGetRequestParams {
+                session_id: text(&id),
+            },
+        },
+    )
+    .await;
+    assert!(session.data.model.is_none());
+    restarted.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn switch_and_command_failures_preserve_categories_messages_and_prior_selection() {
     let fixture = fixture("http://127.0.0.1:1").await;
     let id = fixture.root.clone();
@@ -1692,12 +1770,12 @@ async fn switch_and_command_failures_preserve_categories_messages_and_prior_sele
                 session_id: text(&id),
             },
             payload: v5::SessionSwitchModelRequestPayload {
-                model: v5::ModelRef {
+                model: Some(v5::ModelRef {
                     provider_id: text("fixture"),
                     id: text("code"),
                     variant: None,
                     profile: None,
-                },
+                }),
             },
         },
     )
@@ -1743,7 +1821,7 @@ async fn switch_and_command_failures_preserve_categories_messages_and_prior_sele
                     session_id: text(&id),
                 },
                 payload: v5::SessionSwitchModelRequestPayload {
-                    model: model.clone(),
+                    model: Some(model.clone()),
                 },
             },
         )
@@ -1828,7 +1906,7 @@ async fn compact_switch_move_and_subagent_launch_use_backend_owners_over_socket(
                 session_id: text(&id),
             },
             payload: v5::SessionSwitchModelRequestPayload {
-                model: model("code"),
+                model: Some(model("code")),
             },
         },
     )
@@ -1854,7 +1932,7 @@ async fn compact_switch_move_and_subagent_launch_use_backend_owners_over_socket(
                 session_id: text(&id),
             },
             payload: v5::SessionSwitchModelRequestPayload {
-                model: model("tiny"),
+                model: Some(model("tiny")),
             },
         },
     )
@@ -1873,7 +1951,7 @@ async fn compact_switch_move_and_subagent_launch_use_backend_owners_over_socket(
                 session_id: text(&id),
             },
             payload: v5::SessionSwitchModelRequestPayload {
-                model: model("missing"),
+                model: Some(model("missing")),
             },
         },
     )

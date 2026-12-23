@@ -61,7 +61,7 @@ async function world() {
   const state = { coordinator: true, pushThrows: false }
   const store = (accountID: string): PushStore => ({ list: async () => (accounts.get(accountID) ?? []).flatMap((id) => receivers.get(id)?.subscription ?? []),
     upsert: async () => true, renew: async () => "missing", remove: async () => undefined, claimTest: async () => ({ status: "missing" }),
-    recordFailure: async () => undefined, recordSuccess: async () => undefined })
+    recordFailure: async () => undefined, describe: async () => [], recordSuccess: async () => undefined })
   const fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(input, init)
     const browser = request.url.split("/").at(-1) ?? ""

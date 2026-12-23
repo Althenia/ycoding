@@ -3,6 +3,7 @@ pub mod decision_context;
 pub mod decisions;
 mod error;
 pub mod instructions;
+pub mod recipients;
 pub mod runtime;
 mod service;
 

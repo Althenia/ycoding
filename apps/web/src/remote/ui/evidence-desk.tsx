@@ -1,4 +1,7 @@
 import { For, Show, createMemo, createSignal, onMount, type JSX } from "solid-js"
+import { Markdown } from "./markdown"
+import { answerProse } from "./intelligent/answer"
+import { AtelierStream } from "@ycoding-ai/remote/atelier"
 import { Icon } from "../../ui/icon"
 import { Modal } from "../../ui/modal"
 import { useRemote } from "../context"
@@ -15,10 +18,20 @@ const title = (item: EvidenceItem) => resultComponent(item)?.title ?? item.node.
 const stateWord = (item: EvidenceItem) => item.status === "unknown" ? "Unknown" : item.node.state === "done" ? "Done" : item.node.state === "failed" ? "Failed" : item.node.state
 const action = "button button--small button--ghost"
 
-function Reading(props: { readonly desk: EvidenceContextValue; readonly item: EvidenceItem; readonly label: string; readonly stale: boolean }) {
+export function EvidenceReading(props: { readonly desk: Pick<EvidenceContextValue, "marked" | "mark">; readonly item: EvidenceItem; readonly label: string; readonly stale: boolean }) {
   const item = () => props.item
   const pick = () => props.desk.marked(item()).pick
   const component = createMemo(() => resultComponent(item()))
+  const printed = () => {
+    const answer = item().answer
+    return answer ? answerProse(answer.text) : item().output
+  }
+  const viewable = () => {
+    const answer = item().answer
+    if (!answer?.text.includes("```ycoding-ui")) return answer
+    const compiled = AtelierStream.compile(answer.text)
+    return compiled.blocks.length || compiled.legacy.length ? answer : undefined
+  }
   const meta = () => {
     const start = item().started
     const end = item().completed
@@ -31,7 +44,9 @@ function Reading(props: { readonly desk: EvidenceContextValue; readonly item: Ev
     <Show when={props.stale}><p role="status" class="evidence-caution">This revision changed or left the loaded history. The original is shown for reference only.</p></Show>
     <Show when={item().preview}><code class="evidence-reading__command">{item().preview}</code></Show>
     <Show when={item().error}><p class="evidence-caution">{item().error}</p></Show>
-    <Show when={component()} fallback={<Show when={item().output ?? item().node.summary}>{text => <p class="evidence-reading__text">{text()}</p>}</Show>}>
+    <Show when={component()} fallback={<Show when={viewable()} fallback={<Show when={printed() ?? item().node.summary}>{text => <p class="evidence-reading__text">{text()}</p>}</Show>}>
+      {answer => <div class="evidence-reading__answer"><Markdown text={answer().text} assistant={{ messageID: answer().messageID, ordinal: answer().ordinal }} /></div>}
+    </Show>}>
       {result => <NativeContent item={result()} initialRows={pick()?.rows} initialLine={!pick()?.file ? pick()?.line : undefined}
         lineActive={!!pick()?.line && !pick()?.file}
         onRows={rows => props.desk.mark(item(), { componentID: item().pick?.componentID, rows })}
@@ -98,8 +113,8 @@ export function EvidenceDesk(props: { readonly desk: EvidenceContextValue; reado
     <div class="evidence-desk__body" data-linked={!other() && item().files.length && !choosing() ? "" : undefined}>
       <Show when={remote.state().live?.status === "recovering"}><p role="status" class="evidence-caution">Reconnecting · showing the last recorded evidence.</p></Show>
       <div class="evidence-desk__readings">
-        <Show when={item()} keyed>{entry => <Reading desk={desk} item={entry} label={other() ? "Selected" : entry.node.check ? "Test run" : entry.node.kind} stale={!desk.current(entry)} />}</Show>
-        <Show when={other()} keyed>{entry => <Reading desk={desk} item={entry} label="Comparison" stale={!desk.current(entry)} />}</Show>
+        <Show when={item()} keyed>{entry => <EvidenceReading desk={desk} item={entry} label={other() ? "Selected" : entry.node.check ? "Test run" : entry.node.kind} stale={!desk.current(entry)} />}</Show>
+        <Show when={other()} keyed>{entry => <EvidenceReading desk={desk} item={entry} label="Comparison" stale={!desk.current(entry)} />}</Show>
       </div>
       <div class="evidence-actions">
         <Show when={!other() && desk.previous()}>{before => <button type="button" class="button button--secondary button--small" aria-label="Compare prior success" onClick={() => compare(before())}><Icon name="diff" size={16} />Compare prior success</button>}</Show>

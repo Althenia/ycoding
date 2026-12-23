@@ -247,8 +247,8 @@ fn default_views_are_prepared_before_any_client_opens_them() {
     assert!(ready.breakdown.is_none());
     assert_eq!(
         queued.load(Ordering::SeqCst),
-        0,
-        "an unrefreshed dashboard read must not queue an optional report"
+        1,
+        "a report that was never prepared is queued by its first read"
     );
     let custom_refresh = domain::Input {
         refresh: Some(true),

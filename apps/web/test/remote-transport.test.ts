@@ -420,7 +420,7 @@ describe("remote transport integration", () => {
     }
   })
 
-  test("bounds in-flight requests and refuses further work without sending it", async () => {
+  test("bounds in-flight and waiting requests and refuses further work without sending it", async () => {
     const relay = await startRelayDouble({ handler: () => "silent" })
     const transport = createRemoteTransport({
       ...noResend,
@@ -433,10 +433,12 @@ describe("remote transport integration", () => {
       transport.connect()
       await waitFor(() => transport.status().kind === "open")
       const first = transport.request("session.list")
-      const second = await transport.request("session.list")
-      expect(second).toEqual({ status: "unavailable", reason: "in-flight-limit" })
+      const second = transport.request("session.list", { timeoutMs: 100 })
+      expect(await transport.request("session.list")).toEqual({ status: "unavailable", reason: "in-flight-limit" })
       await waitFor(() => relay.requests.length === 1)
+      expect(await second).toMatchObject({ status: "failed", error: { code: "timeout" } })
       await first
+      expect(relay.requests).toHaveLength(1)
     } finally {
       transport.close()
       await relay.stop()

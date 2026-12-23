@@ -237,7 +237,11 @@ async fn project_controls_stop_and_restart_only_affected_roster_members_and_isol
                         .insert(child.to_owned(), "cancelled".to_owned());
                     json!({"data": task_json(child, root, "Build worker", "cancelled", 100)})
                 }
-                "session.subagent.resume" => {
+                "session.subagent.message" => {
+                    assert_eq!(
+                        request_json(&request)["payload"]["text"],
+                        "Restart the task."
+                    );
                     let root = scope_session.expect("session scope");
                     assert_ne!(root, "ses_y", "sibling project root must not be mutated");
                     let data = request_json(&request);
@@ -426,7 +430,7 @@ async fn project_controls_reject_stale_revision_and_truncated_shell_list_without
                     }
                 }
                 "session.subagent.cancel"
-                | "session.subagent.resume"
+                | "session.subagent.message"
                 | "session.team.shell.control" => {
                     mutations.fetch_add(1, Ordering::SeqCst);
                     json!({})
@@ -457,8 +461,10 @@ async fn project_controls_reject_stale_revision_and_truncated_shell_list_without
         assert!(outcome.is_err(), "case {case} must fail closed");
         if case == 2 {
             assert!(
-                outcome.unwrap_err().contains("incomplete"),
-                "truncated shell list must report incomplete inventory"
+                outcome
+                    .unwrap_err()
+                    .contains("Project shell list was truncated"),
+                "a truncated shell list must be named as the cause"
             );
         }
     }

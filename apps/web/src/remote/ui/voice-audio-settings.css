@@ -66,6 +66,7 @@
 @media (min-width: 611px) and (min-height: 700px) {
   .voice-lab__frame[data-tab="persona"] { height: 653px; }
   .voice-lab__frame[data-tab="sounds"] { height: 625px; }
+  .voice-lab__frame:is([data-tab="persona"], [data-tab="sounds"]) .voice-lab__foot { max-block-size: 45%; }
 }
 .voice-lab::backdrop { background: #160e2266; backdrop-filter: blur(19px) saturate(115%); -webkit-backdrop-filter: blur(19px) saturate(115%); }
 .voice-lab__scroll { display: contents; }

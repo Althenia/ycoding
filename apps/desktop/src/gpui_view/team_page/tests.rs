@@ -711,3 +711,49 @@ fn team_machine_disclosure_keeps_one_runtime_and_drops_out_of_scope_project_acti
     assert!(cx.debug_bounds("tree-agent-detail-ses_owner").is_some());
     assert!(sent.borrow().is_empty());
 }
+
+fn across_folders() -> Workspace {
+    let mut input = workspace(8, Rc::new(RefCell::new(Vec::new())));
+    let mut row = input.state.chat.session.clone().unwrap();
+    row.id = "ses_other".into();
+    row.directory = Some("/docs".into());
+    input.state.sessions = Read::Ready(ui::AtRevision {
+        revision: 7,
+        value: ui::SessionPage {
+            items: vec![row],
+            next: None,
+        },
+    });
+    input
+}
+
+#[gpui::test]
+fn team_project_filter_offers_the_folders_of_agents_and_shells(cx: &mut gpui::TestAppContext) {
+    let input = across_folders();
+    let (_view, cx) = cx.add_window_view(move |_, _| input);
+    cx.simulate_resize(gpui::size(px(1363.), px(936.)));
+    assert!(cx.debug_bounds("team-filter-project-all").is_some());
+    click(cx, "team-filter-project-dir:/docs");
+    assert!(cx.debug_bounds("tree-agent-detail-ses_other").is_some());
+    assert!(cx.debug_bounds("tree-agent-detail-ses_owner").is_none());
+    assert!(cx.debug_bounds("shell-open-output-sh_build").is_none());
+    click(cx, "team-filter-project-dir:/repo");
+    assert!(cx.debug_bounds("tree-agent-detail-ses_other").is_none());
+    assert!(cx.debug_bounds("tree-agent-detail-ses_owner").is_some());
+    assert!(cx.debug_bounds("shell-open-output-sh_build").is_some());
+}
+
+#[gpui::test]
+fn team_project_and_state_filters_combine_and_an_empty_result_names_its_cause(
+    cx: &mut gpui::TestAppContext,
+) {
+    let input = across_folders();
+    let (_view, cx) = cx.add_window_view(move |_, _| input);
+    cx.simulate_resize(gpui::size(px(1363.), px(936.)));
+    click(cx, "team-filter-project-dir:/docs");
+    click(cx, "team-ops-views-shells");
+    assert!(cx.debug_bounds("team-empty-project").is_some());
+    click(cx, "team-empty-clear");
+    assert!(cx.debug_bounds("team-empty-project").is_none());
+    assert!(cx.debug_bounds("shell-open-output-sh_build").is_some());
+}

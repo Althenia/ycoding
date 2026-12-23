@@ -9,7 +9,7 @@ test("permission event and snapshot retain display metadata and save without exe
   const live = applySessionEvent(createSessionView("ses_a"), { type: "permission.asked", data: request }, 1).requests[0]
   const snapshot = readPermissionRequests({ data: [request] }, 1)[0]
   for (const projected of [live, snapshot]) {
-    expect(projected).toEqual({ kind: "permission", id: request.id, action, resources: request.resources, save: request.save,
+    expect(projected).toEqual({ kind: "permission", id: request.id, sessionID: "ses_a", action, resources: request.resources, save: request.save,
       metadata: { connector: "connector-42", connectorLabel: "Work Calendar", tool: "list_events", requireHuman: true }, askedAt: 1 })
   }
   expect(applySessionEvent({ ...createSessionView("ses_a"), requests: [live!] }, { type: "permission.replied", data: { requestID: "per_calendar", reply: "once" } }, 2).requests).toEqual([])

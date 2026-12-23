@@ -49,6 +49,7 @@ Any invalid `guardrails` value becomes `{ "enabled": true }` with default limits
 With `ycoding-runtime serve --meeting`, each Location reads its own optional `participant.json` and private `attendee.token` beside tab-capture settings. `participant.json` live overrides inherit the selected `meeting.<provider>` block from `ycoding.json` when omitted, while Meeting live cloud transcription defaults to `google` / `gemini-4-live-translate` (seeded from `meeting.google`, also supporting `openai` / `gpt-live-1.1`) with local Hugging Face Whisper as an explicit opt-in. Live voice uses an API-key profile in the credential service. These files are outside project configuration.[^config-doc]
 
 In terminal Focus and Timeline, `panel_sessions` (F6) toggles Sessions, `panel_evidence` (F7) toggles Changes or Inspector, and `panel_menu` (F8) toggles the Panels menu.[^config-doc]
+Terminal shortcuts are edited from Help or from **Keyboard shortcuts** in Settings, and changes are written to `keybinds.<command>` in `cli.json` and apply at once. A conflicting or prompt-shadowing stroke is refused with its reason, and the Stop bindings cannot be left without a working key.[^config-doc]
 
 A configured slash name can include a colon. `/dev:xxxx build docs` passes `build docs` to `dev:xxxx`.[^config-doc]
 
@@ -78,7 +79,7 @@ The YCoding `harness` runtime object configures recursive harness adaptation, an
 
 ## Remote Access and Autonomy
 
-Remote access is a runtime connector that `ycoding remote` (`enroll`, `connect`, `disconnect`, `status`, `sessions`), the TUI command palette's Remote connection toggle, or the `remote.get` and `remote.set` operations control, and enabling it grants the signed-in owner access to every existing and future Session on that backend.[^config-doc]
+Remote access is a runtime connector that `ycoding remote` (`enroll`, `connect`, `disconnect`, `status`, `sessions`), the TUI command palette's Remote connection toggle, or the `remote.get` and `remote.set` operations control, and enabling it grants the signed-in owner access to every existing and future Session on that backend.[^config-doc] The TUI's Settings search also finds Account & devices, Sign in, Workspace invitation and Pair a device; account and device lists, enrollment codes and invitation acceptance stay with the signed-in browser.
 Permissions, guardrails and answers are independent autonomy categories, each set to `manual`, `approve_for_me` or `auto`, alongside root-family execution mode (`sandboxed` default or `full_access`).[^config-doc]
 Plain `/sandbox` toggles the current root family. In the Project’s Master Session, the local TUI accepts `/sandbox members full_access` or `/sandbox members sandboxed` for the current roster only. These commands set no default for future members.[^config-doc]
 The `session_control` permission uses `get`, `todos`, `rename`, `pin` or `unpin` as its resource. The `goal` permission uses `set` for initial creation. Neither tool changes autonomy modes.[^config-doc]

@@ -853,6 +853,7 @@ enum HelperMain {
             }
             dispatchMain()
         }
+        UserDefaults.standard.set(true, forKey: "ScreenHighlightsSupported")
         if arguments.first == "--shortcut-agent" {
             guard arguments.count == 1 else { _exit(64) }
             ShortcutAgent.run()

@@ -40,6 +40,13 @@ pub fn record(
             .get_or_insert_with(Default::default)
             .insert("ycoding.contextUsed".into(), used.0.clone());
     }
+    if event.event_type.as_str() == Some("session.model.selected")
+        && let Some(automatic) = data.opt("automatic")
+    {
+        metadata
+            .get_or_insert_with(Default::default)
+            .insert("ycoding.automaticModel".into(), automatic.0.clone());
+    }
     let seq = u64::try_from(entry.seq).map_err(|_| Unrepresentable("event seq"))?;
     let version = u32::try_from(entry.version).map_err(|_| Unrepresentable("event version"))?;
     let expected = match event.event_type.as_str() {
@@ -144,7 +151,7 @@ pub fn record(
             SessionLogItemValue3,
             v5::SessionLogItemValue3Data {
                 session_id: text(data, "sessionID")?,
-                model: message::model_ref(data.field("model")?)?
+                model: Some(message::model_ref(data.field("model")?)?)
             }
         ),
         Some("session.daybreak.set") => item!(

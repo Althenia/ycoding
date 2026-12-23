@@ -558,6 +558,20 @@ async fn long_lived_sessions_carry_more_than_one_moq_net_group_of_objects() {
 mod latency;
 
 #[compio::test]
+async fn a_dropped_carrier_sends_a_local_fault_close_to_its_peer() {
+    let (initiator, mut responder) = websocket_pair(limits::CLIENT_FRAME_BYTES).await;
+    drop(initiator);
+    let incoming = next(&mut responder).await;
+    assert!(
+        matches!(
+            &incoming,
+            Incoming::Closed { code: Some(1011), reason } if reason == "local_fault"
+        ),
+        "unexpected {incoming:?}"
+    );
+}
+
+#[compio::test]
 async fn stalled_bulk_consumer_can_send_control_after_a_cancelled_receive() {
     let (mut sender, mut slow) = websocket_pair(limits::CLIENT_FRAME_BYTES).await;
     {

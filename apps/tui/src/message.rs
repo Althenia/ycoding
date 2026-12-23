@@ -2051,6 +2051,7 @@ struct Frame<'a> {
     fill: Option<Color>,
     clipped: bool,
     diff_preference: Option<bool>,
+    compact: bool,
 }
 
 impl Frame<'_> {
@@ -2085,6 +2086,13 @@ impl Frame<'_> {
     }
 
     fn blank(&mut self) {
+        let doubled = self
+            .lines
+            .last()
+            .is_some_and(|line| line.text.trim().is_empty());
+        if self.compact && (self.fill.is_some() || doubled) {
+            return;
+        }
         let canvas = self.canvas();
         self.lines.push(canvas.line());
     }
@@ -2232,6 +2240,13 @@ pub(crate) fn receipt(app: &App, message: &Value, now: u64, still: bool) -> Rece
         && message["time"]["consumed"].is_null()
     {
         use crate::session::{Delivery, SendState};
+        if app.send_refused(receipt) {
+            return Receipt {
+                label: "Not sent".into(),
+                color: SUBDUED,
+                retry: app.can_retry_send(),
+            };
+        }
         let label = match receipt.state {
             SendState::Sent if receipt.delivery() == Delivery::Queue => "✓ Queued",
             SendState::Sent => "✓",
@@ -2282,6 +2297,7 @@ pub(crate) fn dot_assistant(
         fill: None,
         clipped: false,
         diff_preference: None,
+        compact: false,
     };
     if text.trim().is_empty() {
         return frame.lines;
@@ -2320,6 +2336,7 @@ pub(crate) fn dot_activity(
         fill: None,
         clipped: false,
         diff_preference: None,
+        compact: false,
     };
     let mut text = glyphs(label, TEXT, false);
     if !detail.is_empty() {
@@ -2373,6 +2390,7 @@ pub(crate) fn user_as(
         fill: None,
         clipped: false,
         diff_preference: None,
+        compact: false,
     };
     if text.trim().is_empty() && files.is_empty() {
         return frame.lines;
@@ -5037,6 +5055,7 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
         fill: None,
         clipped: !context.app.settings.diff_wrap(),
         diff_preference: context.app.settings.diff_viewer().2,
+        compact: context.app.settings.compact(),
     };
     let mut rows: Vec<Row> = Vec::new();
     let mut texts = 0;
@@ -5454,6 +5473,7 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
         fill: None,
         clipped: !context.app.settings.diff_wrap(),
         diff_preference: context.app.settings.diff_viewer().2,
+        compact: context.app.settings.compact(),
     };
     let kind = field(message, "type").unwrap_or_default();
     if matches!(kind, "system" | "synthetic") && internal(message) {
@@ -6183,6 +6203,7 @@ mod tests {
                 fill: None,
                 clipped: false,
                 diff_preference: None,
+                compact: false,
             };
             super::tool(&mut frame, &part, "");
             super::tool_details(&mut frame, &part, 0);
@@ -6235,6 +6256,7 @@ mod tests {
             fill: None,
             clipped: false,
             diff_preference: None,
+            compact: false,
         };
         super::explored(&mut frame, &[&read], false, None);
         super::tool(&mut frame, &execute, "");
@@ -6295,6 +6317,7 @@ mod tests {
             fill: None,
             clipped: false,
             diff_preference: None,
+            compact: false,
         };
         super::thought(&mut frame, &parts, &message, "r");
         assert!(
@@ -6345,6 +6368,7 @@ mod tests {
             fill: None,
             clipped: false,
             diff_preference: None,
+            compact: false,
         };
         super::explored(&mut group, &[&first, &second], true, None);
         assert!(

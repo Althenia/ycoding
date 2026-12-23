@@ -252,7 +252,8 @@ enum PriorityMode { INTERACTIVE = 1; BACKGROUND = 2; }
 message Priority { optional string client_id = 1; required PriorityMode mode = 2; }
 message InventoryInvalidated {}
 enum AttentionNeed { PERMISSION = 1; QUESTION = 2; REVIEW = 3; FAILED = 4; BLOCKED = 5; }
-message AttentionDetail { required string session_id = 1; optional LosslessString title = 2; optional AttentionNeed need = 3; repeated string coordinator_session_ids = 4; }
+message NoticeAudience { required bool muted = 1; repeated string excluded_subscription_ids = 2; }
+message AttentionDetail { required string session_id = 1; optional LosslessString title = 2; optional AttentionNeed need = 3; repeated string coordinator_session_ids = 4; optional NoticeAudience audience = 5; }
 message AttentionList { repeated AttentionDetail items = 1; }
 message Status {
   repeated string running = 1;
@@ -269,6 +270,7 @@ message Completion {
   required string session_id = 4;
   optional LosslessString title = 5;
   repeated string coordinator_session_ids = 6;
+  optional NoticeAudience audience = 7;
 }
 message Completions { repeated Completion items = 1; required bool more = 2; }
 message Blocked { required string session_id = 1; optional LosslessString title = 2; repeated string coordinator_session_ids = 3; }

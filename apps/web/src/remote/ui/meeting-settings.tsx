@@ -13,6 +13,8 @@ import {
   type MeetingPreferences,
   type MeetingSource,
 } from "../meeting"
+import { SegmentedControl, SettingsGroup, SettingsLink, SettingsRow } from "./settings-rows"
+import { SwitchControl } from "./switch-control"
 import "./meeting.css"
 
 export type MeetingSettingsPanelProps = {
@@ -174,7 +176,7 @@ function openMeetingScreen(detail: number): void {
   window.dispatchEvent(new CustomEvent("ycoding-navigate", { detail }))
 }
 
-export function MeetingDefaults() {
+export function MeetingDefaults(props: { readonly registerReset?: (handler: (() => void) | undefined) => void } = {}) {
   const [value, setValue] = createSignal(readMeetingPreferences(MEETING_PREFERENCES_KEY))
   const [persisted, setPersisted] = createSignal<boolean | undefined>()
 
@@ -205,14 +207,29 @@ export function MeetingDefaults() {
     setPersisted(resetStoredMeetingPreferences())
   }
 
-  return (
-    <MeetingSettingsPanel
-      value={value()}
-      onChange={apply}
-      onReset={reset}
-      onOpenMeetings={() => openMeetingScreen(23)}
-      onOpenTranslation={() => openMeetingScreen(113)}
-      scopeNote={persisted() === false ? "Could not save on this device. Changes apply for this session only." : undefined}
-    />
-  )
+  props.registerReset?.(reset)
+  onCleanup(() => props.registerReset?.(undefined))
+
+  return <>
+    <SettingsGroup id="meeting-defaults-heading" title="Recording defaults">
+      <SettingsRow label="Audio source" hint="Applies to your next meeting.">
+        <SegmentedControl label="Audio source" value={value().source} options={sourceChoices} onChange={(source) => apply({ ...value(), source })} />
+      </SettingsRow>
+      <SettingsRow label="Include my microphone" hint="Start with your microphone included.">
+        <SwitchControl label="Include my microphone" checked={value().includeMic} onToggle={() => apply({ ...value(), includeMic: !value().includeMic })} />
+      </SettingsRow>
+      <SettingsRow label="Transcript language">
+        <select aria-label="Transcript language" value={value().language} onChange={(event) => apply({ ...value(), language: event.currentTarget.value === "th" ? "th" : "en" })}>
+          {languageChoices.map((choice) => <option value={choice.value} selected={value().language === choice.value}>{choice.label}</option>)}
+        </select>
+      </SettingsRow>
+      <SettingsRow label="Follow latest speech">
+        <SwitchControl label="Follow latest speech" checked={value().followLive} onToggle={() => apply({ ...value(), followLive: !value().followLive })} />
+      </SettingsRow>
+    </SettingsGroup>
+    <SettingsGroup id="meeting-history-heading" title="History">
+      <SettingsLink label="Meetings" hint="Start a meeting or reopen a recap." onOpen={() => openMeetingScreen(23)} />
+    </SettingsGroup>
+    <p class="preferences__notice" role="status">{persisted() === false ? "Could not save on this device. Changes apply for this session only." : "Saved in this browser and sent with your next meeting join."}</p>
+  </>
 }

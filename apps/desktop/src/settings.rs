@@ -417,8 +417,8 @@ mod tests {
 
 use crate::{
     ui::{
-        AtRevision, BackendSettings, BackendSettingsChange, KeepAwake, LatencySample, ModelSource,
-        Read, SavedPermission,
+        AtRevision, BackendSettings, BackendSettingsChange, IntegrationSwitches, KeepAwake,
+        LatencySample, ModelSource, Read, SavedPermission,
     },
     workspace::{
         INVALID_DATA, Lease, Source, Workspace, WorkspaceError, array, field, location_request,
@@ -506,7 +506,9 @@ async fn read_saved_permissions(
     lease: &Lease,
     source: &ModelSource,
 ) -> Result<(ycoding_protocol::v5::scope::Target, Vec<SavedPermission>), WorkspaceError> {
-    let (directory, placement) = workspace.source_at(lease, &local_source(source)).await?;
+    let (directory, placement) = workspace
+        .read_source_at(lease, &local_source(source))
+        .await?;
     let (scope, location) = location_request(&directory, placement.as_deref());
     let mut project = None;
     if let Some(placement) = placement {
@@ -570,15 +572,32 @@ pub(crate) async fn backend(
             .await
             .map(|(_, rules)| rules)
     };
-    let (keep_awake, quota_refresh, telemetry, saved_permissions, monitoring) = futures_util::join!(
-        workspace.read(&lease, "keepAwake.get", machine(), json!({})),
+    let timed_keep_awake = async {
+        let sent = std::time::Instant::now();
+        let reply = workspace
+            .read(&lease, "keepAwake.get", machine(), json!({}))
+            .await;
+        let elapsed = u64::try_from(sent.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let round_trip = reply.is_ok().then_some(elapsed);
+        (reply, round_trip)
+    };
+    let (
+        (keep_awake, round_trip_ms),
+        quota_refresh,
+        telemetry,
+        saved_permissions,
+        monitoring,
+        integration,
+    ) = futures_util::join!(
+        timed_keep_awake,
         crate::quota_interval::read(workspace, &lease),
         workspace.read(&lease, "telemetry.consent.get", machine(), json!({})),
         permissions,
         crate::runtime::timeout(
             TELEMETRY_READ_TIMEOUT,
             workspace.read(&lease, "monitoring.get", machine(), json!({}))
-        )
+        ),
+        workspace.read(&lease, "integration.switches.get", global(), json!({}))
     );
     let keep_awake = keep_awake.and_then(|reply| awake(field(&reply, "data")?));
     let telemetry = telemetry.and_then(|reply| consent(field(&reply, "data")?));
@@ -606,7 +625,9 @@ pub(crate) async fn backend(
         revision,
         value: BackendSettings {
             source,
+            round_trip_ms,
             keep_awake: read(keep_awake),
+            switches: read(integration.and_then(|reply| switches(field(&reply, "data")?))),
             quota_refresh: read(quota_refresh),
             telemetry: read(telemetry),
             samples,
@@ -621,6 +642,21 @@ pub(crate) async fn backend(
     })
 }
 
+fn global() -> ycoding_protocol::v5::scope::Target {
+    ycoding_protocol::v5::scope::Target::Global(Default::default())
+}
+
+fn switches(value: &serde_json::Value) -> Result<IntegrationSwitches, WorkspaceError> {
+    value["plugins"]
+        .as_bool()
+        .zip(value["mcpServers"].as_bool())
+        .map(|(plugins, mcp_servers)| IntegrationSwitches {
+            plugins,
+            mcp_servers,
+        })
+        .ok_or(WorkspaceError::Read("The switches could not be read."))
+}
+
 pub fn allows_backend_change(settings: &BackendSettings, change: &BackendSettingsChange) -> bool {
     match change {
         BackendSettingsChange::KeepAwake(enabled) => matches!(&settings.keep_awake,
@@ -629,6 +665,10 @@ pub fn allows_backend_change(settings: &BackendSettings, change: &BackendSetting
             Read::Ready(current) if current != Some(*enabled)),
         BackendSettingsChange::RemovePermission(id) => matches!(&settings.saved_permissions,
             Read::Ready(rules) if rules.iter().any(|rule| &rule.id == id)),
+        BackendSettingsChange::Plugins(enabled) => matches!(settings.switches,
+            Read::Ready(current) if current.plugins != *enabled),
+        BackendSettingsChange::McpServers(enabled) => matches!(settings.switches,
+            Read::Ready(current) if current.mcp_servers != *enabled),
         BackendSettingsChange::QuotaRefreshInterval(seconds) => {
             crate::quota_interval::allows_local_change(
                 Some(crate::ui::Mode::Own),
@@ -647,6 +687,34 @@ pub(crate) async fn apply_backend_change(
 ) -> Result<(), WorkspaceError> {
     let lease = workspace.lease(Some(revision), true)?;
     match change {
+        BackendSettingsChange::Plugins(enabled) => {
+            let result = workspace
+                .mutate(
+                    &lease,
+                    "integration.switches.set",
+                    global(),
+                    json!({"payload":{"plugins":enabled}}),
+                )
+                .await?;
+            let data = field(&result, "data").map_err(not_confirmed)?;
+            if data["plugins"].as_bool() != Some(enabled) {
+                return Err(WorkspaceError::NotConfirmed(SETTINGS_CHANGED));
+            }
+        }
+        BackendSettingsChange::McpServers(enabled) => {
+            let result = workspace
+                .mutate(
+                    &lease,
+                    "integration.switches.set",
+                    global(),
+                    json!({"payload":{"mcpServers":enabled}}),
+                )
+                .await?;
+            let data = field(&result, "data").map_err(not_confirmed)?;
+            if data["mcpServers"].as_bool() != Some(enabled) {
+                return Err(WorkspaceError::NotConfirmed(SETTINGS_CHANGED));
+            }
+        }
         BackendSettingsChange::KeepAwake(enabled) => {
             let result = workspace
                 .mutate(

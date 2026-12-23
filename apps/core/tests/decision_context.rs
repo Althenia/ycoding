@@ -482,6 +482,8 @@ fn request(session: &SessionId, id: &str) -> permission::Request {
         source: None,
         escalation: None,
         coordination_escalation: None,
+        root_session_id: None,
+        created: None,
     }
 }
 

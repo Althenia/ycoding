@@ -53,6 +53,26 @@ fn automatic(directory: &Path) -> bool {
     true
 }
 
+pub(crate) fn checks(directory: &Path) -> bool {
+    automatic(directory)
+}
+
+pub(crate) fn set_checks(directory: &Path, on: bool) -> Result<(), String> {
+    let file = ["ycoding.jsonc", "ycoding.json"]
+        .into_iter()
+        .map(|name| directory.join(name))
+        .find(|file| file.exists())
+        .unwrap_or_else(|| directory.join("ycoding.json"));
+    ycoding_jsonc::edit_file(
+        &file,
+        &[(
+            vec!["autoupdate".to_owned()],
+            ycoding_schema::JsonValue::Bool(on),
+        )],
+    )
+    .map(drop)
+}
+
 fn perform(confirmed: Option<String>, manual: bool) -> Task {
     compio::runtime::spawn_blocking(move || {
         if !manual

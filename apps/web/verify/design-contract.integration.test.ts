@@ -21,13 +21,17 @@ beforeAll(async () => {
   for (let attempt = 0; attempt < 60 && !(await ready()); attempt += 1) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start the design contract server")
   browser = await launchBrowser(browserPath, 1440, 900)
-})
+  const page = await browser.openPage()
+  await page.navigate(url(SITEMAP_PATHS[0]!))
+  await page.evaluate(`new Promise(resolve => { const check = () => document.querySelector("#main") ? resolve(true) : requestAnimationFrame(check); check() })`)
+  await page.close()
+}, 60_000)
 
 afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
-})
+}, 30_000)
 
 describe("web design contract inventory", () => {
   test("covers every current public route and named router entry", async () => {
@@ -112,6 +116,7 @@ describe("web design contract inventory", () => {
         const text = await page.evaluate(surface, decodeString)
         return scenario.expectedText.every(expected => text.includes(expected))
       }
+      await page.evaluate(`document.querySelectorAll('.preferences__more:not([open]) summary').forEach(node => node.click())`)
       for (let attempt = 0; attempt < 50 && !(await ready()); attempt += 1) await Bun.sleep(100)
       const visibleText = await page.evaluate(surface, decodeString)
       for (const expected of scenario.expectedText) {
@@ -293,7 +298,7 @@ describe("web design contract inventory", () => {
             const bodyBox = body.getBoundingClientRect()
             const bodyStyle = getComputedStyle(body)
             const inner = panel.querySelector('.preferences__inner').getBoundingClientRect()
-            const heading = panel.querySelector('.preferences__heading > h1').parentElement.getBoundingClientRect()
+            const heading = panel.querySelector('.preferences__heading').getBoundingClientRect()
             const sections = [...panel.querySelectorAll('.preferences__inner > .settings > .preferences__group')]
             const padLeft = parseFloat(bodyStyle.paddingLeft)
             const padRight = parseFloat(bodyStyle.paddingRight)

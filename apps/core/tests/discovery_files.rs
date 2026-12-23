@@ -115,7 +115,9 @@ fn markdown_agents_and_commands_obey_recursive_precedence_strict_fields_and_dire
     .unwrap();
     let review = agents.get(&"review".into()).unwrap();
     assert_eq!(review.description, Some("nearest".into()));
-    assert_eq!(review.system, Some("Nearest".into()));
+    let system = review.system.as_ref().unwrap().to_utf8().unwrap();
+    assert!(system.starts_with("# Own the requested outcome by default"));
+    assert!(system.ends_with("\n\nNearest"), "{system}");
     assert_eq!(review.mode, "primary".into());
     assert_eq!(
         review

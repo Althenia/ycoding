@@ -398,7 +398,7 @@ impl Service {
                 let versions = {
                     let snapshot = self.sessions.client.snapshot()?;
                     UsageStageFence::versions(&snapshot, USAGE_SOURCE_TABLES)
-                        .ok_or(Error::Rejected("Usage snapshot retired"))?
+                        .ok_or_else(|| usage_read::analytics_error(analytics::Error::Unavailable))?
                 };
                 handle
                     .publish_usage(build, versions)

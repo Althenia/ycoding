@@ -106,7 +106,7 @@ fn decode_quota_refresh(value: &Value) -> Result<QuotaRefreshInterval, String> {
     })
 }
 
-fn quota_refresh_footer(state: &State) -> String {
+pub(crate) fn quota_refresh_footer(state: &State) -> String {
     if state.quota_refresh_writing.is_some() {
         return "Saving…".into();
     }
@@ -154,6 +154,10 @@ impl Monitor {
 
     pub(crate) fn clear(&mut self) {
         self.samples.clear();
+    }
+
+    pub(crate) fn latest(&self) -> Option<&MonitorSample> {
+        self.samples.last()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -371,12 +375,19 @@ pub(crate) struct State {
     quota_refresh_writing: Option<u64>,
     pub quota_refresh: QuotaRefreshState,
     quota_refresh_error: Option<String>,
+    account_serial: u64,
+    pub(crate) backend: Option<String>,
     pub info: Info,
 }
 
 impl State {
     pub(crate) fn clear_browser_start_cancel(&mut self) {
         self.browser_start_cancel = None;
+    }
+
+    pub(crate) fn next_account_serial(&mut self) -> u64 {
+        self.account_serial = self.account_serial.wrapping_add(1);
+        self.account_serial
     }
 
     fn next_plugins_request(&mut self) -> Request {
@@ -390,14 +401,14 @@ impl State {
         Request::Plugins(self.plugins_serial)
     }
 
-    fn next_monitoring_request(&mut self) -> Request {
+    pub(crate) fn next_monitoring_request(&mut self) -> Request {
         self.monitoring_serial = self.monitoring_serial.wrapping_add(1);
         self.monitoring_pending = Some(self.monitoring_serial);
         self.monitoring_refresh_at = None;
         Request::Monitoring(self.monitoring_serial)
     }
 
-    fn next_quota_refresh_get(&mut self) -> Request {
+    pub(crate) fn next_quota_refresh_get(&mut self) -> Request {
         self.quota_refresh_serial = self.quota_refresh_serial.wrapping_add(1);
         if matches!(
             self.quota_refresh,
@@ -438,6 +449,8 @@ impl Default for State {
             quota_refresh_writing: None,
             quota_refresh: QuotaRefreshState::default(),
             quota_refresh_error: None,
+            account_serial: 0,
+            backend: crate::controls::backend::running(),
             info: Info::detect(),
         }
     }
@@ -459,8 +472,23 @@ impl RemoteState {
         matches!(response, Response::Remote(_, None, Ok(value)) if value == &self.status && self.read_failure.is_none() && !self.enabling)
     }
 
-    fn state(&self) -> &str {
+    pub(crate) fn state(&self) -> &str {
         wire::field(&self.status, "state").unwrap_or("off")
+    }
+
+    pub(crate) fn status(&self) -> &Value {
+        &self.status
+    }
+
+    pub(crate) fn read_failure(&self) -> Option<&str> {
+        self.read_failure.as_deref()
+    }
+
+    fn signed_out(&self) -> bool {
+        self.pending.is_none()
+            && self.state() == "off"
+            && self.status.is_object()
+            && !self.status["device"].is_object()
     }
 
     pub(crate) fn refresh(&mut self) -> Vec<Request> {
@@ -471,7 +499,7 @@ impl RemoteState {
         vec![Request::Remote(self.generation, None)]
     }
 
-    fn toggle(&mut self) -> Result<Request, String> {
+    pub(crate) fn toggle(&mut self) -> Result<Request, String> {
         if self.pending.is_none()
             && let Some(error) = &self.read_failure
         {
@@ -556,7 +584,6 @@ impl RemoteState {
 pub(crate) struct Info {
     pub version: String,
     pub channel: String,
-    pub bun: String,
     pub os: String,
     pub terminal: String,
     pub username: String,
@@ -582,7 +609,6 @@ impl Info {
         Self {
             version: crate::launch::VERSION.into(),
             channel: option_env!("YCODING_CHANNEL").unwrap_or("local").into(),
-            bun: "unknown".into(),
             os: describe_os(),
             terminal: format!("{program}{version}{multiplexer}"),
             username: "ycoding".into(),
@@ -648,6 +674,9 @@ pub(crate) enum Dialog {
     },
     Dots(Box<Dots>),
     Pair(Pair),
+    Account(Box<crate::account::Account>),
+    Controls(Box<crate::controls::Controls>),
+    Manage(crate::manage::Manage),
     IsolatedBrowser(IsolatedBrowser),
     Connect(Box<crate::connect::Connect>),
 }
@@ -1247,6 +1276,9 @@ pub(crate) enum Request {
     QuotaRefreshSet(u64, u32),
     Dots(u64, DotsOp),
     Server,
+    Account(crate::account::Enroll),
+    Controls(crate::controls::Job),
+    Devices(crate::manage::Job),
     Connect(crate::connect::Request),
 }
 
@@ -1265,6 +1297,9 @@ pub(crate) enum Response {
     QuotaRefresh(u64, Option<u32>, Result<QuotaRefreshInterval, String>),
     Dots(u64, Option<Result<Value, String>>, Result<Value, String>),
     Server(Result<Value, String>),
+    Account(u64, Result<Value, String>),
+    Controls(u64, crate::controls::Topic, Result<Value, String>),
+    Devices(crate::manage::Devices),
     Connect(crate::connect::Response),
 }
 
@@ -1276,6 +1311,39 @@ pub(crate) enum Next {
     Mcp,
     Voice,
     Office,
+    Shortcuts,
+    Browse(String),
+    Sandbox,
+    Command(crate::palette::Command),
+}
+
+pub(crate) fn quota_step(app: &mut App, direction: i32) -> Next {
+    if !app.online {
+        toast(
+            app,
+            Variant::Error,
+            Some("Quota refresh"),
+            "Connect to change the runtime quota refresh interval",
+            5000,
+        );
+        return Next::None;
+    }
+    if app.services.quota_refresh_writing.is_some() {
+        return Next::None;
+    }
+    match app.services.quota_refresh {
+        QuotaRefreshState::Ready(interval) => {
+            let next = next_quota_refresh_seconds(interval.seconds, direction);
+            if next == interval.seconds {
+                return Next::None;
+            }
+            Next::Requests(vec![app.services.next_quota_refresh_set(next)])
+        }
+        QuotaRefreshState::Unavailable | QuotaRefreshState::Failed(_) => {
+            Next::Requests(vec![app.services.next_quota_refresh_get()])
+        }
+        QuotaRefreshState::Loading => Next::None,
+    }
 }
 
 pub(crate) fn startup(app: &mut App) -> Vec<Request> {
@@ -1372,7 +1440,32 @@ pub(crate) fn open(app: &mut App, command: Command) -> Next {
             })),
             vec![Request::Connect(crate::connect::Request::Load)],
         ),
+        Command::Overview => {
+            let mut requests = app.services.remote.refresh();
+            requests.push(app.services.next_monitoring_request());
+            (
+                Dialog::Manage(crate::manage::Manage::new(crate::manage::View::Overview)),
+                requests,
+            )
+        }
+        Command::Machines => {
+            let mut manage = crate::manage::Manage::new(crate::manage::View::Machines);
+            let mut requests = app.services.remote.refresh();
+            requests.push(crate::manage::load(app, &mut manage));
+            (Dialog::Manage(manage), requests)
+        }
         Command::KeepAwake => return keep_awake(app),
+        Command::MeetingDefaults => {
+            return crate::controls::open(app, crate::controls::Start::Meetings);
+        }
+        Command::MachinePairing => {
+            return crate::controls::open(app, crate::controls::Start::Machine);
+        }
+        Command::Privacy => return crate::controls::open(app, crate::controls::Start::Privacy),
+        Command::StartSource => return crate::controls::open(app, crate::controls::Start::Source),
+        Command::RemoteToggle if app.services.remote.signed_out() => {
+            return crate::account::open(app, crate::account::Start::SignIn);
+        }
         Command::RemoteToggle => {
             return match app.services.remote.toggle() {
                 Ok(request) => Next::Requests(vec![request]),
@@ -2000,7 +2093,12 @@ enum SettingRow {
     QuotaRefresh,
     Voice,
     Office,
+    Shortcuts,
     OfficeReset,
+    Access(crate::account::Start),
+    Controls(crate::controls::Start),
+    Page(crate::pages::PageId),
+    Sandbox,
 }
 
 fn settings_items(app: &App, values: &Value, query: &str) -> (Vec<Item>, Vec<SettingRow>) {
@@ -2069,6 +2167,108 @@ fn settings_items(app: &App, values: &Value, query: &str) -> (Vec<Item>, Vec<Set
             .describe("Restore Office view, labels, follow, bubbles and quality defaults")
     });
     rows.push(SettingRow::OfficeReset);
+    items.push(Item {
+        keywords: "keyboard shortcuts keys bindings keybinds stop".into(),
+        ..item("Keyboard shortcuts")
+            .category("Input")
+            .footer("↵ Open")
+            .describe("Record, unbind and reset terminal shortcuts")
+    });
+    rows.push(SettingRow::Shortcuts);
+    for (title, keywords, description, start) in [
+        (
+            "Account & devices",
+            "profile registered devices offline revoked remote",
+            "This machine's enrollment and where your account lists devices",
+            crate::account::Start::Devices,
+        ),
+        (
+            "Sign in",
+            "login enroll device remote account",
+            "Enter a one-use code to enroll this machine",
+            crate::account::Start::SignIn,
+        ),
+        (
+            "Workspace invitation",
+            "invite accept decline issuer",
+            "Check an invitation link before accepting or declining",
+            crate::account::Start::Invitation,
+        ),
+        (
+            "Pair a device",
+            "pairing code qr enrollment",
+            "Where pairing codes are created and devices revoked",
+            crate::account::Start::Pairing,
+        ),
+    ] {
+        items.push(Item {
+            keywords: keywords.into(),
+            ..item(title)
+                .category("Access")
+                .footer("↵ Open")
+                .describe(description)
+        });
+        rows.push(SettingRow::Access(start));
+    }
+    for (title, keywords, description, start) in [
+        (
+            "Meeting defaults",
+            "audio source microphone transcript language follow recap",
+            "Source, microphone, language and follow for the next meeting",
+            crate::controls::Start::Meetings,
+        ),
+        (
+            "Machine & pairing",
+            "shared dedicated runtime keep awake wake remote revoke",
+            "Backend, wake policy, remote access and this device",
+            crate::controls::Start::Machine,
+        ),
+        (
+            "Privacy & permissions",
+            "accessibility screen recording grants saved decisions measurements",
+            "Device access, local measurements and saved decisions",
+            crate::controls::Start::Privacy,
+        ),
+        (
+            "Start YCoding",
+            "saved machine backend launch",
+            "Choose the machine or local backend used at start",
+            crate::controls::Start::Source,
+        ),
+    ] {
+        items.push(Item {
+            keywords: keywords.into(),
+            ..item(title)
+                .category("Setup")
+                .footer("↵ Open")
+                .describe(description)
+        });
+        rows.push(SettingRow::Controls(start));
+    }
+    for (title, id) in [
+        ("Appearance settings", crate::pages::PageId::Appearance),
+        ("Workspace settings", crate::pages::PageId::Workspace),
+        ("Models & providers", crate::pages::PageId::Models),
+        ("Agents & skills", crate::pages::PageId::Agents),
+        ("Integrations", crate::pages::PageId::Integrations),
+        ("App & diagnostics", crate::pages::PageId::App),
+    ] {
+        items.push(
+            item(title)
+                .category("Pages")
+                .footer("↵ Open")
+                .describe("Settings page with the page list and search"),
+        );
+        rows.push(SettingRow::Page(id));
+    }
+    items.push(Item {
+        keywords: "sandbox execution full access autonomy".into(),
+        ..item("Sandbox")
+            .category("Autonomy")
+            .footer(crate::chrome::execution_label(app.approval()))
+            .describe("Command execution mode; enter switches sandboxed and full access")
+    });
+    rows.push(SettingRow::Sandbox);
     (items, rows)
 }
 
@@ -2151,7 +2351,6 @@ fn status_items(app: &App) -> Vec<Item> {
             .describe(info.version.clone())
             .footer("Connected")
             .category("Runtime"),
-        item("Bun").footer(info.bun.clone()).category("Runtime"),
         Item {
             description: wire::field(&remote.status, "message").map(str::to_owned),
             ..item("Remote")
@@ -2819,34 +3018,6 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
                 ..spec("Settings", &items)
             };
             let focused = list.focused(&spec, size).map(|at| rows[at]);
-            let cycle_quota = |app: &mut App, direction: i32| -> Next {
-                if !app.online {
-                    toast(
-                        app,
-                        Variant::Error,
-                        Some("Quota refresh"),
-                        "Connect to change the runtime quota refresh interval",
-                        5000,
-                    );
-                    return Next::None;
-                }
-                if app.services.quota_refresh_writing.is_some() {
-                    return Next::None;
-                }
-                match app.services.quota_refresh {
-                    QuotaRefreshState::Ready(interval) => {
-                        let next = next_quota_refresh_seconds(interval.seconds, direction);
-                        if next == interval.seconds {
-                            return Next::None;
-                        }
-                        Next::Requests(vec![app.services.next_quota_refresh_set(next)])
-                    }
-                    QuotaRefreshState::Unavailable | QuotaRefreshState::Failed(_) => {
-                        Next::Requests(vec![app.services.next_quota_refresh_get()])
-                    }
-                    QuotaRefreshState::Loading => Next::None,
-                }
-            };
             match key {
                 Key::Left | Key::Right => {
                     let direction = if key == Key::Left { -1 } else { 1 };
@@ -2855,7 +3026,7 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
                             change(app, values, index, direction);
                             (true, Next::None)
                         }
-                        Some(SettingRow::QuotaRefresh) => (true, cycle_quota(app, direction)),
+                        Some(SettingRow::QuotaRefresh) => (true, quota_step(app, direction)),
                         _ => (true, Next::None),
                     };
                 }
@@ -2868,9 +3039,14 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
                         change(app, values, index, 1);
                         (true, Next::None)
                     }
-                    SettingRow::QuotaRefresh => (true, cycle_quota(app, 1)),
+                    SettingRow::QuotaRefresh => (true, quota_step(app, 1)),
                     SettingRow::Voice => (false, Next::Voice),
                     SettingRow::Office => (false, Next::Office),
+                    SettingRow::Shortcuts => (false, Next::Shortcuts),
+                    SettingRow::Access(start) => (false, crate::account::open(app, start)),
+                    SettingRow::Controls(start) => (false, crate::controls::open(app, start)),
+                    SettingRow::Page(id) => (false, crate::controls::open_page(app, id)),
+                    SettingRow::Sandbox => (true, Next::Sandbox),
                     SettingRow::OfficeReset => {
                         reset_office_defaults(app, values);
                         (true, Next::None)
@@ -2881,6 +3057,9 @@ fn handle(app: &mut App, dialog: &mut Dialog, key: Key, size: (usize, usize)) ->
         }
         Dialog::Dots(dots) => dots_key(app.online, &mut app.services, dots, key, size),
         Dialog::Pair(pair) => pair_key(&app.services.info, pair, key, size),
+        Dialog::Account(account) => crate::account::key(app, account, key, size),
+        Dialog::Controls(controls) => crate::controls::key(app, controls, key, size),
+        Dialog::Manage(manage) => crate::manage::key(app, manage, key, size),
         Dialog::Connect(connect) => crate::connect::key(app, connect, key, size),
     }
 }
@@ -3213,7 +3392,7 @@ fn plugins_panel(app: &App, state: &PluginsDialog, size: (usize, usize)) -> Pane
         width,
         vec![(
             6,
-            "read-only · configured via plugins · enter details".into(),
+            "read-only · configured via plugins".into(),
             style(crate::chrome::LABEL, PANEL, false),
         )],
     );
@@ -3350,12 +3529,15 @@ pub(crate) fn panel(app: &App, dialog: &Dialog, size: (usize, usize)) -> Panel {
             crate::listing::panel(&spec, &dots.list, size)
         }
         Dialog::Pair(pair) => pair_panel(&app.services.info, pair, size).0,
+        Dialog::Account(account) => crate::account::panel(app, account, size),
+        Dialog::Controls(controls) => crate::controls::panel(app, controls, size),
+        Dialog::Manage(manage) => crate::manage::panel(app, manage, size),
         Dialog::Connect(connect) => crate::connect::panel(connect, size),
     }
 }
 
 pub(crate) fn clickable(app: &App) -> bool {
-    matches!(&app.modal, Modal::Service(dialog) if matches!(dialog.as_ref(), Dialog::Pair(_)))
+    matches!(&app.modal, Modal::Service(dialog) if matches!(dialog.as_ref(), Dialog::Pair(_) | Dialog::Account(_) | Dialog::Controls(_) | Dialog::Manage(_)))
 }
 
 fn pair_key(info: &Info, pair: &mut Pair, key: Key, size: (usize, usize)) -> (bool, Next) {
@@ -3714,6 +3896,15 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
             .await
         }
         Request::Server => Response::Server(machine("server.get", json!({})).await),
+        Request::Account(request) => {
+            let serial = request.serial;
+            Response::Account(serial, crate::account::enroll(client, request).await)
+        }
+        Request::Devices(job) => Response::Devices(crate::manage::perform(job).await),
+        Request::Controls(job) => {
+            let (serial, topic, result) = crate::controls::perform(client, job).await;
+            Response::Controls(serial, topic, result)
+        }
         Request::Connect(request) => {
             Response::Connect(crate::connect::perform(client, location, request).await)
         }
@@ -4145,6 +4336,11 @@ pub(crate) fn settle(app: &mut App, response: Response) -> Option<Request> {
                 };
             }
         }
+        Response::Account(serial, result) => return crate::account::settle(app, serial, result),
+        Response::Devices(devices) => crate::manage::settle(app, devices),
+        Response::Controls(serial, topic, result) => {
+            return crate::controls::settle(app, serial, topic, result);
+        }
         Response::Connect(response) => crate::connect::settle(app, response),
     }
     None
@@ -4371,7 +4567,6 @@ mod tests {
         app.services.info = Info {
             version: "local".into(),
             channel: "local".into(),
-            bun: "1.4.4".into(),
             os: "Linux 6.18.44-fc-v880 (x64)".into(),
             terminal: "linux".into(),
             username: "ycoding".into(),
@@ -5602,7 +5797,7 @@ mod tests {
         let app = app();
         let (canonical, _) = super::settings_items(&app, &json!({}), "");
         let (all, _) = super::settings_items(&app, &json!({}), "x");
-        assert_eq!(all.len(), super::SETTINGS.len() + 4);
+        assert_eq!(all.len(), super::SETTINGS.len() + 20);
         for item in canonical.iter().chain(&all) {
             assert!(
                 item.description
@@ -5643,6 +5838,28 @@ mod tests {
     }
 
     #[test]
+    fn settings_search_finds_sandbox_with_the_execution_mode_in_force() {
+        let mut app = app();
+        app.autonomy["effective"]["execution"] = json!("sandboxed");
+        let _ = super::open(&mut app, Command::Settings);
+        for character in "sandbox".chars() {
+            key(&mut app, Key::Char(character), SIZE);
+        }
+        let row = |app: &App| {
+            render(app, SIZE)
+                .lines()
+                .find(|line| line.contains("Sandbox") && line.contains("Command execution mode"))
+                .unwrap_or_else(|| panic!("{}", render(app, SIZE)))
+                .to_owned()
+        };
+        assert!(row(&app).contains("Sandboxed"), "{}", row(&app));
+        assert!(matches!(key(&mut app, Key::Enter, SIZE), Next::Sandbox));
+        assert!(matches!(app.modal, Modal::Service(_)));
+        app.autonomy["effective"]["execution"] = json!("full_access");
+        assert!(row(&app).contains("Full Access"), "{}", row(&app));
+    }
+
+    #[test]
     fn settings_cycle_values_and_status_opens_mcp() {
         let mut app = opened(Command::Settings, SIZE);
         keys(&mut app, &[Key::Down, Key::Right], SIZE);
@@ -5654,7 +5871,7 @@ mod tests {
         };
         assert_eq!(values["theme"]["mode"], "dark");
         let mut app = opened(Command::Status, SIZE);
-        keys(&mut app, &vec![Key::Down; 7], SIZE);
+        keys(&mut app, &vec![Key::Down; 6], SIZE);
         app.press(Key::Enter, SIZE);
         assert!(matches!(app.modal, Modal::Mcp(_)));
     }
@@ -7129,6 +7346,37 @@ mod tests {
         let retry = key(&mut app, Key::Char('r'), SIZE);
         assert!(
             matches!(retry, Next::Requests(reqs) if matches!(reqs.as_slice(), [Request::Plugins(_)]))
+        );
+    }
+
+    #[test]
+    fn status_and_plugins_show_no_runtime_leftover_and_no_cut_hint() {
+        let mut app = app();
+        assert!(
+            super::status_items(&app)
+                .iter()
+                .all(|item| item.title != "Bun")
+        );
+        let Next::Requests(requests) = super::open(&mut app, Command::Plugins) else {
+            panic!("Command::Plugins should request plugin.list");
+        };
+        let [Request::Plugins(serial)] = requests.as_slice() else {
+            panic!("expected single Request::Plugins, got {requests:?}");
+        };
+        let decoded = super::decode_plugins(&json!([
+            {"id": "ycoding.scrap", "kind": "builtin", "tools": ["scrap.open"]}
+        ]))
+        .expect("valid plugin.list payload");
+        settle(&mut app, Response::Plugins(*serial, Ok(decoded)));
+        let rendered = render(&app, (140, 42));
+        assert!(
+            rendered.contains("read-only \u{b7} configured via plugins"),
+            "{rendered}"
+        );
+        assert_eq!(
+            rendered.matches("enter detai").count(),
+            rendered.matches("enter details").count(),
+            "{rendered}"
         );
     }
 }

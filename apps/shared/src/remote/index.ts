@@ -36,6 +36,8 @@ export {
 /** Operations the relay proxies. Every other operation is rejected. */
 export const remoteOperations = [
   ...providerAuthOperations,
+  "integration.switches.get",
+  "integration.switches.set",
   "workspace.list",
   "fs.browse",
   "workspace.open",
@@ -58,6 +60,10 @@ export const remoteOperations = [
   "session.message.delete",
   "session.message.rate",
   "session.regenerate",
+  "session.revert.stage",
+  "session.revert.clear",
+  "vcs.branch",
+  "vcs.diff",
   "session.scenario.save",
   "session.scenario.list",
   "session.attachment.read",
@@ -72,6 +78,10 @@ export const remoteOperations = [
   "session.interaction.resume",
   "session.interaction.control",
   "session.interaction.capabilities",
+  "mcp.list",
+  "mcp.add",
+  "mcp.connect",
+  "mcp.disconnect",
   "mcp.app.view",
   "mcp.app.call",
   "mcp.app.resource",
@@ -152,10 +162,13 @@ export const remoteOperations = [
   "coordination.get",
   "coordination.update",
   "coordination.delete",
+  "coordination.recipients.get",
+  "coordination.recipients.set",
   "coordination.attach",
   "coordination.detach",
   "coordination.board",
   "coordination.continuity",
+  "machine.update.get",
   "machine.keepAwake.get",
   "machine.keepAwake.set",
   "machine.autonomyDefaults.get",
@@ -185,6 +198,10 @@ export const remoteSessionOperations = [
   "session.message.delete",
   "session.message.rate",
   "session.regenerate",
+  "session.revert.stage",
+  "session.revert.clear",
+  "vcs.branch",
+  "vcs.diff",
   "session.scenario.save",
   "session.scenario.list",
   "session.attachment.read",
@@ -199,6 +216,10 @@ export const remoteSessionOperations = [
   "session.interaction.resume",
   "session.interaction.control",
   "session.interaction.capabilities",
+  "mcp.list",
+  "mcp.add",
+  "mcp.connect",
+  "mcp.disconnect",
   "mcp.app.view",
   "mcp.app.call",
   "mcp.app.resource",
@@ -364,6 +385,8 @@ export function remoteDotsPeerLabel(metadata: unknown): string | undefined {
  * Typed against RemoteOperation so a new operation fails typecheck until it is classified.
  */
 export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation"> = {
+  "integration.switches.get": "read",
+  "integration.switches.set": "mutation",
   "provider.auth.list": "read",
   "provider.auth.key": "mutation",
   "provider.auth.begin": "mutation",
@@ -393,6 +416,10 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.message.delete": "mutation",
   "session.message.rate": "mutation",
   "session.regenerate": "mutation",
+  "session.revert.stage": "mutation",
+  "session.revert.clear": "mutation",
+  "vcs.branch": "read",
+  "vcs.diff": "read",
   "session.scenario.save": "mutation",
   "session.scenario.list": "read",
   "session.attachment.read": "read",
@@ -407,6 +434,10 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.interaction.resume": "mutation",
   "session.interaction.control": "mutation",
   "session.interaction.capabilities": "read",
+  "mcp.list": "read",
+  "mcp.add": "mutation",
+  "mcp.connect": "mutation",
+  "mcp.disconnect": "mutation",
   "mcp.app.view": "read",
   "mcp.app.call": "mutation",
   "mcp.app.resource": "read",
@@ -487,10 +518,13 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "coordination.get": "read",
   "coordination.update": "mutation",
   "coordination.delete": "mutation",
+  "coordination.recipients.get": "read",
+  "coordination.recipients.set": "mutation",
   "coordination.attach": "mutation",
   "coordination.detach": "mutation",
   "coordination.board": "read",
   "coordination.continuity": "read",
+  "machine.update.get": "read",
   "machine.keepAwake.get": "read",
   "machine.keepAwake.set": "mutation",
   "machine.autonomyDefaults.get": "read",
@@ -727,10 +761,11 @@ export type RemoteStoppedRecovery = { readonly itemID: string }
 export function isRemoteReviewItemID(value: unknown): value is string {
   return typeof value === "string" && value.length <= 128 && /^rvw_[A-Za-z0-9_-]+$/.test(value)
 }
-export type RemoteAttentionDetail = { readonly sessionID: string; readonly title?: string; readonly need?: RemoteAttentionNeed; readonly coordinatorSessionIDs?: readonly string[] }
+export type RemoteNoticeAudience = { readonly muted: boolean; readonly excludedSubscriptionIds: readonly string[] }
+export type RemoteAttentionDetail = { readonly audience?: RemoteNoticeAudience; readonly sessionID: string; readonly title?: string; readonly need?: RemoteAttentionNeed; readonly coordinatorSessionIDs?: readonly string[] }
 export type RemoteStatus = { readonly type: "status"; readonly running: readonly string[]; readonly attention: readonly string[]; readonly outstanding?: readonly string[]; readonly failed?: readonly string[]; readonly lost?: readonly string[];
   readonly details?: readonly RemoteAttentionDetail[] }
-export type RemoteWorkCompletion = { readonly id: string; readonly seq: number; readonly created: number; readonly sessionID: string; readonly title?: string; readonly coordinatorSessionIDs?: readonly string[] }
+export type RemoteWorkCompletion = { readonly audience?: RemoteNoticeAudience; readonly id: string; readonly seq: number; readonly created: number; readonly sessionID: string; readonly title?: string; readonly coordinatorSessionIDs?: readonly string[] }
 export type RemoteAlertDetail = { readonly title?: string; readonly need?: RemoteAttentionNeed | "failed" | "blocked" | "lost"; readonly repeat?: true; readonly coordinatorSessionIDs?: readonly string[] }
 export type RemoteBlocked = { readonly type: "blocked"; readonly sessionID: string; readonly title?: string; readonly coordinatorSessionIDs?: readonly string[] }
 export type RemoteCompletions = { readonly type: "completions"; readonly data: readonly RemoteWorkCompletion[]; readonly more: boolean }
@@ -853,7 +888,8 @@ export function serializeCompletions(frame: RemoteCompletions): string {
   return JSON.stringify({
     type: frame.type,
     data: frame.data.map((item) => ({ id: item.id, seq: item.seq, created: item.created, sessionID: item.sessionID, ...(item.title === undefined ? {} : { title: item.title }),
-      ...(item.coordinatorSessionIDs === undefined ? {} : { coordinatorSessionIDs: [...item.coordinatorSessionIDs] }) })),
+      ...(item.coordinatorSessionIDs === undefined ? {} : { coordinatorSessionIDs: [...item.coordinatorSessionIDs] }),
+      ...(item.audience === undefined ? {} : { audience: item.audience }) })),
     more: frame.more,
   })
 }
@@ -1013,7 +1049,7 @@ function parseCompletions(frame: Record<string, unknown>): ParseResult<RemoteCom
   if (!Array.isArray(frame.data) || frame.data.length > RemoteLimits.maxCompletionBatch || typeof frame.more !== "boolean") return invalid()
   const data: RemoteWorkCompletion[] = []
   for (const item of frame.data) {
-    if (!isRecord(item) || Object.keys(item).some((key) => !["id", "seq", "created", "sessionID", "title", "coordinatorSessionIDs"].includes(key)) ||
+    if (!isRecord(item) || Object.keys(item).some((key) => !["id", "seq", "created", "sessionID", "title", "coordinatorSessionIDs", "audience"].includes(key)) ||
       typeof item.id !== "string" || !/^evt_[A-Za-z0-9_-]+$/.test(item.id) || item.id.length > 128 ||
       typeof item.seq !== "number" || !Number.isSafeInteger(item.seq) || item.seq < 1 ||
       typeof item.created !== "number" || !Number.isSafeInteger(item.created) || item.created < 0 ||
@@ -1022,7 +1058,8 @@ function parseCompletions(frame: Record<string, unknown>): ParseResult<RemoteCom
     const coordinatorSessionIDs = parseCoordinatorSessionIDs(item.coordinatorSessionIDs)
     if (coordinatorSessionIDs === null) return invalid()
     data.push({ id: item.id, seq: item.seq, created: item.created, sessionID: item.sessionID, ...(isAlertTitle(item.title) ? { title: item.title } : {}),
-      ...(coordinatorSessionIDs === undefined ? {} : { coordinatorSessionIDs }) })
+      ...(coordinatorSessionIDs === undefined ? {} : { coordinatorSessionIDs }),
+      ...noticeAudience(item.audience) })
   }
   if (new Set(data.map((item) => item.sessionID)).size !== data.length) return invalid()
   return { ok: true, value: { type: "completions", data, more: frame.more } }
@@ -1057,6 +1094,7 @@ function parseRequest(frame: Record<string, unknown>): ParseResult<RemoteRequest
   if ((operation.startsWith("provider.auth.") || operation.startsWith("coordination.") || operation === "dots.get" || operation === "dots.set" || operation === "dots.attach" || operation === "dots.detach" || operation === "dots.remove" || operation === "session.status" || operation === "workspace.catalog" || operation === "workspace.file.find" ||
     operation === "usage.providers" || operation === "usage.summary" || operation === "usage.report" || operation === "usage.dashboard" ||
     operation === "incident.report" || operation === "incident.recent" ||
+    operation === "machine.update.get" || operation === "integration.switches.get" || operation === "integration.switches.set" ||
     operation === "machine.keepAwake.get" || operation === "machine.keepAwake.set" ||
     operation === "machine.autonomyDefaults.get" || operation === "machine.autonomyDefaults.set" ||
     operation === "machine.telemetry.consent.get" || operation === "machine.telemetry.consent.set" ||
@@ -1165,14 +1203,17 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     Object.keys(input).every((key) => key === "limit" || key === "before") &&
     (input.limit === undefined || typeof input.limit === "number" && Number.isSafeInteger(input.limit) && input.limit >= 1 && input.limit <= RemoteLimits.maxLatencyPage) &&
     (input.before === undefined || typeof input.before === "string" && input.before.length > 0 && input.before.length <= 256)
+  if (operation === "machine.update.get") return input === undefined
+  if (operation === "integration.switches.get") return input === undefined
+  if (operation === "integration.switches.set") return isRecord(input) && Object.keys(input).length > 0 &&
+    Object.entries(input).every(([key, value]) => (key === "plugins" || key === "mcpServers") && typeof value === "boolean")
   if (operation === "machine.keepAwake.get") return input === undefined
   if (operation === "machine.keepAwake.set") return isRecord(input) && typeof input.enabled === "boolean" && Object.keys(input).length === 1
-  if (operation === "machine.autonomyDefaults.get") return input === undefined
-  if (operation === "machine.autonomyDefaults.set") return isRecord(input) &&
-    Object.keys(input).every((key) => ["permissions", "guardrails", "answers", "acceptYolo"].includes(key)) &&
-    ["permissions", "guardrails", "answers"].some((key) => input[key] !== undefined) &&
-    ["permissions", "guardrails", "answers"].every((key) => input[key] === undefined || ["manual", "auto", "yolo"].includes(input[key] as string)) &&
-    (input.acceptYolo === undefined || typeof input.acceptYolo === "boolean")
+  if (operation === "machine.autonomyDefaults.get") return input === undefined || isRecord(input) && input.includeExecution === true && Object.keys(input).length === 1
+  if (operation === "machine.autonomyDefaults.set") return isRecord(input) && Object.keys(input).length > 0 &&
+    Object.entries(input).every(([key, value]) => key === "execution"
+      ? value === "sandboxed" || value === "full_access"
+      : key === "includeExecution" ? value === true : ["permissions", "guardrails", "answers"].includes(key) && ["manual", "approve_for_me", "auto"].includes(value as string))
   if (operation === "machine.telemetry.consent.get") return input === undefined
   if (operation === "machine.telemetry.consent.set") return isRecord(input) && typeof input.enabled === "boolean" && input.noticeVersion === 1 && Object.keys(input).length === 2
   if (operation === "session.capturedChanges.list") return input === undefined || isRecord(input) && typeof input.cursor === "string" && input.cursor.length > 0 && input.cursor.length <= 256 && Object.keys(input).length === 1
@@ -1240,6 +1281,18 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     Object.keys(input).every((key) => key === "messageID" || key === "limit")
   if (operation === "session.regenerate") return isRecord(input) && typeof input.messageID === "string" &&
     /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) && input.messageID.length <= 128 && Object.keys(input).length === 1
+  if (operation === "session.revert.stage") return isRecord(input) && typeof input.messageID === "string" &&
+    /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) && input.messageID.length <= 128 &&
+    (input.staged === undefined || input.staged === "" || typeof input.staged === "string" && /^msg_[A-Za-z0-9_-]+$/.test(input.staged) && input.staged.length <= 128) &&
+    (input.files === undefined || typeof input.files === "boolean") &&
+    Object.keys(input).every((key) => key === "messageID" || key === "staged" || key === "files")
+  if (operation === "session.revert.clear") return input === undefined || isRecord(input) && typeof input.staged === "string" &&
+    /^msg_[A-Za-z0-9_-]+$/.test(input.staged) && input.staged.length <= 128 && Object.keys(input).length === 1
+  if (operation === "session.permission.list") return input === undefined || isRecord(input) && typeof input.family === "boolean" && Object.keys(input).length === 1
+  if (operation === "vcs.branch") return input === undefined
+  if (operation === "vcs.diff") return isRecord(input) && (input.mode === "working" || input.mode === "branch") &&
+    (input.context === undefined || typeof input.context === "number" && Number.isSafeInteger(input.context) && input.context >= 0 && input.context <= 1000) &&
+    Object.keys(input).every((key) => key === "mode" || key === "context")
   if (operation === "session.message.stream") return isRecord(input) && typeof input.messageID === "string" &&
     /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) && input.messageID.length <= 128 && Object.keys(input).length === 1
   if (operation === "session.attachment.upload")
@@ -1325,7 +1378,7 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
       typeof input.query === "string" && input.query.length > 0 && input.query.length <= 200 &&
       (input.limit === undefined || (typeof input.limit === "number" && Number.isInteger(input.limit) && input.limit >= 1 && input.limit <= 50)) &&
       Object.keys(input).every((key) => key === "query" || key === "limit" || (operation === "workspace.file.find" && key === "workspace"))
-  if (operation === "session.switchModel") return isRecord(input) && validModel(input.model) && Object.keys(input).length === 1
+  if (operation === "session.switchModel") return isRecord(input) && Object.keys(input).every((key) => key === "model") && (input.model === undefined || validModel(input.model))
   if (operation === "session.switchAgent") return isRecord(input) && validName(input.agent) && Object.keys(input).length === 1
   if (operation === "session.prediction") return isRecord(input) && predictionMemory(input.memory) &&
     (input.hint === undefined || (typeof input.hint === "string" && input.hint.length <= 2_000)) &&
@@ -1423,6 +1476,14 @@ function validCoordinationInput(operation: RemoteOperation, input: unknown): boo
       (input.ownerSessionID === undefined || isSessionID(input.ownerSessionID))
   if (operation === "coordination.detach")
     return coordinationKeys(input, ["groupID", "sessionID"]) && isSessionID(input.sessionID)
+  if (operation === "coordination.recipients.get")
+    return coordinationKeys(input, ["groupID"])
+  if (operation === "coordination.recipients.set")
+    return coordinationKeys(input, ["groupID", "scope", "categories", "machine", "master", "excludedSubscriptionIDs"]) &&
+      (input.scope === "all" || input.scope === "master") &&
+      Array.isArray(input.categories) && input.categories.every((value) => value === "question" || value === "permission" || value === "completion" || value === "failure") &&
+      typeof input.machine === "boolean" && typeof input.master === "boolean" &&
+      Array.isArray(input.excludedSubscriptionIDs) && input.excludedSubscriptionIDs.length <= 64 && input.excludedSubscriptionIDs.every(isPushSubscriptionID)
   if (operation === "coordination.update")
     return coordinationKeys(input, ["groupID", "revision", "name", "masterSessionID", "memberSessionIDs", "settings"]) &&
       coordinationInt(input.revision, 0, Number.MAX_SAFE_INTEGER) &&
@@ -1585,7 +1646,7 @@ function parseAttentionDetails(value: unknown, attention: readonly string[]): re
   if (!Array.isArray(value) || value.length > attention.length) return null
   const details: RemoteAttentionDetail[] = []
   for (const item of value) {
-    if (!isRecord(item) || !withOnlyKeys(item, ["sessionID", "title", "need", "coordinatorSessionIDs"], item).ok) return null
+    if (!isRecord(item) || !withOnlyKeys(item, ["sessionID", "title", "need", "coordinatorSessionIDs", "audience"], item).ok) return null
     const sessionID = item.sessionID
     const title = isAlertTitle(item.title) ? item.title : undefined
     const need = isAttentionNeed(item.need) ? item.need : undefined
@@ -1593,7 +1654,7 @@ function parseAttentionDetails(value: unknown, attention: readonly string[]): re
     if (!isSessionID(sessionID) || !attention.includes(sessionID) || details.some((detail) => detail.sessionID === sessionID) ||
       (item.title !== undefined && title === undefined) || (item.need !== undefined && need === undefined) || coordinatorSessionIDs === null) return null
     details.push({ sessionID, ...(title === undefined ? {} : { title }), ...(need === undefined ? {} : { need }),
-      ...(coordinatorSessionIDs === undefined ? {} : { coordinatorSessionIDs }) })
+      ...(coordinatorSessionIDs === undefined ? {} : { coordinatorSessionIDs }), ...noticeAudience(item.audience) })
   }
   return details
 }
@@ -1926,6 +1987,16 @@ export type CreateEnrollmentResponse = {
   readonly expiresAt: number
 }
 
+export type PendingEnrollment = {
+  readonly enrollmentID: string
+  readonly createdAt: number
+  readonly expiresAt: number
+}
+
+export type PendingEnrollmentsResponse = {
+  readonly enrollments: readonly PendingEnrollment[]
+}
+
 export type EnrollRequest = {
   readonly enrollmentID: string
   readonly code: string
@@ -2100,6 +2171,33 @@ export function parseCoordinationPushFilter(value: unknown): CoordinationPushFil
   return { scope: value.scope,
     ...(value.sessionIDs === undefined ? {} : { sessionIDs: [...value.sessionIDs] as string[] }),
     ...(value.categories === undefined ? {} : { categories: [...value.categories] as CoordinationPushCategory[] }) }
+}
+
+export function noticeAudience(value: unknown): { readonly audience?: RemoteNoticeAudience } {
+  if (!isRecord(value) || typeof value.muted !== "boolean") return {}
+  const listed = value.excludedSubscriptionIds ?? []
+  if (!Array.isArray(listed) || !listed.every(isPushSubscriptionID)) return {}
+  return { audience: { muted: value.muted, excludedSubscriptionIds: listed } }
+}
+
+export function isPushSubscriptionID(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{22}$/.test(value)
+}
+
+export async function pushSubscriptionID(endpoint: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(endpoint)))
+  return btoa(String.fromCharCode(...digest)).replaceAll("+", "-").replaceAll("/", "_").slice(0, 22)
+}
+
+export function addressedSubscriptions<T>(
+  subscriptions: readonly { readonly id: string; readonly value: T }[],
+  audience: RemoteNoticeAudience | undefined,
+  pendingDecision: boolean,
+): readonly T[] {
+  const everyone = subscriptions.map((item) => item.value)
+  if (audience === undefined) return everyone
+  const listed = audience.muted ? [] : subscriptions.filter((item) => !audience.excludedSubscriptionIds.includes(item.id)).map((item) => item.value)
+  return listed.length === 0 && pendingDecision ? everyone : listed
 }
 
 export type CoordinationPushEvent = { readonly category: string; readonly need?: string; readonly sessionID?: string; readonly coordinatorSessionIDs?: readonly string[] }

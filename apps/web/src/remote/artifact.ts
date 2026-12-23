@@ -94,7 +94,7 @@ export const artifactPositionKey = (scope: { readonly deviceID: string; readonly
 
 export type ArtifactErrorKind = "missing" | "expired" | "generating" | "offline" | "unsupported" | "denied" | "changed" | "error"
 
-const taskArtifactPattern = /^(?:~\/\.ycoding\/data\/tasks\/|\/.*\/\.ycoding\/data\/tasks\/)[^/]+\/.+/
+const taskArtifactPattern = /^(?:~\/\.ycoding\/data\/tasks\/|\/.*\/\.ycoding\/data\/tasks\/)[^/]+(?:\/.*)?$/
 
 export function isTaskArtifactPath(path: string): boolean {
   const normalized = path.replaceAll("\\", "/").replace(/\/+$/, "")

@@ -127,7 +127,7 @@ async function goTo(h: Harness, destination: string) {
   await h.page.evaluate(`document.querySelector('.overlay--sessions-sheet .destinations a[data-destination="${destination}"]').click()`)
 }
 
-test("the built chat keeps its transcript and never replays a prompt interrupted by reconnect", async () => {
+test("the built chat keeps its transcript and retries a prompt interrupted by reconnect under its one message ID", async () => {
   const h = await harness(1440, 900, false, false, true)
   try {
     await h.wait("document.body.textContent.includes('Updated the file.')")
@@ -136,11 +136,15 @@ test("the built chat keeps its transcript and never replays a prompt interrupted
     await h.page.evaluate(`document.querySelector('.composer-resident:not([inert]) [aria-label="Send prompt"]').click()`)
     await h.waitRequest("session.prompt")
     h.relay.dropConnections(1012, "restart")
-    await h.wait("document.body.textContent.includes('Outcome unknown')")
+    await h.wait("document.body.textContent.includes('Sending')")
     expect(await h.page.evaluate("document.body.textContent.includes('Updated the file.')")).toBe(true)
     await h.wait("document.body.textContent.includes('Reconnected.')")
     expect(await h.page.evaluate("document.body.textContent.includes('This prompt has no reply')")).toBe(true)
-    expect(h.relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(1)
+    const sent = () => h.relay.requests.filter((request) => request.operation === "session.prompt")
+    for (let i = 0; i < 200 && sent().length < 2; i++) await Bun.sleep(30)
+    expect(sent().length).toBeGreaterThanOrEqual(2)
+    expect(new Set(sent().map((request) => request.input?.id)).size).toBe(1)
+    expect(await h.page.evaluate("[...document.querySelectorAll('article.transcript-message')].filter(item => item.textContent.includes('This prompt has no reply')).length")).toBe(1)
   } finally { await h.close() }
 }, 30000)
 
@@ -204,7 +208,8 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
   test(`verified membership and explicit motion off render at ${width}`, async () => {
     const h = await harness(width, height, true)
     try {
-      await h.wait(`document.body.textContent.includes('Atlas')`)
+      if (width < 768) await h.waitRequest("coordination.board")
+      else await h.wait(`document.body.textContent.includes('Atlas')`)
       await openSheet(h)
       expect(await h.page.evaluate(`[...document.querySelectorAll('.overlay--sessions-sheet .destinations a[href]')].filter(item => item.getBoundingClientRect().width > 0).map(item => new URL(item.href).pathname)`, decodeArray(decodeString))).toEqual(expect.arrayContaining(["/remote/sessions", "/remote/usage", "/remote/settings"]))
       await h.page.evaluate(`document.querySelector('.overlay--sessions-sheet .overlay__close').click()`)
@@ -229,7 +234,7 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
       await h.wait(`location.pathname === '/remote/sessions'`)
       await h.wait(`document.querySelector('.sessions-table__row[data-session-id="ses_a"]')?.textContent.includes('Master · Atlas')`)
       await h.wait(`document.querySelector('.sessions-table__row[data-session-id="ses_b"]')?.textContent.includes('Member · Atlas')`)
-      expect(await h.page.evaluate(`[...document.querySelectorAll('.route-panel:not([inert]) .sessions-page .session-filters button')].filter(item => item.getBoundingClientRect().width > 0).map(item => item.textContent.trim())`)).toEqual(["All (2)", "Waiting (0)", "Running (0)", "Idle (2)"])
+      expect(await h.page.evaluate(`[...document.querySelectorAll('.route-panel:not([inert]) .sessions-page .session-filters button')].filter(item => item.getBoundingClientRect().width > 0).map(item => item.textContent.trim())`)).toEqual(["All (2)", "Waiting (0)", "Running (0)", "Idle (2)", "Recent (2)", "Archived (0)", "Removed (0)"])
       await h.page.evaluate(`document.querySelector('.sessions-table__row[data-session-id="ses_a"] .sessions-table__select').click()`)
       await h.wait(`location.pathname === '/remote/session' && document.querySelector('.composer-resident:not([inert]) .composer__input')`)
       await h.wait(`document.querySelector('[aria-label="Open Team"]:not([inert])')?.getBoundingClientRect().width > 0`)
@@ -273,7 +278,7 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
     const h = await harness(width, height, false, true)
     try {
       if (width < 768) {
-        await h.wait(`document.querySelector('.composer__mobile-context-ring')`)
+        await h.wait(`document.querySelector('.composer-resident:not([inert]) .composer__mobile-trigger')?.getAttribute('aria-label')?.includes('19% used')`)
         await h.page.evaluate(`document.querySelector('.composer-resident:not([inert]) .composer__mobile-trigger').click()`)
         await h.wait(`document.querySelector('.composer__selection-sheet .composer__context-summary')`)
       } else {
@@ -293,7 +298,7 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
       await h.page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
       await h.wait(`document.querySelector('.team-view__usage .team-view__meter')`)
       expect(h.relay.requests.find((request) => request.operation === "session.subagent.list")?.sessionID).toBe("ses_a")
-      expect(await h.page.evaluate(`[...document.querySelectorAll('.team-view [role="region"] .team-view__group-heading h3')].map(item => item.textContent)`)).toEqual(["Shell processes", "Subagent tasks", "Side chats"])
+      expect(await h.page.evaluate(`[...document.querySelectorAll('.team-view [role=tab]')].map(item => item.textContent)`)).toEqual(["Subagents 1", "Review 0", "Shell 0", "Side chats 0"])
       expect(await h.page.evaluate(`[...document.querySelectorAll('.team-view__usage dt')].map(item => item.textContent)`)).toEqual(["Tokens (inclusive)", "Cost (inclusive)", "Context", "Step cache"])
       if (width < 768) await h.page.pressEscape()
       else await h.page.evaluate(`document.querySelector('[aria-label="Close Session companion"]').click()`)
@@ -301,8 +306,12 @@ for (const [width, height] of [[1440, 900], [390, 844]] as const) {
       await h.wait(`location.pathname === '/remote/usage' && document.body.textContent.includes('Model incidents')`)
       for (const label of ["Today", "Yesterday", "Last 30 days", "Codex", "Model incidents"]) await h.wait(`document.querySelector('.usage-page')?.textContent.includes(${JSON.stringify(label)})`)
       await goTo(h, "settings")
-      await h.wait(`location.pathname === '/remote/settings' && document.body.textContent.includes('Keep machine awake')`)
-      for (const label of ["Machine", "Studio Mac", "Keep machine awake", "Appearance", "Notifications"]) await h.wait(`document.querySelector('.settings')?.textContent.includes(${JSON.stringify(label)})`)
+      await h.wait(`location.pathname === '/remote/settings' && document.querySelector('.route-panel--active > .preferences') !== null`)
+      if (width < 768) await h.page.evaluate(`document.querySelector('.route-panel--active .preferences__back')?.click()`)
+      const machine = `[...document.querySelectorAll('.route-panel--active .preferences__rail nav button')].find(item => item.textContent.trim() === 'Machine & pairing' && item.getClientRects().length > 0)`
+      await h.wait(machine)
+      await h.page.evaluate(`${machine}.click()`)
+      for (const label of ["Machine", "Studio Mac", "Keep machine awake", "Appearance", "Notifications"]) await h.wait(`document.querySelector('.route-panel--active > .preferences')?.textContent.includes(${JSON.stringify(label)})`)
     } finally { await h.close() }
   }, 30000)
 }

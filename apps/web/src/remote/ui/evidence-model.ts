@@ -1,4 +1,5 @@
 import { commandPreview, composition, toolComponent, type Evidence } from "@ycoding-ai/remote/atelier"
+import { answerProse } from "./intelligent/answer"
 import { parseUnifiedPatch } from "../file-change-diff"
 import type { Line } from "./evidence-source"
 import { shellOutputNotice, toolShellID, type SessionView } from "../projection"
@@ -26,12 +27,13 @@ export function evidenceHistory(view: SessionView, nodes: readonly TimelineNode[
     const content = tool?.content.flatMap(block => block.kind === "text" ? [block.text] : [])
     const reply = parts.find(part => part.kind === "text" && node.id === `reply:${message?.id}:${part.ordinal}`)
     const error = node.kind === "reply" && message?.kind === "assistant" ? message.error : tool?.error
-    const output = capture?.text ?? content?.join("\n") ?? (reply?.kind === "text" ? reply.text : undefined)
+    const answer = reply?.kind === "text" && message ? { text: reply.text, messageID: message.id, ordinal: reply.ordinal } : undefined
+    const output = capture?.text ?? content?.join("\n") ?? answer?.text
     const linked = changes.filter(item => item.placementMessageID === node.messageID)
     const files = linked.filter((_, index) => node.kind !== "artifact" || node.id === `artifact:${node.messageID}:${index}`).flatMap((change): BoardChanges["files"] => change.files.length ? change.files : [change])
     const truncated = tool?.structured?.truncated === true || tool?.content.some(block => block.kind === "text" && block.sourceTruncated)
     return {
-      node, session: view.id, epoch: view.sourceEpoch, promptSource, tool, shell, terminal, command, workdir, preview, exit, output, error, files,
+      node, session: view.id, epoch: view.sourceEpoch, promptSource, tool, shell, terminal, command, workdir, preview, exit, output, answer, error, files,
       started: shell?.created ?? tool?.started ?? (message && "created" in message ? message.created : undefined),
       completed: shell?.completed ?? tool?.completed, shellID: shell?.shellID ?? (tool ? toolShellID(tool) : undefined),
       notice: capture ? shellOutputNotice(capture) : truncated ? "The recorded output is truncated." : undefined,
@@ -80,7 +82,7 @@ function selectedText(item: EvidenceItem, result: ReturnType<typeof resultCompon
   }
   if (result?.rows.length) return { text: [result.text, result.columns.join(" · "), ...result.rows.map(row => row.join(" · "))].join("\n") }
   if (item.node.kind === "artifact") return { text: [item.node.summary, ...item.files.map(file => `${file.path}\n${file.unavailable ? "Diff unavailable" : file.diff ?? "Diff unavailable"}`)].join("\n") }
-  return { text: result?.text ?? item.output ?? item.node.summary ?? item.node.label }
+  return { text: result?.text ?? (item.answer ? answerProse(item.answer.text) : item.output) ?? item.node.summary ?? item.node.label }
 }
 
 export function evidenceReference(item: EvidenceItem): Evidence | undefined {

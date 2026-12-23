@@ -102,11 +102,11 @@ fn registered() -> Vec<Entry> {
     for tab in Tab::ALL {
         push("settings", tab.label().to_owned(), "src/management.rs");
     }
-    for call in production("src/gpui_host/panels.rs")
-        .split("settings_section(\"")
+    for section in production("src/gpui_host/panels.rs")
+        .split("settings_section(")
         .skip(1)
+        .filter_map(|call| call.trim_start().strip_prefix('"')?.split('"').next())
     {
-        let section = call.split('"').next().unwrap_or_default();
         push("settings", section.to_owned(), "src/gpui_host/panels.rs");
     }
     for source in [

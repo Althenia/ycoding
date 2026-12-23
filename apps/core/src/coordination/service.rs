@@ -2,6 +2,7 @@ use super::{
     Error,
     authority::{self, Reader, key},
     error,
+    recipients::{Audience, Recipients},
 };
 use crate::{
     event_feed::{self, Feed},
@@ -222,6 +223,63 @@ impl Service {
             .ok_or_else(error::not_found)?;
         self.group(row, tables::members(&snapshot, id.as_lossless())?)
     }
+    pub fn recipients(&self, id: &c::GroupId) -> Recipients {
+        let stored = self
+            .client
+            .snapshot()
+            .ok()
+            .and_then(|snapshot| snapshot.get::<KvTable>(&recipients_key(id)).ok().flatten());
+        stored
+            .map(|row| Recipients::decode(&ycoding_schema::stringify_json(row.value.value())))
+            .unwrap_or_default()
+    }
+
+    pub async fn set_recipients(&self, id: &c::GroupId, value: Recipients) -> Result<(), Error> {
+        self.get(id)?;
+        let key = recipients_name(id);
+        let document = Document::new(
+            ycoding_schema::parse_json(&value.encode())
+                .map_err(|_| error::ineligible("Invalid notification recipients"))?,
+        )?;
+        let receipt = self.client.submit(move |tx| {
+            let time = chrono::Utc::now().timestamp_millis();
+            KvTable::put(
+                tx,
+                &Kv {
+                    key,
+                    value: document,
+                    time_created: time,
+                    time_updated: time,
+                },
+            )
+        })?;
+        receipt.await?;
+        Ok(())
+    }
+
+    pub fn audience(&self, session: &str, category: &str) -> Option<Audience> {
+        let groups = self.list().ok()?;
+        let group = groups.iter().find(|group| {
+            group
+                .master_session_id
+                .as_lossless()
+                .to_utf8()
+                .unwrap_or_default()
+                == session
+                || group
+                    .member_session_ids
+                    .iter()
+                    .any(|id| id.as_lossless().to_utf8().unwrap_or_default() == session)
+        })?;
+        let from_master = group
+            .master_session_id
+            .as_lossless()
+            .to_utf8()
+            .unwrap_or_default()
+            == session;
+        Some(self.recipients(&group.id).audience(from_master, category))
+    }
+
     pub fn list(&self) -> Result<Vec<Group>, Error> {
         let snapshot = self.client.snapshot()?;
         snapshot
@@ -674,6 +732,7 @@ impl Service {
             };
             tables::delete(tx, &row.id)?;
             tx.delete::<KvTable>(&pause_key(&data.group_id))?;
+            tx.delete::<KvTable>(&recipients_key(&data.group_id))?;
             append(tx, event, "coordination.group.deleted.1", &row, &data)?;
             change(row, vec![], None, true, true)
         })
@@ -948,6 +1007,16 @@ fn pause_name(id: &c::GroupId) -> LosslessString {
     let mut units = "coordination.paused.".encode_utf16().collect::<Vec<_>>();
     units.extend(id.as_lossless().code_units());
     LosslessString::from_utf16(units)
+}
+fn recipients_name(id: &c::GroupId) -> LosslessString {
+    format!(
+        "coordination_recipients/{}",
+        id.as_lossless().to_utf8().unwrap_or_default()
+    )
+    .into()
+}
+fn recipients_key(id: &c::GroupId) -> Vec<u8> {
+    ycoding_store::tuple_key(&[KeyPart::String(&recipients_name(id))])
 }
 pub(super) fn pause_key(id: &c::GroupId) -> Vec<u8> {
     ycoding_store::tuple_key(&[KeyPart::String(&pause_name(id))])

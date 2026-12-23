@@ -8,7 +8,7 @@
  * persisted as SHA-256 hashes.
  */
 
-import type { DeviceTokenResponse, RemoteDeviceInfo, RemotePublicKey } from "../../../../apps/shared/src/remote/index"
+import type { DeviceTokenResponse, PendingEnrollment, RemoteDeviceInfo, RemotePublicKey } from "../../../../apps/shared/src/remote/index"
 import {
   deviceSignaturePayload,
   enrollmentCodeChars,
@@ -20,6 +20,8 @@ import type { AuthStore, BrowserSessionRow, CredentialKind, CredentialRow, Devic
 export const browserSessionTtlMs = 30 * 24 * 60 * 60 * 1000
 const browserSessionRotationMs = browserSessionTtlMs / 2
 export const oauthTransactionTtlMs = 10 * 60 * 1000
+export const nativeCodeTtlMs = 5 * 60 * 1000
+const nativeCodeID = async (code: string) => `native:${await sha256Hex(code)}`
 const enrollmentTtlMs = 10 * 60 * 1000
 const challengeTtlMs = 2 * 60 * 1000
 const accessCredentialTtlMs = 10 * 60 * 1000
@@ -68,7 +70,7 @@ const remotePathPrefix = "/remote"
 function safeRedirectAfter(value: unknown): string {
   const fallback = "/remote/"
   if (typeof value !== "string" || value.length === 0 || value.length > 512) return fallback
-  if (!value.startsWith(remotePathPrefix)) return fallback
+  if (!value.startsWith(remotePathPrefix) && !value.startsWith("/api/auth/native/authorize?")) return fallback
   if (value.startsWith("//") || value.includes("\\") || value.includes("\n") || value.includes("\r")) return fallback
   return value
 }
@@ -203,6 +205,36 @@ export function createAuthService(store: AuthStore, options: { readonly now?: ()
       return { token, sessionID, userID, expiresAt }
     },
 
+    async issueNativeCode(input: { readonly userID: string; readonly codeChallenge: string; readonly redirectURI: string }) {
+      const createdAt = now()
+      const code = randomToken(32)
+      await store.insertOAuthTransaction({
+        id: await nativeCodeID(code),
+        stateHash: await sha256Hex(input.redirectURI),
+        nonce: input.userID,
+        codeVerifier: input.codeChallenge,
+        redirectAfter: input.redirectURI,
+        createdAt,
+        expiresAt: createdAt + nativeCodeTtlMs,
+      })
+      return code
+    },
+
+    async redeemNativeCode(input: { readonly code: string; readonly verifier: string; readonly redirectURI: string }) {
+      const id = await nativeCodeID(input.code)
+      const row = await store.findOAuthTransaction(id)
+      if (!row || row.consumedAt !== undefined) return { ok: false as const, reason: "unavailable" as const }
+      if (now() >= row.expiresAt) return { ok: false as const, reason: "expired" as const }
+      if (!(await store.consumeOAuthTransaction(id, now()))) return { ok: false as const, reason: "unavailable" as const }
+      if (row.redirectAfter !== input.redirectURI || !constantTimeEqual(await sha256Base64Url(input.verifier), row.codeVerifier))
+        return { ok: false as const, reason: "unavailable" as const }
+      const token = randomToken(32)
+      const createdAt = now()
+      const expiresAt = createdAt + browserSessionTtlMs
+      await store.insertBrowserSession({ id: await sha256Hex(token), userID: row.nonce, createdAt, expiresAt })
+      return { ok: true as const, token, expiresAt }
+    },
+
     async resolveBrowserSession(token: string): Promise<Outcome<BrowserSession>> {
       const row = validateSession(await store.findBrowserSession(await sha256Hex(token)))
       if (!row.ok) return row
@@ -254,6 +286,17 @@ export function createAuthService(store: AuthStore, options: { readonly now?: ()
         expiresAt: createdAt + enrollmentTtlMs,
       })
       return { enrollmentID, code, expiresAt: createdAt + enrollmentTtlMs }
+    },
+
+    async pendingEnrollments(userID: string): Promise<readonly PendingEnrollment[]> {
+      return (await store.listPendingEnrollments(userID, now())).map((row) => ({ enrollmentID: row.id, createdAt: row.createdAt, expiresAt: row.expiresAt }))
+    },
+
+    async revokeEnrollment(userID: string, enrollmentID: string): Promise<"revoked" | "used" | "unknown"> {
+      const row = await store.findEnrollment(enrollmentID)
+      if (row?.userID !== userID) return "unknown"
+      if (await store.revokeEnrollment(enrollmentID, userID, now())) return "revoked"
+      return (await store.findEnrollment(enrollmentID))?.deviceID === undefined ? "revoked" : "used"
     },
 
     async completeEnrollment(input: {

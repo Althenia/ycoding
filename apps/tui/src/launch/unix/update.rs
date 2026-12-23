@@ -8,6 +8,7 @@ use std::{
     process::{Command, ExitCode, Stdio},
 };
 use ycoding_client::Scope;
+use ycoding_schema::update_record::{Outcome, Record};
 
 // The published installer is the one verification contract (checksum, archive inventory,
 // pinned designated requirements, receipt and rollback). Embedding it means the code that
@@ -155,10 +156,60 @@ pub(crate) fn managed() -> bool {
 }
 
 pub(crate) fn interactive(confirmed: Option<&str>) -> io::Result<crate::updates::Outcome> {
-    install_directory()?;
-    run_interactive(confirmed, Desktop::installed().as_ref(), |mut command| {
-        command.output()
-    })
+    let target = install_directory()?;
+    recorded_interactive(
+        &target.directory,
+        confirmed,
+        Desktop::installed().as_ref(),
+        |mut command| command.output(),
+    )
+}
+
+fn recorded_interactive(
+    directory: &Path,
+    confirmed: Option<&str>,
+    desktop: Option<&Desktop>,
+    mut run: impl FnMut(Command) -> io::Result<std::process::Output>,
+) -> io::Result<crate::updates::Outcome> {
+    use crate::updates::Outcome as Answer;
+    let mut calls = 0;
+    let mut rolled_back = false;
+    let result = run_interactive(confirmed, desktop, |mut command| {
+        calls += 1;
+        if calls == 1 {
+            return run(command);
+        }
+        if let Some(version) = confirmed {
+            Record::checked(directory, Some(version));
+            Record::advanced(directory, "Installing", None);
+        }
+        command.env("YCODING_PROGRESS", "1");
+        let output = run(command);
+        rolled_back = output.as_ref().is_ok_and(|output| {
+            output
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .any(|line| line == b"YCODING_ROLLED_BACK")
+        });
+        output
+    });
+    match &result {
+        Ok(Answer::Available(version)) => Record::checked(directory, Some(version)),
+        Ok(Answer::Current) => Record::checked(directory, None),
+        Ok(Answer::Installed(version)) => Record::finished(directory, Outcome::Installed, version),
+        Err(_) if calls > 1 => {
+            if let Some(version) = confirmed {
+                let outcome = if rolled_back {
+                    Outcome::RolledBack
+                } else {
+                    Outcome::Failed
+                };
+                Record::finished(directory, outcome, version);
+            }
+        }
+        _ => {}
+    }
+    result
 }
 
 fn run_interactive(
@@ -218,6 +269,7 @@ fn update(options: &Options) -> io::Result<ExitCode> {
         )));
     }
     let (current, selected) = (Version::parse(installed)?, Version::parse(target)?);
+    Record::checked(&target_install.directory, Some(target));
     let same_version = selected.core == current.core && selected.pre == current.pre;
     let desktop_behind = desktop.as_ref().filter(|desktop| desktop.behind(target));
     if !target_install.migrating && !options.force && same_version && desktop_behind.is_none() {
@@ -269,7 +321,12 @@ fn update(options: &Options) -> io::Result<ExitCode> {
         progress.set_title(format!("Updating ycoding {target}"));
     }
     progress.update(15, "Preparing update");
-    if let Err(error) = run_installer_with_progress(target, desktop.as_ref(), &mut progress) {
+    if let Err(error) = run_installer_with_progress(
+        &target_install.directory,
+        target,
+        desktop.as_ref(),
+        &mut progress,
+    ) {
         progress.fail("Installation failed");
         return Err(error);
     }
@@ -285,6 +342,7 @@ fn update(options: &Options) -> io::Result<ExitCode> {
 }
 
 fn run_installer_with_progress(
+    directory: &Path,
     target: &str,
     desktop: Option<&Desktop>,
     progress: &mut ProgressBar,
@@ -310,10 +368,16 @@ fn run_installer_with_progress(
     });
 
     let mut out = io::stdout();
+    let mut rolled_back = false;
     for line in BufReader::new(stdout).lines() {
         let line = line?;
+        if line == "YCODING_ROLLED_BACK" {
+            rolled_back = true;
+            continue;
+        }
         if let Some((percent, label)) = parse_progress(&line) {
             progress.update(percent, label);
+            Record::advanced(directory, label, Some(percent));
             continue;
         }
         progress.clear();
@@ -329,6 +393,12 @@ fn run_installer_with_progress(
         let _ = io::stderr().write_all(&stderr_bytes);
         let _ = io::stderr().flush();
     }
+    let outcome = match (status.success(), rolled_back) {
+        (true, _) => Outcome::Installed,
+        (false, true) => Outcome::RolledBack,
+        (false, false) => Outcome::Failed,
+    };
+    Record::finished(directory, outcome, target);
     if !status.success() {
         return Err(io::Error::other(format!(
             "installing {target} failed; the installer reported the cause above"
@@ -627,6 +697,7 @@ async fn running_sessions(directory: &Path) -> io::Result<Option<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ycoding_schema::update_record;
 
     #[test]
     fn desktop_lives_in_the_home_applications_unless_overridden() {
@@ -926,5 +997,131 @@ mod tests {
         );
         assert_eq!(restarted, ExitCode::SUCCESS);
         assert_eq!(ready_cleanup_calls, 1);
+    }
+
+    fn record_directory(name: &str) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("ycoding-record-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    fn in_app(directory: &Path, installs: bool) -> io::Result<crate::updates::Outcome> {
+        use std::os::unix::process::ExitStatusExt;
+        let mut calls = 0;
+        recorded_interactive(directory, Some("0.4.3"), None, |_| {
+            calls += 1;
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(if calls == 1 || installs {
+                    0
+                } else {
+                    256
+                }),
+                stdout: b"0.4.2 0.4.3\n".to_vec(),
+                stderr: Vec::new(),
+            })
+        })
+    }
+
+    #[test]
+    fn an_in_app_update_records_success_and_failure() {
+        let directory = record_directory("in-app");
+        in_app(&directory, true).unwrap();
+        let record = Record::read(&directory).unwrap();
+        assert_eq!(record.result, Some(Outcome::Installed));
+        assert_eq!(record.available.as_deref(), Some("0.4.3"));
+        assert!(record.last_checked_at.is_some());
+        assert!(in_app(&directory, false).is_err());
+        let record = Record::read(&directory).unwrap();
+        assert_eq!(record.failure(), Some("The installer failed"));
+        assert_eq!(record.progress_at, None);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn two_updaters_at_once_leave_one_valid_record() {
+        let directory = record_directory("concurrent");
+        std::thread::scope(|scope| {
+            for installs in [true, false] {
+                let directory = &directory;
+                scope.spawn(move || {
+                    for _ in 0..50 {
+                        let _ = in_app(directory, installs);
+                    }
+                });
+            }
+        });
+        assert!(Record::read(&directory).unwrap().result.is_some());
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 2);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_stale_rolled_back_or_broken_record_reads_truthfully() {
+        let directory = record_directory("reading");
+        Record::finished(&directory, Outcome::RolledBack, "0.4.3");
+        assert_eq!(
+            Record::read(&directory).unwrap().rolled_back(),
+            Some("0.4.3")
+        );
+        Record::change(&directory, |record| {
+            record.progress_percent = Some(40);
+            record.progress_at = Some(0);
+        });
+        assert_eq!(
+            Record::read(&directory)
+                .unwrap()
+                .progress(update_record::now_ms()),
+            None
+        );
+        std::fs::write(directory.join(update_record::FILE), "{broken").unwrap();
+        assert_eq!(Record::read(&directory), None);
+        Record::checked(&directory.join("absent"), None);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn two_writers_at_once_keep_each_others_fields() {
+        let directory = record_directory("fields");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..200 {
+                    Record::checked(&directory, Some("0.4.3"));
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..200 {
+                    Record::advanced(&directory, "Installing", Some(40));
+                }
+            });
+        });
+        let record = Record::read(&directory).unwrap();
+        assert_eq!(record.available.as_deref(), Some("0.4.3"));
+        assert_eq!(record.progress_percent, Some(40));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_held_lock_skips_the_write_after_one_second() {
+        let directory = record_directory("held");
+        Record::checked(&directory, Some("0.4.2"));
+        let held = std::fs::File::open(directory.join(update_record::LOCK_FILE)).unwrap();
+        held.lock().unwrap();
+        let started = std::time::Instant::now();
+        Record::checked(&directory, Some("0.4.3"));
+        Record::checked(&directory, Some("0.4.3"));
+        assert!(started.elapsed() >= std::time::Duration::from_secs(1));
+        assert!(started.elapsed() < std::time::Duration::from_millis(1900));
+        assert_eq!(
+            Record::read(&directory).unwrap().available.as_deref(),
+            Some("0.4.2")
+        );
+        drop(held);
+        Record::checked(&directory, Some("0.4.3"));
+        assert_eq!(
+            Record::read(&directory).unwrap().available.as_deref(),
+            Some("0.4.3")
+        );
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

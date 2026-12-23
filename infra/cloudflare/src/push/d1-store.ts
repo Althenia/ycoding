@@ -23,7 +23,7 @@ const liveSession = "EXISTS (SELECT 1 FROM browser_session WHERE user_id = ? AND
 
 export function createD1PushStore(db: D1Database, sink: CostSink = recordCost): PushStore {
   return {
-    async upsert(accountID: string, browserSessionID: string, input: PushRegistration, now: number) {
+    async upsert(accountID: string, browserSessionID: string, input: PushRegistration, now: number, label?: string) {
       const values = [input.endpoint, accountID, browserSessionID, input.keys.p256dh, input.keys.auth,
         Number(input.categories["agent-completed"]), Number(input.categories["approval-requested"]),
         Number(input.categories["machine-offline"]), Number(input.categories["quota-pace"]),
@@ -32,13 +32,19 @@ export function createD1PushStore(db: D1Database, sink: CostSink = recordCost): 
         WHERE endpoint = ? AND account_id = ? AND browser_session_id = ? AND p256dh = ? AND auth = ?
           AND agent_completed = ? AND approval_requested = ? AND machine_offline = ? AND quota_pace = ?
           AND coordination_filter IS ? AND failures = 0 AND ${liveSession}`).bind(...values).all())
-      if (unchanged.results.length) return true
+      if (unchanged.results.length) {
+        if (label !== undefined)
+          await db.prepare("UPDATE push_subscription SET label = ? WHERE endpoint = ? AND account_id = ? AND label IS NOT ?").bind(label, input.endpoint, accountID, label).run()
+        return true
+      }
       const results = await measureD1(sink, "push.reconcile", db.batch([
         db.prepare(`DELETE FROM push_subscription WHERE browser_session_id = ? AND endpoint <> ? AND ${liveSession}`).bind(browserSessionID, input.endpoint, accountID, browserSessionID, now),
         db.prepare(`INSERT INTO push_subscription (endpoint, account_id, browser_session_id, p256dh, auth, created_at, agent_completed, approval_requested, machine_offline, quota_pace, coordination_filter) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${liveSession} ON CONFLICT(endpoint) DO UPDATE SET account_id = excluded.account_id, browser_session_id = excluded.browser_session_id, p256dh = excluded.p256dh, auth = excluded.auth, created_at = excluded.created_at, failures = 0, agent_completed = excluded.agent_completed, approval_requested = excluded.approval_requested, machine_offline = excluded.machine_offline, quota_pace = excluded.quota_pace, coordination_filter = excluded.coordination_filter`)
           .bind(...values.slice(0, 5), now, ...values.slice(5)),
         db.prepare(`${retention} AND ${liveSession}`).bind(accountID, accountID, accountID, browserSessionID, now),
       ]))
+      if (label !== undefined)
+        await db.prepare("UPDATE push_subscription SET label = ? WHERE endpoint = ? AND account_id = ?").bind(label, input.endpoint, accountID).run()
       return (results[1]?.meta.changes ?? 0) > 0
     },
     async renew(accountID: string, browserSessionID: string, input: PushRenewal, now: number) {
@@ -62,6 +68,12 @@ export function createD1PushStore(db: D1Database, sink: CostSink = recordCost): 
         .bind(accountID).all<Row>()
       return rows.results.map(subscription)
     },
+    async describe(accountID: string) {
+      const rows = await db.prepare("SELECT endpoint, browser_session_id, label, COALESCE(used_at, created_at) AS last_used FROM push_subscription WHERE account_id = ? ORDER BY last_used DESC, endpoint DESC")
+        .bind(accountID).all<{ endpoint: string; browser_session_id: string; label: string | null; last_used: number }>()
+      return rows.results.map((row) => ({ endpoint: row.endpoint, browserSessionID: row.browser_session_id, lastUsedAt: row.last_used,
+        ...(row.label === null ? {} : { label: row.label }) }))
+    },
     async claimTest(accountID: string, endpoint: string, now: number) {
       const claimed = await db.prepare(`UPDATE push_subscription SET tested_at = ? WHERE account_id = ? AND endpoint = ? AND (tested_at IS NULL OR tested_at <= ?) RETURNING ${columns}`)
         .bind(now, accountID, endpoint, now - RemoteLimits.pushTestIntervalMs).all<Row>()
@@ -71,8 +83,9 @@ export function createD1PushStore(db: D1Database, sink: CostSink = recordCost): 
       return existing.results.length > 0 ? { status: "limited" } : { status: "missing" }
     },
     async recordSuccess(subscription: PushSubscription) {
-      await db.prepare("UPDATE push_subscription SET failures = 0 WHERE failures <> 0 AND account_id = ? AND endpoint = ? AND p256dh = ? AND auth = ?")
-        .bind(subscription.accountID, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth).run()
+      const now = Date.now()
+      await db.prepare("UPDATE push_subscription SET failures = 0, used_at = ? WHERE (failures <> 0 OR used_at IS NULL OR used_at < ?) AND account_id = ? AND endpoint = ? AND p256dh = ? AND auth = ?")
+        .bind(now, now - 3_600_000, subscription.accountID, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth).run()
     },
     async recordFailure(subscription: PushSubscription, permanent: boolean) {
       if (permanent) {

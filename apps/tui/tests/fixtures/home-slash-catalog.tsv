@@ -3,6 +3,7 @@
 /approve-for-me	Set approval mode to Approve for me
 /auto	Set approval mode to Auto
 /btw	Open BTW side chat
+/cd	Change working directory
 /connect	Connect integration
 /daybreak	Daybreak: off (cycle off→blue→red, /daybreak blue|red|off)
 /debug	View debug info

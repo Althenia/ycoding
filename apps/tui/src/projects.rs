@@ -531,12 +531,11 @@ pub(crate) enum Outcome {
     Open(String),
     Refresh,
     Write(Write),
-    Notifications(Value),
 }
 
 #[derive(Default)]
 pub(crate) struct Projects {
-    pub notifications: Value,
+    pub recipients: std::collections::BTreeMap<String, Value>,
     pub items: Option<Vec<Project>>,
     pub error: Option<String>,
     pub loaded_at: Option<u64>,
@@ -631,6 +630,7 @@ impl Projects {
         self.revalidating = false;
         match result {
             Ok(mut snapshot) => {
+                self.recipients = std::mem::take(&mut snapshot.recipients);
                 let observed = self
                     .items
                     .iter()
@@ -1078,6 +1078,8 @@ pub(crate) struct Snapshot {
     pub projects: Vec<Project>,
     pub global: Option<Value>,
     pub roots: Vec<Choice>,
+    pub recipients: std::collections::BTreeMap<String, Value>,
+    pub adopted: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1173,6 +1175,10 @@ pub(crate) enum Write {
     DeleteProject {
         project: String,
     },
+    Recipients {
+        project: String,
+        value: Value,
+    },
 }
 
 impl Write {
@@ -1185,6 +1191,7 @@ impl Write {
             Self::Detach { .. } => "remove Session",
             Self::DeleteSession { .. } => "delete Session",
             Self::DeleteProject { .. } => "delete project",
+            Self::Recipients { .. } => "save notifications",
         }
     }
 }
@@ -1456,16 +1463,6 @@ pub(crate) fn created_label(millis: u64) -> String {
     format!("{} {day}", MONTHS[(month - 1) as usize])
 }
 
-pub(crate) fn master_choices(projects: &[Project]) -> Vec<(String, String)> {
-    let mut seen: Vec<(String, String)> = Vec::new();
-    for project in projects {
-        if !seen.iter().any(|(id, _)| id == &project.master.session) {
-            seen.push((project.master.session.clone(), project.master.title.clone()));
-        }
-    }
-    seen
-}
-
 pub(crate) fn refreshes(kind: &str) -> bool {
     matches!(
         kind,
@@ -1594,10 +1591,25 @@ pub(crate) async fn load(client: &Client) -> Result<Snapshot, String> {
             })
             .map(|project| project.name.clone());
     }
+    let mut recipients = std::collections::BTreeMap::new();
+    for project in &projects {
+        if let Ok(value) = read(
+            client,
+            "coordination.recipients.get",
+            Scope::Machine,
+            json!({"params":{"groupID":project.id}}),
+        )
+        .await
+        {
+            recipients.insert(project.id.clone(), value["data"].clone());
+        }
+    }
     Ok(Snapshot {
         projects,
         global,
         roots,
+        recipients,
+        adopted: false,
     })
 }
 
@@ -1619,8 +1631,77 @@ fn parse_choice(session: &Value) -> Option<Choice> {
     })
 }
 
+async fn save_recipients(client: &Client, project: &str, value: &Value) -> Result<(), String> {
+    read(
+        client,
+        "coordination.recipients.set",
+        Scope::Machine,
+        json!({"params":{"groupID":project},"payload":value}),
+    )
+    .await
+    .map(|_| ())
+}
+
+fn adopted(value: &Value, old: &Value, master: &str) -> Option<Value> {
+    let chosen = value["scope"] != "all"
+        || value["categories"]
+            .as_array()
+            .is_none_or(|kinds| kinds.len() < 4)
+        || value["machine"] != true
+        || value["master"] != true
+        || value.as_object()?.iter().any(|(key, item)| {
+            key.starts_with("excluded") && item.as_array().is_some_and(|ids| !ids.is_empty())
+        });
+    if chosen {
+        return None;
+    }
+    let mut next = value.clone();
+    match old["scope"].as_str() {
+        Some("coordinators") => next["scope"] = json!("master"),
+        Some("selected") => {
+            next["scope"] = json!("master");
+            next["master"] = json!(
+                old["sessionIDs"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == master))
+            );
+        }
+        _ => {}
+    }
+    if let Some(kinds) = old["categories"].as_array() {
+        next["categories"] = json!(
+            ["question", "permission", "completion", "failure"]
+                .into_iter()
+                .filter(|kind| kinds.iter().any(|item| item == kind))
+                .collect::<Vec<_>>()
+        );
+    }
+    (next != *value).then_some(next)
+}
+
+pub(crate) async fn take_over(client: &Client, old: &Value, snapshot: &mut Snapshot) {
+    let mut complete = !snapshot.projects.is_empty();
+    for project in &snapshot.projects {
+        let Some(value) = snapshot.recipients.get_mut(&project.id) else {
+            complete = false;
+            continue;
+        };
+        if let Some(next) = adopted(value, old, &project.master.session) {
+            match save_recipients(client, &project.id, &next).await {
+                Ok(()) => *value = next,
+                Err(_) => complete = false,
+            }
+        }
+    }
+    snapshot.adopted = complete;
+}
+
 pub(crate) async fn execute(client: &Client, write: &mut Write) -> Result<Option<String>, String> {
     match write {
+        Write::Recipients { project, value } => {
+            save_recipients(client, project, value).await?;
+            Ok(None)
+        }
         Write::Create {
             name,
             master,
@@ -1974,10 +2055,21 @@ mod tests {
                 dots: false,
             })
             .collect();
+        let recipients = projects
+            .iter()
+            .map(|project| {
+                (
+                    project.id.clone(),
+                    json!({"scope":"all","categories":["question","permission","completion","failure"],"machine":true,"master":true,"excluded":[]}),
+                )
+            })
+            .collect();
         Snapshot {
             projects,
             global: Some(json!({"enabled":true,"categories":["permission","review"]})),
             roots,
+            recipients,
+            adopted: false,
         }
     }
 
@@ -2427,25 +2519,14 @@ mod tests {
     }
 
     #[test]
-    fn notification_scope_and_categories_produce_config_updates() {
-        let mut project = state(Some(Ok(ready())), "s tab tab tab");
-        project.notifications = json!({"scope":"all"});
-        let result = project.key(&Key::Enter);
-        assert!(matches!(result,Outcome::Notifications(value) if value["scope"]=="coordinators"));
-        project.notifications = json!({"scope":"selected","sessionIDs":["ses_lead00000001"],"categories":["question","failure"]});
-        let rows = project.rows();
-        assert!(rows.iter().any(|row| {
-            row.key == "scope"
-                && row
-                    .value
-                    .as_deref()
-                    .is_some_and(|value| value.contains("selected"))
-        }));
-        project.form.focus(&rows, "kind:failure");
-        let result = project.key(&Key::Enter);
-        assert!(
-            matches!(result,Outcome::Notifications(value) if value["categories"]==json!(["question"]) && value["sessionIDs"]==json!(["ses_lead00000001"]))
-        );
+    fn the_old_terminal_choice_is_taken_over_only_into_a_project_left_at_its_default() {
+        let default = json!({"scope":"all","categories":["question","permission","completion","failure"],"machine":true,"master":true,"excludedSubscriptionIDs":[]});
+        let old = json!({"scope":"selected","sessionIDs":["ses_other"],"categories":["question","review"]});
+        let next = adopted(&default, &old, "ses_master").unwrap();
+        assert_eq!(next["scope"], "master");
+        assert_eq!(next["master"], false);
+        assert_eq!(next["categories"], json!(["question"]));
+        assert_eq!(adopted(&next, &json!({"scope":"all"}), "ses_master"), None);
     }
 
     #[test]

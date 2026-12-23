@@ -8,6 +8,7 @@ function databasePort(sqlite: Database): D1Database {
     prepare: (sql: string) => ({ bind: (...values: (string | number | null)[]) => ({
       run: async () => ({ meta: { changes: sqlite.prepare(sql).run(...values).changes } }),
       all: async () => ({ results: sqlite.prepare(sql).all(...values) }),
+      first: async () => sqlite.prepare(sql).get(...values) ?? null,
     }) }),
     batch: async (statements: readonly { run: () => Promise<unknown> }[]) => {
       sqlite.exec("BEGIN")
@@ -122,5 +123,47 @@ test("operation accounting separates missing D1 metadata from known zero and nev
     expect(await store.findCredential("synthetic-private-value")).toBeUndefined()
     expect(costs).toEqual([{ operation: "credential.lookup", calls: 1, statements: 1, errors: 0 }])
     expect(JSON.stringify(costs)).not.toContain("synthetic-private-value")
+  } finally { sqlite.close() }
+})
+
+test("D1 revokes only the owner's pending enrollment and the revoked code cannot be consumed", async () => {
+  const sqlite = new Database(":memory:")
+  try {
+    sqlite.exec("PRAGMA foreign_keys = ON")
+    sqlite.exec(await Bun.file(new URL("../migrations/0001_auth.sql", import.meta.url)).text())
+    for (const user of ["owner", "other"]) sqlite.prepare('INSERT INTO "user" (id, created_at) VALUES (?, 1)').run(user)
+    const store = createD1AuthStore(databasePort(sqlite))
+    for (const id of ["enr_pending", "enr_used"])
+      await store.insertEnrollment({ id, codeHash: id, userID: "owner", createdAt: 1, expiresAt: 100 })
+    expect(await store.consumeEnrollment("enr_used", 2, "dev_1")).toBe(true)
+
+    expect(await store.revokeEnrollment("enr_pending", "other", 3)).toBe(false)
+    expect((await store.findEnrollment("enr_pending"))?.consumedAt).toBeUndefined()
+    expect(await store.revokeEnrollment("enr_pending", "owner", 4)).toBe(true)
+    expect(await store.revokeEnrollment("enr_pending", "owner", 5)).toBe(false)
+    expect(await store.consumeEnrollment("enr_pending", 6, "dev_2")).toBe(false)
+    expect(await store.revokeEnrollment("enr_used", "owner", 7)).toBe(false)
+    expect(await store.findEnrollment("enr_pending")).toMatchObject({ consumedAt: 4 })
+    expect((await store.findEnrollment("enr_pending"))?.deviceID).toBeUndefined()
+    expect(await store.findEnrollment("enr_used")).toMatchObject({ consumedAt: 2, deviceID: "dev_1" })
+  } finally { sqlite.close() }
+})
+
+test("D1 lists only the owner's unconsumed, unexpired enrollments without their code hashes", async () => {
+  const sqlite = new Database(":memory:")
+  try {
+    sqlite.exec("PRAGMA foreign_keys = ON")
+    sqlite.exec(await Bun.file(new URL("../migrations/0001_auth.sql", import.meta.url)).text())
+    for (const user of ["owner", "other"]) sqlite.prepare('INSERT INTO "user" (id, created_at) VALUES (?, 1)').run(user)
+    const store = createD1AuthStore(databasePort(sqlite))
+    for (const [id, userID, createdAt, expiresAt] of [["enr_old", "owner", 1, 100], ["enr_new", "owner", 2, 101], ["enr_expired", "owner", 3, 50], ["enr_used", "owner", 4, 100], ["enr_revoked", "owner", 5, 100], ["enr_foreign", "other", 6, 100]] as const)
+      await store.insertEnrollment({ id, codeHash: `hash_${id}`, userID, createdAt, expiresAt })
+    await store.consumeEnrollment("enr_used", 10, "dev_1")
+    await store.revokeEnrollment("enr_revoked", "owner", 10)
+
+    expect(await store.listPendingEnrollments("owner", 50)).toEqual([
+      { id: "enr_new", createdAt: 2, expiresAt: 101 },
+      { id: "enr_old", createdAt: 1, expiresAt: 100 },
+    ])
   } finally { sqlite.close() }
 })

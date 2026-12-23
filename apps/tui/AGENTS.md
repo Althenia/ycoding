@@ -36,10 +36,19 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 | `src/terminal.rs`, `src/terminal_text.rs`, `src/style.rs`, `src/theme.rs` | The `Frame` cell model and input decoder, escaping of untrusted text, cell style types, theme resolution |
 | `src/ui/` | The iocraft render loop and the only writer of terminal bytes: raw mode, input, resize, canvas diff (`ansi.rs`), Kitty image flush (`images.rs`), CLI update progress bar (`progress.rs`), lifecycle and panic restore, and the Windows console backend (`windows.rs`, with the platform-neutral record translation in `console.rs`) ([rendering contract](../../specs/tui-rendering.md)) |
 | `src/graphics/`, `src/pictures.rs`, `src/image_view.rs` | Bounded image decode, Kitty graphics commands and the placement store; the client image cache; the draft attachment tray and image preview |
+| `src/operations.rs` | The Running tasks and Team and processes page: agents and shells as one tree with filters, agent and shell detail, project stop, restart, removal and restore. Reads and writes only through runtime operations; removed and stopped sets live for the open app only |
+| `src/files.rs` | The palette-opened files and artifacts browser: workspace tree, conversation artifacts, recorded task files, app results as text, save a copy and open the original. Reads only through runtime operations and holds no file handle |
+| `src/undo.rs` | The Undo review: the files the recorded Step snapshots would restore, a second working-diff read before the guarded `session.revert.stage`, and the staged-revert notice. |
 | `src/clipboard.rs` | Native clipboard reads and writes through `arboard` |
 | `src/dialog.rs`, `src/dock.rs`, `src/decision.rs`, `src/review_dialog.rs` | Dialog panels (centered pickers and the management-page sheet with its list and detail panes), the decision dock and typed decision settlement |
 | `src/composer.rs`, `src/composer_editor.rs`, `src/keymap.rs`, `src/palette.rs`, `src/slash.rs` | Prompt editing, key bindings, command palette and slash commands |
+| `src/usage.rs`, `src/usage/controls.rs` | The Usage page and its incidents; `controls.rs` holds the day charts, the UTC or local time zone saved as `usage.timeZone`, opening the source of a row and retrying a failed read |
+| `src/context_page.rs` | The Context page: measured ring, turn history, the five category rows with their children, and the step details |
+| `src/manage.rs` | The System overview (`/system`) and Machine manager (`/machines`) pages |
+| `src/machine_menu.rs` | The Team page’s machine menu, limited to the connected runtime |
 | `src/voice.rs` | Session-local conversational voice controls and device-state presentation; audio and transport belong to `ycoding-client` |
+| `src/account.rs` | Account & devices, Sign in, Workspace invitation and Pair a device pages, and the relay enrollment rules shared with `ycoding remote` |
+| `src/controls.rs`, `src/controls/` | Meeting defaults and recaps, Machine & pairing, Privacy & permissions and Start YCoding pages; `controls/backend.rs` owns the saved start choice in `cli.json` (`backend`) |
 | `src/api.rs`, `src/decision_cli/`, `src/mcp_stdio.rs`, `src/remote_cli.rs`, `assets/cli-surface.json` | Non-interactive subcommands; the JSON file lists the operations `ycoding api` accepts |
 | `src/testing.rs`, `tests/fixtures/` | Panel encoding and fixture lookup for render tests |
 | `tests/*.rs`, `tests/decision_cli/` | Binary-level integration tests |
@@ -84,6 +93,8 @@ Run from the repository root:
 cargo test --locked -p ycoding-tui --bin ycoding-tui session::decision_dock_design_tests
 cargo test --locked -p ycoding-tui --bin ycoding-tui -- member_execution member_sandbox sandbox_command_autonomous
 cargo test --locked -p ycoding-tui --bin ycoding-tui remote_cli
+cargo test --locked -p ycoding-tui --bin ycoding-tui account
+cargo test --locked -p ycoding-tui --bin ycoding-tui -- controls meeting::tests saved_machine
 cargo test --locked -p ycoding-tui --test operator_cli
 cargo test --locked -p ycoding-tui --test operator_peer
 cargo test --locked -p ycoding-tui --test decision_cli

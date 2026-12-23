@@ -114,7 +114,7 @@ export function SessionBoardLanes(props: {
 
   const latestProse = createMemo(() => {
     const answer = latest()?.partial ?? latest()?.final
-    return answer ? answerProse(answer.text).trim() : ""
+    return answer ? answerProse(answer.text, answerBlocks(answer.messageID, answer.ordinal, answer.text).length > 0).trim() : ""
   })
 
   return (

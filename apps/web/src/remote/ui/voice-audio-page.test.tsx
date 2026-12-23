@@ -90,11 +90,11 @@ test("VoiceAudioPage discloses when requested provider differs from machine-conf
     screen: 28,
     readiness: { ready: true, enabled: true, configured: true, provider: "openai", choice: "openaiRealtime", profile: "studio-openai" },
   }))
-  expect(html).toContain("studio-openai")
   expect(html).toContain("OpenAI Realtime")
   expect(html).toContain("configured for OpenAI Realtime")
+  expect(html).toMatch(/voice-page__btn--primary"[^>]*disabled/)
   expect(html).toContain("Gemini Live")
-  expect(html).not.toContain('data-provider-option="geminiLive"')
+  expect(html).toMatch(/data-provider-option="geminiLive"[^>]*aria-pressed="true"/)
   expect(html).toContain('data-provider-option="openaiRealtime"')
   expect(html).toContain('data-provider-option="device"')
 })
@@ -397,4 +397,14 @@ test("voicePreferences persists all three personas and all three sound cues incl
     }
   }
   expect(preference.voiceSummaries({ ...preference.defaultVoicePreferences, cue: "off" }).live).toBe("Sounds off")
+})
+
+test("VoiceAudioPage keeps both cloud providers switchable and opens the one screen 29 asks for", async () => {
+  const page = await import("./voice-audio-page")
+  const readiness = { ready: true, enabled: true, configured: true, provider: "google", choice: "geminiLive", profile: "studio-gemini" } as const
+  const html = renderToString(() => page.VoiceAudioPage({ screen: 29, readiness }))
+  expect(html).toMatch(/data-provider-option="openaiRealtime"[^>]*aria-pressed="true"/)
+  expect(html).toMatch(/data-provider-option="geminiLive"[^>]*aria-pressed="false"/)
+  expect(html).toContain("configured for Gemini Live")
+  expect(html).toContain("vesper")
 })

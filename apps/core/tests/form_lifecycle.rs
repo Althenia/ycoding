@@ -10,7 +10,7 @@ use ycoding_core::tools::policy::{
     forms::{Error, Forms},
     questions,
 };
-use ycoding_schema::{DomainDecode, JsonValue, form, parse_json, question};
+use ycoding_schema::{DomainDecode, JsonValue, form, parse_json, question, schema::NonNegativeInt};
 
 fn form(id: &str, session: &str, fields: &str) -> form::Info {
     form::Info::decode(&parse_json(&format!("{{\"id\":\"{id}\",\"sessionID\":\"{session}\",\"title\":\"Choose\",\"fields\":{fields}}}")).unwrap()).unwrap()
@@ -27,11 +27,12 @@ fn a_session_form_stays_pending_for_a_day_and_validates_the_late_reply() {
         fixture.publisher(),
         Arc::new(move || clock.load(Ordering::Relaxed)),
     );
-    let input = form(
+    let mut input = form(
         "frm_late_reply",
         "ses_late_form",
         r#"[{"key":"name","type":"string","required":true}]"#,
     );
+    input.created = Some(NonNegativeInt::new(0).unwrap());
     assert_eq!(service.create(input.clone()).unwrap(), input);
 
     now.store(86_400_000, Ordering::Relaxed);
@@ -60,13 +61,14 @@ fn a_session_form_stays_pending_for_a_day_and_validates_the_late_reply() {
 #[compio::test]
 async fn global_forms_need_no_session_and_remain_location_owned() {
     let fixture = Fixture::default();
-    let service = Forms::new(fixture.authority(), fixture.publisher());
+    let service = Forms::with_clock(fixture.authority(), fixture.publisher(), Arc::new(|| 1_000));
     let other = Forms::new(fixture.authority(), fixture.publisher());
-    let input = form(
+    let mut input = form(
         "frm_global_reply",
         "global",
         r#"[{"key":"name","type":"string","required":true}]"#,
     );
+    input.created = Some(NonNegativeInt::new(1_000).unwrap());
     let wait = service.ask(input.clone()).unwrap();
     assert_eq!(service.get(&input.id).unwrap(), input);
     assert_eq!(service.state(&input.id).unwrap(), form::State::Pending);
@@ -492,4 +494,29 @@ async fn a_human_reply_settles_a_global_form_without_late_events() {
             .iter()
             .any(|e| e.type_ == "form.timed_out")
     );
+}
+
+#[test]
+fn a_form_the_runtime_asks_is_stamped_with_unix_milliseconds() {
+    let fixture = Fixture::default();
+    for attempt in 0..50 {
+        let service = Forms::new(fixture.authority(), fixture.publisher());
+        std::thread::sleep(std::time::Duration::from_micros(1500));
+        let before = ycoding_schema::update_record::now_ms() as i64;
+        let created = service
+            .create(form(
+                &format!("frm_unix_time_{attempt}"),
+                "global",
+                r#"[{"key":"name","type":"string","required":true}]"#,
+            ))
+            .unwrap()
+            .created
+            .unwrap()
+            .get();
+        let after = ycoding_schema::update_record::now_ms() as i64;
+        assert!(
+            (before..=after).contains(&created),
+            "{created} is not the Unix time between {before} and {after}"
+        );
+    }
 }

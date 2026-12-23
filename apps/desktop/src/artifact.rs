@@ -696,10 +696,10 @@ pub fn is_task_artifact_path(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
     let trimmed = normalized.trim_end_matches('/');
     if let Some(rest) = trimmed.strip_prefix("~/.ycoding/data/tasks/") {
-        return rest.split('/').filter(|part| !part.is_empty()).count() >= 2;
+        return rest.split('/').filter(|part| !part.is_empty()).count() >= 1;
     }
     if let Some((_, rest)) = trimmed.split_once("/.ycoding/data/tasks/") {
-        return rest.split('/').filter(|part| !part.is_empty()).count() >= 2;
+        return rest.split('/').filter(|part| !part.is_empty()).count() >= 1;
     }
     false
 }
@@ -974,6 +974,16 @@ mod tests {
         ));
         assert!(is_managed_artifact_link(
             "/Users/alice/.ycoding/data/tasks/ses_owner/evidence-run4/",
+            None,
+            None,
+        ));
+        assert!(is_managed_artifact_link(
+            "~/.ycoding/data/tasks/ses_owner/",
+            None,
+            None,
+        ));
+        assert!(!is_managed_artifact_link(
+            "~/.ycoding/data/tasks/",
             None,
             None,
         ));

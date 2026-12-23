@@ -68,9 +68,9 @@ export function actionableDecisions(input: {
       return { key: `live:${request.id}`, kind: "guardrail", source: "live", created: request.created ?? request.askedAt, order: index, request }
     }
     if (request.kind === "permission") {
-      return { key: `live:${request.id}`, kind: "permission", source: "live", created: request.askedAt, order: index, request }
+      return { key: `live:${request.id}`, kind: "permission", source: "live", created: request.created ?? request.askedAt, order: index, request }
     }
-    return { key: `live:${request.id}`, kind: "form", source: "live", created: request.askedAt, order: index, request }
+    return { key: `live:${request.id}`, kind: "form", source: "live", created: request.created ?? request.askedAt, order: index, request }
   })
   const scopedReviews = reviewItemsInScope(view)
   const recoverySessions = new Set(scopedReviews.filter((item) => item.kind === "recovery").map((item) => item.sessionID))
@@ -118,6 +118,10 @@ export function collapsedDecisionLabel(decision: DockedDecision): { readonly kin
     : decision.kind === "form" ? (decision.request.form.metadata?.kind === "question" ? "Question" : "Form")
     : (decision.item.kind === "question" && decision.item.form.metadata?.kind === "question" ? "Question" : "Form")
   return { kind, full: `${kind} pending · Enter to review` }
+}
+
+export function focusedDecision(decisions: readonly DockedDecision[], chosen: string | undefined): DockedDecision | undefined {
+  return decisions.find((decision) => decision.key === chosen) ?? decisions[0]
 }
 
 export function nextCollapsedKey(current: string | undefined, decisions: readonly DockedDecision[]): string | undefined {

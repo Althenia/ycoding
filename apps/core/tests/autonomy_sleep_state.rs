@@ -44,7 +44,7 @@ fn a_legacy_sleep_marker_decodes_and_encodes_as_defer() {
     assert!(field(&encoded, "sleep").is_none());
     assert_eq!(
         field(&encoded, "permissions"),
-        Some(&JsonValue::String("yolo".into()))
+        Some(&JsonValue::String("auto".into()))
     );
     assert_eq!(
         State::read(Some(&encoded)).encode(),

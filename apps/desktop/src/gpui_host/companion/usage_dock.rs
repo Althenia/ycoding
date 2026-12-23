@@ -17,8 +17,32 @@ use crate::{
 
 const BAR_TRACK_HEIGHT: f32 = 124.;
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::gpui_host) struct Chosen {
+    week: Option<LedgerRange>,
+    four_weeks: Option<LedgerRange>,
+}
+
+impl Chosen {
+    fn range(self, preset: LedgerRange) -> LedgerRange {
+        match preset {
+            LedgerRange::Days7 => self.week,
+            LedgerRange::Weeks4 => self.four_weeks,
+        }
+        .unwrap_or(preset)
+    }
+
+    fn keep(&mut self, preset: LedgerRange, range: LedgerRange) {
+        match preset {
+            LedgerRange::Days7 => self.week = Some(range),
+            LedgerRange::Weeks4 => self.four_weeks = Some(range),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::gpui_host) struct State {
+    preset: LedgerRange,
     pub(super) range: LedgerRange,
     pub(super) metric: LedgerMetric,
     pub(super) quotas_open: bool,
@@ -29,10 +53,11 @@ pub(in crate::gpui_host) struct State {
 }
 
 impl State {
-    pub(super) fn for_screen(id: usize) -> Option<Self> {
-        let (range, metric, quotas_open) = ledger_preset_for_screen(id)?;
+    pub(super) fn for_screen(id: usize, chosen: Chosen) -> Option<Self> {
+        let (preset, metric, quotas_open) = ledger_preset_for_screen(id)?;
         Some(Self {
-            range,
+            preset,
+            range: chosen.range(preset),
             metric,
             quotas_open,
             selected_bar: None,
@@ -42,11 +67,12 @@ impl State {
         })
     }
 
-    pub(super) fn apply_screen(&mut self, id: usize) -> bool {
-        let Some((range, metric, quotas_open)) = ledger_preset_for_screen(id) else {
+    pub(super) fn apply_screen(&mut self, id: usize, chosen: Chosen) -> bool {
+        let Some((preset, metric, quotas_open)) = ledger_preset_for_screen(id) else {
             return false;
         };
-        self.range = range;
+        self.preset = preset;
+        self.range = chosen.range(preset);
         self.metric = metric;
         self.quotas_open = quotas_open;
         self.selected_bar = None;
@@ -55,7 +81,8 @@ impl State {
         true
     }
 
-    pub(super) fn set_range(&mut self, range: LedgerRange) {
+    pub(super) fn set_range(&mut self, range: LedgerRange, chosen: &mut Chosen) {
+        chosen.keep(self.preset, range);
         self.range = range;
         self.selected_bar = None;
         self.project = None;
@@ -1279,12 +1306,12 @@ mod tests {
 
     #[test]
     fn screen_presets_16_and_17_match_usage_ledger_and_reject_other_ids() {
-        let s16 = State::for_screen(16).expect("screen 16 preset");
+        let s16 = State::for_screen(16, Chosen::default()).expect("screen 16 preset");
         assert_eq!(s16.range, LedgerRange::Days7);
         assert_eq!(s16.metric, LedgerMetric::Tokens);
         assert!(!s16.quotas_open);
 
-        let mut s17 = State::for_screen(17).expect("screen 17 preset");
+        let mut s17 = State::for_screen(17, Chosen::default()).expect("screen 17 preset");
         assert_eq!(s17.range, LedgerRange::Weeks4);
         assert_eq!(s17.metric, LedgerMetric::Cost);
         assert!(s17.quotas_open);
@@ -1292,7 +1319,7 @@ mod tests {
         s17.select_bar(Some(2));
         s17.toggle_quota_provider("OpenAI::work".into());
         assert!(!s17.provider_open("OpenAI::work"));
-        assert!(s17.apply_screen(16));
+        assert!(s17.apply_screen(16, Chosen::default()));
         assert_eq!(s17.range, LedgerRange::Days7);
         assert_eq!(s17.metric, LedgerMetric::Tokens);
         assert!(!s17.quotas_open);
@@ -1300,9 +1327,33 @@ mod tests {
         assert!(s17.quota_overrides.is_empty());
 
         for invalid in [0, 14, 15, 117, 129, 999] {
-            assert!(State::for_screen(invalid).is_none());
-            assert!(!s17.apply_screen(invalid));
+            assert!(State::for_screen(invalid, Chosen::default()).is_none());
+            assert!(!s17.apply_screen(invalid, Chosen::default()));
         }
+    }
+
+    #[test]
+    fn a_chosen_range_survives_returning_to_the_screen_and_reopening_the_dock() {
+        let mut chosen = Chosen::default();
+        let mut dock = State::for_screen(17, chosen).unwrap();
+        assert_eq!(dock.range, LedgerRange::Weeks4);
+        dock.set_range(LedgerRange::Days7, &mut chosen);
+        assert!(dock.apply_screen(17, chosen));
+        assert_eq!(dock.range, LedgerRange::Days7);
+        assert_eq!(
+            State::for_screen(17, chosen).unwrap().range,
+            LedgerRange::Days7
+        );
+        assert!(dock.apply_screen(16, chosen));
+        dock.set_range(LedgerRange::Weeks4, &mut chosen);
+        assert_eq!(
+            State::for_screen(16, chosen).unwrap().range,
+            LedgerRange::Weeks4
+        );
+        assert_eq!(
+            State::for_screen(17, chosen).unwrap().range,
+            LedgerRange::Days7
+        );
     }
 
     #[test]
@@ -1398,7 +1449,7 @@ mod tests {
             }
         }
         let (view, cx) = cx.add_window_view(|_, _| TestDock {
-            dock: State::for_screen(16).unwrap(),
+            dock: State::for_screen(16, Chosen::default()).unwrap(),
             usage: Read::Ready(AtRevision {
                 revision: 1,
                 value: sample_report(),
@@ -1471,7 +1522,7 @@ mod tests {
         let seen = Rc::new(RefCell::new(Vec::new()));
         let trace = seen.clone();
         let (_, cx) = cx.add_window_view(move |_, _| TestActions {
-            dock: State::for_screen(17).unwrap(),
+            dock: State::for_screen(17, Chosen::default()).unwrap(),
             seen: trace,
         });
         for (selector, expected) in [
@@ -1529,7 +1580,7 @@ mod tests {
         }
 
         let (_, cx) = cx.add_window_view(|_, _| EmptyDock {
-            dock: State::for_screen(16).unwrap(),
+            dock: State::for_screen(16, Chosen::default()).unwrap(),
         });
         let bars = cx
             .debug_bounds("usage-dock-bars")

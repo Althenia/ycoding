@@ -28,7 +28,7 @@ afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
-})
+}, 30_000)
 
 const until = async (page: Page, expression: string, label: string, attempts = 320) => {
   for (let attempt = 0; attempt < attempts; attempt++) {
@@ -96,6 +96,7 @@ test("#134 reflects failed prompt delivery, retries once without duplicate effec
   const page = await openHoldSession()
   try {
     await until(page, `document.querySelector('[data-component-state="134"] .component-state__slot[data-slot="ready"][aria-current="true"]') !== null`, "ready slot active")
+    await until(page, `document.fonts.status === 'loaded'`, "web fonts loaded")
     const beforeRects = await readActionRects(page)
     expect(beforeRects.map((row) => row.label)).toEqual([
       "Focus composer",

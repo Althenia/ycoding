@@ -171,7 +171,7 @@ for (const theme of ["light", "dark"] as const) {
           expect(layout.capacity).toBe("/ 128K tokens")
           expect(layout.label).toBe("104,000 remaining · 19% used")
           for (const font of [layout.labelFont, layout.noteFont]) {
-            expect(font.replaceAll('"', '')).toStartWith("Geist Pixel Square,")
+            expect(font.replaceAll('"', '')).toStartWith("Geist,")
             expect(font).not.toContain("Mono")
           }
           expect(layout.noteLines).toBe(1)

@@ -158,6 +158,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("messages_first", "ctrl+g,home,alt+home"),
     ("messages_last", "ctrl+alt+g,end"),
     ("messages_last_user", "alt+end"),
+    ("messages_return", "<leader>."),
     ("prompt_stash", "none"),
     ("prompt_stash_pop", "none"),
     ("prompt_stash_list", "none"),
@@ -194,6 +195,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("workspaces.delete", "ctrl+d"),
     ("workspaces.forget", "ctrl+x"),
     ("workspaces.refresh", "ctrl+r"),
+    ("workspaces.add_folder", "ctrl+n"),
     ("docs_open", "none"),
     ("diff_open", "none"),
     ("editor_open", "<leader>e"),
@@ -253,6 +255,149 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("gate_deny", "n"),
 ];
 
+const STOPS: [&str; 2] = ["session_interrupt", "interaction_stop"];
+
+#[derive(Clone, Debug)]
+pub(crate) struct Chord(Sequence);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Refusal {
+    Held(&'static str),
+    Reserved(&'static str),
+    Leader,
+    Typed,
+    Unsaveable,
+}
+
+fn scope(name: &str) -> &str {
+    const SCOPES: [&str; 14] = [
+        "dialog.select.",
+        "dialog.answer.",
+        "dialog.autonomous.",
+        "dialog.image.",
+        "dialog.move_session.",
+        "dialog.mcp.",
+        "dialog.attachment.",
+        "dialog.project_copy.",
+        "dialog.prompt.",
+        "diff_",
+        "board_",
+        "gate_",
+        "workspaces.",
+        "prompt.autocomplete.",
+    ];
+    if name == "diff_open" {
+        return "";
+    }
+    SCOPES
+        .into_iter()
+        .find(|prefix| name.starts_with(prefix))
+        .unwrap_or_default()
+}
+
+fn overlaps(first: &str, second: &str) -> bool {
+    let shown_with_main = |other: &str| matches!(other, "board_" | "gate_");
+    let (first, second) = (scope(first), scope(second));
+    first == second
+        || first.is_empty() && shown_with_main(second)
+        || second.is_empty() && shown_with_main(first)
+}
+
+fn defaults(name: &str, leader: Option<&Stroke>) -> Vec<Sequence> {
+    DEFAULTS
+        .iter()
+        .find(|(item, _)| *item == name)
+        .and_then(|(_, fallback)| binding(&Value::from(*fallback)))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| item.sequence(leader))
+        .collect()
+}
+
+fn usable(sequence: &Sequence, leader: Option<&Stroke>) -> bool {
+    key(&sequence.stroke).is_some()
+        && if sequence.leader {
+            leader.is_some()
+        } else {
+            !Keymap::typed(sequence)
+        }
+}
+
+fn saved(sequence: &Sequence) -> Option<Value> {
+    let stroke = &sequence.stroke;
+    if matches!(stroke.name.as_str(), "," | "+") {
+        return (!sequence.leader).then(|| {
+            serde_json::json!({
+                "name": stroke.name,
+                "ctrl": stroke.ctrl,
+                "shift": stroke.shift,
+                "meta": stroke.meta,
+                "super": stroke.command,
+                "hyper": stroke.hyper,
+            })
+        });
+    }
+    let text = [
+        (stroke.ctrl, "ctrl"),
+        (stroke.shift, "shift"),
+        (stroke.meta, "alt"),
+        (stroke.command, "super"),
+        (stroke.hyper, "hyper"),
+    ]
+    .into_iter()
+    .filter_map(|(on, modifier)| on.then_some(modifier))
+    .chain([stroke.name.as_str()])
+    .collect::<Vec<_>>()
+    .join("+");
+    Some(Value::from(if sequence.leader {
+        format!("<leader>{text}")
+    } else {
+        text
+    }))
+}
+
+fn platform_stroke(stroke: &Stroke, macos: bool) -> String {
+    let name: String = match stroke.name.as_str() {
+        "return" => "Return".into(),
+        "escape" => "Esc".into(),
+        "up" => "↑".into(),
+        "down" => "↓".into(),
+        "left" => "←".into(),
+        "right" => "→".into(),
+        "pageup" => "PgUp".into(),
+        "pagedown" => "PgDn".into(),
+        "delete" => "Del".into(),
+        name => {
+            let mut letters = name.chars();
+            letters.next().map_or_else(String::new, |first| {
+                first.to_uppercase().chain(letters).collect()
+            })
+        }
+    };
+    let modifiers = if macos {
+        [
+            (stroke.ctrl, "⌃"),
+            (stroke.meta, "⌥"),
+            (stroke.shift, "⇧"),
+            (stroke.command, "⌘"),
+            (stroke.hyper, "Hyper "),
+        ]
+    } else {
+        [
+            (stroke.ctrl, "Ctrl+"),
+            (stroke.meta, "Alt+"),
+            (stroke.shift, "Shift+"),
+            (stroke.command, "Super+"),
+            (stroke.hyper, "Hyper+"),
+        ]
+    };
+    modifiers
+        .into_iter()
+        .filter_map(|(on, modifier)| on.then_some(modifier))
+        .collect::<String>()
+        + &name
+}
+
 const COMMANDS: &[(&str, Command)] = &[
     ("command_list", Command::Commands),
     ("help_show", Command::Help),
@@ -305,6 +450,7 @@ const COMMANDS: &[(&str, Command)] = &[
     ("messages_first", Command::FirstMessage),
     ("messages_last", Command::LastMessage),
     ("messages_last_user", Command::LastUser),
+    ("messages_return", Command::ReturnPosition),
     ("prompt_stash", Command::Stash),
     ("prompt_stash_pop", Command::StashPop),
     ("prompt_stash_list", Command::StashList),
@@ -378,6 +524,7 @@ pub(crate) enum WorkspaceAction {
     Delete,
     Forget,
     Refresh,
+    AddFolder,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -398,6 +545,7 @@ pub(crate) struct Keymap {
     leader: Option<Stroke>,
     bindings: Vec<(&'static str, Vec<Sequence>)>,
     custom: std::collections::BTreeSet<&'static str>,
+    invalid: std::collections::BTreeSet<&'static str>,
 }
 
 impl Default for Keymap {
@@ -414,20 +562,38 @@ impl Keymap {
             .into_iter()
             .find_map(|item| item.single());
         let mut custom = std::collections::BTreeSet::new();
+        let mut invalid = std::collections::BTreeSet::new();
         let bindings = DEFAULTS
             .iter()
-            .map(|(name, fallback)| {
-                let items = match binding(&overrides[*name]) {
-                    Some(items) => {
-                        custom.insert(*name);
-                        items
-                    }
-                    None => binding(&Value::from(*fallback)).unwrap_or_default(),
+            .map(|(name, _)| {
+                let value = &overrides[*name];
+                let parsed = binding(value);
+                if parsed.is_none() && !value.is_null() {
+                    invalid.insert(*name);
+                }
+                let Some(items) = parsed else {
+                    return (*name, defaults(name, leader.as_ref()));
                 };
-                let sequences = items
+                custom.insert(*name);
+                let requested = !items.is_empty();
+                let sequences: Vec<_> = items
                     .into_iter()
                     .filter_map(|item| item.sequence(leader.as_ref()))
                     .collect();
+                if STOPS.contains(name)
+                    && !sequences
+                        .iter()
+                        .any(|sequence| usable(sequence, leader.as_ref()))
+                {
+                    custom.remove(name);
+                    invalid.insert(*name);
+                    return (*name, defaults(name, leader.as_ref()));
+                }
+                if requested && sequences.iter().all(|item| key(&item.stroke).is_none()) {
+                    invalid.insert(*name);
+                    custom.remove(name);
+                    return (*name, defaults(name, leader.as_ref()));
+                }
                 (*name, sequences)
             })
             .collect();
@@ -435,7 +601,118 @@ impl Keymap {
             leader,
             bindings,
             custom,
+            invalid,
         }
+    }
+
+    pub(crate) fn names() -> impl Iterator<Item = &'static str> {
+        DEFAULTS.iter().map(|(name, _)| *name)
+    }
+
+    pub(crate) fn is_invalid(&self, name: &str) -> bool {
+        self.invalid.contains(name)
+    }
+
+    pub(crate) fn capture(&self, leader: bool, pressed_key: &Key) -> Option<Chord> {
+        let stroke = pressed(pressed_key)?;
+        key(&stroke)?;
+        Some(Chord(Sequence { leader, stroke }))
+    }
+
+    fn refuses(&self, name: &str, sequence: &Sequence) -> Option<Refusal> {
+        let default = defaults(name, self.leader.as_ref());
+        if !sequence.leader && self.leader.as_ref() == Some(&sequence.stroke) {
+            return Some(Refusal::Leader);
+        }
+        if let Some((holder, _)) = self.bindings.iter().find(|(other, sequences)| {
+            *other != name
+                && overlaps(name, other)
+                && sequences.contains(sequence)
+                && !(default.contains(sequence)
+                    && defaults(other, self.leader.as_ref()).contains(sequence))
+        }) {
+            return Some(Refusal::Held(holder));
+        }
+        let stroke = &sequence.stroke;
+        let control_only = !sequence.leader
+            && stroke.ctrl
+            && !stroke.shift
+            && !stroke.meta
+            && !stroke.command
+            && !stroke.hyper;
+        if control_only && scope(name).is_empty() && !default.contains(sequence) {
+            if stroke.name == "q" {
+                return Some(Refusal::Reserved("Queue prompt"));
+            }
+            if stroke.name == "r" {
+                return Some(Refusal::Reserved("Refresh"));
+            }
+        }
+        (Self::typed(sequence) && scope(name).is_empty() && !default.iter().any(Self::typed))
+            .then_some(Refusal::Typed)
+    }
+
+    pub(crate) fn plan_record(&self, name: &str, chord: &Chord) -> Result<Value, Refusal> {
+        if let Some(refusal) = self.refuses(name, &chord.0) {
+            return Err(refusal);
+        }
+        let value = saved(&chord.0).ok_or(Refusal::Unsaveable)?;
+        let parsed: Vec<_> = binding(&value)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|item| item.sequence(self.leader.as_ref()))
+            .collect();
+        if parsed != [chord.0.clone()] {
+            return Err(Refusal::Unsaveable);
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn blocks_reset(&self, name: &str) -> Option<(Chord, Refusal)> {
+        defaults(name, self.leader.as_ref())
+            .into_iter()
+            .find_map(|sequence| match self.refuses(name, &sequence) {
+                Some(refusal @ Refusal::Held(_)) => Some((Chord(sequence), refusal)),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn plan_unbind(&self, name: &str) -> Option<Value> {
+        (!STOPS.contains(&name)).then(|| Value::from("none"))
+    }
+
+    fn platform_sequence(&self, sequence: &Sequence, macos: bool) -> Option<String> {
+        let stroke = platform_stroke(&sequence.stroke, macos);
+        if !sequence.leader {
+            return Some(stroke);
+        }
+        self.leader_label(macos)
+            .map(|leader| format!("{leader} {stroke}"))
+    }
+
+    pub(crate) fn leader_label(&self, macos: bool) -> Option<String> {
+        self.leader
+            .as_ref()
+            .map(|leader| platform_stroke(leader, macos))
+    }
+
+    pub(crate) fn chord_label(&self, chord: &Chord, macos: bool) -> String {
+        self.platform_sequence(&chord.0, macos).unwrap_or_default()
+    }
+
+    pub(crate) fn platform(&self, name: &str, macos: bool) -> String {
+        let mut items = Vec::new();
+        for sequence in self.sequences(name) {
+            if key(&sequence.stroke).is_none() {
+                continue;
+            }
+            if let Some(item) = self.platform_sequence(sequence, macos)
+                && !items.contains(&item)
+            {
+                items.push(item);
+            }
+        }
+        items.join(", ")
     }
 
     pub(crate) fn is_custom(&self, name: &str) -> bool {
@@ -541,6 +818,7 @@ impl Keymap {
                 "workspaces.delete" => WorkspaceAction::Delete,
                 "workspaces.forget" => WorkspaceAction::Forget,
                 "workspaces.refresh" => WorkspaceAction::Refresh,
+                "workspaces.add_folder" => WorkspaceAction::AddFolder,
                 _ => return None,
             })
         })

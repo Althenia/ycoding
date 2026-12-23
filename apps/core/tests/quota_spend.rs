@@ -54,7 +54,7 @@ fn local_spend_uses_local_calendar_day_filters_invalid_costs_and_never_invents_t
             .collect::<Vec<_>>(),
         [
             ("anthropic".into(), "Anthropic".into(), Some(0.0)),
-            ("openai".into(), "Openai".into(), Some(3.0)),
+            ("openai".into(), "OpenAI".into(), Some(3.0)),
         ]
         .map(|(id, label, used): (String, String, Option<f64>)| (id, label, used))
     );

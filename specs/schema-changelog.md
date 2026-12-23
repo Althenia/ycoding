@@ -2,6 +2,22 @@
 
 Status: **Historical pre-release compatibility ledger.** Older entries retain the names and behavior that were accurate when written; current contracts live in Protocol, Schema, Core, and the indexed specifications.
 
+## 2026-12-22: Auto model selection and subagent run numbers
+
+- `session_switchModel_Request_payload.model` is optional. Omitting it returns the Session to Auto: the pending model intent is closed, the Session keeps no fixed model, the next Step resolves the agent's or the default model, and earlier Steps keep their recorded model. A transition in progress refuses the request as for any selection.
+- `session.model.selected` may omit `model`, meaning Auto; `SessionLogItemValue3_data.model` is optional.
+- A `session.model.selected` event chosen automatically carries that value in event metadata `ycoding.automaticModel`; a client that does not read it sees an ordinary selection.
+- `SessionOrchestration_Task.run` (tag 14) numbers a task's runs from 1. A `Started` change on a terminal task begins the next run. `session.subagent.list`, `message`, `answer`, `cancel` and `resume` report it.
+- `session.subagent.cancel` params (`expectedRun`, tag 3) and `SessionSubagentMessage` (`expectedRun`, tag 4) are optional. A value that is not the current run is refused with `ConflictError` before any effect.
+
+## 2026-12-22: Read-only machine update state
+
+- Add `update.get` (operation 3070, machine scope, read, local and enrolled remote callers) returning `Update_Status`: `running`, `installed`, optional `available`, `lastCheckedAt`, `progressPercent`, `waitingForRestart`, `failure`, `rolledBack`. An absent field means no component records that state. It starts no installation or restart.
+
+## 2026-12-22: Family permission requests and request creation time
+
+- Add optional `rootSessionID` and `created` to `Permission_Request` (`Permission_Request`, tags 10 and 11) and `PublicEvent_permission_asked_data` (tags 10 and 11), optional `rootSessionID` to the `permission.replied`, `permission.deferred` and `permission.cancelled` data, optional `created` to `Form_Info` (tag 8), and optional `family` in `session_permission_list_Request_query`. `session.permission.list` returns descendants' requests only with `family: true`. Additive only; an older runtime refuses the query, so clients send it only on a matching contract. Regenerate the TypeScript bindings and handshake vectors from Protocol.
+
 ## 2026-12-21: Guardrail decision actor attribution (`decidedBy`)
 
 - Extend `Guardrail.DecidedBy` (`PublicEvent_guardrail_replied_data_decidedBy` and new `Guardrail_DecidedBy` in `protocol/ycoding/v5/session.proto`) with `manual` (2) and `coordinator` (3) alongside `decision-model` (1). Add optional `decidedBy` to durable `session.guardrail.decided.1` (`SessionLogItemValue55_data`, tag 16) and `Guardrail.Status.decisions[]` (`Guardrail_Status_decisionsItem`, tag 12).

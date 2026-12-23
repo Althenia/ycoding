@@ -310,6 +310,7 @@ impl Permissions {
                 session_id: item.request.session_id.clone(),
                 request_id: id.clone(),
                 reply: permission::Reply(if allow { "once" } else { "reject" }.into()),
+                root_session_id: item.request.root_session_id.clone(),
             },
         );
         let item = pending.remove(id).expect("pending request held by lock");
@@ -616,6 +617,9 @@ impl Permissions {
                                     session_id: session.clone(),
                                     request_id: id.clone(),
                                     reply: permission::Reply("reject".into()),
+                                    root_session_id: item
+                                        .as_ref()
+                                        .and_then(|item| item.request.root_session_id.clone()),
                                 },
                             );
                             if let Some(item) = item {
@@ -640,6 +644,9 @@ impl Permissions {
                                     session_id: session.clone(),
                                     request_id: id.clone(),
                                     reply: permission::Reply("once".into()),
+                                    root_session_id: pending
+                                        .get(&id)
+                                        .and_then(|item| item.request.root_session_id.clone()),
                                 },
                             )
                             .is_err()
@@ -734,6 +741,7 @@ impl Permissions {
                     session_id: session.clone(),
                     request_id: id.clone(),
                     reply: permission::Reply(reply.into()),
+                    root_session_id: item.request.root_session_id.clone(),
                 },
             )
             .map_err(Error::Publish)?;
@@ -1093,7 +1101,7 @@ impl Permissions {
     /// `ask` entry; async callers pass `false` and never block a compio worker.
     async fn admit(
         &self,
-        request: Request,
+        mut request: Request,
         agent: Option<LosslessString>,
         consume_review: bool,
         deferred: bool,
@@ -1111,6 +1119,10 @@ impl Permissions {
             self.off_reactor(move |service| rules(service, &request, agent.as_ref()))
                 .await??
         };
+        request.wire.root_session_id = Some(authority.root_session_id.clone());
+        request.wire.created = Some(
+            ycoding_schema::schema::NonNegativeInt::new(now()).expect("non-negative timestamp"),
+        );
         let effect = if effect == Effect::Ask && authority.autonomy.can_auto_permission() {
             self.record_assessment(
                 &request,
@@ -1688,6 +1700,7 @@ impl Permissions {
                 session_id: session_id.clone(),
                 request_id: id.clone(),
                 reply: reply.clone(),
+                root_session_id: item.request.root_session_id.clone(),
             },
         )
         .map_err(Error::Publish)?;
@@ -1741,6 +1754,7 @@ impl Permissions {
                     session_id: item.request.session_id.clone(),
                     request_id: id.clone(),
                     reply: permission::Reply(if reject { "reject" } else { "always" }.into()),
+                    root_session_id: item.request.root_session_id.clone(),
                 },
             )
             .map_err(Error::Publish)?;
@@ -1772,6 +1786,7 @@ impl Permissions {
                 session_id: item.request.session_id.clone(),
                 request_id: id.clone(),
                 reply: permission::Reply("reject".into()),
+                root_session_id: item.request.root_session_id.clone(),
             },
         )
         .map_err(Error::Publish)?;
@@ -1809,6 +1824,7 @@ impl Permissions {
                     session_id: item.request.session_id.clone(),
                     request_id: id.clone(),
                     reply: permission::Reply("reject".into()),
+                    root_session_id: item.request.root_session_id.clone(),
                 },
             )
             .map_err(Error::Publish)?;
@@ -2085,6 +2101,7 @@ impl Permissions {
                     session_id: request.session_id.clone(),
                     request_id: id.clone(),
                     reply: permission::Reply(reply.into()),
+                    root_session_id: request.root_session_id.clone(),
                 },
             )
             .map_err(CoordError::refused)?;
@@ -2203,6 +2220,14 @@ impl Permissions {
         pending.sort_by_key(|(order, _)| *order);
         pending
     }
+    pub fn family(&self, session: &SessionId) -> Vec<permission::Request> {
+        self.list()
+            .into_iter()
+            .filter(|request| {
+                &request.session_id == session || request.root_session_id.as_ref() == Some(session)
+            })
+            .collect()
+    }
     pub fn for_session(&self, session: &SessionId) -> Vec<permission::Request> {
         self.list()
             .into_iter()
@@ -2230,6 +2255,7 @@ impl Permissions {
                 &permission::CancelledData {
                     session_id: item.request.session_id.clone(),
                     request_id: item.request.id.clone(),
+                    root_session_id: item.request.root_session_id.clone(),
                 },
             );
             let _ = item.sender.send(Err(Error::Declined));
@@ -2250,6 +2276,7 @@ impl Permissions {
                 &permission::CancelledData {
                     session_id: item.request.session_id.clone(),
                     request_id: item.request.id.clone(),
+                    root_session_id: item.request.root_session_id.clone(),
                 },
             );
             let _ = item.sender.send(Err(Error::Declined));
@@ -2407,6 +2434,7 @@ async fn defer(
             session_id: request.session_id.clone(),
             request_id: request.id.clone(),
             item_id: item_id.clone(),
+            root_session_id: request.root_session_id.clone(),
         },
     )
     .map_err(Error::Publish)?;

@@ -564,12 +564,14 @@ export function ShellsOpsView(props: {
 
 export function AgentDetailView(props: {
   readonly task: TeamSubagent
+  readonly branch?: string
   readonly rootID: string
   readonly linkedShells: readonly TeamShell[]
   readonly projects: readonly OpsProjectRef[]
   readonly machines: readonly OpsMachineRef[]
   readonly now: () => number
   readonly canMessage: boolean
+  readonly restarting?: boolean
   readonly canResume: boolean
   readonly failureMessage?: string
   readonly outputText?: string
@@ -655,7 +657,7 @@ export function AgentDetailView(props: {
     <Show when={props.failureMessage}>{(message) => <p class="team-view__error" role="alert">{message()}</p>}</Show>
     <Show when={status()}>{(message) => <p role="status">{message()}</p>}</Show>
     <div class="team-ops__ctrl">
-      <Show when={running()} fallback={<Show when={props.canResume && props.onRestart}><button type="button" class="team-view__button team-view__button--primary" disabled={props.disabled || busy()} onClick={() => { if (props.onRestart) runAction(props.onRestart) }}><Icon name="play" size={14} />Restart</button></Show>}>
+      <Show when={running()} fallback={<Show when={props.canResume && props.onRestart}><button type="button" class="team-view__button team-view__button--primary" disabled={props.disabled || busy() || props.restarting} aria-busy={props.restarting ? "true" : undefined} onClick={() => { if (props.onRestart) runAction(props.onRestart) }}><Icon name="play" size={14} />{props.restarting ? "Starting…" : "Restart"}</button></Show>}>
         <button type="button" class="team-view__button team-view__button--danger" disabled={props.disabled || busy() || !canCancelSubagent(props.task.state)} onClick={() => runAction(props.onStop)}><Icon name="stop" size={14} />Stop</button>
       </Show>
       <button type="button" class="team-view__button" disabled={props.disabled || busy() || ownedProcessRunning()} onClick={props.onRemove}><Icon name="trash" size={14} />Remove</button>
@@ -668,7 +670,7 @@ export function AgentDetailView(props: {
       <Show when={props.task.machineID ?? props.task.machineName}><div class="team-ops__info-row"><dt>Machine</dt><dd>{machineNameOf(props.machines, props.task.machineID, props.task.machineName)}</dd></div></Show>
       <Show when={machineLocation()}>{(location) => <div class="team-ops__info-row"><dt>Location</dt><dd>{location()}</dd></div>}</Show>
       <Show when={props.task.directory}>{(dir) => <div class="team-ops__info-row"><dt>Directory</dt><dd>{dir()}</dd></div>}</Show>
-      <Show when={props.task.branch}>{(branch) => <div class="team-ops__info-row"><dt>Branch</dt><dd>{branch()}</dd></div>}</Show>
+      <Show when={props.branch ?? props.task.branch}>{(branch) => <div class="team-ops__info-row"><dt>Branch</dt><dd>{branch()}</dd></div>}</Show>
       <Show when={props.task.modelLabel}>{(model) => <div class="team-ops__info-row"><dt>Model</dt><dd>{model()}</dd></div>}</Show>
       <For each={props.linkedShells.filter(shell => shell.pid !== undefined)}>{shell => <div class="team-ops__info-row"><dt>Process</dt><dd><button type="button" class="team-ops__inline-link" onClick={() => props.onSelectShell(shell.id)}>PID {shell.pid}</button></dd></div>}</For>
     </dl>

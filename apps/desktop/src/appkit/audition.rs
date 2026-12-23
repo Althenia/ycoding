@@ -193,6 +193,11 @@ impl Player {
         let player = msg!(class(c"AVAudioPlayer"), c"alloc"; Id);
         let player =
             msg!(player, c"initWithData:error:", data => Id, null_mut::<Id>() => *mut Id; Id);
+        if !player.is_null()
+            && let Some(uid) = ycoding_client::voice_device::preferred_output()
+        {
+            msg!(player, c"setCurrentDevice:", ns(&uid) => Id);
+        }
         msg!(pool, c"drain");
         if player.is_null() {
             return Err("The audio output could not open this sample.".into());

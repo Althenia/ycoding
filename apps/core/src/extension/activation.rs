@@ -2,6 +2,7 @@ use super::{
     Configuration, Error, Extension, Host, Launch, Options, capabilities,
     supervisor::ParentPreparation,
 };
+use crate::resources::switches::Switches;
 use crate::{
     event_feed::{Data, EventSource},
     tools::{context::policy::LeafPolicy, registry::Registry},
@@ -22,6 +23,7 @@ pub struct Activation {
     policy: Arc<LeafPolicy>,
     launch: Launch,
     host: Host,
+    switches: Arc<Switches>,
     parent: Option<super::ParentHandle>,
     parents: SyncMutex<Vec<(super::v6::ParentEntry, Arc<Extension>)>>,
     parent_prepare: Mutex<bool>,
@@ -56,12 +58,18 @@ impl Activation {
             policy,
             launch,
             host,
+            switches: Default::default(),
             parent: None,
             parents: Default::default(),
             parent_prepare: Mutex::new(false),
             initial_setup: Mutex::new(false),
             state: Default::default(),
         }
+    }
+
+    pub fn with_switches(mut self, switches: Arc<Switches>) -> Self {
+        self.switches = switches;
+        self
     }
 
     pub fn with_parent_plugins(mut self, parent: super::ParentHandle) -> Self {
@@ -88,6 +96,9 @@ impl Activation {
             .map(|entry| LosslessString::from(entry.id.as_str()))
             .collect::<Vec<_>>();
         let mut processes = Configuration::load(configuration, self.directory.clone())?;
+        if !self.switches.plugins() {
+            processes.clear();
+        }
         let (builtins, enabled) = super::plugin::resolve(
             &super::plugin::operations(&configuration.entries),
             &parent_ids,
@@ -352,6 +363,9 @@ impl Activation {
         }
         let parents = self.parent_extensions();
         let mut processes = Configuration::load(configuration, self.directory.clone())?;
+        if !self.switches.plugins() {
+            processes.clear();
+        }
         for process in &mut processes {
             process.registration_order += parents.len() as u32;
         }

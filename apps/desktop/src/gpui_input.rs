@@ -7,7 +7,10 @@ use std::{
     sync::OnceLock,
 };
 
-use gpui::{App, FocusHandle, Focusable, NativeView, Window, prelude::*};
+use gpui::{
+    App, Div, ElementId, FocusHandle, Focusable, NativeView, Role, Stateful, Window, div,
+    prelude::*,
+};
 use objc2::{
     class,
     encode::{Encode, Encoding},
@@ -520,14 +523,31 @@ fn string(value: *mut AnyObject) -> String {
     String::from_utf16_lossy(&units)
 }
 
+pub(crate) fn labelled_field(
+    id: impl Into<ElementId>,
+    role: Role,
+    label: &str,
+    child: impl IntoElement,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(role)
+        .aria_label(label.to_owned())
+        .size_full()
+        .min_w_0()
+        .child(child)
+}
+
 pub struct Input {
     native: NativeView,
     scroll: Retained<AnyObject>,
     editor: Retained<AnyObject>,
     font: Retained<AnyObject>,
     _delegate: Retained<AnyObject>,
+    label: String,
     placeholder: RefCell<String>,
     composer: bool,
+    glass: Cell<bool>,
     inked: Cell<Option<Ink>>,
 }
 
@@ -648,8 +668,10 @@ impl Input {
             editor,
             font,
             _delegate: delegate,
+            label: label.to_owned(),
             placeholder: RefCell::new(String::new()),
             composer: image_paste,
+            glass: Cell::new(false),
             inked: Cell::new(None),
         };
         Ok(input)
@@ -658,6 +680,15 @@ impl Input {
     pub(crate) fn with_placeholder(self, text: &str) -> Self {
         *self.placeholder.borrow_mut() = text.to_owned();
         self
+    }
+
+    pub(crate) fn on_glass(&self, hint: &str) {
+        if self.glass.replace(true) && *self.placeholder.borrow() == hint {
+            return;
+        }
+        *self.placeholder.borrow_mut() = hint.to_owned();
+        self.inked.set(None);
+        self.apply_ink();
     }
 
     pub(crate) fn placeholder_text(&self) -> String {
@@ -685,7 +716,7 @@ impl Input {
             let clip: *mut AnyObject = msg_send![&*self.scroll, contentView];
             for view in [&*self.scroll as *const AnyObject, clip, &*self.editor] {
                 let view = view.cast_mut();
-                let _: () = msg_send![view, setDrawsBackground: Bool::YES];
+                let _: () = msg_send![view, setDrawsBackground: Bool::new(!self.glass.get())];
                 let _: () = msg_send![view, setBackgroundColor: &*fill];
             }
         }
@@ -742,7 +773,15 @@ impl Input {
 
     pub fn view(&self) -> impl IntoElement {
         self.apply_ink();
-        self.native.clone().into_element().tab_stop(true)
+        labelled_field(
+            (
+                "native-text-field",
+                (&*self.editor as *const AnyObject) as usize,
+            ),
+            Role::TextInput,
+            &self.label,
+            self.native.clone().into_element().tab_stop(true),
+        )
     }
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.native.focus_handle(cx)
@@ -868,6 +907,7 @@ impl Input {
 }
 
 pub(crate) struct SecureInput {
+    label: String,
     native: NativeView,
     field: Retained<AnyObject>,
 }
@@ -886,11 +926,23 @@ impl SecureInput {
         }
         let native = unsafe { NativeView::new(NonNull::from(&*field).cast(), window, cx) }
             .map_err(|error| error.to_string())?;
-        Ok(Self { native, field })
+        Ok(Self {
+            label: label.to_owned(),
+            native,
+            field,
+        })
     }
 
     pub(crate) fn view(&self) -> impl IntoElement {
-        self.native.clone().into_element().tab_stop(true)
+        labelled_field(
+            (
+                "native-secure-field",
+                (&*self.field as *const AnyObject) as usize,
+            ),
+            Role::PasswordInput,
+            &self.label,
+            self.native.clone().into_element().tab_stop(true),
+        )
     }
 
     pub(crate) fn set_enabled(&self, enabled: bool) {
@@ -997,5 +1049,18 @@ mod image_tests {
             assert!(converted.starts_with(b"\x89PNG\r\n\x1a\n"));
             let _: () = msg_send![board, releaseGlobally];
         });
+    }
+}
+
+#[cfg(test)]
+mod field_tests {
+    use super::*;
+
+    #[test]
+    fn unfocused_native_fields_are_labelled_text_inputs() {
+        for role in [Role::TextInput, Role::PasswordInput] {
+            let field = labelled_field("field", role, "Session title", div());
+            assert_eq!(field.into_element().a11y_role(), Some(role));
+        }
     }
 }

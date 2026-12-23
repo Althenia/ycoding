@@ -43,6 +43,7 @@ Before and After name `visual_scene` scenes. Capture each in both themes (append
 | `surface:Cloud Dot threads` | surface | `DESIGN.md` | rest, focus, attention, failed, light, dark | shell elevation, action_button, status_label | `atelier-dots` | `atelier-dots` | `tests/gpui_atelier.rs` |
 | `surface:Plugins` | surface | `DESIGN.md` | rest, focus, attention, failed, light, dark | shell elevation, action_button, status_label | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
 | `surface:Models, providers and MCP` | surface | `DESIGN.md` | rest, focus, attention, failed, light, dark | shell elevation, action_button, status_label | `atelier-model`, `atelier-settings` | `atelier-model`, `atelier-settings` | `tests/gpui_atelier.rs` |
+| `surface:Models & providers` | surface | `DESIGN.md` | rest, focus, attention, failed, light, dark | shell elevation, action_button, status_label | `atelier-model`, `atelier-settings` | `atelier-model`, `atelier-settings` | `tests/gpui_atelier.rs` |
 | `surface:Remote access` | surface | `DESIGN.md` | rest, focus, attention, failed, light, dark | shell elevation, action_button, status_label | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
 | `surface:Chrome Interaction` | surface | `DESIGN.md` | rest, focus, attention, failed, light, dark | shell elevation, action_button, status_label | `atelier-gates` | `atelier-gates` | `tests/gpui_requests.rs` |
 | `surface:Isolated browser` | surface | `DESIGN.md` | rest, focus, attention, failed, light, dark | shell elevation, action_button, status_label | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
@@ -71,6 +72,12 @@ Before and After name `visual_scene` scenes. Capture each in both themes (append
 | `settings:MCP` | settings | `src/management.rs` | collapsed, expanded, editing, failed | settings_section, segmented, text_action | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
 | `settings:settings-machine` | settings | `src/gpui_host/panels.rs` | collapsed, expanded, editing, failed | settings_section, segmented, text_action | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
 | `settings:settings-updates` | settings | `src/gpui_host/panels.rs` | collapsed, expanded, editing, failed | settings_section, segmented, text_action | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
+| `settings:settings-integrations` | settings | `src/gpui_host/panels.rs` | collapsed, expanded, editing, failed | settings_section, segmented, text_action | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
+| `settings:settings-voice` | settings | `src/gpui_host/panels.rs` | collapsed, expanded, editing, failed | settings_section, segmented, text_action | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
+| `settings:settings-mcp` | settings | `src/gpui_host/panels.rs` | collapsed, expanded, editing, failed | settings_section, segmented, text_action | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
+| `settings:settings-system` | settings | `src/gpui_host/panels.rs` | collapsed, expanded, editing, failed | settings_section, segmented, text_action | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
+| `settings:settings-diagnostics` | settings | `src/gpui_host/panels.rs` | collapsed, expanded, editing, failed | settings_section, segmented, text_action | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
+| `settings:settings-permissions` | settings | `src/gpui_host/panels.rs` | collapsed, expanded, editing, failed | settings_section, segmented, text_action | `atelier-settings` | `atelier-settings` | `tests/gpui_atelier.rs` |
 | `modal:Models` | modal | `src/gpui_host/command_sheet.rs` | closed, open, filtered, selected | overlay, action_button | `atelier-model` | `atelier-model` | `tests/gpui_atelier.rs` |
 | `modal:Commands` | modal | `src/gpui_host/command_sheet.rs` | closed, open, filtered, empty, selected | overlay, text_action | `atelier-palette`, `atelier-palette-empty`, `atelier-slash` | `atelier-palette`, `atelier-palette-empty`, `atelier-slash` | `command_palette_tests` |
 | `modal:Sessions and navigation` | modal | `src/gpui_host/shell.rs` | closed, open, filtered, selected | overlay, action_button | `atelier-default` | `atelier-default` | review-only native capture |
@@ -334,6 +341,35 @@ Before and After name `visual_scene` scenes. Capture each in both themes (append
 | `icon:PieChart` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
 | `icon:Chart` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
 | `icon:Activity` | icon | `src/gpui_host/icons.rs` | rest, hover, focus, pressed, disabled | icon action | `atelier-default` | `atelier-default` | review-only native capture |
+| `icon:Briefcase` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:ChevronRight` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Clock` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:CloudOff` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Command` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Cpu` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Cube` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Download` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:EarOff` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Eye` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:FolderGit` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:FolderKanban` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:FolderOpen` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:GitCompare` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Globe` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Goal` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Help` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Image` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Languages` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Layers` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:ListChecks` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Map` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Monitor` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:PanelsTopLeft` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Pointer` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Radio` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:Send` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:UserRound` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
+| `icon:UsersRound` | icon | `src/gpui_host/icons.rs` | rest, hover, selected | page rail and workspace row | `atelier-workspaces` | `atelier-workspaces` | review-only native capture |
 | `component:action_button` | component | `src/gpui_view.rs` | rest, hover, focus, pressed, disabled | tokens | `atelier-default` | `atelier-default` | `gpui_view::conversation_layout_tests`, `tests/gpui_transcript.rs` |
 | `component:disabled_button` | component | `src/gpui_view.rs` | rest, hover, focus, pressed, disabled | tokens | `atelier-default` | `atelier-default` | `gpui_view::conversation_layout_tests`, `tests/gpui_transcript.rs` |
 | `component:action_button_with_body` | component | `src/gpui_view.rs` | rest, hover, focus, pressed, disabled | tokens | `atelier-default` | `atelier-default` | `gpui_view::conversation_layout_tests`, `tests/gpui_transcript.rs` |

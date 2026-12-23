@@ -104,6 +104,17 @@ export function createMemoryAuthStore(): AuthStore {
       enrollments.set(id, { ...row, consumedAt: now, deviceID })
       return true
     },
+    listPendingEnrollments: async (userID, now) =>
+      [...enrollments.values()]
+        .filter((row) => row.userID === userID && row.consumedAt === undefined && row.expiresAt > now)
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .map((row) => ({ id: row.id, createdAt: row.createdAt, expiresAt: row.expiresAt })),
+    revokeEnrollment: async (id, userID, now) => {
+      const row = enrollments.get(id)
+      if (!row || row.userID !== userID || row.consumedAt !== undefined) return false
+      enrollments.set(id, { ...row, consumedAt: now })
+      return true
+    },
     insertChallenge: async (row) => {
       challenges.set(row.id, row)
     },

@@ -735,7 +735,7 @@ impl Report {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PillAnchor {
     pub x: f32,
     pub y: f32,
@@ -856,9 +856,85 @@ impl PillGeometry {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AnchorStore {
     entries: BTreeMap<String, Option<PillAnchor>>,
+    highlights_off: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("The pill position could not be saved. It applies only until restart.")]
+pub struct ControlSaveError;
+
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct SavedControl {
+    #[serde(default)]
+    displays: BTreeMap<String, Option<PillAnchor>>,
+    #[serde(default)]
+    highlights_off: bool,
+}
+
+pub struct HighlightHelper(pub String);
+
+impl HighlightHelper {
+    pub const DOMAIN: &'static str = "app.ycoding.interaction";
+
+    pub fn supports(&self) -> bool {
+        std::process::Command::new("/usr/bin/defaults")
+            .args(["read", &self.0, "ScreenHighlightsSupported"])
+            .output()
+            .is_ok_and(|output| output.status.success() && output.stdout.starts_with(b"1"))
+    }
+
+    pub fn apply(&self, on: bool) -> bool {
+        std::process::Command::new("/usr/bin/defaults")
+            .args(["write", &self.0, "ScreenHighlights", "-bool"])
+            .arg(if on { "true" } else { "false" })
+            .status()
+            .is_ok_and(|status| status.success())
+    }
 }
 
 impl AnchorStore {
+    pub fn load(path: &std::path::Path) -> Self {
+        let saved: SavedControl = crate::preferences::read_bounded(path)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self {
+            entries: saved.displays,
+            highlights_off: saved.highlights_off,
+        }
+    }
+
+    pub fn save(&self, path: &std::path::Path) -> Result<(), ControlSaveError> {
+        let bytes = serde_json::to_vec(&SavedControl {
+            displays: self.entries.clone(),
+            highlights_off: self.highlights_off,
+        })
+        .map_err(|_| ControlSaveError)?;
+        crate::preferences::write_atomic(path, &bytes, "live-control")
+            .map_err(|()| ControlSaveError)
+    }
+
+    pub fn highlights(&self) -> bool {
+        !self.highlights_off
+    }
+
+    pub fn set_highlights(&mut self, on: bool) {
+        self.highlights_off = !on;
+    }
+
+    pub fn recenter(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn position_label(&self) -> &'static str {
+        if self.entries.values().any(Option::is_some) {
+            "Custom position"
+        } else {
+            "Top center"
+        }
+    }
+
     pub fn get(&self, display_key: &str) -> Option<PillAnchor> {
         match self.entries.get(display_key) {
             Some(anchor) => *anchor,

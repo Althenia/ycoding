@@ -331,6 +331,8 @@ impl Harness {
             source: None,
             escalation: None,
             coordination_escalation: None,
+            root_session_id: None,
+            created: None,
         };
         let permissions = self.permissions.clone();
         ycoding_core::exec::spawn(async move {

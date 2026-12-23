@@ -177,6 +177,7 @@ pub struct State {
     pub recent_models: Option<AtRevision<Vec<(u64, ModelChoice)>>>,
     pub opened_directory: Option<AtRevision<Directory>>,
     pub send: Option<SendResult>,
+    pub just_sent: BTreeMap<String, JustSent>,
     pub stale_sends: Vec<StaleSend>,
     pub notice: Option<String>,
     pub composer_source: Option<ModelSource>,
@@ -489,6 +490,7 @@ pub struct DesktopUpdates {
     pub error: Option<String>,
     pub installing: bool,
     pub(crate) installed: Option<std::path::PathBuf>,
+    pub automatic_off: bool,
 }
 
 /// What the status footer says about a Desktop release, from the last check and install.
@@ -553,7 +555,12 @@ impl DesktopUpdates {
     }
 
     pub(crate) fn automatic(&self, state: &State) -> Option<DesktopUpdate> {
-        if self.checking || self.installing || self.installed.is_some() || self.error.is_some() {
+        if self.automatic_off
+            || self.checking
+            || self.installing
+            || self.installed.is_some()
+            || self.error.is_some()
+        {
             return None;
         }
         self.latest
@@ -582,7 +589,107 @@ impl DesktopUpdates {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JustSent {
+    pub new_chat: bool,
+    pub woken: bool,
+    pub stop: bool,
+}
+
 impl State {
+    fn reported_running(&self, session: &str) -> bool {
+        self.chat
+            .session
+            .as_ref()
+            .is_some_and(|row| row.id == session && row.running)
+            || matches!(&self.sessions, Read::Ready(page)
+                if page.value.items.iter().any(|row| row.id == session && row.running))
+    }
+
+    pub(crate) fn note_sent(&mut self, session: &str, new_chat: bool) {
+        if !self.reported_running(session) {
+            self.just_sent.insert(
+                session.to_owned(),
+                JustSent {
+                    new_chat,
+                    woken: false,
+                    stop: false,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn sent_woken(&mut self, session: &str) {
+        if let Some(sent) = self.just_sent.get_mut(session) {
+            sent.woken = true;
+        }
+    }
+
+    pub(crate) fn forget_sent(&mut self, session: &str) {
+        self.just_sent.remove(session);
+    }
+
+    pub(crate) fn just_sent_target(&self) -> Option<&str> {
+        let shown = self
+            .chat
+            .session
+            .as_ref()
+            .map(|row| row.id.as_str())
+            .or(self.chat.selected_session.as_deref());
+        self.just_sent
+            .iter()
+            .find(|(session, sent)| {
+                !sent.stop && shown.map_or(sent.new_chat, |shown| shown == session.as_str())
+            })
+            .map(|(session, _)| session.as_str())
+    }
+
+    pub(crate) fn hold_stop(&mut self, session: &str) -> bool {
+        if self.reported_running(session) {
+            return false;
+        }
+        let Some(sent) = self.just_sent.get_mut(session) else {
+            return false;
+        };
+        sent.stop = true;
+        true
+    }
+
+    pub(crate) fn stops_settled(&self) -> bool {
+        self.just_sent
+            .iter()
+            .any(|(session, sent)| self.reported_running(session) || (sent.stop && sent.woken))
+    }
+
+    pub(crate) fn drop_reported(&mut self) {
+        let running = self
+            .just_sent
+            .iter()
+            .filter(|(session, sent)| !sent.stop && self.reported_running(session))
+            .map(|(session, _)| session.clone())
+            .collect::<Vec<_>>();
+        for session in running {
+            self.just_sent.remove(&session);
+        }
+    }
+
+    pub(crate) fn due_stops(&mut self) -> Vec<String> {
+        if self.connection.revision().is_none() {
+            return Vec::new();
+        }
+        self.drop_reported();
+        let due = self
+            .just_sent
+            .iter()
+            .filter(|(session, sent)| sent.stop && (sent.woken || self.reported_running(session)))
+            .map(|(session, _)| session.clone())
+            .collect::<Vec<_>>();
+        for session in &due {
+            self.just_sent.remove(session);
+        }
+        due
+    }
+
     pub(crate) fn work_idle(&self) -> bool {
         match &self.sessions {
             Read::Unavailable => true,
@@ -717,6 +824,33 @@ mod desktop_update_tests {
     }
 
     #[test]
+    fn a_checked_release_never_applies_itself_while_automatic_updates_are_off() {
+        let updates = |automatic_off| DesktopUpdates {
+            latest: Some(DesktopUpdate {
+                version: "8.0.0".into(),
+                available: true,
+                release_url: "https://example.test/release".into(),
+                notes: String::new(),
+                desktop_artifacts_listed: true,
+            }),
+            automatic_off,
+            ..DesktopUpdates::default()
+        };
+        let state = State {
+            sessions: Read::Ready(AtRevision {
+                revision: 1,
+                value: SessionPage {
+                    items: Vec::new(),
+                    next: None,
+                },
+            }),
+            ..State::default()
+        };
+        assert!(updates(false).automatic(&state).is_some());
+        assert!(updates(true).automatic(&state).is_none());
+    }
+
+    #[test]
     fn a_checked_release_applies_itself_only_while_no_work_is_running() {
         let release = DesktopUpdate {
             version: "8.0.0".into(),
@@ -831,7 +965,9 @@ mod desktop_update_tests {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BackendSettings {
     pub source: ModelSource,
+    pub round_trip_ms: Option<u64>,
     pub keep_awake: Read<KeepAwake>,
+    pub switches: Read<IntegrationSwitches>,
     pub quota_refresh: Read<crate::quota_interval::Interval>,
     pub telemetry: Read<Option<bool>>,
     pub samples: Read<Vec<LatencySample>>,
@@ -866,6 +1002,14 @@ pub enum BackendSettingsChange {
     Telemetry(bool),
     RemovePermission(String),
     QuotaRefreshInterval(u32),
+    Plugins(bool),
+    McpServers(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntegrationSwitches {
+    pub plugins: bool,
+    pub mcp_servers: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1575,7 +1719,7 @@ pub struct Directory {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelChange {
     pub revision: u64,
-    pub choice: ModelChoice,
+    pub choice: Option<ModelChoice>,
     pub failure: Option<crate::workspace::WorkspaceError>,
 }
 
@@ -2312,6 +2456,10 @@ pub enum Intent {
         revision: u64,
         source: ModelSource,
     },
+    AutoModel {
+        revision: u64,
+        session_id: String,
+    },
     SwitchModel {
         revision: u64,
         session_id: String,
@@ -2339,6 +2487,7 @@ pub enum Intent {
         forward: bool,
     },
     CheckForUpdates,
+    AutomaticUpdates(bool),
     InstallDesktopUpdate(String),
     ReadBackendSettings {
         revision: u64,

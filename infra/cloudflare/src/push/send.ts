@@ -1,13 +1,13 @@
-import { coordinationPushAllows, parsePushEndpoint, quotaKey, type PushTestResponse, type RemoteAlertDetail, type RemoteNoticeCategory, type RemoteQuota } from "../../../../apps/shared/src/remote/index"
+import { addressedSubscriptions, coordinationPushAllows, pushSubscriptionID, type RemoteNoticeAudience, parsePushEndpoint, quotaKey, type PushTestResponse, type RemoteAlertDetail, type RemoteNoticeCategory, type RemoteQuota } from "../../../../apps/shared/src/remote/index"
 import { base64UrlEncode, cryptoBytes } from "../auth/crypto"
 import { encryptWebPushPayload, vapidJwt } from "./crypto"
 import type { PushStore, PushSubscription } from "./store"
 
-export type PushEvent =
+export type PushEvent = { readonly audience?: RemoteNoticeAudience } & (
   | ({ readonly category: RemoteNoticeCategory; readonly sessionID: string; readonly deviceID: string; readonly noticeID?: string } & RemoteAlertDetail)
   | { readonly category: "machine-offline"; readonly deviceID: string; readonly offlineAt: number }
   | { readonly category: RemoteNoticeCategory; readonly deviceID: string; readonly overflow: number }
-  | QuotaPushEvent
+  | QuotaPushEvent)
 
 export type QuotaPushEvent = { readonly category: "quota-pace"; readonly deviceID: string } & RemoteQuota
 
@@ -51,8 +51,13 @@ export async function sendPush(input: RelayPushSender & { readonly subscriptions
       ...("sessionID" in input.event ? { sessionID: input.event.sessionID } : {}),
       ...("coordinatorSessionIDs" in input.event && input.event.coordinatorSessionIDs !== undefined ? { coordinatorSessionIDs: input.event.coordinatorSessionIDs } : {}),
     })
-  const targets = subscriptions.filter(allows)
-  const unsent = subscriptions.filter((subscription) => !allows(subscription))
+  const addressed = addressedSubscriptions(
+    await Promise.all(subscriptions.map(async (subscription) => ({ id: await pushSubscriptionID(subscription.endpoint), value: subscription }))),
+    input.event.audience,
+    input.event.category === "approval-requested" && !("need" in input.event && ["failed", "lost", "blocked"].includes(input.event.need ?? "")),
+  )
+  const targets = addressed.filter(allows)
+  const unsent = subscriptions.filter((subscription) => !targets.includes(subscription))
     .map((subscription): PushOutcome => ({ owner: subscription.browserSessionID, outcome: "unsent" }))
   if (targets.length === 0) {
     console.info(JSON.stringify({ component: "web-push", category: input.event.category, host: "none", targetCount: 0,
@@ -69,7 +74,7 @@ export async function sendPush(input: RelayPushSender & { readonly subscriptions
   const topic = `${scope}:${input.event.category}${relayProtocol === 5 ? ":v5" : ""}`
   const message: PushMessage = {
     category: input.event.category,
-    payload: new TextEncoder().encode(JSON.stringify({ ...payload, relayProtocol })),
+    payload: new TextEncoder().encode(JSON.stringify({ ...payload, audience: undefined, relayProtocol })),
     ttl: quota === undefined ? "3600" : String(Math.max(1, Math.min(3600, Math.floor((quota.resetAt - input.now()) / 1000)))),
     urgency: input.event.category === "approval-requested" ? "high" : "normal",
     topic: base64UrlEncode(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(topic)))).slice(0, 32),

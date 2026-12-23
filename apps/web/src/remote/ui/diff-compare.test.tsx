@@ -38,7 +38,7 @@ test("diff-compare revision helpers distinguish boundaries, reject stale results
     "--- src/VoicePreview.tsx\n@@ -1 +1 @@\n-if (!session) return\n+await player.preview(voice)\n\n--- src/meeting.css\n@@ -1 +1 @@\n-height: auto\n+min-height: 84px",
   )
   expect(mod.resolveRevisionAvailability("working", undefined).available).toBe(false)
-  expect(mod.resolveRevisionAvailability("branch", undefined).reason).toContain("local client")
+  expect(mod.resolveRevisionAvailability("branch", undefined).reason).toBe("Branch diff not read.")
   expect(mod.resolveRevisionAvailability("captured", { status: "ready", files: sampleCaptured }).available).toBe(true)
 })
 
@@ -93,15 +93,28 @@ test("changes-restore boundary matcher rejects mismatched session, message, epoc
     <mod.ChangesRestore
       boundary={boundary}
       availability="unavailable"
+      unavailableReason="Wait for the Session to finish before changing its files."
       onBack={() => undefined}
     />
   ))
   expect(disabledHtml).toContain("Voice previews · Turn 3")
-  expect(disabledHtml).toContain("Review restore")
+  expect(disabledHtml).toContain("Undo changes…")
   expect(disabledHtml).toContain("disabled")
-  expect(disabledHtml).toContain("local client")
+  expect(disabledHtml).toContain("Wait for the Session to finish")
   expect(disabledHtml).toContain("Copy diff")
   expect(disabledHtml).toContain("Back to changes")
+
+  const stagedHtml = renderToString(() => (
+    <mod.ChangesRestore
+      boundary={boundary}
+      staged={{ messageID: "msg_turn_2", label: "Turn 2", files: ["src/VoicePreview.tsx"] }}
+      availability="available"
+    />
+  ))
+  expect(stagedHtml).toContain("Undone from Turn 2 onward")
+  expect(stagedHtml).toContain("src/VoicePreview.tsx")
+  expect(stagedHtml).toContain('data-action="redo-restore"')
+  expect(stagedHtml).not.toContain('data-action="review-restore"')
 })
 
 test("review-changes-panel binds decisions to exact content hash and retires stale marks after edits", async () => {

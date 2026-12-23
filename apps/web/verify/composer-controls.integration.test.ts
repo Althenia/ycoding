@@ -34,7 +34,7 @@ test("the Session companion keeps the conversation and editable draft visible", 
   } finally { await page.close() }
 })
 
-test("the companion lists pending decisions without duplicating their controls", async () => {
+test("the companion lists pending decisions and each row opens its own card without duplicating controls", async () => {
   const page = await browser!.openPage()
   try {
     await page.setViewport(1280, 900)
@@ -44,7 +44,11 @@ test("the companion lists pending decisions without duplicating their controls",
     await wait(page, `document.querySelector('#session-companion-panel [role="tab"]')`)
     await page.evaluate(`[...document.querySelectorAll('#session-companion-panel [role="tab"]')].find(tab => tab.textContent.includes('Activity')).click()`)
     await wait(page, `document.querySelector('#session-companion-panel [aria-label="Pending decisions"]')`)
-    expect(await page.evaluate(`(() => { const summary = document.querySelector('#session-companion-panel [aria-label="Pending decisions"]'); return summary.textContent.includes('permission:') && summary.textContent.includes('guardrail:') && !summary.querySelector('button,input,textarea,select'); })()`, decodeBoolean)).toBe(true)
+    expect(await page.evaluate(`(() => { const list = document.querySelector('#session-companion-panel [aria-label="Pending decisions"]'); return list.textContent.includes('Permission ·') && list.textContent.includes('Guardrail ·') && !list.querySelector('input,textarea,select') && [...list.querySelectorAll('button')].every(button => button.dataset.decisionKey); })()`, decodeBoolean)).toBe(true)
+    for (const [title, card] of [["Guardrail", ".request--guardrail"], ["Permission", ".request--permission"]]) {
+      await page.evaluate(`[...document.querySelectorAll('#session-companion-panel [data-decision-key]')].find(row => row.textContent.includes('${title} ·')).click()`)
+      await wait(page, `document.querySelector('#pending-requests ${card}')`)
+    }
   } finally { await page.close() }
 })
 

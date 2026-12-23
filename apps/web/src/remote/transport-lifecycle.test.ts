@@ -136,7 +136,7 @@ test("a paced Project read spends its own deadline without taking the final RPC 
 test.each(["tracks", "legacy"] as const)("%s a bounded inventory waiter keeps its deadline and releases cancelled work before slot handoff", async mode => {
   const f = transportFixture({ mode, maxInFlight: 1 })
   const peer = f.sockets[0]!
-  const inventory = { input: { order: "active", status: "running", limit: 10 }, waitForSlot: true } as const
+  const inventory = { input: { order: "active", status: "running", limit: 10 } } as const
   const result = { data: { data: [], cursor: {} } }
   try {
     const blocker = f.transport.request("session.list")
@@ -148,7 +148,6 @@ test.each(["tracks", "legacy"] as const)("%s a bounded inventory waiter keeps it
     const expired = f.transport.request("session.list", { ...inventory, timeoutMs: 40 })
     f.advance(40)
     expect(await expired).toMatchObject({ status: "failed", error: { code: "timeout" } })
-    expect(await f.transport.request("session.interrupt", { sessionID: "ses_a", waitForSlot: true })).toEqual({ status: "unavailable", reason: "in-flight-limit" })
     const current = f.transport.request("session.list", inventory)
     expect(peer.dispatches).toHaveLength(1)
     expect(peer.cancelled.size).toBe(0)
@@ -203,7 +202,12 @@ test.each([32, 1])("accepted log leaves the last of %i RPC slots available for w
     expect((await withdrawal).status).toBe("ok")
     const command = f.transport.request("session.interrupt", { sessionID: sibling.sessionID })
     expect(socket.dispatches.at(-1)?.operation.diagnosticName).toBe("session.interrupt")
-    expect(await f.transport.request("session.list")).toEqual({ status: "unavailable", reason: "in-flight-limit" })
+    const stopWaiting = new AbortController()
+    const dispatched = socket.dispatches.length
+    const waiting = f.transport.request("session.list", { signal: stopWaiting.signal })
+    expect(socket.dispatches).toHaveLength(dispatched)
+    stopWaiting.abort()
+    expect(await waiting).toEqual({ status: "unavailable", reason: "cancelled" })
     socket.events(sibling.sessionID, [{ id: "still-live", type: "session.status", created: 1, sourceEpoch: fixtureSourceEpoch,
       data: { sessionID: sibling.sessionID, status: { type: "busy" } } }])
     f.advance(101)
@@ -1719,4 +1723,66 @@ test("index track stops without retrying on permanent rejection and reconnects w
     expect(third.trackEvents.filter((event) => event.type === "subscribe" && event.track === "index")).toHaveLength(1)
   } finally { f.transport.close() }
   expect(activeTimers(f)).toHaveLength(0)
+})
+
+const sessionPage = { data: { data: [], cursor: {} } }
+
+test("a burst over the request budget waits its turn, completes, and sends each request once", async () => {
+  const f = transportFixture({ mode: "legacy", maxInFlight: 4 })
+  const socket = f.sockets[0]!
+  try {
+    const burst = Array.from({ length: 8 }, () => f.transport.request("session.list"))
+    expect(socket.dispatches).toHaveLength(4)
+    for (let index = 0; index < 8; index++) socket.result(socket.dispatches[index]!, sessionPage)
+    expect((await Promise.all(burst)).map((outcome) => outcome.status)).toEqual(burst.map(() => "ok"))
+    expect(socket.dispatches).toHaveLength(8)
+    expect(socket.closes).toEqual([])
+  } finally { f.transport.close() }
+  expect(activeTimers(f)).toHaveLength(0)
+})
+
+test("a request waiting for a full budget can be cancelled and is never sent", async () => {
+  const f = transportFixture({ mode: "legacy", maxInFlight: 1 })
+  const socket = f.sockets[0]!
+  try {
+    const blocker = f.transport.request("session.list")
+    const abort = new AbortController()
+    const waiting = f.transport.request("session.prompt", { sessionID: "ses_wait", input: { text: "Later" }, signal: abort.signal })
+    abort.abort()
+    expect(await waiting).toEqual({ status: "unavailable", reason: "cancelled" })
+    socket.result(socket.dispatches[0]!, sessionPage)
+    expect((await blocker).status).toBe("ok")
+    expect(socket.dispatches).toHaveLength(1)
+  } finally { f.transport.close() }
+  expect(activeTimers(f)).toHaveLength(0)
+})
+
+test("the request limit is reported only when the waiting line itself is full", async () => {
+  const f = transportFixture({ mode: "legacy", maxInFlight: 1 })
+  const socket = f.sockets[0]!
+  try {
+    const blocker = f.transport.request("session.list", { timeoutMs: 0 })
+    let outcome: unknown = "waiting"
+    const waiting = f.transport.request("session.interrupt", { sessionID: "ses_wait", timeoutMs: 100 }).then((value) => { outcome = value })
+    expect(await f.transport.request("session.interrupt", { sessionID: "ses_over" })).toEqual({ status: "unavailable", reason: "in-flight-limit" })
+    f.advance(99)
+    await Bun.sleep(5)
+    expect(outcome).toBe("waiting")
+    f.advance(1)
+    await waiting
+    expect(outcome).toMatchObject({ status: "failed", error: { code: "timeout" } })
+    socket.result(socket.dispatches[0]!, sessionPage)
+    expect((await blocker).status).toBe("ok")
+    expect(socket.dispatches).toHaveLength(1)
+  } finally { f.transport.close() }
+  expect(activeTimers(f)).toHaveLength(0)
+})
+
+test("a dropped connection is reported as the connection state, never as a request limit", async () => {
+  const f = transportFixture({ mode: "legacy", maxInFlight: 1, handler() {} })
+  try {
+    void f.transport.request("session.list", { timeoutMs: 0 })
+    f.clock.now += 31_000
+    expect(await f.transport.request("session.list", { timeoutMs: 0 })).toEqual({ status: "unavailable", reason: "not-connected" })
+  } finally { f.transport.close() }
 })

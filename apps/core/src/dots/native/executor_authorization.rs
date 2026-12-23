@@ -151,6 +151,8 @@ impl Inner {
             source: None,
             escalation: None,
             coordination_escalation: None,
+            root_session_id: None,
+            created: None,
         };
         let permission_request = text(request.id.as_lossless());
         let permission_deferred = match self.permissions.assert_deferred(request, None).await {

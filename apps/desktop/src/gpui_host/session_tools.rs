@@ -39,6 +39,13 @@ pub(super) enum Tab {
     Undo,
 }
 
+fn listed<'a>(state: &'a State, id: &str) -> Option<&'a ui::SessionRow> {
+    match &state.sessions {
+        ui::Read::Ready(page) => page.value.items.iter().find(|row| row.id == id),
+        _ => None,
+    }
+}
+
 impl Tab {
     pub(super) fn label(self) -> &'static str {
         match self {
@@ -142,6 +149,7 @@ pub(super) struct Editor {
     pending_edit: Option<ui::PendingInput>,
     pending_ticket: Option<u64>,
     text: String,
+    title_typed: bool,
     command: Option<String>,
     assist: Option<bool>,
     purpose: Purpose,
@@ -189,6 +197,14 @@ impl Editor {
                 Owner::Session(owner) => state.chat.tool_session.as_ref() == Some(owner),
                 Owner::NewChat(_) => state.chat.session.is_none(),
             }
+    }
+
+    fn record<'a>(&self, state: &'a State) -> Option<&'a ui::SessionRow> {
+        match &self.owner {
+            Owner::Session(owner) => manage::record_for(state.chat.session.as_ref(), &owner.id)
+                .or_else(|| listed(state, &owner.id)),
+            Owner::NewChat(_) => None,
+        }
     }
 
     fn text(&self) -> String {
@@ -352,6 +368,7 @@ impl Desktop {
             error: None,
             uncertain: false,
             move_directory: None,
+            title_typed: false,
             tool_filter_failed: false,
             tool_turn_filter: None,
             selected_tool_call: None,
@@ -417,10 +434,8 @@ impl Desktop {
         };
         self.pane = Pane::Transcript;
         let initial_text = if tab == Tab::Manage {
-            self.state
-                .chat
-                .session
-                .as_ref()
+            manage::record_for(self.state.chat.session.as_ref(), &owner.id)
+                .or_else(|| listed(&self.state, &owner.id))
                 .map(|row| row.title.clone())
                 .unwrap_or_default()
         } else {
@@ -457,6 +472,7 @@ impl Desktop {
             error: None,
             uncertain: false,
             move_directory: None,
+            title_typed: false,
             tool_filter_failed: false,
             tool_turn_filter: None,
             selected_tool_call: None,
@@ -513,19 +529,18 @@ impl Desktop {
     }
 
     fn switch_tool_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut App) {
+        let Some(editor) = &mut self.tools else {
+            return;
+        };
         let initial_text = if tab == Tab::Manage {
-            self.state
-                .chat
-                .session
-                .as_ref()
+            editor
+                .record(&self.state)
                 .map(|row| row.title.clone())
                 .unwrap_or_default()
         } else {
             String::new()
         };
-        let Some(editor) = &mut self.tools else {
-            return;
-        };
+        editor.title_typed = false;
         editor.inspector = None;
         editor.tab = tab;
         editor.text = initial_text;
@@ -744,6 +759,24 @@ impl Desktop {
             self.close_tools(window, cx);
             return;
         }
+        if editor.tab == Tab::Manage
+            && let Some(title) = manage::title_fill(
+                editor.record(&self.state),
+                &editor.text(),
+                &editor.text,
+                editor.title_typed,
+            )
+            && editor
+                .input
+                .as_ref()
+                .is_none_or(|input| input.set_text(&title))
+            && let Some(editor) = &mut self.tools
+        {
+            editor.text = title;
+        }
+        let Some(editor) = &self.tools else {
+            return;
+        };
         if let Some(ticket) = editor.pending_ticket {
             let Some((token, result)) = &self.state.chat.pending_edit_result else {
                 return;
@@ -957,7 +990,8 @@ impl Desktop {
         let can_write = editor.can_write(&self.state, &self.draft);
         match event {
             Event::Changed if editor.pending_edit.is_some() => editor.error = None,
-            Event::Close | Event::Changed => {}
+            Event::Changed => editor.title_typed = true,
+            Event::Close => {}
             Event::Tab(tab) if editor.tab != tab && tabs(editor).contains(&tab) => {
                 self.switch_tool_tab(tab, window, cx);
             }
@@ -966,13 +1000,7 @@ impl Desktop {
                 self.manage_session(change, false, window, cx);
             }
             Event::SaveTitle => {
-                let Some(current) = self
-                    .state
-                    .chat
-                    .session
-                    .as_ref()
-                    .map(|row| row.title.clone())
-                else {
+                let Some(current) = editor.record(&self.state).map(|row| row.title.clone()) else {
                     return;
                 };
                 let proposed = editor.text();
@@ -1665,7 +1693,7 @@ impl Desktop {
                 let has_revert = view::visible(&self.state.chat.revert, editor.revision)
                     .is_some_and(Option::is_some);
                 content = content.child(manage::render(
-                    self.state.chat.session.as_ref(),
+                    editor.record(&self.state),
                     dirs,
                     &editor.text(),
                     editor.move_directory.as_deref(),
@@ -2179,59 +2207,72 @@ impl Desktop {
                 .iter()
                 .find(|item| item.identity == choice.identity)
         {
-            let mut speeds = crate::model_picker::speeds(
-                &catalog.items,
-                item,
-                choice.profile.as_deref(),
-                choice.variant.as_deref(),
-            )
-            .peekable();
-            if speeds.peek().is_some() {
-                let mut options = div().flex().flex_wrap().gap_1();
-                for (label, active, next) in speeds {
-                    options =
-                        options.child(buttons.choice(label, active, enabled, Event::Speed(next)));
-                }
-                panel = panel.child("Model speed").child(options);
-            }
-            let mut profiles = div().flex().flex_wrap().gap_1();
-            if item.enabled {
-                profiles = profiles.child(buttons.choice(
-                    "Default profile",
-                    choice.profile.is_none(),
-                    enabled,
-                    Event::Profile(None),
-                ));
-            }
-            for profile in &item.profiles {
-                profiles = profiles.child(buttons.choice(
-                    &view::safe_text(&profile.name),
-                    choice.profile.as_ref() == Some(&profile.name),
-                    enabled,
-                    Event::Profile(Some(profile.name.clone())),
-                ));
-            }
-            panel = panel.child(profiles);
-            if let Some(variants) = view::variants(item, choice.profile.as_deref()) {
-                let mut options = div().flex().flex_wrap().gap_1().child(buttons.choice(
-                    "Default reasoning effort",
-                    choice.variant.is_none(),
-                    enabled,
-                    Event::Variant(None),
-                ));
-                for variant in variants {
-                    options = options.child(buttons.choice(
-                        &view::safe_text(&variant),
-                        choice.variant.as_ref() == Some(&variant),
-                        enabled,
-                        Event::Variant(Some(variant)),
-                    ));
-                }
-                panel = panel.child(options);
-            }
+            panel = side_model_options(panel, &catalog.items, item, choice, enabled, buttons);
         }
         panel
     }
+}
+
+fn side_model_options(
+    mut panel: Div,
+    items: &[ui::ModelItem],
+    item: &ui::ModelItem,
+    choice: &ui::ModelChoice,
+    enabled: bool,
+    buttons: &ToolControls,
+) -> Div {
+    let mut speeds = crate::model_picker::speeds(
+        items,
+        item,
+        choice.profile.as_deref(),
+        choice.variant.as_deref(),
+    )
+    .peekable();
+    if speeds.peek().is_some() {
+        let mut options = div().flex().flex_wrap().gap_1();
+        for (label, active, next) in speeds {
+            options = options.child(buttons.choice(label, active, enabled, Event::Speed(next)));
+        }
+        panel = panel
+            .child("Model speed")
+            .child(options.id("session-tool-speeds"));
+    }
+    let mut profiles = div().flex().flex_wrap().gap_1();
+    if item.enabled {
+        profiles = profiles.child(buttons.choice(
+            "Default profile",
+            choice.profile.is_none(),
+            enabled,
+            Event::Profile(None),
+        ));
+    }
+    for profile in &item.profiles {
+        profiles = profiles.child(buttons.choice(
+            &view::safe_text(&profile.name),
+            choice.profile.as_ref() == Some(&profile.name),
+            enabled,
+            Event::Profile(Some(profile.name.clone())),
+        ));
+    }
+    panel = panel.child(profiles.id("session-tool-profiles"));
+    if let Some(variants) = view::variants(item, choice.profile.as_deref()) {
+        let mut options = div().flex().flex_wrap().gap_1().child(buttons.choice(
+            "Default reasoning effort",
+            choice.variant.is_none(),
+            enabled,
+            Event::Variant(None),
+        ));
+        for variant in variants {
+            options = options.child(buttons.choice(
+                &view::safe_text(&variant),
+                choice.variant.as_ref() == Some(&variant),
+                enabled,
+                Event::Variant(Some(variant)),
+            ));
+        }
+        panel = panel.child(options.id("session-tool-efforts"));
+    }
+    panel
 }
 
 fn terminal_screen(
@@ -2747,6 +2788,64 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_profile_named_like_a_reasoning_effort_keeps_two_side_chat_buttons_apart(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Fixture;
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                crate::gpui_view::node_log::take();
+                let identity = ui::ModelIdentity {
+                    id: "model".into(),
+                    provider_id: "provider".into(),
+                };
+                let item = ui::ModelItem {
+                    identity: identity.clone(),
+                    name: "Model".into(),
+                    enabled: true,
+                    context_limit: 1,
+                    variants: vec!["high".into()],
+                    profiles: vec![ui::ModelProfile {
+                        name: "high".into(),
+                        active: true,
+                        variants: vec!["high".into()],
+                    }],
+                    speed: None,
+                };
+                let choice = ui::ModelChoice {
+                    identity,
+                    profile: None,
+                    variant: None,
+                };
+                let buttons = ToolControls {
+                    palette: presentation::shell_palette("dark", true),
+                    emit: Rc::new(|_| {}),
+                };
+                side_model_options(
+                    div(),
+                    std::slice::from_ref(&item),
+                    &item,
+                    &choice,
+                    true,
+                    &buttons,
+                )
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Fixture);
+        cx.run_until_parked();
+        let nodes = crate::gpui_view::node_log::take();
+        let shared = nodes
+            .iter()
+            .filter(|node| node.contains("session-tool-high"))
+            .count();
+        assert_eq!(shared, 2, "{nodes:?}");
+        let distinct: std::collections::HashSet<_> = nodes.iter().collect();
+        assert_eq!(distinct.len(), nodes.len(), "{nodes:?}");
+    }
+
+    #[gpui::test]
     fn session_tool_dialog_keys_select_tools_and_cancel(cx: &mut gpui::TestAppContext) {
         struct Dialog {
             focus: FocusHandle,
@@ -2848,5 +2947,47 @@ mod tests {
         assert_eq!(Tab::Pending.field(), None);
         assert_eq!(Tab::ToolDetails.field(), None);
         assert_eq!(Tab::Recall.field(), None);
+    }
+}
+
+#[cfg(test)]
+mod managed_row_tests {
+    use super::*;
+
+    fn row(id: &str, title: &str) -> ui::SessionRow {
+        ui::SessionRow {
+            id: id.into(),
+            title: title.into(),
+            directory: None,
+            parent_id: None,
+            origin: None,
+            activity: 0,
+            archived: false,
+            removed: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: false,
+            waiting: false,
+        }
+    }
+
+    #[test]
+    fn a_managed_session_that_is_not_selected_is_read_from_the_session_list() {
+        let mut state = ui::State::default();
+        state.chat.session = Some(row("ses_selected", "Selected"));
+        state.sessions = ui::Read::Ready(ui::AtRevision {
+            revision: 1,
+            value: ui::SessionPage {
+                items: vec![
+                    row("ses_selected", "Selected"),
+                    row("ses_managed", "Managed"),
+                ],
+                next: None,
+            },
+        });
+        let record = manage::record_for(state.chat.session.as_ref(), "ses_managed")
+            .or_else(|| listed(&state, "ses_managed"));
+        assert_eq!(record.map(|row| row.title.as_str()), Some("Managed"));
     }
 }

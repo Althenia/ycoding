@@ -212,7 +212,7 @@ message Checked {{ required LosslessString value = 1 [(ycoding.v5.constraints) =
 fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
     use std::collections::BTreeMap;
     let operations = &*ycoding_protocol::OPERATIONS;
-    assert_eq!(operations.len(), 299);
+    assert_eq!(operations.len(), 304);
     for (name, id, roles) in [
         ("providerUsage.refreshInterval.get", 2089, &[1][..]),
         ("providerUsage.refreshInterval.set", 2090, &[1][..]),
@@ -252,6 +252,16 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
         ("session.scenario.save", 4131, &[1, 2, 3][..]),
         ("session.scenario.list", 4132, &[1, 2, 3][..]),
         ("session.pending.edit", 4133, &[1, 2, 3][..]),
+        ("session.revert.clear", 4057, &[1, 2, 3][..]),
+        ("session.revert.commit", 4058, &[1][..]),
+        ("session.revert.stage", 4059, &[1, 2, 3][..]),
+        ("vcs.branch", 3050, &[1, 2, 3][..]),
+        ("vcs.diff", 3051, &[1, 2, 3][..]),
+        ("vcs.status", 3052, &[1][..]),
+        ("mcp.add", 2036, &[1, 2, 3][..]),
+        ("mcp.connect", 2037, &[1, 2, 3][..]),
+        ("mcp.disconnect", 2038, &[1, 2, 3][..]),
+        ("mcp.list", 2039, &[1, 2, 3][..]),
         ("index.subscribe", 4118, &[1, 2, 3][..]),
         ("index.unsubscribe", 4119, &[1, 2, 3][..]),
         ("session.log.read", 4126, &[1, 2, 3][..]),
@@ -356,8 +366,8 @@ fn test_027_descriptor_membership_is_exhaustive_and_partitioned_by_role() {
     assert_eq!(
         patterns,
         BTreeMap::from([
-            (vec![1], 148),
-            (vec![1, 2, 3], 133),
+            (vec![1], 140),
+            (vec![1, 2, 3], 146),
             (vec![2, 3], 14),
             (vec![2], 4),
         ]),
@@ -570,6 +580,12 @@ fn coordination_operations_have_ids_in_declared_range_and_machine_scope() {
         (
             "coordination.memberExecution",
             6010,
+            v5::MutationClass::Mutation,
+        ),
+        ("coordination.recipients.get", 6011, v5::MutationClass::Read),
+        (
+            "coordination.recipients.set",
+            6012,
             v5::MutationClass::Mutation,
         ),
     ];

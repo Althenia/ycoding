@@ -685,7 +685,7 @@ fn fields_for(event_type: &str, version: Option<i64>) -> Option<&'static [(&'sta
             ("created", false),
         ],
         "session.agent.selected" => &[("sessionID", false), ("agent", false)],
-        "session.model.selected" => &[("sessionID", false), ("model", false)],
+        "session.model.selected" => &[("sessionID", false), ("model", false), ("automatic", true)],
         "session.question.settled" => &[
             ("sessionID", false),
             ("requestID", false),
@@ -1566,7 +1566,8 @@ fn validate_event_field(
             validate_as::<bool>(value, path)
         }
         ("session.lifecycle.recorded", "recovery" | "recalled")
-        | ("session.harness.evaluated", "insufficient") => validate_as::<bool>(value, path),
+        | ("session.harness.evaluated", "insufficient")
+        | ("session.model.selected", "automatic") => validate_as::<bool>(value, path),
         ("session.file-change.recorded", "change") => validate_as::<FileChangeInfo>(value, path),
         ("session.retry.scheduled", "attempt") => {
             validate_as::<crate::schema::PositiveInt>(value, path)

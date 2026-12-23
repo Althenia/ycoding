@@ -96,6 +96,23 @@ pub(crate) enum Error {
     Rollback,
 }
 
+impl Error {
+    pub(crate) fn restored_previous(&self) -> bool {
+        match self {
+            #[cfg(any(
+                test,
+                all(
+                    target_os = "macos",
+                    target_arch = "aarch64",
+                    not(feature = "local-bundle")
+                )
+            ))]
+            Self::Cli => true,
+            _ => false,
+        }
+    }
+}
+
 pub(crate) async fn install(
     installed: &Path,
     current: &str,

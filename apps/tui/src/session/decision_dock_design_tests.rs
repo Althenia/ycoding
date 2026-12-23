@@ -1976,6 +1976,7 @@ fn decision_gallery_capture() {
     );
     b1.decisions.clear();
     b1.settle_location_forms(Ok(Vec::new()));
+    b1.alerts = Default::default();
     let c = modal_crop(&b1, (100, 28));
     record(
         "B1.2",
@@ -2122,6 +2123,7 @@ fn decision_gallery_capture() {
                     sessions: 4,
                     active: 1_763_999_900_000,
                     available: true,
+                    working: Vec::new(),
                 },
                 crate::workspaces::Entry {
                     project: "prj_1".into(),
@@ -2133,6 +2135,7 @@ fn decision_gallery_capture() {
                     sessions: 1,
                     active: 1_763_999_800_000,
                     available: true,
+                    working: Vec::new(),
                 },
             ],
             None,
@@ -2672,6 +2675,7 @@ fn decision_gallery_capture() {
             sessions: 4,
             active: 1_763_999_900_000,
             available: true,
+            working: Vec::new(),
         },
         crate::workspaces::Entry {
             project: "prj_1".into(),
@@ -2683,6 +2687,7 @@ fn decision_gallery_capture() {
             sessions: 1,
             active: 1_763_999_800_000,
             available: true,
+            working: Vec::new(),
         },
     ];
     let (mut ws_ready, _) = crate::workspaces::Workspaces::new();
@@ -2806,7 +2811,7 @@ fn decision_gallery_capture() {
         loading: Some("browser".into()),
         ..Default::default()
     };
-    c5.modal = Modal::Mcp(mcp_dialog);
+    c5.modal = Modal::Mcp(Box::new(mcp_dialog));
     record(
         "C5.1",
         "C",

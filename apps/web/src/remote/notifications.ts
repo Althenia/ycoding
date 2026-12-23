@@ -172,7 +172,6 @@ export function createNotificationDelivery(options: NotificationDeliveryOptions 
   const externalAllowed = options.externalAllowed ?? (() => true)
   let entries: readonly RemoteNotificationView[] = []
   let hidden = new Set<string>()
-  let nextID = 0
   const quotaSeen = new Set<string>()
   const presentedTags = new Map<string, string>()
 
@@ -220,7 +219,7 @@ export function createNotificationDelivery(options: NotificationDeliveryOptions 
   return {
     deliver: (category, context) => {
       if (context?.sessionID !== undefined && entries.some((entry) => entry.synced && entry.sessionID === context.sessionID && entry.category === category)) return
-      if (listed(category)) bounded([...entries, view({ id: `notice_${++nextID}`, category, at: now(), ...context }, false, true)])
+      if (listed(category)) bounded([...entries, view({ id: `notice_local_${crypto.randomUUID()}`, category, at: now(), ...context }, false, true)])
     },
     offline: (deviceID, at) => {
       const id = `offline_${deviceID}_${at}`

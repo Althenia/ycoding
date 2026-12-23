@@ -27,7 +27,7 @@ import type {
   RemoteTransportHandlers,
   RemoteTransportStatus,
 } from "../src/remote/transport"
-import { RemoteLimits, isRemoteLatencySample, noticePageValue, noticeSequence, type RemoteCapturedChangesPage, type RemoteDeviceInfo, type RemoteErrorCode, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame } from "@ycoding-ai/remote"
+import { RemoteLimits, isRemoteLatencySample, noticePageValue, noticeSequence, type RemoteCapturedChangesPage, type RemoteDeviceInfo, type RemoteErrorCode, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame, type PendingEnrollment } from "@ycoding-ai/remote"
 import { remoteScenario, type WireSession } from "./remote-scenarios"
 import { createProviderAuthFixture } from "./provider-auth-fixture"
 import { ATELIER_VIEW_KEY } from "../src/remote/ui/atelier-view"
@@ -200,6 +200,24 @@ let accountReads = 0
 const staleAccountReads = Number(accountParams.get("staleDevices") ?? 0)
 const aliasRequests: { readonly deviceID: string; readonly alias: string | null }[] = []
 Object.assign(window, { remoteAliasReport: () => ({ requests: aliasRequests, devices }) })
+const enrollmentRequests: string[] = []
+const enrollmentStore = accountParams.get("enrollmentStore")
+let localEnrollments: readonly PendingEnrollment[] = []
+const pendingEnrollments = (): readonly PendingEnrollment[] =>
+  enrollmentStore === null ? localEnrollments : JSON.parse(window.localStorage.getItem(`fixture.enrollments.${enrollmentStore}`) ?? "[]")
+const savePendingEnrollments = (next: readonly PendingEnrollment[]) => {
+  localEnrollments = next
+  if (enrollmentStore !== null) window.localStorage.setItem(`fixture.enrollments.${enrollmentStore}`, JSON.stringify(next))
+}
+const usedEnrollment = (enrollmentID: string) => {
+  savePendingEnrollments(pendingEnrollments().filter((entry) => entry.enrollmentID !== enrollmentID))
+  return { ok: false, status: 409, kind: "http", message: "Enrollment code was already used" } as const
+}
+let enrollmentReadsFail = accountParams.get("enrollmentRead") === "failed"
+Object.assign(window, {
+  remoteEnrollmentReport: () => enrollmentRequests,
+  remoteAllowEnrollmentReads: () => { enrollmentReadsFail = false },
+})
 const syntheticHttp: RemoteHttp = {
   me: async () => {
     accountReads++
@@ -218,8 +236,24 @@ const syntheticHttp: RemoteHttp = {
     devices = devices.map((device) => device.id === deviceID ? { ...device, alias } : device)
     return ok({ deviceID, alias })
   },
-  createEnrollment: async () =>
-    ok({ enrollmentID: "enr_fixture", code: "AAAA-BBBB-CCCC-DDDD-EEEE", expiresAt: Date.now() + 600_000 }),
+  enrollments: async () => enrollmentReadsFail
+    ? { ok: false, status: 503, kind: "http", message: "Synthetic enrollment read failed" }
+    : ok(pendingEnrollments()),
+  createEnrollment: async (replaces) => {
+    if (replaces !== undefined && accountParams.get("enrollment") === "used") return usedEnrollment(replaces)
+    enrollmentRequests.push(replaces === undefined ? "create" : `replace ${replaces}`)
+    const issued = enrollmentRequests.length
+    const enrollmentID = `enr_fixture_${issued}${enrollmentStore === null ? "" : `_${Date.now()}`}`
+    const expiresAt = Date.now() + 600_000
+    savePendingEnrollments([{ enrollmentID, createdAt: Date.now(), expiresAt }, ...pendingEnrollments().filter((entry) => entry.enrollmentID !== replaces)])
+    return ok({ enrollmentID, code: issued === 1 ? "AAAA-BBBB-CCCC-DDDD-EEEE" : "FFFF-GGGG-HHHH-JJJJ-KKKK", expiresAt })
+  },
+  revokeEnrollment: async (enrollmentID) => {
+    if (accountParams.get("enrollment") === "used") return usedEnrollment(enrollmentID)
+    enrollmentRequests.push(`revoke ${enrollmentID}`)
+    savePendingEnrollments(pendingEnrollments().filter((entry) => entry.enrollmentID !== enrollmentID))
+    return ok(undefined)
+  },
   revokeDevice: async (deviceID) => {
     devices = devices.map((device) =>
       device.id === deviceID ? { ...device, status: "revoked", revokedAt: Date.now() } : device,
@@ -910,6 +944,7 @@ function createFixtureStore(): Fixture {
   } })
   const formRequests: { operation: string; input: Readonly<Record<string, unknown>> | undefined }[] = []
   const mutationRequests: { operation: string; input: Readonly<Record<string, unknown>> | undefined }[] = []
+  let integrationSwitches = { plugins: true, mcpServers: true }
   const dotsOutcome = (operation: "dots.get" | "dots.set" | "dots.attach", input: Readonly<Record<string, unknown>> | undefined, deviceID: string): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
     if (operation === "dots.attach") {
       mutationRequests.push({ operation, input })
@@ -1674,6 +1709,12 @@ function createFixtureStore(): Fixture {
     if (connectionMode === "offline" || (sessionInventoryOffline && operation === "session.list")) return { status: "failed", error: { code: "agent_unavailable", message: "No local agent is connected" } }
     if (operation.startsWith("coordination.")) return coordinationOutcome(operation, input)
     if (operation === "dots.get" || operation === "dots.set" || operation === "dots.attach") return dotsOutcome(operation, input, "dev_studio")
+    if (operation === "integration.switches.get") return { status: "ok", value: { data: integrationSwitches } }
+    if (operation === "integration.switches.set") {
+      if (new URLSearchParams(location.search).has("switchesFail")) return { status: "failed", error: { code: "invalid_message", message: "The switch could not be saved." } }
+      integrationSwitches = { ...integrationSwitches, ...(input as { readonly payload: Partial<typeof integrationSwitches> }).payload }
+      return { status: "ok", value: { data: integrationSwitches } }
+    }
     if (operation === "session.interrupt") {
       mutationRequests.push({ operation, input })
       queueMicrotask(() => emitEvent(targetSessionID, { type: "session.execution.interrupted", durable: { aggregateID: targetSessionID, seq: nextSeq++, version: 1 }, data: { sessionID: targetSessionID } }))

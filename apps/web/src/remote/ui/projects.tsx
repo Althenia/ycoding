@@ -1,3 +1,5 @@
+import { isServer } from "solid-js/web"
+import { ProjectRecipientsPanel } from "./project-recipients"
 import { isSessionDirectoryPath } from "@ycoding-ai/remote"
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId, on, onCleanup, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
@@ -293,6 +295,16 @@ export function resolveProjectSelectionID(input: {
   }
   if (input.activeSelectionID !== undefined) return input.activeSelectionID
   return input.isPhone ? undefined : input.groups.keys().next().value
+}
+
+export function editConcurrencyLimit(
+  input: { readonly value: string },
+  draft: { readonly capped: (value: boolean) => void; readonly limit: (value: string) => void; readonly dirty: (value: boolean) => void },
+) {
+  const value = input.value
+  draft.limit(value)
+  draft.capped(value !== "")
+  draft.dirty(true)
 }
 
 export function reconcileProjectSettingsDraft(input: {
@@ -654,18 +666,19 @@ export function ProjectsPage(props: {
   }
 
   const overview = () => !inspectingDetail() && !data.creating() && pendingTab() === undefined && data.groups().length > 0
-  return <div class="projects" classList={{ "projects--overview": overview() }}><Show when={!data.creating()} fallback={<CreateProject data={data} active={() => props.active !== false} onCreated={openCreatedProject} />}>
+  const focused = () => inspectingDetail() && !data.creating() && activeTab() !== "execution"
+  return <div class="projects" classList={{ "projects--overview": overview(), "projects--focused": focused() }}><Show when={!data.creating()} fallback={<CreateProject data={data} active={() => props.active !== false} onCreated={openCreatedProject} />}>
     <header class="project-pagehead">
       <div class="project-pagehead__copy">
         <Show when={!overview()}><span class="project-pagehead__eyebrow">{currentViewMeta().eyebrow}</span></Show>
         <h1>{currentViewMeta().title}</h1>
-        <Show when={!overview()}><p>{currentViewMeta().description}</p></Show>
+        <Show when={!overview() && !focused()}><p>{currentViewMeta().description}</p></Show>
       </div>
       <div class="project-actions">
-        <Show when={!overview() || data.freshness().stale}><ProjectFreshness data={data} /></Show>
+        <Show when={(!overview() && !focused()) || data.freshness().stale}><ProjectFreshness data={data} /></Show>
         <Show when={overview()}><button ref={searchToggle} type="button" class="button button--ghost button--icon" aria-label="Search projects" aria-expanded={filterOpen()} onClick={() => { setFilterOpen(!filterOpen()); if (!filterOpen()) setFilter(""); if (filterOpen()) filterField?.focus() }}><Icon name="search" size={16} /></button></Show>
         <button class="button button--ghost button--icon" aria-label="Refresh" data-tooltip="Refresh" disabled={!data.connected() || data.query().isFetching} onClick={data.refresh}><Icon name="refresh" size={16} /></button>
-        <button type="button" class={overview() ? "button button--ghost button--icon" : "button button--primary button--small"} disabled={!data.ready() || data.pending()} aria-label="New project" data-tooltip="New project" onClick={() => data.setCreating(true)}><Icon name="plus" size={16} /><Show when={!overview()}>New project</Show></button>
+        <Show when={!focused()}><button type="button" class={overview() ? "button button--ghost button--icon" : "button button--primary button--small"} disabled={!data.ready() || data.pending()} aria-label="New project" data-tooltip="New project" onClick={() => data.setCreating(true)}><Icon name="plus" size={16} /><Show when={!overview()}>New project</Show></button></Show>
         <Show when={overview() && props.onFocus}>{focus => <button type="button" class="button button--ghost project-pagehead__focus" onClick={() => focus()()}><Icon name="arrow-left" size={16} />Focus</button>}</Show>
       </div>
     </header>
@@ -789,7 +802,7 @@ export function ProjectsPage(props: {
         </div>
       }>
       <div class="projects-shell">
-        <aside class="projects-rail" aria-label="Projects register">
+        <Show when={!focused()}><aside class="projects-rail" aria-label="Projects register">
           <div class="projects-rail__bar">
             <div class="projects-rail__meta">
               <span>PROJECTS ({data.groups().length})</span>
@@ -851,11 +864,11 @@ export function ProjectsPage(props: {
               </li>
             }}</For></ul>
           </Show>
-        </aside>
+        </aside></Show>
         <For each={selectedProject() ? [selectedProject()!.id] : []}>{(id) => {
           const project = () => groups().get(id) ?? createdProject()!
-          const renderDetail = (inSheet: boolean, onManage?: () => HTMLElement) => <ProjectDetails data={data} project={project()} inSheet={inSheet} active={props.active !== false} activeTab={activeTab()} onTabChange={setActiveTab} onBack={closeInspection} onManage={onManage} work={props.work} onOpenTeam={props.onOpenTeam} onStopProjectTasks={props.onStopProjectTasks} onRestartProjectTasks={props.onRestartProjectTasks} />
-          return <Show when={isPhone()} fallback={renderDetail(false)}>
+          const renderDetail = (inSheet: boolean, onManage?: () => HTMLElement) => <ProjectDetails focused={focused()} data={data} project={project()} inSheet={inSheet} active={props.active !== false} activeTab={activeTab()} onTabChange={setActiveTab} onBack={closeInspection} onManage={onManage} work={props.work} onOpenTeam={props.onOpenTeam} onStopProjectTasks={props.onStopProjectTasks} onRestartProjectTasks={props.onRestartProjectTasks} />
+          return <Show when={isPhone() && !focused()} fallback={renderDetail(false)}>
             <Modal class="overlay--sheet project-sheet project-sheet--home" label={project().name} returnFocus={projectTriggers.get(id) ?? filterField!} onClose={closeInspection}>
               <div class="project-sheet__handle" aria-hidden="true" />
               {renderDetail(true, () => { closeInspection(); return projectTriggers.get(id) ?? filterField! })}
@@ -887,6 +900,7 @@ function ProjectDetails(props: {
   readonly onOpenTeam?: (projectID: string, rootID?: string) => void
   readonly onStopProjectTasks?: (projectID: string) => Promise<TeamActionOutcome>
   readonly onRestartProjectTasks?: (projectID: string) => Promise<TeamActionOutcome>
+  readonly focused?: boolean
 }) {
   const data = props.data
   const project = () => props.project
@@ -929,7 +943,7 @@ function ProjectDetails(props: {
     }
   }
   return <article class="projects-detail" aria-label={`Project ${project().name}`}>
-    <header class="projects-detail__header">
+    <Show when={!props.focused}><header class="projects-detail__header">
       <div class="projects-detail__identity">
         <div class="projects-detail__title-row"><Show when={!props.inSheet}><h2>{project().name}</h2></Show><ProjectStatus project={project()} data={data} /></div>
         <div class="project-actions"><span class="project-badge project-badge--master">◆ Master</span><strong>{project().master.title}</strong></div>
@@ -942,9 +956,9 @@ function ProjectDetails(props: {
         <Show when={restartable() && props.onRestartProjectTasks}>{(restart) => <button type="button" class="button button--secondary button--small" disabled={data.pending() || taskCommand() !== undefined} onClick={() => void runProjectTaskAction("Restarting…", restart())}>{taskCommand() ?? "Restart tasks"}</button>}</Show>
         <Show when={activeTab() !== "home"}><ProjectConversationAction data={data} project={project()} /></Show>
       </div>
-    </header>
+    </header></Show>
     <Show when={taskActionError()}>{(message) => <p class="projects__notice" data-tone="danger" role="alert">{message()}</p>}</Show>
-    <div class="projects-detail__tabs" role="tablist" aria-label="Project sections">
+    <Show when={!props.focused}><div class="projects-detail__tabs" role="tablist" aria-label="Project sections">
       <For each={projectTabs}>{(tab, index) => <button ref={(button) => tabs.set(tab, button)} type="button" role="tab" class="projects-detail__tab" id={`${tabID}-${tab}`} aria-controls={`${tabID}-pane`} aria-selected={activeTab() === tab} tabIndex={activeTab() === tab ? 0 : -1} onClick={() => setActiveTab(tab)} onKeyDown={(event) => {
         const count = projectTabs.length
         const next = event.key === "ArrowRight" ? (index() + 1) % count : event.key === "ArrowLeft" ? (index() - 1 + count) % count : event.key === "Home" ? 0 : event.key === "End" ? count - 1 : undefined
@@ -952,12 +966,12 @@ function ProjectDetails(props: {
         event.preventDefault()
         tabs.get(projectTabs[next]!)?.focus()
       }}>{label(tab)}</button>}</For>
-    </div>
-    <div role="tabpanel" id={`${tabID}-pane`} aria-labelledby={`${tabID}-${activeTab()}`} tabIndex={0}>
+    </div></Show>
+    <div role={props.focused ? undefined : "tabpanel"} id={`${tabID}-pane`} aria-labelledby={props.focused ? undefined : `${tabID}-${activeTab()}`} tabIndex={props.focused ? undefined : 0}>
       <Show when={activeTab() === "home"}><ProjectHome data={data} project={project()} active={props.active} onNavigateSection={(tab) => { setActiveTab(tab); tabs.get(tab)?.focus() }} /></Show>
       <Show when={activeTab() === "sessions"}>
         <div class="projects-detail__pane">
-          <div class="projects-section__head">
+          <Show when={!props.focused}><div class="projects-section__head">
             <span class="project-meta">{sessionsLabel(project())} · {counts().waiting} waiting</span>
             <div class="project-actions">
               <button class="button button--primary button--small" disabled={data.pending() || project().members.length >= maxMembers} onClick={(event) => openDialog("new", event.currentTarget)}>
@@ -967,7 +981,7 @@ function ProjectDetails(props: {
                 <Icon name="plus" size={16} />Add session…
               </button>
             </div>
-          </div>
+          </div></Show>
           <Show when={removed()}>{(entry) => (
             <button class="button button--ghost button--small" disabled={data.pending()} onClick={async () => {
               if (await data.run("coordination.attach", addMemberInput(project(), entry().sessionID), "Session restored to the Project.")) setRemoved(undefined)
@@ -977,6 +991,7 @@ function ProjectDetails(props: {
             <For each={[...participants().keys()]}>{(id) => {
               const entry = () => participants().get(id)!
               return <ProjectMember
+                focused={props.focused}
                 entry={entry()}
                 master={id === project().master.sessionID}
                 data={data}
@@ -986,10 +1001,16 @@ function ProjectDetails(props: {
               />
             }}</For>
           </ul>
+          <Show when={props.focused}><div class="project-actions">
+            <button type="button" class="button button--primary button--small" disabled={data.pending() || project().members.length >= maxMembers} onClick={(event) => openDialog("add", event.currentTarget)}><Icon name="plus" size={16} />Add existing</button>
+            <button type="button" class="button button--secondary button--small" disabled={data.pending() || project().members.length >= maxMembers} onClick={(event) => openDialog("new", event.currentTarget)}>New member</button>
+            <button type="button" class="button button--secondary button--small" onClick={() => setActiveTab("home")}>Project Home</button>
+          </div></Show>
         </div>
       </Show>
 
       <Show when={activeTab() === "execution"}>
+        <ProjectRecipients data={data} groupID={project().id} />
         <div class="projects-detail__pane">
           <div class="projects-metrics">
             <For each={["running", "waiting", "idle", "failed"] as const}>{(state) => (
@@ -1053,7 +1074,7 @@ function ProjectDetails(props: {
 
       <Show when={activeTab() === "settings"}>
         <div class="projects-detail__pane">
-          <ProjectSettings
+          <ProjectSettings focused={props.focused} onHome={() => setActiveTab("home")}
             data={data}
             project={project()}
             onMaster={(trigger) => openDialog("master", trigger)}
@@ -1064,6 +1085,18 @@ function ProjectDetails(props: {
         </div>
       </Show>
     </div>
+  <Show when={props.focused}>
+      <div class="project-focus__more">
+        <span class="project-meta">{project().name}</span><ProjectStatus project={project()} data={data} />
+        <div class="project-actions">
+          <Show when={props.onBack}>{(back) => <button type="button" class="button button--ghost button--small" onClick={back()}>All projects</button>}</Show>
+          <button type="button" class="button button--ghost button--small" onClick={() => setActiveTab("execution")}>Execution</button>
+          <Show when={props.onOpenTeam}>{(openTeam) => <button type="button" class="button button--ghost button--small" onClick={() => openTeam()(project().id)}>View team</button>}</Show>
+          <Show when={!restartable() && props.onStopProjectTasks}>{(stop) => <button type="button" class="button button--danger button--small" disabled={data.pending() || taskCommand() !== undefined} onClick={() => void runProjectTaskAction("Stopping…", stop())}>{taskCommand() ?? "Stop tasks"}</button>}</Show>
+          <Show when={restartable() && props.onRestartProjectTasks}>{(restart) => <button type="button" class="button button--secondary button--small" disabled={data.pending() || taskCommand() !== undefined} onClick={() => void runProjectTaskAction("Restarting…", restart())}>{taskCommand() ?? "Restart tasks"}</button>}</Show>
+        </div>
+      </div>
+    </Show>
   </article>
 }
 
@@ -1226,13 +1259,13 @@ function RosterIdentity(props: { readonly entry: ParticipantView; readonly maste
   </span>
 }
 
-function ProjectMember(props: { readonly entry: ParticipantView; readonly master: boolean; readonly data: ProjectsData; readonly onOpen: () => void; readonly onRemove: () => void; readonly onDelete: (trigger: HTMLElement) => void }) {
+function ProjectMember(props: { readonly entry: ParticipantView; readonly master: boolean; readonly data: ProjectsData; readonly onOpen: () => void; readonly onRemove: () => void; readonly onDelete: (trigger: HTMLElement) => void; readonly focused?: boolean }) {
   const [expanded, setExpanded] = createSignal(false)
   const id = createUniqueId()
   return <li class="project-member" data-master={props.master} data-state={props.entry.state}>
     <RosterIdentity entry={props.entry} master={props.master} data={props.data} />
     <For each={props.entry.pending}>{(request) => <p class="project-member__ask">{request.summary}</p>}</For>
-    <div class="project-actions"><button class={`button button--${props.entry.state === "waiting" ? "primary" : "secondary"} button--small`} aria-label={`Open session ${props.entry.title}`} onClick={props.onOpen}>Open session<Icon name="chevron-right" size={16} /></button><button type="button" class="button button--ghost button--small" aria-label={`Details for ${props.entry.title}`} aria-expanded={expanded()} aria-controls={id} onClick={() => setExpanded((value) => !value)}>Details<Icon name={expanded() ? "chevron-up" : "chevron-down"} size={16} /></button></div>
+    <div class="project-actions"><button class={`button button--${props.entry.state === "waiting" ? "primary" : "secondary"} button--small`} aria-label={`Open session ${props.entry.title}`} onClick={props.onOpen}>{props.focused ? "Open" : "Open session"}<Show when={!props.focused}><Icon name="chevron-right" size={16} /></Show></button><Show when={props.focused && !props.master}><button type="button" class="button button--secondary button--small" disabled={props.data.pending()} aria-label={`Detach ${props.entry.title}`} onClick={props.onRemove}>Detach</button></Show><button type="button" class="button button--ghost button--small" aria-label={`Details for ${props.entry.title}`} aria-expanded={expanded()} aria-controls={id} onClick={() => setExpanded((value) => !value)}>Details<Icon name={expanded() ? "chevron-up" : "chevron-down"} size={16} /></button></div>
     <Collapsible id={id} open={expanded()}><div class="project-member__details"><p class="project-meta">{props.entry.directory}</p><Show when={props.entry.drivenBy}>{(driver) => <p class="project-meta">driven by <b>{driver().title}</b> · master subagent</p>}</Show><Show when={!props.master}><div class="project-member__actions"><button class="button button--ghost button--small" disabled={props.data.pending()} aria-label={`Remove ${props.entry.title} from project`} onClick={props.onRemove}>Remove</button><button class="button button--danger button--small" disabled={props.data.pending()} aria-label={`Delete session ${props.entry.title}`} onClick={(event) => props.onDelete(event.currentTarget)}>Delete…</button></div></Show></div></Collapsible>
   </li>
 }
@@ -1313,6 +1346,11 @@ export function ProjectPanel(props: { readonly data: ProjectsData; readonly proj
   </>
 }
 
+function ProjectRecipients(props: { readonly data: ProjectsData; readonly groupID: string }) {
+  const remote = isServer ? undefined : props.data.remote
+  return <Show when={remote}>{(current) => <ProjectRecipientsPanel link={current().store.link} scope={() => current().scope()} groupID={props.groupID} />}</Show>
+}
+
 function ProjectBoard(props: { readonly data: ProjectsData; readonly project: ProjectDetail; readonly onOpenSession: (sessionID: string) => void }) {
   const data = props.data
   const board = createRemoteQuery(data.remote.store.queryClient, () => data.remote.queries.swarmBoard(data.remote.scope(), data.connected(), props.project.master.sessionID, props.project.id))
@@ -1324,7 +1362,7 @@ function ProjectBoard(props: { readonly data: ProjectsData; readonly project: Pr
   </>
 }
 
-function ProjectSettings(props: { readonly data: ProjectsData; readonly project: ProjectDetail; readonly onMaster: (trigger: HTMLElement) => void; readonly onMembers: () => void; readonly onDone?: () => void }) {
+function ProjectSettings(props: { readonly data: ProjectsData; readonly project: ProjectDetail; readonly onMaster: (trigger: HTMLElement) => void; readonly onMembers: () => void; readonly onDone?: () => void; readonly focused?: boolean; readonly onHome?: () => void }) {
   const data = props.data
   const settingsScope = () => {
     const scope = data.remote.scope()
@@ -1378,8 +1416,9 @@ function ProjectSettings(props: { readonly data: ProjectsData; readonly project:
     const savedScope = activeScope
     const savedCapped = capped()
     const savedLimit = limit()
-    void data.run("coordination.update", settingsInput(props.project, { ...props.project.settings, concurrency: parsed.value! }), "Concurrency updated.").then((ok) => {
+    return data.run("coordination.update", settingsInput(props.project, { ...props.project.settings, concurrency: parsed.value! }), "Concurrency updated.").then((ok) => {
       if (ok && activeScope === savedScope && capped() === savedCapped && limit() === savedLimit) setConcurrencyDirty(false)
+      return ok
     })
   }
   const saveDelegation = () => {
@@ -1394,6 +1433,21 @@ function ProjectSettings(props: { readonly data: ProjectsData; readonly project:
     setError("")
     void data.run("coordination.update", settingsInput(props.project, { concurrency: props.project.settings.concurrency, ...(narrow() ? { delegatedDecisions: delegated } : {}) }), "Delegated decisions updated.")
   }
+  const done = () => {
+    if (!concurrencyDirty()) return props.onHome?.()
+    void saveLimit()?.then((ok) => { if (ok) props.onHome?.() })
+  }
+  if (props.focused) return <div class="project-settings">
+    <form class="project-setting" onSubmit={(event) => { event.preventDefault(); void saveLimit() }}><label class="field"><span class="field__label">Concurrent members</span><input class="input" inputMode="numeric" placeholder="No limit" value={capped() ? limit() : ""} onInput={(event) => editConcurrencyLimit(event.currentTarget, { capped: setCapped, limit: setLimit, dirty: setConcurrencyDirty })} onChange={() => void saveLimit()} /></label></form>
+    <NotificationFilter data={data} compact />
+    <div class="project-actions"><button type="button" class="button button--secondary button--small" onClick={props.onMembers}>Project members</button><button type="button" class="button button--primary button--small" disabled={data.pending()} onClick={done}>Done</button></div>
+    <Show when={error()}><p class="projects__notice" data-tone="danger" role="alert">{error()}</p></Show>
+    <details class="project-settings__more"><summary>More project settings</summary>
+    <section class="project-setting"><h3>Name</h3><form onSubmit={(event) => { event.preventDefault(); const parsed = parseProjectName(name()); if ("error" in parsed) setError(parsed.error ?? "Invalid name"); else { const savedScope = activeScope; const savedName = name(); void data.run("coordination.update", renameInput(props.project, parsed.value), "Project name updated.").then((ok) => { if (ok && activeScope === savedScope && name() === savedName) setNameDirty(false) }) } }}><label class="field"><span class="field__label">Project name</span><input class="input" value={name()} maxLength={120} onInput={(event) => { setName(event.currentTarget.value); setNameDirty(true) }} /></label><button class="button button--secondary button--small" disabled={data.pending() || name() === props.project.name}>Save name</button></form></section>
+    <section class="project-setting"><h3>Master</h3><div class="project-actions"><span class="project-badge project-badge--master">Master</span><strong>{props.project.master.title}</strong></div><button class="button button--secondary button--small" onClick={(event) => props.onMaster(event.currentTarget)}>Change master…</button><p class="field__hint">Choosing another master keeps {props.project.master.title} as an ordinary member.</p></section>
+    <section class="project-setting"><h3>Delegated decisions</h3><p class="field__hint">{centralPolicyNote(data.ready()?.central)}</p><Segmented label="Delegation" value={narrow() ? "narrow" : "inherit"} disabled={!data.ready()?.central?.enabled} options={[{ id: "inherit", label: "Inherit central policy" }, { id: "narrow", label: "Narrow for this project" }]} onChange={(value) => setNarrow(value === "narrow")} /><Show when={narrow()}><div class="project-switches"><For each={delegatedCategories}>{(category) => <label class="switch"><input type="checkbox" checked={categories().includes(category)} disabled={!data.ready()?.central?.categories.includes(category)} onChange={() => setCategories(categories().includes(category) ? categories().filter((entry) => entry !== category) : [...categories(), category])} /><span>{category}</span></label>}</For></div><label class="field"><span class="field__label">Action patterns</span><textarea class="textarea" rows={2} value={actions()} onInput={(event) => setActions(event.currentTarget.value)} /></label><label class="field"><span class="field__label">Resource patterns</span><textarea class="textarea" rows={2} value={resources()} onInput={(event) => setResources(event.currentTarget.value)} /></label><CustomSelect label="Expires" placeholder="No expiry" value={expiry()} options={[...(current?.expiresAt === undefined ? [] : [{ value: "keep", label: "Keep current expiry" }]), ...expiryChoices.map((entry) => ({ value: entry.id, label: entry.label }))]} onChange={(value) => { const choice = value === "keep" ? "keep" : expiryChoices.find((entry) => entry.id === value)?.id; if (choice !== undefined) setExpiry(choice) }} /></Show><p class="field__hint">Effective categories: {effectiveDelegation(data.ready()?.central, props.project.settings.delegatedDecisions).categories.join(", ") || "none"}.</p><button class="button button--secondary button--small" disabled={data.pending() || !data.ready()?.central?.enabled} onClick={saveDelegation}>Save delegation</button></section>
+    </details>
+  </div>
   return <div class="project-settings"><section class="project-setting"><h3>Name</h3><form onSubmit={(event) => { event.preventDefault(); const parsed = parseProjectName(name()); if ("error" in parsed) setError(parsed.error ?? "Invalid name"); else { const savedScope = activeScope; const savedName = name(); void data.run("coordination.update", renameInput(props.project, parsed.value), "Project name updated.").then((ok) => { if (ok && activeScope === savedScope && name() === savedName) setNameDirty(false) }) } }}><label class="field"><span class="field__label">Project name</span><input class="input" value={name()} maxLength={120} onInput={(event) => { setName(event.currentTarget.value); setNameDirty(true) }} /></label><button class="button button--secondary button--small" disabled={data.pending() || name() === props.project.name}>Save name</button></form></section>
     <section class="project-setting"><h3>Master</h3><div class="project-actions"><span class="project-badge project-badge--master">Master</span><strong>{props.project.master.title}</strong></div><button class="button button--secondary button--small" onClick={(event) => props.onMaster(event.currentTarget)}>Change master…</button><p class="field__hint">Choosing another master keeps {props.project.master.title} as an ordinary member.</p></section>
     <section class="project-setting"><h3>Members</h3><p>{sessionsLabel(props.project)}, including the Master.</p><button class="button button--secondary button--small" onClick={props.onMembers}>Manage Sessions</button></section>
@@ -1405,7 +1459,7 @@ function ProjectSettings(props: { readonly data: ProjectsData; readonly project:
 
 const categoryLabels: Record<ExternalKind, string> = { question: "Questions", permission: "Permission requests", review: "Guardrail reviews", failure: "Failures", completion: "Completion" }
 
-function NotificationFilter(props: { readonly data: ProjectsData }) {
+function NotificationFilter(props: { readonly data: ProjectsData; readonly compact?: boolean }) {
   const data = props.data
   const filter = () => data.remote.state().notificationFilter
   const masters = () => data.ready()?.groups.map((group) => ({ sessionID: group.detail.master.sessionID, title: group.detail.master.title }))
@@ -1416,6 +1470,7 @@ function NotificationFilter(props: { readonly data: ProjectsData }) {
     const result = await savePushCategories(browserPushPlatform(), createPushHttp(), () => pushCategoriesFor(readNotificationPreferences()), () => pushFilterWire(filter()))
     setStatus(result.status === "on" ? "Push alerts now follow this filter." : result.status === "off" ? "Saved. No push subscription on this device." : result.message ?? "Push alerts could not be updated.")
   }
+  if (props.compact) return <section class="project-setting"><div class="project-notify"><Icon name="settings" size={16} /><label class="project-notify__label" for="project-notify">Notify in this browser</label><select id="project-notify" class="input project-notify__select" value={filter().scope} onChange={(event) => { const value = event.currentTarget.value; if (value === "all" || value === "coordinators" || value === "selected") void apply(setScope(filter(), value)) }}><option value="all" selected={filter().scope === "all"}>All sessions</option><option value="coordinators" selected={filter().scope === "coordinators"}>All masters</option><option value="selected" selected={filter().scope === "selected"}>Selected masters</option></select></div><Show when={filter().scope === "selected"}><div class="project-switches" role="group" aria-label="Selected masters"><For each={masters() ?? []}>{(entry) => <label class="switch"><input type="checkbox" checked={filter().sessionIDs?.includes(entry.sessionID)} onChange={() => void apply(toggleMaster(filter(), entry.sessionID))} /><span>{entry.title}</span></label>}</For></div></Show><details class="project-settings__more"><summary>Alert types</summary><p class="field__hint">Applies to external alerts in this browser, across Projects. In-app notices and pending requests remain visible.</p><div class="project-switches" role="group" aria-label="Notification categories"><For each={externalKinds}>{(kind) => <label class="switch"><input type="checkbox" checked={filter().categories === undefined || filter().categories!.includes(kind)} onChange={() => void apply(toggleCategory(filter(), kind))} /><span>{categoryLabels[kind]}</span></label>}</For></div></details><p role="status" class="field__hint">{status()}</p></section>
   return <section class="project-setting"><h3>Notifications</h3><p class="field__hint">Applies to external alerts in this browser, across Projects. In-app notices and pending requests remain visible.</p><Segmented label="Notification scope" value={filter().scope} options={[{ id: "all", label: "All sessions (default)" }, { id: "coordinators", label: "All masters" }, { id: "selected", label: "Selected masters" }]} onChange={(scope) => void apply(setScope(filter(), scope))} /><p class="field__hint">{filterLabel(filter(), masters())}</p><Show when={filter().scope === "selected"}><div class="project-switches" role="group" aria-label="Selected masters"><For each={masters() ?? []}>{(entry) => <label class="switch"><input type="checkbox" checked={filter().sessionIDs?.includes(entry.sessionID)} onChange={() => void apply(toggleMaster(filter(), entry.sessionID))} /><span>{entry.title}</span></label>}</For></div></Show><div class="project-switches" role="group" aria-label="Notification categories"><For each={externalKinds}>{(kind) => <label class="switch"><input type="checkbox" checked={filter().categories === undefined || filter().categories!.includes(kind)} onChange={() => void apply(toggleCategory(filter(), kind))} /><span>{categoryLabels[kind]}</span></label>}</For></div><p role="status" class="field__hint">{status()}</p></section>
 }
 

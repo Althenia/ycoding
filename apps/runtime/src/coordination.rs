@@ -12,6 +12,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
+use ycoding_core::coordination::recipients::Recipients;
 use ycoding_core::exec::TaskHandle;
 use ycoding_core::{
     coordination::{
@@ -39,6 +40,7 @@ use ycoding_core::{
         permission, project, schema::AbsolutePath, session,
     },
 };
+use ycoding_core::{resources::config::Configuration, session::autonomy::ExecutionMode};
 use ycoding_protocol::{domain_json, limits, v5};
 
 pub(crate) struct Bindings {
@@ -47,6 +49,7 @@ pub(crate) struct Bindings {
     pub execution: &'static Execution,
     pub locations: WeakLocations,
     pub settings: SettingsSource,
+    pub configuration: Option<Arc<Configuration>>,
 }
 
 pub(crate) fn bind(bindings: Bindings) -> Runtime {
@@ -59,6 +62,7 @@ pub(crate) fn bind(bindings: Bindings) -> Runtime {
     let creator = Creator {
         locations: bindings.locations.clone(),
         sessions: bindings.sessions.clone(),
+        configuration: bindings.configuration,
     };
     Runtime::new(Options {
         coordination: bindings.coordination,
@@ -193,6 +197,7 @@ fn locate(locations: WeakLocations) -> Locate {
 struct Creator {
     locations: WeakLocations,
     sessions: store::Service,
+    configuration: Option<Arc<Configuration>>,
 }
 
 impl Creator {
@@ -221,6 +226,21 @@ impl Creator {
 }
 
 impl MemberCreator for Creator {
+    fn default_execution(&self) -> Future<'_, ExecutionMode> {
+        let configuration = self.configuration.clone();
+        Box::pin(async move {
+            let Some(configuration) = configuration else {
+                return Ok(ExecutionMode::Sandboxed);
+            };
+            Ok(
+                ycoding_core::exec::spawn_blocking(move || configuration.autonomy_defaults())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .map_or(ExecutionMode::Sandboxed, |defaults| defaults.execution),
+            )
+        })
+    }
     fn agent_permissions(
         &self,
         caller: session::Id,
@@ -830,6 +850,8 @@ pub(crate) fn register(dispatcher: &mut Dispatcher) -> Result<(), RegistrationEr
     dispatcher.handle("coordination.attach", attach)?;
     dispatcher.handle("coordination.detach", detach)?;
     dispatcher.handle("coordination.delete", delete)?;
+    dispatcher.handle("coordination.recipients.get", recipients_get)?;
+    dispatcher.handle("coordination.recipients.set", recipients_set)?;
     Ok(())
 }
 async fn settings(
@@ -954,6 +976,50 @@ async fn update(
         .map_err(failure)?;
     let info = runtime.get(&group.id).await.map_err(failure)?;
     result(&ObjectEncoder::new().field("data", &info).finish())
+}
+fn recipients_wire(value: &Recipients) -> v5::CoordinationRecipients {
+    v5::CoordinationRecipients {
+        scope: if value.master_only { "master" } else { "all" }.into(),
+        categories: value.categories.iter().cloned().collect(),
+        machine: value.machine,
+        master: value.master,
+        excluded_subscription_i_ds: value.excluded.iter().cloned().collect(),
+    }
+}
+async fn recipients_get(
+    invocation: Invocation,
+    request: v5::CoordinationRecipientsGetRequest,
+) -> Result<v5::CoordinationRecipientsGetResult, Failure> {
+    let id = convert::identifier::<c::GroupId>(&request.params.group_id)?;
+    let coordination = &invocation.core()?.coordination;
+    coordination.get(&id).map_err(failure)?;
+    Ok(v5::CoordinationRecipientsGetResult {
+        data: recipients_wire(&coordination.recipients(&id)),
+    })
+}
+async fn recipients_set(
+    invocation: Invocation,
+    request: v5::CoordinationRecipientsSetRequest,
+) -> Result<v5::CoordinationRecipientsSetResult, Failure> {
+    let id = convert::identifier::<c::GroupId>(&request.params.group_id)?;
+    let input = request.payload;
+    let value = Recipients::new(
+        &input.scope,
+        input.categories.into_iter().collect(),
+        input.machine,
+        input.master,
+        input.excluded_subscription_i_ds.into_iter().collect(),
+    )
+    .ok_or_else(|| Failure::Invalid("Invalid notification recipients".into()))?;
+    invocation
+        .core()?
+        .coordination
+        .set_recipients(&id, value.clone())
+        .await
+        .map_err(failure)?;
+    Ok(v5::CoordinationRecipientsSetResult {
+        data: recipients_wire(&value),
+    })
 }
 async fn delete(
     invocation: Invocation,

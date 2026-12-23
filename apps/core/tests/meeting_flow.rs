@@ -152,7 +152,7 @@ async fn open_runtime(
         directory: scratch.0.clone(),
         database,
         config: MeetingConfig::parse(&json!({
-            "transcription": { "pythonExecutable": worker, "cacheDir": scratch.0.join("models"), "chunkSeconds": 1, "overlapSeconds": 0 },
+            "transcription": { "provider": "huggingface", "pythonExecutable": worker, "cacheDir": scratch.0.join("models"), "chunkSeconds": 1, "overlapSeconds": 0 },
             "streaming": { "vad": false },
             "analysis": { "incremental": false },
         }))
@@ -440,6 +440,7 @@ for raw in sys.stdin.buffer:
 
 fn worker_config(scratch: &Scratch, worker: &Path, chunk_seconds: u32) -> TranscriptionConfig {
     TranscriptionConfig::parse(&json!({
+        "provider": "huggingface",
         "pythonExecutable": worker,
         "cacheDir": scratch.0.join("models"),
         "chunkSeconds": chunk_seconds,
@@ -723,6 +724,7 @@ async fn worker_timeout_is_explicit_and_leaves_no_running_worker() {
         let scratch = Scratch::new();
         let worker = scratch.write_worker("hang-worker", HANG_WORKER);
         let config = TranscriptionConfig::parse(&json!({
+            "provider": "huggingface",
             "pythonExecutable": worker,
             "cacheDir": scratch.0.join("models"),
             "chunkSeconds": 15,

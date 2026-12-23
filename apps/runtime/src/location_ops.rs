@@ -9,15 +9,26 @@ pub async fn get(
     invocation: Invocation,
     request: v5::LocationGetRequest,
 ) -> Result<v5::LocationGetResult, Failure> {
-    let location = invocation
-        .location_info_async(request.query.location.as_ref())
-        .await?;
+    let requested = request.query.location.as_ref();
+    let machine_default = !invocation.remote
+        && matches!(invocation.scope.target, Some(v5::scope::Target::Machine(_)))
+        && requested.is_none_or(|query| query.directory.is_none() && query.workspace.is_none());
+    let location = if machine_default {
+        invocation.default_location_info_async().await?
+    } else {
+        invocation.location_info_async(requested).await?
+    };
     let roots = invocation
         .core()?
         .roots
         .as_ref()
         .ok_or_else(|| Failure::Unavailable("Backend paths are not composed".into()))?;
-    invocation.core()?.locations.record(&location, true).await?;
+    if matches!(
+        invocation.scope.target,
+        Some(v5::scope::Target::Location(_))
+    ) {
+        invocation.core()?.locations.record(&location, true).await?;
+    }
     Ok(v5::LocationGetResult {
         data: v5::LocationInfo {
             backend_paths: Some(v5::BackendPaths {

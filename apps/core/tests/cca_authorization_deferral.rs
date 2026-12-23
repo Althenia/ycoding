@@ -186,6 +186,8 @@ fn request(session: &SessionId, id: &str, extra: &str) -> permission::Request {
         source: None,
         escalation: None,
         coordination_escalation: None,
+        root_session_id: None,
+        created: None,
     }
 }
 

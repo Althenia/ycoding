@@ -20,7 +20,7 @@ const SCENERY_TREES = [48, 82, 107, 147, 171, 235, 250, 273, 290].map((x, i) => 
   scale: 1 + (i % 3) * 0.33,
 }))
 
-function FocusScenery(): JSX.Element {
+export function FocusScenery(): JSX.Element {
   return (
     <svg class="focus-scenery__mountains" viewBox="0 0 300 100" preserveAspectRatio="none" aria-hidden="true">
       <defs>

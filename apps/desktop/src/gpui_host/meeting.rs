@@ -308,6 +308,14 @@ fn caption(text: impl Into<gpui::SharedString>, palette: ShellPalette) -> Div {
         .child(text.into())
 }
 
+fn spoken_caption(text: &'static str, palette: ShellPalette) -> Div {
+    shell::mono()
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .text_color(rgb(palette.secondary_ink))
+        .child(crate::gpui_view::spoken(Role::Label, text, text))
+}
+
 fn status(
     room: Option<&Room>,
     audio: bool,
@@ -1370,8 +1378,6 @@ impl Desktop {
                 div()
                     .id(gpui::SharedString::from(id.to_owned()))
                     .scene_probe(id)
-                    .role(Role::TextInput)
-                    .aria_label(name.to_owned())
                     .w_full()
                     .rounded(px(6.))
                     .border_1()
@@ -1838,9 +1844,9 @@ impl Desktop {
 }
 
 impl Desktop {
-    pub(super) fn meeting_defaults(&self, palette: ShellPalette) -> Div {
+    pub(super) fn meeting_defaults(&self, compact: bool, palette: ShellPalette) -> Div {
         let (prefs, notice) = load_cached_preferences(&meeting_preferences_path(&self.layout_path));
-        meeting_defaults_body(&prefs, notice.as_deref(), &self.sender, palette, false)
+        meeting_settings_page(&prefs, notice.as_deref(), &self.sender, compact, palette)
     }
 
     pub(super) fn meeting_entry(&self, palette: ShellPalette) -> Option<Stateful<Div>> {
@@ -2841,6 +2847,171 @@ fn translation_panel(
     )
 }
 
+fn meeting_settings_page(
+    prefs: &Preferences,
+    notice: Option<&str>,
+    tx: &Sender<super::Action>,
+    compact: bool,
+    palette: ShellPalette,
+) -> Div {
+    use super::settings_pages as pages;
+    let send = |action: Action| -> Rc<dyn Fn()> {
+        let tx = tx.clone();
+        Rc::new(move || {
+            let _ = tx.try_send(super::Action::Meeting(action.clone()));
+        })
+    };
+    let choice = |id: &'static str, label: &'static str, selected: bool, action: Action| {
+        let id = format!("meeting-{id}");
+        pages::pref_segment_button(
+            gpui_view::action_button(id, label.into(), label.into(), Some(selected), send(action)),
+            selected,
+            palette,
+        )
+    };
+    let sources = pages::pref_segmented_group(
+        "meeting-audio-source",
+        Role::Group,
+        "Audio source",
+        220.,
+        palette,
+    )
+    .children(SourceKind::ALL.map(|source| {
+        let id = match source {
+            SourceKind::SystemAudio => "source-system",
+            SourceKind::MeetTab => "source-tab",
+        };
+        choice(
+            id,
+            source.label(),
+            prefs.source == source,
+            Action::Source(source),
+        )
+    }));
+    let languages = pages::pref_segmented_group(
+        "meeting-transcript-language",
+        Role::Group,
+        "Transcript language",
+        180.,
+        palette,
+    )
+    .children(Language::ALL.map(|language| {
+        let id = match language {
+            Language::English => "settings-lang-en",
+            Language::Thai => "settings-lang-th",
+        };
+        choice(
+            id,
+            language.label(),
+            prefs.language == language,
+            Action::Language(language),
+        )
+    }));
+    let mut body = column()
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .items_end()
+                .justify_between()
+                .child(pages::pref_heading("Recording defaults", true, palette))
+                .child(pages::pref_header_action(
+                    "meeting-settings-reset".to_owned(),
+                    "Reset",
+                    None,
+                    palette,
+                    send(Action::ResetSettings),
+                )),
+        )
+        .child(pages::pref_row(
+            "Audio source",
+            "Applies to your next meeting. System audio needs macOS 14.2 or newer.",
+            compact,
+            palette,
+            sources,
+        ))
+        .child(pages::pref_switch_row(
+            "meeting-settings-mic".to_owned(),
+            "Include my microphone",
+            "Start with your microphone included.",
+            prefs.include_mic,
+            true,
+            compact,
+            palette,
+            send(Action::ToggleMic),
+        ))
+        .child(pages::pref_row(
+            "Transcript language",
+            "",
+            compact,
+            palette,
+            languages,
+        ))
+        .child(pages::pref_switch_row(
+            "meeting-settings-follow".to_owned(),
+            "Follow latest speech",
+            "",
+            prefs.follow_live,
+            true,
+            compact,
+            palette,
+            send(Action::ToggleFollow),
+        ));
+    if let Some(error) = notice {
+        body = body.child(
+            div()
+                .id("meeting-defaults-alert")
+                .role(Role::Alert)
+                .text_color(rgb(palette.danger_ink))
+                .child(error.to_owned()),
+        );
+    }
+    body.child(meeting_settings_links(tx, compact, palette))
+}
+
+fn meeting_settings_links(tx: &Sender<super::Action>, compact: bool, palette: ShellPalette) -> Div {
+    let row = |id: &'static str, name: &'static str, hint: &'static str, screen: usize| {
+        let sender = tx.clone();
+        super::settings_pages::pref_row(
+            name,
+            hint,
+            compact,
+            palette,
+            super::settings_pages::pref_plain_link(
+                id.to_owned(),
+                "Open".to_owned(),
+                format!("Open {name}"),
+                palette,
+                Rc::new(move || {
+                    let _ = sender.try_send(super::Action::Meeting(Action::OpenScreen(screen)));
+                }),
+            ),
+        )
+    };
+    column()
+        .w_full()
+        .child(super::settings_pages::pref_heading(
+            "History", false, palette,
+        ))
+        .child(row(
+            "settings-meetings-history",
+            "Meetings",
+            "Start a meeting or reopen a recap.",
+            23,
+        ))
+        .child(super::settings_pages::pref_heading(
+            "Related pages",
+            false,
+            palette,
+        ))
+        .child(row(
+            "settings-meetings-translation",
+            "Meeting translation",
+            "",
+            113,
+        ))
+}
+
 fn meeting_defaults_body(
     prefs: &Preferences,
     notice: Option<&str>,
@@ -2863,7 +3034,7 @@ fn meeting_defaults_body(
                     None,
                 )),
         )
-        .child(caption("RECORDING DEFAULTS", p))
+        .child(spoken_caption("RECORDING DEFAULTS", p))
         .child(
             div()
                 .flex()
@@ -2923,14 +3094,14 @@ fn meeting_defaults_body(
                                     Some(selected),
                                 )),
                         )
-                        .child(caption(source.detail(), p))
+                        .child(spoken_caption(source.detail(), p))
                         .on_click(move |_, _, _| {
                             let _ =
                                 card_tx.try_send(super::Action::Meeting(Action::Source(source)));
                         })
                 })),
         )
-        .child(caption("Applies to your next meeting.", p))
+        .child(spoken_caption("Applies to your next meeting.", p))
         .child(controls.toggle(
             "settings-mic",
             "Include my microphone",
@@ -2985,7 +3156,7 @@ fn meeting_defaults_body(
                 .child(error.to_owned()),
         );
     } else {
-        body = body.child(caption(
+        body = body.child(spoken_caption(
             "Saved locally in meeting.json and sent with the next meeting join. System audio requires macOS 14.2+; follow latest speech applies live; language applies to Translation view.",
             p,
         ));
@@ -3580,6 +3751,59 @@ mod tests {
                     p,
                 ))
         }
+    }
+
+    struct SettingsPage(Sender<super::super::Action>);
+
+    impl Render for SettingsPage {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let p = presentation::shell_palette("dark", true);
+            gpui_view::begin_frame(p, false);
+            meeting_settings_page(&Preferences::default(), None, &self.0, false, p)
+        }
+    }
+
+    #[gpui::test]
+    fn the_settings_page_leads_to_meetings_recaps_and_translation(cx: &mut gpui::TestAppContext) {
+        let (tx, rx) = async_channel::unbounded();
+        let (_, cx) = cx.add_window_view(move |_, _| SettingsPage(tx.clone()));
+        cx.run_until_parked();
+        for (control, screen) in [
+            ("settings-meetings-history", 23),
+            ("settings-meetings-translation", 113),
+        ] {
+            let button = cx.debug_bounds(control).unwrap();
+            cx.simulate_click(button.center(), gpui::Modifiers::none());
+            let Ok(super::super::Action::Meeting(Action::OpenScreen(opened))) = rx.try_recv()
+            else {
+                panic!("{control} must open a meeting screen");
+            };
+            assert_eq!(opened, screen);
+        }
+        assert!(rx.is_empty());
+    }
+
+    #[gpui::test]
+    fn the_meeting_settings_offer_segmented_sources_and_switches(cx: &mut gpui::TestAppContext) {
+        let (tx, rx) = async_channel::unbounded();
+        let (_, cx) = cx.add_window_view(move |_, _| SettingsPage(tx.clone()));
+        cx.run_until_parked();
+        let system = cx.debug_bounds("meeting-source-system").unwrap();
+        let tab = cx.debug_bounds("meeting-source-tab").unwrap();
+        assert_eq!(system.origin.y, tab.origin.y);
+        cx.simulate_click(tab.center(), gpui::Modifiers::none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(super::super::Action::Meeting(Action::Source(
+                SourceKind::MeetTab
+            )))
+        ));
+        let microphone = cx.debug_bounds("meeting-settings-mic").unwrap();
+        cx.simulate_click(microphone.center(), gpui::Modifiers::none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(super::super::Action::Meeting(Action::ToggleMic))
+        ));
     }
 
     #[gpui::test]

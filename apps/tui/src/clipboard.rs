@@ -541,7 +541,12 @@ fn upload_error(error: ycoding_client::Error) -> io::Error {
         && let Ok(value) = crate::wire::decode(payload.clone())
         && let Some(message) = crate::wire::field(&value, "message")
     {
-        return io::Error::other(message.to_owned());
+        let kind = if value["kind"] == "unavailable" {
+            io::ErrorKind::Other
+        } else {
+            io::ErrorKind::InvalidInput
+        };
+        return io::Error::new(kind, message.to_owned());
     }
     io::Error::other(error)
 }
@@ -1342,7 +1347,7 @@ mod tests {
                 payload: crate::wire::encode(serde_json::json!({"message":message})),
             };
             let error = upload_error(error);
-            assert_eq!(error.kind(), io::ErrorKind::Other);
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(error.to_string(), message);
         }
         let error = Error::Server {

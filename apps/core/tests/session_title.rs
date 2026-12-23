@@ -23,6 +23,8 @@ use ycoding_schema::{
 
 #[path = "session_support/mod.rs"]
 mod support;
+#[path = "session_support/untitled.rs"]
+mod untitled;
 
 const PROMPT: &str = "Fix failing build";
 
@@ -119,6 +121,7 @@ async fn world(reply: (u16, String)) -> World {
 
 async fn world_with(reply: (u16, String), title_agent: ycoding_schema::agent::Info) -> World {
     let store = support::store();
+    untitled::apply(&store, "ses_one");
     let sessions = Service::new(store.client());
     let (endpoint, requests, server) = scripted(vec![reply]).await;
     let source = include_str!("fixtures/model-catalog/models-dev-reasoning.json");
@@ -215,6 +218,89 @@ impl World {
     async fn finish(self) {
         self.server.await.unwrap();
     }
+}
+
+async fn retitle(world: &World, title: &'static str) {
+    world
+        .sessions
+        .publish(ycoding_store::session::NewEvent {
+            id: "evt_given".into(),
+            aggregate_id: "ses_one".into(),
+            created: 3,
+            type_: "session.renamed.1".into(),
+            data: ObjectEncoder::new()
+                .field("sessionID", "ses_one")
+                .field("title", title)
+                .finish(),
+        })
+        .await
+        .unwrap();
+}
+
+fn give(store: &ycoding_store::Store, title: &'static str) {
+    store
+        .submit(move |tx| {
+            let key =
+                ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&"ses_one".into())]);
+            let mut row = tx
+                .get::<ycoding_store::session::SessionTable>(&key)?
+                .unwrap();
+            row.title = title.into();
+            tx.put::<ycoding_store::session::SessionTable>(&row)?;
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+}
+
+#[compio::test]
+async fn a_title_given_at_creation_survives_the_first_prompt_a_reload_and_a_restart() {
+    for given in [
+        "Gated release a",
+        "New session - notes",
+        "Child session - 2026-01-01T00:00:00.000Z",
+    ] {
+        let world = world(text("Build fix")).await;
+        give(&world.store, given);
+        let id = session::Id::new("ses_one").unwrap();
+        for _restart in 0..2 {
+            let sessions = Service::new(world.store.client());
+            let info = sessions.get(&id).unwrap().unwrap();
+            world
+                .title
+                .generate_for_first_prompt(&info, &Cancellation::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                sessions.get(&id).unwrap().unwrap().title.as_str(),
+                Some(given)
+            );
+        }
+        assert!(world.requests.try_recv().is_err(), "{given}");
+    }
+}
+
+#[compio::test]
+async fn an_untitled_session_still_gets_an_automatic_title() {
+    let mut world = world(text("Build fix")).await;
+    assert_eq!(world.generate().await, "Build fix");
+    let id = session::Id::new("ses_one").unwrap();
+    assert_eq!(
+        Service::new(world.store.client())
+            .get(&id)
+            .unwrap()
+            .unwrap()
+            .title
+            .as_str(),
+        Some("Build fix")
+    );
+    retitle(&world, "Renamed by the person").await;
+    assert_eq!(
+        world.sessions.get(&id).unwrap().unwrap().title.as_str(),
+        Some("Renamed by the person")
+    );
+    world.finish().await;
 }
 
 #[compio::test]

@@ -198,6 +198,8 @@ pub(crate) fn record(event: &Ephemeral, epoch: &LosslessString) -> R<v5::EventRe
                     source: data.source,
                     escalation: data.escalation,
                     coordination_escalation: data.coordination_escalation,
+                    root_session_id: data.root_session_id,
+                    created: data.created,
                     metadata: data.metadata.map(|data| {
                         v5::PublicEventPermissionAskedDataMetadata {
                             entries: data
@@ -218,6 +220,10 @@ pub(crate) fn record(event: &Ephemeral, epoch: &LosslessString) -> R<v5::EventRe
             PublicEventPermissionReplied,
             v5::PublicEventPermissionRepliedData {
                 session_id: convert::wire(data.session_id.as_lossless()),
+                root_session_id: data
+                    .root_session_id
+                    .as_ref()
+                    .map(|id| convert::wire(id.as_lossless())),
                 request_id: convert::wire(data.request_id.as_lossless()),
                 reply: enumeration(
                     &data.reply.encode(),
@@ -230,6 +236,10 @@ pub(crate) fn record(event: &Ephemeral, epoch: &LosslessString) -> R<v5::EventRe
             PublicEventPermissionCancelled,
             v5::PublicEventPermissionCancelledData {
                 session_id: convert::wire(data.session_id.as_lossless()),
+                root_session_id: data
+                    .root_session_id
+                    .as_ref()
+                    .map(|id| convert::wire(id.as_lossless())),
                 request_id: convert::wire(data.request_id.as_lossless()),
             }
         ),
@@ -238,6 +248,10 @@ pub(crate) fn record(event: &Ephemeral, epoch: &LosslessString) -> R<v5::EventRe
             PublicEventPermissionDeferred,
             v5::PublicEventPermissionDeferredData {
                 session_id: convert::wire(data.session_id.as_lossless()),
+                root_session_id: data
+                    .root_session_id
+                    .as_ref()
+                    .map(|id| convert::wire(id.as_lossless())),
                 request_id: convert::identity(&data.request_id)?,
                 item_id: convert::wire(data.item_id.as_lossless()),
             }

@@ -250,7 +250,13 @@ async fn defer_holds_keep_awake_for_the_root_until_disabled_and_restores_holds_o
         .remove(&id("ses_one"))
         .await
         .unwrap();
-    assert!(!held(&restarted));
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(5), async {
+        while held(&restarted) {
+            ycoding_core::exec::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("removing the deferred Session releases its keep-awake hold");
     restarted.close().await;
 }
 

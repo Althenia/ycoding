@@ -388,6 +388,7 @@ impl CompanionWindow {
 
 impl Render for CompanionWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::gpui_view::begin_spoken_frame();
         let Some(root) = self.root.upgrade() else {
             window.remove_window();
             return div().into_any_element();

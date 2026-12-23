@@ -50,14 +50,27 @@ pub(crate) fn agent(app: &App) -> Option<&Value> {
         .copied()
 }
 
+/// No fixed model: the next Step resolves the agent's or the default model.
+pub(crate) fn is_auto(app: &App) -> bool {
+    match app.preferred_models.get(&app.id) {
+        Some(model) => model.is_null(),
+        None => {
+            app.id.is_some()
+                && app.transcript.info["id"].is_string()
+                && app.transcript.info["model"].is_null()
+        }
+    }
+}
+
 pub(crate) fn model(app: &App) -> Option<Value> {
     if app.id.is_some() {
-        if let Some(pending) = app.preferred_models.get(&app.id) {
-            return Some(pending.clone());
-        }
-        let saved = &app.transcript.info["model"];
-        if field(saved, "providerID").is_some() {
-            return Some(saved.clone());
+        match app.preferred_models.get(&app.id) {
+            Some(pending) if !pending.is_null() => return Some(pending.clone()),
+            Some(_) => {}
+            None if field(&app.transcript.info["model"], "providerID").is_some() => {
+                return Some(app.transcript.info["model"].clone());
+            }
+            None => {}
         }
     }
     let preferred = app.preferred_models.get(&None).filter(|_| app.id.is_none());

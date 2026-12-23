@@ -1,4 +1,6 @@
+mod account;
 mod actions;
+mod alerts;
 #[cfg(unix)]
 mod answer;
 mod api;
@@ -17,6 +19,8 @@ mod composer;
 mod composer_editor;
 mod confirm;
 mod connect;
+mod context_page;
+mod controls;
 mod cycle;
 mod decision;
 #[cfg(unix)]
@@ -31,6 +35,7 @@ mod editor_buffer;
 mod export;
 mod farewell;
 mod feed;
+mod files;
 mod find;
 mod fork;
 mod frontend_extensions;
@@ -48,6 +53,8 @@ mod keymap;
 mod launch;
 mod listing;
 mod live;
+mod machine_menu;
+mod manage;
 mod mcp;
 #[cfg(unix)]
 mod mcp_stdio;
@@ -56,6 +63,8 @@ mod message;
 mod message_menu;
 mod model;
 mod navigate;
+mod operations;
+mod pages;
 mod palette;
 mod pictures;
 mod prediction;
@@ -77,6 +86,7 @@ mod settings;
 mod sheet;
 mod sheet_view;
 mod shell;
+mod shortcuts;
 mod skills;
 mod slash;
 mod spine;
@@ -93,6 +103,7 @@ mod text_selection;
 mod theme;
 mod transcript;
 mod ui;
+mod undo;
 mod updates;
 mod usage;
 mod view;
@@ -113,7 +124,7 @@ fn subcommand_position(args: &[std::ffi::OsString]) -> Option<usize> {
     while let Some(arg) = args.get(index) {
         let text = arg.to_str()?;
         match text {
-            "--standalone" | "-c" | "--continue" => {
+            "--standalone" | "--managed" | "-c" | "--continue" => {
                 index += 1;
             }
             "--server" | "-s" | "--session" | "--workspace" => {
@@ -276,6 +287,7 @@ fn run(options: launch::Arguments) -> io::Result<Option<String>> {
     use futures_util::{FutureExt as _, select_biased};
 
     let location = options.location()?;
+    let options = options.with_saved(&settings::Settings::load());
     ui::Terminal::require_tty()?;
     let (notify, triggered) = async_channel::bounded::<()>(1);
     #[cfg(unix)]

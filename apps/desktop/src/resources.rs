@@ -887,7 +887,8 @@ export MCP_SHELL="$SHELL"
         fs::write(
             home.join(".zshrc"),
             r#"/usr/bin/printf 'banner\0with\0nuls\n'
-(/bin/sleep 3) &
+/bin/sleep 60 &
+print -r -- $! > "$HOME/leaked.pid"
 export PROBE_OK=yes
 "#,
         )
@@ -898,12 +899,16 @@ export PROBE_OK=yes
             .env("HOME", home)
             .env("ZDOTDIR", home)
             .env("PATH", "/usr/bin:/bin");
-        let started = std::time::Instant::now();
         let env = shell_environment(command).await;
+        let leaked = fs::read_to_string(home.join("leaked.pid")).unwrap();
+        let held_stdout = std::process::Command::new("/bin/kill")
+            .arg(leaked.trim())
+            .status()
+            .unwrap()
+            .success();
         assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "probe waited on background child stdout: {:?}",
-            started.elapsed()
+            held_stdout,
+            "the leaked child exited before the probe returned"
         );
         assert_eq!(env.get("PROBE_OK").map(String::as_str), Some("yes"));
     }

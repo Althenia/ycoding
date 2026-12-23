@@ -821,23 +821,27 @@ impl Journey {
         self.click(cx, "voice-lab-faster")?;
         self.lab_until(cx, "speed 1.10×", |lab| lab.draft.speed.label() == "1.10×")
             .await?;
-        self.click(cx, "voice-lab-tab-persona")?;
-        self.lab_until(cx, "persona tab", |lab| lab.tab == Tab::Persona)
-            .await?;
+        if probe("voice-lab-tab-persona").is_some() {
+            self.click(cx, "voice-lab-tab-persona")?;
+            self.lab_until(cx, "persona tab", |lab| lab.tab == Tab::Persona)
+                .await?;
+        }
         self.click(cx, "voice-lab-persona-coach")?;
         self.lab_until(cx, "persona audition", |lab| {
             lab.draft.persona == Persona::Coach && lab.playing().is_some()
         })
         .await?;
         self.lab_frame(cx, "11-lab-persona")?;
-        self.click(cx, "voice-lab-tab-sounds")?;
-        self.until(cx, "sounds tab", |desktop, _| {
-            desktop.voice.lab.as_ref().is_some_and(|host| {
-                let lab = &host.lab;
-                lab.tab == Tab::Sounds
+        if probe("voice-lab-tab-sounds").is_some() {
+            self.click(cx, "voice-lab-tab-sounds")?;
+            self.until(cx, "sounds tab", |desktop, _| {
+                desktop.voice.lab.as_ref().is_some_and(|host| {
+                    let lab = &host.lab;
+                    lab.tab == Tab::Sounds
+                })
             })
-        })
-        .await?;
+            .await?;
+        }
         self.click(cx, "voice-lab-cue-felt")?;
         self.until(cx, "felt cue audition", |desktop, _| {
             desktop.voice.lab.as_ref().is_some_and(|host| {

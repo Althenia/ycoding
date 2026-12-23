@@ -1,0 +1,10 @@
+.mcp-servers { display:grid; gap:var(--yc-space-3); }
+.mcp-servers__list { display:grid; gap:var(--yc-space-2); margin:0; padding:0; list-style:none; }
+.mcp-servers__row { display:flex; align-items:center; justify-content:space-between; gap:var(--yc-space-3); min-block-size:var(--yc-hit-min); }
+.mcp-servers__row > span { display:grid; min-inline-size:0; overflow-wrap:anywhere; }
+.mcp-servers__row small { color:var(--yc-ink-secondary); }
+.mcp-servers__form { display:grid; gap:var(--yc-space-2); }
+.mcp-servers__form label { display:grid; gap:var(--yc-space-1); }
+.mcp-servers__form :is(input, select, textarea) { min-block-size:var(--yc-hit-min); font:inherit; color:var(--yc-ink); background:transparent; border:1px solid var(--yc-line-divider); border-radius:var(--yc-radius-control); padding:var(--yc-space-2); }
+.mcp-servers__form code { overflow-wrap:anywhere; }
+.mcp-servers__form button { justify-self:start; }

@@ -107,7 +107,10 @@ impl Locations for TestLocations {
         &self,
         session: &ycoding_core::ycoding_schema::session::Info,
     ) -> Result<Arc<dyn Runner>, run_coordinator::Error> {
-        if session.location.directory.as_lossless().as_str() == Some("/project/team") {
+        let directory = session.location.directory.as_lossless().as_str();
+        if directory.is_some_and(|directory| {
+            directory == "/project/team" || directory.contains("/remote-restore-busy-")
+        }) {
             return Ok(self.0.clone());
         }
         Err(run_coordinator::Error::Closed)

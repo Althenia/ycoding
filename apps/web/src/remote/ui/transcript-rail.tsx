@@ -69,6 +69,8 @@ export function sameSet(previous: ReadonlySet<string>, next: ReadonlySet<string>
   return previous.size === next.size && [...next].every((id) => previous.has(id))
 }
 
+export const pillObstacles = "button, a[href], input, select, textarea, summary, .request__actions, .transcript-message__receipt"
+
 export function pillClearance(pill: { readonly left: number; readonly width: number; readonly bottom: number; readonly height: number; readonly gap: number }, obstacles: readonly (Span & { readonly left: number; readonly right: number })[]): number {
   return [...obstacles].sort((a, b) => b.top - a.top).reduce((offset: number, row) =>
     row.left < pill.left + pill.width && row.right > pill.left && row.top < pill.bottom - offset && row.bottom > pill.bottom - offset - pill.height

@@ -1,0 +1,1205 @@
+use crate::{
+    actions::{Variant, toast},
+    chrome::{ERROR, SUCCESS},
+    dialog::{self, PANEL, Panel, SUBDUED, TEXT, row, style},
+    services::{Dialog, Next, Request},
+    session::{App, Modal},
+    style::ContentStyle,
+    terminal::{self, Editor, Key},
+    wire,
+};
+use compio::time::timeout;
+use serde_json::{Value, json};
+use std::{io, time::Duration};
+use ycoding_client::{Client, Scope};
+
+pub(crate) const DEFAULT_RELAY: &str = "https://ycoding.althenia.app";
+const ENROLL_TIMEOUT: Duration = Duration::from_secs(60);
+const VALUE: usize = 18;
+const CHOICE_VALUE: usize = 30;
+
+fn error(message: impl Into<String>) -> io::Error {
+    io::Error::other(message.into())
+}
+
+pub(crate) fn origin(text: &str) -> io::Result<String> {
+    let invalid = || {
+        error(format!(
+            "Invalid relay origin: {text}. Use an https origin such as {DEFAULT_RELAY}"
+        ))
+    };
+    let url = url::Url::parse(text.trim()).map_err(|_| invalid())?;
+    let origin = url.origin();
+    if !origin.is_tuple() || !matches!(url.scheme(), "https" | "http") {
+        return Err(invalid());
+    }
+    Ok(origin.ascii_serialization())
+}
+
+pub(crate) fn code(line: &str) -> io::Result<String> {
+    let code = line.trim().to_ascii_uppercase();
+    if code.is_empty() {
+        return Err(error("An enrollment code is required"));
+    }
+    Ok(code)
+}
+
+pub(crate) fn enrollment(
+    enrollment_id: &str,
+    name: Option<&str>,
+    relay: &str,
+    replace: bool,
+    code: &str,
+) -> io::Result<Value> {
+    let mut payload = json!({
+        "relayOrigin": origin(relay)?,
+        "enrollmentID": enrollment_id.trim(),
+        "code": code,
+    });
+    if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
+        payload["name"] = json!(name);
+    }
+    if replace {
+        payload["replace"] = json!(true);
+    }
+    Ok(json!({ "payload": payload }))
+}
+
+pub(crate) fn server_failure(type_name: &str, value: &Value) -> String {
+    let field = |key: &str| value[key].as_str().unwrap_or("");
+    let described = match (field("_tag"), field("code")) {
+        ("RemoteEnrollmentError", "invalid_origin") => {
+            Some("The relay origin is not a valid https origin.")
+        }
+        ("RemoteEnrollmentError", "invalid_code") => Some(
+            "The enrollment code is invalid. Enter the one-use code exactly as shown, like ABCD-EFGH-JKLM-NPQR-STUV.",
+        ),
+        ("RemoteEnrollmentError", "already_enrolled") => Some(
+            "This machine is already enrolled. Run ycoding remote status, or pass --replace to enroll it again.",
+        ),
+        ("RemoteEnrollmentError", "relay_rejected") => Some(
+            "The relay rejected the enrollment. The code may be expired or already used; create a new enrollment in Settings, Devices.",
+        ),
+        ("RemoteEnrollmentError", "relay_unavailable") => {
+            Some("The relay could not be reached. Check the relay origin and network, then retry.")
+        }
+        ("RemoteEnrollmentError", "key_failed") => Some("The device key could not be generated."),
+        ("RemoteEnrollmentError", "store_failed") => {
+            Some("The device enrollment could not be saved in the YCoding state directory.")
+        }
+        ("RemoteEnrollmentPartialFailure", _) => Some(
+            "The relay enrolled this device but it could not be saved locally. Create a new enrollment and run ycoding remote enroll again with --replace.",
+        ),
+        _ => None,
+    };
+    if let Some(described) = described {
+        return described.into();
+    }
+    match (field("message"), field("_tag")) {
+        ("", "") => type_name.to_owned(),
+        ("", tag) => tag.to_owned(),
+        (message, _) => message.to_owned(),
+    }
+}
+
+fn web(relay: &str, screen: u8) -> String {
+    format!(
+        "{}/remote/settings#screen/{screen}",
+        relay.trim_end_matches('/')
+    )
+}
+
+fn invitation(link: &str) -> Option<String> {
+    let url = url::Url::parse(link.trim()).ok()?;
+    let secure = url.scheme() == "https"
+        || url.scheme() == "http"
+            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    let token = url.fragment()?;
+    let valid = secure
+        && url.path() == "/remote/invite"
+        && token.len() == 43
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    valid.then(|| url.origin().ascii_serialization())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Start {
+    Devices,
+    SignIn,
+    Invitation,
+    Pairing,
+}
+
+pub(crate) struct Account {
+    page: Page,
+    back: Option<Start>,
+    scroll: usize,
+}
+
+enum Page {
+    Devices,
+    Pairing,
+    SignIn(Box<SignIn>),
+    Invitation(Invitation),
+}
+
+struct SignIn {
+    relay: Editor,
+    enrollment: Editor,
+    code: Editor,
+    step: Step,
+    replace: bool,
+    error: Option<String>,
+}
+
+#[derive(PartialEq)]
+enum Step {
+    Relay,
+    Enrollment,
+    Code,
+    Enrolling(u64),
+    Enrolled(String),
+}
+
+enum Invitation {
+    Link { input: Box<Editor>, invalid: bool },
+    Review { issuer: String },
+    Accepted { issuer: String },
+    Declined,
+}
+
+pub(crate) struct Enroll {
+    pub serial: u64,
+    payload: Value,
+}
+
+impl std::fmt::Debug for Enroll {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Enroll")
+            .field("serial", &self.serial)
+            .finish_non_exhaustive()
+    }
+}
+
+fn device(app: &App) -> Option<&Value> {
+    let device = &app.services.remote.status()["device"];
+    device.is_object().then_some(device)
+}
+
+fn relay(app: &App) -> String {
+    device(app)
+        .and_then(|device| wire::field(device, "relayOrigin"))
+        .unwrap_or(DEFAULT_RELAY)
+        .to_owned()
+}
+
+fn page(app: &App, start: Start) -> Page {
+    match start {
+        Start::Devices => Page::Devices,
+        Start::Pairing => Page::Pairing,
+        Start::Invitation => Page::Invitation(Invitation::Link {
+            input: Box::default(),
+            invalid: false,
+        }),
+        Start::SignIn => {
+            let mut input = Editor::default();
+            input.insert(&relay(app));
+            Page::SignIn(Box::new(SignIn {
+                relay: input,
+                enrollment: Editor::default(),
+                code: Editor::default(),
+                step: Step::Relay,
+                replace: device(app).is_some(),
+                error: None,
+            }))
+        }
+    }
+}
+
+pub(crate) fn open(app: &mut App, start: Start) -> Next {
+    let account = Account {
+        page: page(app, start),
+        back: None,
+        scroll: 0,
+    };
+    app.modal = Modal::Service(Box::new(Dialog::Account(Box::new(account))));
+    Next::Requests(app.services.remote.refresh())
+}
+
+pub(crate) fn connection(app: &mut App) -> Next {
+    match app.services.remote.toggle() {
+        Ok(request) => Next::Requests(vec![request]),
+        Err(message) => {
+            toast(
+                app,
+                Variant::Error,
+                Some("Remote connection"),
+                message,
+                6000,
+            );
+            Next::None
+        }
+    }
+}
+
+pub(crate) fn key(
+    app: &mut App,
+    account: &mut Account,
+    key: Key,
+    size: (usize, usize),
+) -> (bool, Next) {
+    let geometry = dialog::page_geometry(size);
+    let close =
+        geometry.0 + geometry.2.saturating_sub(5)..geometry.0 + geometry.2.saturating_sub(2);
+    let escape = key == Key::Escape
+        || matches!(&key, Key::Click { col, row } if *row == geometry.1 + 1 && close.contains(col));
+    if escape {
+        return match account.back.take() {
+            Some(back) => {
+                account.page = page(app, back);
+                account.scroll = 0;
+                (true, Next::None)
+            }
+            None => (false, Next::None),
+        };
+    }
+    if crate::pages::split(size)
+        && matches!(account.page, Page::Devices | Page::Pairing)
+        && matches!(key, Key::Tab | Key::Char('/'))
+    {
+        return (
+            false,
+            crate::controls::open_list(app, crate::pages::PageId::Account),
+        );
+    }
+    match account.page {
+        Page::Devices => (true, list_key(app, account, Start::Devices, key, size)),
+        Page::Pairing => (true, list_key(app, account, Start::Pairing, key, size)),
+        Page::SignIn(ref mut sign_in) => {
+            if key == Key::Ctrl('o') {
+                return match origin(&sign_in.relay.text()) {
+                    Ok(relay) => (true, Next::Browse(web(&relay, 67))),
+                    Err(failure) => {
+                        sign_in.error = Some(failure.to_string());
+                        (true, Next::None)
+                    }
+                };
+            }
+            match sign_in.step {
+                Step::Enrolling(_) => (true, Next::None),
+                Step::Enrolled(_) => match key {
+                    Key::Char('c') if app.services.remote.state() == "off" => {
+                        (true, connection(app))
+                    }
+                    Key::Enter => match account.back.take() {
+                        Some(back) => {
+                            account.page = page(app, back);
+                            (true, Next::None)
+                        }
+                        None => (false, Next::None),
+                    },
+                    _ => (true, Next::None),
+                },
+                _ => (true, sign_in_key(app, sign_in, key)),
+            }
+        }
+        Page::Invitation(ref mut stage) => {
+            invitation_key(stage, key);
+            (true, Next::None)
+        }
+    }
+}
+
+fn list_key(
+    app: &mut App,
+    account: &mut Account,
+    from: Start,
+    key: Key,
+    size: (usize, usize),
+) -> Next {
+    match key {
+        Key::Up => account.scroll = account.scroll.saturating_sub(1),
+        Key::Down => {
+            let (_, overflow) = paint(app, account, size);
+            account.scroll = (account.scroll + 1).min(overflow);
+        }
+        Key::Char('o') => {
+            let screen = if from == Start::Pairing { 67 } else { 63 };
+            return Next::Browse(web(&relay(app), screen));
+        }
+        Key::Char('s') => {
+            account.back = Some(from);
+            account.page = page(app, Start::SignIn);
+            account.scroll = 0;
+        }
+        Key::Char('c') if from == Start::Devices && device(app).is_some() => {
+            return connection(app);
+        }
+        Key::Char('r') => return Next::Requests(app.services.remote.refresh()),
+        _ => {}
+    }
+    Next::None
+}
+
+fn sign_in_key(app: &mut App, sign_in: &mut SignIn, key: Key) -> Next {
+    let input = match sign_in.step {
+        Step::Relay => &mut sign_in.relay,
+        Step::Enrollment => &mut sign_in.enrollment,
+        _ => &mut sign_in.code,
+    };
+    match key {
+        Key::Paste(text) => input.insert(text.trim()),
+        Key::Up => {
+            sign_in.step = match sign_in.step {
+                Step::Code => Step::Enrollment,
+                _ => Step::Relay,
+            };
+            sign_in.error = None;
+        }
+        Key::Enter => match sign_in.step {
+            Step::Relay => match origin(&sign_in.relay.text()) {
+                Ok(_) => {
+                    sign_in.step = Step::Enrollment;
+                    sign_in.error = None;
+                }
+                Err(failure) => sign_in.error = Some(failure.to_string()),
+            },
+            Step::Enrollment => {
+                if !sign_in.enrollment.text().trim().is_empty() {
+                    sign_in.step = Step::Code;
+                    sign_in.error = None;
+                }
+            }
+            _ => {
+                let payload = code(&sign_in.code.text()).and_then(|code| {
+                    enrollment(
+                        &sign_in.enrollment.text(),
+                        None,
+                        &sign_in.relay.text(),
+                        sign_in.replace,
+                        &code,
+                    )
+                });
+                match payload {
+                    Ok(_) if !app.online => {
+                        sign_in.error =
+                            Some("Reconnecting to the runtime. Try again in a moment.".into());
+                    }
+                    Ok(payload) => {
+                        let serial = app.services.next_account_serial();
+                        sign_in.code = Editor::default();
+                        sign_in.step = Step::Enrolling(serial);
+                        sign_in.error = None;
+                        return Next::Requests(vec![Request::Account(Enroll { serial, payload })]);
+                    }
+                    Err(failure) => sign_in.error = Some(failure.to_string()),
+                }
+            }
+        },
+        key => input.edit(key),
+    }
+    Next::None
+}
+
+fn invitation_key(stage: &mut Invitation, key: Key) {
+    match stage {
+        Invitation::Link { input, invalid } => match key {
+            Key::Paste(text) => input.insert(text.trim()),
+            Key::Enter => match invitation(&input.text()) {
+                Some(issuer) => *stage = Invitation::Review { issuer },
+                None => {
+                    **input = Default::default();
+                    *invalid = true;
+                }
+            },
+            key => input.edit(key),
+        },
+        Invitation::Review { issuer } => match key {
+            Key::Char('a') => {
+                *stage = Invitation::Accepted {
+                    issuer: std::mem::take(issuer),
+                };
+            }
+            Key::Char('d') => *stage = Invitation::Declined,
+            _ => {}
+        },
+        Invitation::Accepted { .. } | Invitation::Declined => {}
+    }
+}
+
+pub(crate) async fn enroll(client: &Client, request: Enroll) -> Result<Value, String> {
+    let call = client.call(
+        "remote.enroll",
+        Scope::Machine,
+        wire::encode(request.payload),
+    );
+    let reply = timeout(ENROLL_TIMEOUT, call)
+        .await
+        .map_err(|_| "Sign-in timed out. Check the connection below, then try again.".to_owned())?;
+    let value = reply.map_err(|failure| match failure {
+        ycoding_client::Error::Server { type_name, payload } => wire::decode(payload)
+            .map(|value| server_failure(&type_name, &value))
+            .unwrap_or(type_name),
+        failure => failure.to_string(),
+    })?;
+    wire::decode(value)
+        .map(|mut value| value["data"].take())
+        .map_err(|failure| failure.to_string())
+}
+
+pub(crate) fn settle(app: &mut App, serial: u64, result: Result<Value, String>) -> Option<Request> {
+    let enrolled = result.map(|device| {
+        format!(
+            "Enrolled {} ({}) with {}.",
+            wire::field(&device, "name").unwrap_or("this machine"),
+            wire::field(&device, "deviceID").unwrap_or(""),
+            wire::field(&device, "relayOrigin").unwrap_or("")
+        )
+    });
+    if let Modal::Service(dialog) = &mut app.modal
+        && let Dialog::Account(account) = dialog.as_mut()
+        && let Page::SignIn(sign_in) = &mut account.page
+        && sign_in.step == Step::Enrolling(serial)
+    {
+        match enrolled {
+            Ok(summary) => sign_in.step = Step::Enrolled(summary),
+            Err(message) => {
+                sign_in.step = Step::Code;
+                sign_in.error = Some(message);
+            }
+        }
+    } else {
+        match enrolled {
+            Ok(summary) => toast(app, Variant::Info, Some("Sign in"), summary, 6000),
+            Err(message) => toast(app, Variant::Error, Some("Sign in"), message, 6000),
+        }
+    }
+    app.services.remote.refresh().pop()
+}
+
+pub(crate) enum Body<'a> {
+    Heading(&'static str),
+    Field(&'static str, String),
+    Choice(String, String, bool),
+    Setting(String, String, String, bool),
+    Text(String, ContentStyle),
+    Input(&'static str, &'a Editor, bool),
+    Gap,
+}
+
+pub(crate) fn note(text: impl Into<String>) -> Body<'static> {
+    Body::Text(text.into(), style(SUBDUED, PANEL, false))
+}
+
+pub(crate) fn say(text: impl Into<String>, ink: ContentStyle) -> Body<'static> {
+    Body::Text(text.into(), ink)
+}
+
+fn credential(state: &str) -> &'static str {
+    match state {
+        "valid" => "Valid",
+        "expired" => "Expired; it renews when the machine next connects",
+        "revoked" => "Revoked; this machine can no longer connect. Press s to sign in again",
+        _ => "Not authenticated yet; connect to authenticate",
+    }
+}
+
+fn machine(app: &App, body: &mut Vec<Body<'_>>) {
+    let status = app.services.remote.status();
+    if !app.online {
+        body.push(note(
+            "Disconnected from the runtime. Nothing cached is shown.",
+        ));
+        return;
+    }
+    if let Some(failure) = app.services.remote.read_failure() {
+        body.push(say(
+            format!("Could not read this machine: {failure}"),
+            style(ERROR, PANEL, false),
+        ));
+        return;
+    }
+    if !status.is_object() {
+        body.push(note("Reading this machine…"));
+        return;
+    }
+    let connection = app.services.remote.state().to_owned();
+    let message = wire::field(status, "message")
+        .map(|message| format!(" · {message}"))
+        .unwrap_or_default();
+    let Some(device) = device(app) else {
+        body.push(Body::Field("Device", "Not signed in".into()));
+        return;
+    };
+    let text = |key| wire::field(device, key).unwrap_or("").to_owned();
+    body.push(Body::Field("Name", text("name")));
+    body.push(Body::Field("Device ID", text("deviceID")));
+    body.push(Body::Field("Relay", text("relayOrigin")));
+    if let Some(at) = device["enrolledAt"].as_u64() {
+        body.push(Body::Field(
+            "Enrolled",
+            crate::services::iso(at).chars().take(10).collect(),
+        ));
+    }
+    body.push(Body::Field(
+        "Credential",
+        credential(wire::field(device, "credentialState").unwrap_or("")).into(),
+    ));
+    body.push(Body::Field("Connection", format!("{connection}{message}")));
+}
+
+fn content<'a>(app: &App, account: &'a Account) -> (&'static str, Vec<Body<'a>>, String) {
+    let mut body = Vec::new();
+    match &account.page {
+        Page::Devices => {
+            body.push(Body::Heading("This machine"));
+            machine(app, &mut body);
+            let mut hint = "s sign in · o open Web · r refresh · esc close".to_owned();
+            if app.online && device(app).is_some() {
+                body.push(note(
+                    "Connecting gives the machine owner every Session on this backend.",
+                ));
+                let action = if app.services.remote.state() == "off" {
+                    "connect"
+                } else {
+                    "disconnect"
+                };
+                hint = format!("c {action} · s sign in again · o Web · r refresh · esc close");
+            }
+            body.push(Body::Gap);
+            body.push(Body::Heading("Account and registered devices"));
+            body.push(note(
+                "Your profile and devices, offline and revoked included, are on the Web:",
+            ));
+            body.push(say(web(&relay(app), 63), style(TEXT, PANEL, false)));
+            ("Account & devices", body, hint)
+        }
+        Page::Pairing => {
+            body.push(note(
+                "Pairing codes are created by your signed-in account on the Web:",
+            ));
+            body.push(say(web(&relay(app), 67), style(TEXT, PANEL, false)));
+            body.push(Body::Gap);
+            body.push(note(
+                "A code works once and expires after 10 minutes. This terminal never creates, shows or stores one. Revoke a paired device on the Web.",
+            ));
+            body.push(Body::Gap);
+            body.push(Body::Heading("This machine"));
+            machine(app, &mut body);
+            (
+                "Pair a device",
+                body,
+                "o open Web · s enter a code · r refresh · esc close".into(),
+            )
+        }
+        Page::SignIn(sign_in) => {
+            let mut hint = "enter next · ↑ back · ctrl+o open Web · esc cancel".to_owned();
+            match &sign_in.step {
+                Step::Enrolled(summary) => {
+                    body.push(say(summary.clone(), style(SUCCESS, PANEL, false)));
+                    body.push(Body::Gap);
+                    body.push(Body::Field(
+                        "Connection",
+                        app.services.remote.state().to_owned(),
+                    ));
+                    body.push(note(
+                        "Connecting gives the machine owner every existing and future Session on this backend.",
+                    ));
+                    hint = if app.services.remote.state() == "off" {
+                        "c connect · enter done · esc close".into()
+                    } else {
+                        "enter done · esc close".into()
+                    };
+                }
+                step => {
+                    body.push(note(format!(
+                        "On a signed-in browser open {} and create an enrollment code.",
+                        web(
+                            &origin(&sign_in.relay.text()).unwrap_or_else(|_| DEFAULT_RELAY.into()),
+                            67
+                        )
+                    )));
+                    if sign_in.replace {
+                        body.push(note(
+                            "This machine is already enrolled. Signing in replaces that enrollment.",
+                        ));
+                    }
+                    body.push(Body::Gap);
+                    if *step == Step::Relay {
+                        body.push(Body::Input("Relay", &sign_in.relay, false));
+                    } else {
+                        body.push(Body::Field("Relay", sign_in.relay.text()));
+                    }
+                    match step {
+                        Step::Enrollment => {
+                            body.push(Body::Input("Enrollment ID", &sign_in.enrollment, false));
+                        }
+                        Step::Code | Step::Enrolling(_) => {
+                            body.push(Body::Field("Enrollment ID", sign_in.enrollment.text()));
+                        }
+                        _ => {}
+                    }
+                    if *step == Step::Code {
+                        body.push(Body::Input("One-use code", &sign_in.code, true));
+                        hint = "enter sign in · ↑ back · ctrl+o open Web · esc cancel".into();
+                    }
+                    if matches!(step, Step::Enrolling(_)) {
+                        body.push(Body::Gap);
+                        body.push(note("Signing in…"));
+                        hint = "esc close".into();
+                    }
+                }
+            }
+            if let Some(failure) = &sign_in.error {
+                body.push(Body::Gap);
+                body.push(say(failure.clone(), style(ERROR, PANEL, false)));
+            }
+            ("Sign in", body, hint)
+        }
+        Page::Invitation(stage) => {
+            let hint = match stage {
+                Invitation::Link { input, invalid } => {
+                    body.push(note("Paste the invitation link. It stays hidden."));
+                    body.push(Body::Gap);
+                    body.push(Body::Input("Invitation link", input, true));
+                    if *invalid {
+                        body.push(Body::Gap);
+                        body.push(say(
+                            "That is not a YCoding invitation link.",
+                            style(ERROR, PANEL, false),
+                        ));
+                    }
+                    "enter review · esc close"
+                }
+                Invitation::Review { issuer, .. } => {
+                    body.push(Body::Field("Issuer", issuer.clone()));
+                    body.push(Body::Field(
+                        "Destination",
+                        "YCoding Remote (/remote/invite)".into(),
+                    ));
+                    body.push(Body::Field(
+                        "Account",
+                        "New remote account · one-time access key".into(),
+                    ));
+                    body.push(Body::Field(
+                        "Expiry",
+                        "Shown after accept; the relay refuses an expired link".into(),
+                    ));
+                    body.push(Body::Gap);
+                    body.push(note(
+                        "Accepting creates a one-time access key, so it finishes in your browser.",
+                    ));
+                    "a accept · d decline · esc close"
+                }
+                Invitation::Accepted { issuer } => {
+                    body.push(say(
+                        format!(
+                            "To accept, open the same link in your browser and choose Accept on {issuer}."
+                        ),
+                        style(TEXT, PANEL, false),
+                    ));
+                    body.push(note(
+                        "The link was not kept or sent from this terminal. The access key appears only in the browser; an expired link is refused there.",
+                    ));
+                    "esc close"
+                }
+                Invitation::Declined => {
+                    body.push(say(
+                        "Invitation declined. No account or access key was created.",
+                        style(TEXT, PANEL, false),
+                    ));
+                    "esc close"
+                }
+            };
+            ("Workspace invitation", body, hint.into())
+        }
+    }
+}
+
+fn paint(app: &App, account: &Account, size: (usize, usize)) -> (Panel, usize) {
+    let (title, body, hint) = content(app, account);
+    let content = crate::pages::Content {
+        title,
+        body,
+        hint: &hint,
+        scroll: account.scroll,
+    };
+    crate::pages::panel(
+        &crate::pages::Frame::default(),
+        crate::pages::PageId::Account,
+        content,
+        size,
+    )
+}
+
+pub(crate) fn sheet_within(
+    title: &str,
+    body: Vec<Body<'_>>,
+    hint: &str,
+    scroll: usize,
+    width: usize,
+    height: usize,
+) -> (Panel, usize) {
+    let blank = || row(width, Vec::new());
+    let mut lines = Vec::new();
+    let mut cursor = None;
+    let mut focus = None;
+    for item in body {
+        match item {
+            Body::Gap => lines.push(blank()),
+            Body::Heading(text) => lines.push(row(
+                width,
+                vec![(2, text.to_owned(), style(TEXT, PANEL, true))],
+            )),
+            Body::Text(text, ink) => lines.extend(
+                crate::rail::words(&terminal::safe(&text), width.saturating_sub(4))
+                    .into_iter()
+                    .map(|line| row(width, vec![(2, line, ink)])),
+            ),
+            Body::Field(label, value) => lines.extend(
+                crate::rail::words(&terminal::safe(&value), width.saturating_sub(VALUE + 2))
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, line)| {
+                        let label = if index == 0 { label } else { "" };
+                        row(
+                            width,
+                            vec![
+                                (2, label.to_owned(), style(SUBDUED, PANEL, false)),
+                                (VALUE, line, style(TEXT, PANEL, false)),
+                            ],
+                        )
+                    }),
+            ),
+            Body::Choice(label, value, selected) => {
+                let label = format!(
+                    "{}{}",
+                    if selected { "› " } else { "  " },
+                    terminal::safe(&label)
+                );
+                let column = CHOICE_VALUE.max(terminal::cell_width(&label) + 4);
+                let ink = style(TEXT, PANEL, selected);
+                let value = terminal::safe(&value);
+                if selected {
+                    focus = Some(lines.len());
+                }
+                let wrapped = crate::rail::words(&value, width.saturating_sub(column + 2));
+                if value.is_empty() {
+                    lines.push(row(width, vec![(2, label, ink)]));
+                } else {
+                    for (index, line) in wrapped.into_iter().enumerate() {
+                        let label = if index == 0 {
+                            label.clone()
+                        } else {
+                            String::new()
+                        };
+                        lines.push(row(
+                            width,
+                            vec![
+                                (2, label, ink),
+                                (column, line, style(SUBDUED, PANEL, false)),
+                            ],
+                        ));
+                    }
+                }
+            }
+            Body::Setting(label, description, value, selected) => {
+                let label = format!(
+                    "{}{}",
+                    if selected { "› " } else { "  " },
+                    terminal::safe(&label)
+                );
+                if selected {
+                    focus = Some(lines.len());
+                }
+                let value = terminal::safe(&value);
+                let ink = style(TEXT, PANEL, selected);
+                let right = width.saturating_sub(terminal::cell_width(&value) + 2);
+                if right >= terminal::cell_width(&label) + 4 {
+                    lines.push(row(
+                        width,
+                        vec![
+                            (2, label, ink),
+                            (right, value, style(crate::chrome::LABEL, PANEL, selected)),
+                        ],
+                    ));
+                } else {
+                    lines.push(row(width, vec![(2, label, ink)]));
+                    lines.extend(
+                        crate::rail::words(&value, width.saturating_sub(6))
+                            .into_iter()
+                            .map(|line| {
+                                row(
+                                    width,
+                                    vec![(4, line, style(crate::chrome::LABEL, PANEL, false))],
+                                )
+                            }),
+                    );
+                }
+                lines.extend(
+                    crate::rail::words(&terminal::safe(&description), width.saturating_sub(6))
+                        .into_iter()
+                        .filter(|line| !line.is_empty())
+                        .map(|line| row(width, vec![(4, line, style(SUBDUED, PANEL, false))])),
+                );
+            }
+            Body::Input(label, input, mask) => {
+                let room = width.saturating_sub(VALUE + 3);
+                let typed = input.text();
+                let shown = if mask {
+                    "•".repeat(typed.chars().count().min(room))
+                } else {
+                    let safe = terminal::safe(&typed);
+                    let skip = safe.chars().count().saturating_sub(room);
+                    safe.chars().skip(skip).collect()
+                };
+                cursor = Some((VALUE + terminal::cell_width(&shown), lines.len()));
+                lines.push(row(
+                    width,
+                    vec![
+                        (2, label.to_owned(), style(TEXT, PANEL, true)),
+                        (VALUE, shown, style(crate::chrome::LABEL, PANEL, false)),
+                    ],
+                ));
+            }
+        }
+    }
+    let room = height.saturating_sub(6).max(1);
+    let overflow = lines.len().saturating_sub(room);
+    let skip = cursor
+        .map(|(_, at): (usize, usize)| at)
+        .or(focus)
+        .map_or(scroll, |at| at.saturating_sub(room - 1));
+    let skip = skip.min(overflow);
+    let mut painted = vec![
+        blank(),
+        row(
+            width,
+            vec![
+                (2, title.to_owned(), style(TEXT, PANEL, true)),
+                (
+                    width.saturating_sub(5),
+                    "esc".into(),
+                    style(SUBDUED, PANEL, false),
+                ),
+            ],
+        ),
+        blank(),
+    ];
+    painted.extend(lines.into_iter().skip(skip).take(room));
+    painted.resize_with(height.saturating_sub(2).max(painted.len()), blank);
+    painted.push(row(
+        width,
+        vec![(
+            2,
+            terminal::trim_cells(hint, width.saturating_sub(4)),
+            style(SUBDUED, PANEL, false),
+        )],
+    ));
+    let panel = Panel {
+        x: 0,
+        y: 0,
+        width,
+        lines: painted,
+        cursor: cursor.map(|(column, at)| (column, at - skip + 3)),
+    };
+    (panel, overflow)
+}
+
+pub(crate) fn panel(app: &App, account: &Account, size: (usize, usize)) -> Panel {
+    paint(app, account, size).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch::Selection;
+    use crate::services::Response;
+    use ycoding_client::Location;
+
+    const SIZES: [(usize, usize); 2] = [(110, 50), (80, 24)];
+    const CODE: &str = "ABCD-EFGH-JKLM-NPQR-STUV";
+    const TOKEN: &str = "Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmF";
+
+    fn app(status: Value) -> App {
+        let mut app = App::new(
+            Location {
+                directory: "/tmp/ycoding/account".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        app.online = true;
+        app.fresh = true;
+        app.services.remote.refresh();
+        crate::services::settle(&mut app, Response::Remote(0, None, Ok(status)));
+        app
+    }
+
+    fn enrolled(state: &str, credential: &str) -> Value {
+        json!({"state": state, "device": {"deviceID": "dev_1", "name": "Laptop", "relayOrigin": "https://relay.example", "enrolledAt": 1_700_000_000_000u64, "credentialState": credential}})
+    }
+
+    fn screen(app: &App, size: (usize, usize)) -> String {
+        let Modal::Service(dialog) = &app.modal else {
+            return String::new();
+        };
+        crate::services::panel(app, dialog, size)
+            .lines
+            .iter()
+            .map(|line| line.text.trim_end().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn press(app: &mut App, key: Key) -> Next {
+        crate::services::key(app, key, SIZES[0])
+    }
+
+    fn typed(app: &mut App, text: &str) {
+        for character in text.chars() {
+            press(app, Key::Char(character));
+        }
+    }
+
+    #[test]
+    fn account_page_shows_this_machine_offline_and_revoked_and_sends_other_devices_to_the_web() {
+        for size in SIZES {
+            let mut app = app(enrolled("off", "revoked"));
+            open(&mut app, Start::Devices);
+            let shown = screen(&app, size);
+            for text in [
+                "Account & devices",
+                "Laptop",
+                "dev_1",
+                "https://relay.example",
+                "2023-11-14",
+                "Revoked",
+                "off",
+                "offline and revoked",
+                "every Session on this backend",
+                "https://relay.example/remote/settings#screen/63",
+                "c connect",
+            ] {
+                assert!(shown.contains(text), "{size:?} {text}:\n{shown}");
+            }
+            app.online = false;
+            let shown = screen(&app, size);
+            assert!(
+                !shown.contains("dev_1") && !shown.contains("Laptop"),
+                "{shown}"
+            );
+            assert!(shown.contains("Nothing cached is shown"), "{shown}");
+        }
+        let mut app = app(enrolled("off", "valid"));
+        open(&mut app, Start::Devices);
+        assert!(matches!(
+            press(&mut app, Key::Char('o')),
+            Next::Browse(url) if url == "https://relay.example/remote/settings#screen/63"
+        ));
+        assert!(matches!(
+            press(&mut app, Key::Char('c')),
+            Next::Requests(requests) if matches!(requests[..], [Request::Remote(_, Some(true))])
+        ));
+    }
+
+    #[test]
+    fn signing_in_returns_to_the_same_place_with_the_draft_and_never_shows_the_code() {
+        let mut app = app(json!({"state": "off"}));
+        app.draft.insert("half-written prompt");
+        open(&mut app, Start::SignIn);
+        assert!(screen(&app, SIZES[0]).contains(DEFAULT_RELAY));
+        press(&mut app, Key::Enter);
+        typed(&mut app, "enr_abc");
+        press(&mut app, Key::Enter);
+        press(&mut app, Key::Paste(format!("{}\n", CODE.to_lowercase())));
+        for size in SIZES {
+            let shown = screen(&app, size);
+            assert!(shown.contains("••••"), "{shown}");
+            assert!(!shown.to_uppercase().contains(CODE), "{shown}");
+        }
+        let Next::Requests(mut requests) = press(&mut app, Key::Enter) else {
+            panic!("sign-in sends one enrollment");
+        };
+        assert_eq!(requests.len(), 1);
+        let debug = format!("{requests:?}");
+        assert!(!debug.contains(CODE), "{debug}");
+        let Some(Request::Account(request)) = requests.pop() else {
+            panic!("enrollment request");
+        };
+        assert_eq!(
+            request.payload,
+            json!({"payload": {"relayOrigin": DEFAULT_RELAY, "enrollmentID": "enr_abc", "code": CODE}})
+        );
+        assert!(matches!(press(&mut app, Key::Enter), Next::None));
+        let serial = request.serial;
+        crate::services::settle(
+            &mut app,
+            Response::Account(serial, Err("The relay rejected the enrollment.".into())),
+        );
+        let shown = screen(&app, SIZES[0]);
+        assert!(
+            shown.contains("The relay rejected the enrollment."),
+            "{shown}"
+        );
+        assert!(!shown.contains("••••"), "{shown}");
+        press(&mut app, Key::Paste(CODE.into()));
+        let Next::Requests(requests) = press(&mut app, Key::Enter) else {
+            panic!("a second try sends again");
+        };
+        let [Request::Account(request)] = &requests[..] else {
+            panic!("enrollment request");
+        };
+        crate::services::settle(
+            &mut app,
+            Response::Account(
+                request.serial,
+                Ok(json!({"deviceID": "dev_9", "name": "Laptop", "relayOrigin": DEFAULT_RELAY})),
+            ),
+        );
+        let shown = screen(&app, SIZES[0]);
+        assert!(shown.contains("Enrolled Laptop (dev_9)"), "{shown}");
+        press(&mut app, Key::Enter);
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.draft.text(), "half-written prompt");
+    }
+
+    #[test]
+    fn cancelling_sign_in_returns_to_the_page_it_came_from_and_keeps_the_draft() {
+        let mut app = app(enrolled("off", "revoked"));
+        app.draft.insert("keep me");
+        open(&mut app, Start::Devices);
+        press(&mut app, Key::Char('s'));
+        let shown = screen(&app, SIZES[0]);
+        assert!(shown.contains("replaces that enrollment"), "{shown}");
+        press(&mut app, Key::Enter);
+        typed(&mut app, "enr_abc");
+        press(&mut app, Key::Enter);
+        press(&mut app, Key::Paste(CODE.into()));
+        press(&mut app, Key::Escape);
+        assert!(screen(&app, SIZES[0]).contains("Account & devices"));
+        press(&mut app, Key::Char('s'));
+        assert!(!screen(&app, SIZES[0]).contains("enr_abc"));
+        press(&mut app, Key::Escape);
+        press(&mut app, Key::Escape);
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.draft.text(), "keep me");
+    }
+
+    #[test]
+    fn an_invitation_shows_who_and_where_without_the_token_then_accepts_or_declines() {
+        let link = format!("https://relay.example/remote/invite#{TOKEN}");
+        for size in SIZES {
+            let mut app = app(json!({"state": "off"}));
+            open(&mut app, Start::Invitation);
+            press(
+                &mut app,
+                Key::Paste("https://relay.example/remote/invite#short".into()),
+            );
+            press(&mut app, Key::Enter);
+            assert!(screen(&app, size).contains("not a YCoding invitation link"));
+            press(&mut app, Key::Paste(link.clone()));
+            assert!(!screen(&app, size).contains(TOKEN));
+            press(&mut app, Key::Enter);
+            let shown = screen(&app, size);
+            for text in [
+                "Issuer",
+                "https://relay.example",
+                "Destination",
+                "YCoding Remote",
+                "Account",
+                "Expiry",
+                "a accept",
+                "d decline",
+            ] {
+                assert!(shown.contains(text), "{size:?} {text}:\n{shown}");
+            }
+            assert!(!shown.contains(TOKEN), "{shown}");
+            assert!(matches!(press(&mut app, Key::Char('a')), Next::None));
+            let shown = screen(&app, size);
+            assert!(
+                shown.contains("open the same link in your browser"),
+                "{shown}"
+            );
+            assert!(!shown.contains(TOKEN), "{shown}");
+            press(&mut app, Key::Char('d'));
+            assert!(!screen(&app, size).contains("Invitation declined"));
+        }
+        let mut app = app(json!({"state": "off"}));
+        open(&mut app, Start::Invitation);
+        press(&mut app, Key::Paste(link));
+        press(&mut app, Key::Enter);
+        assert!(matches!(press(&mut app, Key::Char('d')), Next::None));
+        assert!(screen(&app, SIZES[0]).contains("Invitation declined"));
+        assert!(matches!(press(&mut app, Key::Char('a')), Next::None));
+        for refused in [
+            format!("http://relay.example/remote/invite#{TOKEN}"),
+            format!("https://relay.example/remote/other#{TOKEN}"),
+            "https://relay.example/remote/invite".into(),
+        ] {
+            assert!(invitation(&refused).is_none(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn pairing_sends_code_creation_to_the_web_and_creates_none_here() {
+        for size in SIZES {
+            let mut app = app(enrolled("on", "valid"));
+            open(&mut app, Start::Pairing);
+            let shown = screen(&app, size);
+            for text in [
+                "Pair a device",
+                "created by your signed-in account",
+                "https://relay.example/remote/settings#screen/67",
+                "10 minutes",
+                "o open Web",
+            ] {
+                assert!(shown.contains(text), "{size:?} {text}:\n{shown}");
+            }
+            assert!(matches!(
+                press(&mut app, Key::Char('o')),
+                Next::Browse(url) if url.ends_with("#screen/67")
+            ));
+            assert!(matches!(press(&mut app, Key::Char('c')), Next::None));
+        }
+    }
+
+    #[test]
+    fn turning_on_the_remote_connection_without_enrollment_starts_sign_in() {
+        let mut signed_out = app(json!({"state": "off"}));
+        crate::services::open(&mut signed_out, crate::palette::Command::RemoteToggle);
+        assert!(screen(&signed_out, SIZES[0]).contains("Sign in"));
+        let mut signed_in = app(enrolled("off", "valid"));
+        assert!(matches!(
+            crate::services::open(&mut signed_in, crate::palette::Command::RemoteToggle),
+            Next::Requests(requests) if matches!(requests[..], [Request::Remote(_, Some(true))])
+        ));
+        assert!(matches!(signed_in.modal, Modal::None));
+    }
+
+    #[test]
+    fn settings_search_opens_each_access_page() {
+        for (search, title) in [
+            ("account", "Account & devices"),
+            ("sign in", "Sign in"),
+            ("invitation", "Workspace invitation"),
+            ("pair a device", "Pair a device"),
+        ] {
+            let mut app = app(json!({"state": "off"}));
+            crate::services::open(&mut app, crate::palette::Command::Settings);
+            typed(&mut app, search);
+            press(&mut app, Key::Enter);
+            let shown = screen(&app, SIZES[0]);
+            assert!(
+                shown
+                    .lines()
+                    .nth(1)
+                    .is_some_and(|line| line.contains(title)),
+                "{search}:\n{shown}"
+            );
+        }
+    }
+}

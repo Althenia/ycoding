@@ -2028,6 +2028,15 @@ impl Connection {
         if let Some(v5::frame::Body::StreamEnd(end)) = &frame.body
             && let Some(subscription) = self.sending_subscriptions.remove(&end.subscription_id)
         {
+            if let Some(v5::scope::Target::Session(session)) = &subscription.scope.target
+                && self
+                    .relay_identities
+                    .get(session)
+                    .is_some_and(|(id, _)| *id == end.subscription_id)
+                && let Some((_, bytes)) = self.relay_identities.remove(session)
+            {
+                self.release(bytes)?;
+            }
             self.event_rotation = Some(match subscription.scope.target {
                 Some(v5::scope::Target::Session(session)) => session,
                 _ => end.subscription_id.clone(),

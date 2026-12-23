@@ -569,6 +569,21 @@ fn model_switch_keeps_the_exact_listed_profile_and_variant_even_while_running() 
     );
     assert!(view::switch_model(&state, 6, "ses_other", choice.clone()).is_none());
     assert!(view::switch_model(&state, 5, "ses_example", choice.clone()).is_none());
+    assert!(view::auto_model(&state, 6, "ses_example").is_none());
+    let mut pinned = catalog.clone();
+    pinned.current = Some(choice.clone());
+    state.models = Read::Ready(AtRevision {
+        revision: 6,
+        value: pinned,
+    });
+    assert_eq!(
+        view::auto_model(&state, 6, "ses_example"),
+        Some(Intent::AutoModel {
+            revision: 6,
+            session_id: "ses_example".into()
+        })
+    );
+    assert!(view::auto_model(&state, 6, "ses_other").is_none());
     catalog.running = true;
     state.models = Read::Ready(AtRevision {
         revision: 6,
@@ -1988,4 +2003,49 @@ fn an_acknowledgement_leaves_the_caret_and_selection_of_the_draft_typed_after_th
     assert_eq!((editor.text(), caret), ("helloX world", 6));
     let caret = editor.paste_text("Y", 6, 6, false).unwrap();
     assert_eq!((editor.text(), caret), ("helloXY", 7));
+}
+
+#[test]
+fn a_stop_held_during_admission_is_released_once_by_the_wake_reply_for_that_session() {
+    let mut state = open_session(4, "ses_a");
+    state.note_sent("ses_a", false);
+    assert_eq!(state.just_sent_target(), Some("ses_a"));
+    assert!(state.hold_stop("ses_a"));
+    assert_eq!(state.just_sent_target(), None);
+    assert!(state.due_stops().is_empty());
+    state.chat.session.as_mut().unwrap().id = "ses_b".into();
+    state.sent_woken("ses_a");
+    assert_eq!(state.due_stops(), vec!["ses_a".to_owned()]);
+    assert!(state.due_stops().is_empty());
+}
+
+#[test]
+fn a_held_stop_is_released_when_the_session_is_reported_running_before_the_reply() {
+    let mut state = open_session(4, "ses_a");
+    state.note_sent("ses_a", false);
+    assert!(state.hold_stop("ses_a"));
+    state.chat.session.as_mut().unwrap().running = true;
+    assert_eq!(state.due_stops(), vec!["ses_a".to_owned()]);
+}
+
+#[test]
+fn a_new_chat_prompt_can_be_stopped_before_its_session_is_shown() {
+    let mut state = connected(4);
+    state.note_sent("ses_new", true);
+    assert_eq!(state.just_sent_target(), Some("ses_new"));
+}
+
+#[test]
+fn nothing_is_held_without_a_sent_prompt_or_once_running_or_refused() {
+    let mut state = open_session(4, "ses_a");
+    assert_eq!(state.just_sent_target(), None);
+    assert!(!state.hold_stop("ses_a"));
+    state.note_sent("ses_a", false);
+    state.chat.session.as_mut().unwrap().running = true;
+    state.drop_reported();
+    assert!(!state.hold_stop("ses_a"));
+    state.chat.session.as_mut().unwrap().running = false;
+    state.note_sent("ses_a", false);
+    state.forget_sent("ses_a");
+    assert_eq!(state.just_sent_target(), None);
 }

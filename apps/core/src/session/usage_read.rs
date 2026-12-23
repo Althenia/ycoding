@@ -882,8 +882,7 @@ fn presentation_inner(
             } else {
                 analytics::PresentationClass::Custom
             };
-            let missing_custom = !isolate_reports
-                && matches!(item, Some(analytics::PresentationRead::Missing { .. }))
+            let missing_custom = matches!(item, Some(analytics::PresentationRead::Missing { .. }))
                 && class == analytics::PresentationClass::Custom;
             if refresh || missing_custom {
                 let input = index.checked_sub(1).and_then(|pos| inputs.get(pos));

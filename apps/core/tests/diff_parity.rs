@@ -93,3 +93,67 @@ fn line_diffs_and_patch_format_match_npm_diff_goldens() {
         );
     }
 }
+
+fn apply(old: &str, patch: &StructuredPatch) -> String {
+    let lines = old.split_inclusive('\n').collect::<Vec<_>>();
+    let mut output = String::new();
+    let mut next = 0;
+    for hunk in &patch.hunks {
+        let start = hunk.old_start - 1;
+        output.extend(lines[next..start].iter().copied());
+        next = start;
+        for (index, line) in hunk.lines.iter().enumerate() {
+            if line.starts_with('\\') {
+                continue;
+            }
+            if !line.starts_with('+') {
+                next += 1;
+            }
+            if !line.starts_with('-') {
+                output.push_str(&line[1..]);
+                if !hunk
+                    .lines
+                    .get(index + 1)
+                    .is_some_and(|following| following.starts_with('\\'))
+                {
+                    output.push('\n');
+                }
+            }
+        }
+    }
+    output.extend(lines[next..].iter().copied());
+    output
+}
+
+fn numbered(prefix: &str) -> String {
+    (0..20_000)
+        .map(|index| format!("{prefix} {index}\n"))
+        .collect()
+}
+
+#[test]
+fn a_full_rewrite_of_a_large_file_gives_a_complete_patch() {
+    let old = format!("head\n{}tail\n", numbered("old"));
+    let new = format!("head\n{}tail\n", numbered("new"));
+    let patch = structured_patch("a", "a", &old, &new, None, None, 4);
+    assert_eq!(apply(&old, &patch), new);
+    let marked = |marker: char| {
+        patch
+            .hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .filter(|line| line.starts_with(marker))
+            .count()
+    };
+    assert_eq!((marked('-'), marked('+'), marked(' ')), (20_000, 20_000, 2));
+}
+
+#[test]
+fn one_changed_line_in_a_large_file_gives_a_small_patch() {
+    let old = numbered("line");
+    let new = old.replace("line 10000\n", "changed\n");
+    let patch = structured_patch("a", "a", &old, &new, None, None, 4);
+    assert_eq!(apply(&old, &patch), new);
+    assert_eq!(patch.hunks.len(), 1);
+    assert_eq!(patch.hunks[0].lines.len(), 10);
+}

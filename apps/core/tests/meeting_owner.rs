@@ -578,7 +578,7 @@ async fn owner_update_persists_through_settings_and_applies_active_bindings_to_n
         assert_eq!(saved["knowledge"]["requireApproval"], true);
         assert_eq!(saved["knowledge"]["bindings"].as_array().unwrap().len(), 3);
         assert!(saved["knowledge"]["bindings"][0].get("writeCapability").is_none());
-        assert_eq!(saved["transcription"]["provider"], "huggingface");
+        assert_eq!(saved["transcription"]["provider"], "google");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

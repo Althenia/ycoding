@@ -109,6 +109,8 @@ export type AuthStore = {
   readonly findEnrollment: (id: string) => Promise<EnrollmentRow | undefined>
   /** Atomically binds the enrollment to a device; false when already consumed. */
   readonly consumeEnrollment: (id: string, now: number, deviceID: string) => Promise<boolean>
+  readonly listPendingEnrollments: (userID: string, now: number) => Promise<readonly Pick<EnrollmentRow, "id" | "createdAt" | "expiresAt">[]>
+  readonly revokeEnrollment: (id: string, userID: string, now: number) => Promise<boolean>
   readonly insertChallenge: (row: Omit<ChallengeRow, "consumedAt">) => Promise<void>
   readonly findChallenge: (id: string) => Promise<ChallengeRow | undefined>
   /** Atomically marks the challenge consumed; false when it was already consumed or absent. */

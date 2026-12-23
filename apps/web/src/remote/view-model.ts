@@ -126,6 +126,10 @@ export function acceptNextMessagePrediction(view: SessionView | undefined, draft
   return nextMessagePrediction(view, draft, dismissedSource)?.text ?? draft
 }
 
+export function telemetryConsentAlert(consent: { readonly status: string; readonly error?: string }) {
+  return consent.status === "failed" ? undefined : consent.error
+}
+
 export function telemetryConsentNoticeView(consent: { readonly status: string; readonly error?: string }, connected: boolean) {
   return consent.status === "undecided" && connected
 }

@@ -240,7 +240,7 @@ impl Desktop {
         layout.companion.open = companion;
         let mut frames = layout.frames(area);
         if let Some(frame) = &mut frames[1]
-            && self.companion_full_changes()
+            && (self.companion_full_changes() || self.companion_page())
         {
             *frame = Frame {
                 rect: model::Rect::of(area),
@@ -254,9 +254,11 @@ impl Desktop {
     }
 
     pub(super) fn shown_frames(&self, window: &Window) -> [Option<Frame>; 2] {
-        let chat = self.state.page == Page::Chat
-            && self.chrome_proposal.is_none()
-            && self.system.is_none();
+        let chat = super::shell::chat_page_shown(
+            self.state.page,
+            self.system.is_some(),
+            self.management_console.open.is_some(),
+        ) && self.chrome_proposal.is_none();
         let in_meeting = self.meeting.is_some();
         let room_open = in_meeting && self.meeting_shows_room();
         self.workbench_frames(

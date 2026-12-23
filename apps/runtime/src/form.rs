@@ -305,6 +305,7 @@ pub(crate) fn info_wire(info: &form::Info) -> Result<v5::FormInfo, Failure> {
             .as_ref()
             .map(convert::coordination_escalation),
         assessment: info.assessment.as_ref().map(convert::form_assessment),
+        created: info.created.map(|created| created.get() as u64),
     })
 }
 

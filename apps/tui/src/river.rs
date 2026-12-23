@@ -155,7 +155,7 @@ fn segment_cell(
         Outcome::Waiting if last => ("◆", pulse.ink(), true),
         Outcome::Waiting => ("━", pulse.ink(), false),
         Outcome::Failed => ("━", ERROR, false),
-        Outcome::Interrupted | Outcome::NoReply => ("╌", SUBDUED, false),
+        Outcome::Interrupted | Outcome::NoReply | Outcome::Unsent => ("╌", SUBDUED, false),
     }
 }
 
@@ -174,6 +174,7 @@ pub(crate) enum Mark {
     Merge,
     Cap,
     Now,
+    Scenario,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -187,6 +188,7 @@ pub(crate) struct Row {
     pub took: Option<u64>,
     pub message: Option<String>,
     pub child: Option<usize>,
+    pub scenario: Option<crate::answer::SavedScenario>,
     gate: Option<usize>,
 }
 
@@ -225,6 +227,7 @@ pub(crate) fn rows(unit: &Unit, gates: &[(&str, &str)]) -> Vec<Row> {
         took: None,
         message: None,
         child: None,
+        scenario: None,
         gate: None,
     };
     let mut out = vec![Row {
@@ -400,6 +403,40 @@ pub(crate) fn chronology(board: &Board) -> Chronology {
     Chronology { rows, items }
 }
 
+pub(crate) fn chronology_for(app: &App, board: &Board) -> Chronology {
+    let mut chronology = chronology(board);
+    for saved in app
+        .saved_answers
+        .scenarios(app.id.as_deref().unwrap_or_default())
+    {
+        let Some((unit, at)) = chronology.rows.iter().enumerate().find_map(|(unit, rows)| {
+            rows.iter()
+                .rposition(|row| row.message.as_deref() == Some(saved.message.as_str()))
+                .map(|at| (unit, at))
+        }) else {
+            continue;
+        };
+        let mut row = chronology.rows[unit][at].clone();
+        row.mark = Mark::Scenario;
+        row.lane = 0;
+        row.at = None;
+        row.label = format!("◇ {} · revision {}", saved.label, saved.revision);
+        row.status = None;
+        row.took = None;
+        row.child = None;
+        row.gate = None;
+        row.scenario = Some(saved);
+        chronology.rows[unit].insert(at + 1, row);
+    }
+    chronology.items = chronology
+        .rows
+        .iter()
+        .enumerate()
+        .flat_map(|(unit, rows)| (0..rows.len()).map(move |row| (unit, row)))
+        .collect();
+    chronology
+}
+
 impl Chronology {
     /// The item for a stable `(unit id, row)` key: that row, else the nearest earlier row of the
     /// same unit when the unit's rows changed.
@@ -543,7 +580,7 @@ pub(crate) fn draw(canvas: &mut Canvas, spots: &mut Vec<Hotspot>, draw: Draw) ->
         canvas.text(x, 0, width, "No prompts yet", SUBDUED, false);
         return false;
     }
-    let chronology = chronology(board);
+    let chronology = chronology_for(app, board);
     let cursor = chronology.cursor(app, board);
     let selected = cursor.map_or(units.len() - 1, |at| chronology.items[at].0);
     let rhythm = rhythm(height);
@@ -820,6 +857,7 @@ fn inspector(
         Mark::Gate => "DECISION",
         Mark::Reply => "REPLY",
         Mark::Now => "LIVE",
+        Mark::Scenario => "SCENARIO",
         Mark::Fork | Mark::Merge | Mark::Cap => "SUBAGENT",
     };
     let status = event
@@ -1102,6 +1140,7 @@ fn draw_row(
         }
         Mark::Artifact => node(canvas, "▪", TEXT, false),
         Mark::Reply => node(canvas, "○", TEXT, false),
+        Mark::Scenario => node(canvas, "◇", TEXT, false),
         Mark::Gate => {
             node(canvas, "◆", pulse.ink(), true);
             ink = pulse.ink();
@@ -1454,6 +1493,7 @@ mod tests {
             columns: Vec::new(),
             wires: Vec::new(),
             older: false,
+            saved: Vec::new(),
         };
         let mut canvas = Canvas::filled((80, 24), BACKGROUND);
         let mut spots = Vec::new();
@@ -1503,6 +1543,7 @@ mod tests {
             columns: Vec::new(),
             wires: Vec::new(),
             older: false,
+            saved: Vec::new(),
         };
         let chronology = chronology(&board);
         let comparison = SavedComparison {
@@ -1561,6 +1602,7 @@ mod tests {
             columns: Vec::new(),
             wires: Vec::new(),
             older: false,
+            saved: Vec::new(),
         };
         let chronology = chronology(&board);
         let merge_index = chronology

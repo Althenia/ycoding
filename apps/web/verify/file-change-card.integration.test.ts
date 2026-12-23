@@ -40,7 +40,7 @@ test("shows one prompt segment's file counts after its last assistant and expand
           height: card.getBoundingClientRect().height }
       })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, cards: (decodeNumber)(record["cards"]), attached: (decodeBoolean)(record["attached"]), title: (decodeString)(record["title"]), counts: (decodeString)(record["counts"]), rowsHidden: (decodeBoolean)(record["rowsHidden"]), summaryExpanded: (decodeString)(record["summaryExpanded"]), height: (decodeNumber)(record["height"]) } })
       expect({ ...collapsed, height: collapsed.height <= 56 }).toEqual({ cards: 1, attached: true, title: "4 files changed", counts: "+5 −3", rowsHidden: true, summaryExpanded: "false", height: true })
-      const geometry = await page.evaluate(`(() => { const card = document.querySelector('.file-change-card').getBoundingClientRect(); const column = document.querySelector('.transcript-navigation .transcript').getBoundingClientRect(); return { left: card.left, right: card.right, columnLeft: column.left, columnRight: column.right } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, left: (decodeNumber)(record["left"]), right: (decodeNumber)(record["right"]), columnLeft: (decodeNumber)(record["columnLeft"]), columnRight: (decodeNumber)(record["columnRight"]) } })
+      const geometry = await page.evaluate(`(() => { const card = document.querySelector('.file-change-card').getBoundingClientRect(); const item = document.querySelector('.file-change-card').closest('.transcript-navigation__item'), box = item.getBoundingClientRect(), style = getComputedStyle(item); return { left: card.left, right: card.right, columnLeft: box.left + parseFloat(style.paddingLeft), columnRight: box.right - parseFloat(style.paddingRight) } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, left: (decodeNumber)(record["left"]), right: (decodeNumber)(record["right"]), columnLeft: (decodeNumber)(record["columnLeft"]), columnRight: (decodeNumber)(record["columnRight"]) } })
       expect(Math.abs(geometry.left - geometry.columnLeft)).toBeLessThanOrEqual(1)
       expect(Math.abs(geometry.right - geometry.columnRight)).toBeLessThanOrEqual(1)
       expect(await page.evaluate(`(() => { const button = document.querySelector('.file-change-card__summary'); return document.getElementById(button.getAttribute('aria-controls')) === document.querySelector('.file-change-card__files') })()`)).toBe(true)
@@ -136,7 +136,7 @@ test("expands every grouped patch behind one path and sums only those displayed 
     expect(await page.evaluate(`document.querySelector('.file-change-card__totals')?.textContent ?? ''`)).toBe("+3 −2")
     await page.evaluate(`document.querySelector('.file-change-card__summary').click()`)
     await page.evaluate(`document.querySelector('.file-change-card__file-toggle').click()`)
-    expect(await page.evaluate(`[...document.querySelectorAll('.file-change-card__diff-label')].map(item => item.textContent)`)).toEqual(["Change 1", "Change 2"])
+    expect(await page.evaluate(`[...document.querySelectorAll('.file-change-card__diff-label')].map(item => item.querySelector('span').textContent)`)).toEqual(["Change 1", "Change 2"])
     expect(await page.evaluate(`document.querySelector('.file-change-card__diff')?.textContent ?? ''`)).toContain("after second")
   } finally { await page.close() }
 }, 20_000)
@@ -169,6 +169,10 @@ test("keeps every captured file, path, and count reachable from one compact summ
       expect(open.paths.every((path) => path.length > 0)).toBe(true)
       expect(open.titled).toBe(true)
       expect(open.overflow).toBe(false)
+      expect(await page.evaluate(`[...document.querySelectorAll('.file-change-card__file-toggle')].every(row => { const name = row.querySelector('.file-change-card__basename'); return name.scrollWidth <= name.clientWidth + 1 && name.getBoundingClientRect().right <= row.getBoundingClientRect().right + 1 })`)).toBe(true)
+      await page.evaluate(`document.querySelector('.file-change-card__file-toggle').click()`)
+      expect(await page.evaluate(`(() => { const path = document.querySelector('.file-change-card__file-toggle .file-change-card__path'); return path.scrollWidth <= path.clientWidth + 1 && path.textContent === path.getAttribute('data-tooltip') })()`)).toBe(true)
+      await page.evaluate(`document.querySelector('.file-change-card__file-toggle').click()`)
       await page.evaluate(`document.querySelector('.file-change-card__summary').click()`)
       expect((await state()).expanded).toBe("false")
     }

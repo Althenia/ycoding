@@ -4,7 +4,7 @@ import "ycoding/v5/foundation.proto";
 import "ycoding/v5/operations.proto";
 import "ycoding/v5/shared.proto";
 
-option (ycoding.v5.operation_range) = { first: 2000 last: 2090 };
+option (ycoding.v5.operation_range) = { first: 2000 last: 2111 };
 
 enum Agent_Info_mode {
   AGENT_INFO_MODE_SUBAGENT = 1 [(ycoding.v5.domain_label) = "subagent"];
@@ -2894,6 +2894,43 @@ message usage_report_Result {
   required ProviderRequest_Report data = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/provider-request.ts#ProviderRequest.Report" }];
 }
 
+service server_integrationSwitches {
+  rpc integration_switches_get(integration_switches_get_Request) returns (integration_switches_get_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 2110
+      diagnostic_name: "integration.switches.get"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: GLOBAL
+      mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc integration_switches_set(integration_switches_set_Request) returns (integration_switches_set_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 2111
+      diagnostic_name: "integration.switches.set"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: GLOBAL
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+}
+
 service server_agent {
   rpc agent_list(agent_list_Request) returns (agent_list_Result) {
     option (ycoding.v5.operation) = {
@@ -3510,6 +3547,7 @@ service server_location {
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
+      role_scopes: { role: LOCAL_CLIENT scopes: LOCATION scopes: MACHINE }
       scope: LOCATION
       mutation: READ
       settlement: COMPLETED
@@ -3528,12 +3566,17 @@ service server_mcp {
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      role_scopes: { role: REMOTE_CLIENT scopes: SESSION scopes: WORKSPACE }
+      role_scopes: { role: RELAY scopes: SESSION scopes: WORKSPACE }
       scope: LOCATION
       mutation: MUTATION
       settlement: COMPLETED
       paging: UNPAGED
       streaming: TYPED_BULK
-      sensitivity: PRIVATE
+      sensitivity: SECRET
+      sensitive_fields: { field_path: "payload.config" sensitivity: SECRET }
     };
   }
   rpc mcp_app_view(mcp_app_view_Request) returns (mcp_app_view_Result) {
@@ -3604,6 +3647,10 @@ service server_mcp {
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      role_scopes: { role: REMOTE_CLIENT scopes: SESSION scopes: WORKSPACE }
+      role_scopes: { role: RELAY scopes: SESSION scopes: WORKSPACE }
       scope: LOCATION
       mutation: MUTATION
       settlement: COMPLETED
@@ -3620,6 +3667,10 @@ service server_mcp {
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      role_scopes: { role: REMOTE_CLIENT scopes: SESSION scopes: WORKSPACE }
+      role_scopes: { role: RELAY scopes: SESSION scopes: WORKSPACE }
       scope: LOCATION
       mutation: MUTATION
       settlement: COMPLETED
@@ -3635,6 +3686,10 @@ service server_mcp {
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"
       roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      role_scopes: { role: REMOTE_CLIENT scopes: SESSION scopes: WORKSPACE }
+      role_scopes: { role: RELAY scopes: SESSION scopes: WORKSPACE }
       scope: LOCATION
       mutation: READ
       settlement: COMPLETED
@@ -4301,4 +4356,30 @@ service frontend_resources {
       sensitivity: PRIVATE
     };
   }
+}
+
+message integration_switches_get_Request {
+
+}
+
+message Integration_Switches {
+  required bool plugins = 1;
+  required bool mcpServers = 2;
+}
+
+message integration_switches_get_Result {
+  required Integration_Switches data = 1;
+}
+
+message integration_switches_set_Request_payload {
+  optional bool plugins = 1;
+  optional bool mcpServers = 2;
+}
+
+message integration_switches_set_Request {
+  required integration_switches_set_Request_payload payload = 1;
+}
+
+message integration_switches_set_Result {
+  required Integration_Switches data = 1;
 }

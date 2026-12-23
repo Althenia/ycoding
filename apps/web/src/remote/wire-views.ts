@@ -36,6 +36,8 @@ export type SessionStatusView = {
 export type ProviderAuthOperationName =
   | "provider.auth.list"
   | "provider.auth.key"
+  | "coordination.recipients.get"
+  | "coordination.recipients.set"
   | "provider.auth.begin"
   | "provider.auth.status"
   | "provider.auth.complete"
@@ -550,6 +552,7 @@ export function telemetryOperation(operation: string) {
     "providerUsage.list": "usage.providers",
     "providerUsage.forecast": "usage.forecast",
     "usage.get": "usage.summary",
+    "update.get": "machine.update.get",
     "keepAwake.get": "machine.keepAwake.get",
     "keepAwake.set": "machine.keepAwake.set",
   }

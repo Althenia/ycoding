@@ -100,12 +100,18 @@ export function joinActionableNotifications(input: {
   readonly view: SessionView | undefined
   readonly activeDeviceID: string | undefined
   readonly sessions?: readonly { readonly id: string; readonly title?: string }[]
+  readonly status?: { readonly attention: ReadonlySet<string>; readonly failed: ReadonlySet<string>; readonly lost: ReadonlySet<string> }
   readonly readKeys?: ReadonlySet<string>
   readonly now?: number
 }): readonly NotificationItemState[] {
   const deviceID = input.activeDeviceID
   const view = input.view
   const readKeys = input.readKeys ?? new Set<string>()
+  const answered = (entry: NotificationItemState) => {
+    const status = input.status
+    if (status === undefined || !entry.synced || entry.category !== "approval-requested" || !entry.sessionID) return false
+    return !status.attention.has(entry.sessionID) && !status.failed.has(entry.sessionID) && !status.lost.has(entry.sessionID)
+  }
   const titleBySession = new Map<string, string>()
   for (const session of input.sessions ?? []) {
     if (session.title) titleBySession.set(session.id, session.title)
@@ -209,6 +215,7 @@ export function joinActionableNotifications(input: {
     .map((entry) => ({
       ...entry,
       read: entry.read === true || readKeys.has(notificationReadKey(entry)),
+      ...(answered(entry) ? { resolved: true } : {}),
     }))
     .sort((a, b) => b.at - a.at)
 }
@@ -307,7 +314,8 @@ export function enqueueToasts(current: readonly RemoteNotificationView[], added:
 
 export function noticeCenterView(sync: NoticeSyncState, entries: readonly NotificationItemState[]) {
   const absorbedSynced = entries.reduce((sum, entry) => sum + (entry.absorbedSyncedCount ?? 0), 0)
-  const unread = Math.max(0, sync.total - absorbedSynced) + entries.filter((entry) => !entry.synced && isNotificationUnread(entry)).length
+  const readSynced = entries.filter((entry) => entry.synced && !isNotificationUnread(entry)).length
+  const unread = Math.max(0, sync.total - absorbedSynced - readSynced) + entries.filter((entry) => !entry.synced && isNotificationUnread(entry)).length
   const failed = sync.status === "error"
   const older = sync.total > sync.loaded
   return {
@@ -448,36 +456,37 @@ function NotificationFeed(props: {
   )
 }
 
+const awaitsResolution = (entry: NotificationItemState) => entry.synced && entry.category === "approval-requested"
+const derivedFromSession = (entry: NotificationItemState) => entry.source === "request" || entry.source === "review"
+
 function useReadAlerts() {
   const remote = useRemote()
   const [readKeys, setReadKeys] = createSignal<ReadonlySet<string>>(loadReadAlertKeys())
-  const markRead = (entry: NotificationItemState) => {
-    const key = notificationReadKey(entry)
+  const recordRead = (entries: readonly NotificationItemState[]) => {
     setReadKeys((current) => {
-      if (current.has(key)) return current
-      const next = new Set(current)
-      next.add(key)
+      const next = new Set([...current, ...entries.flatMap((entry) => [notificationReadKey(entry), ...(entry.absorbedNoticeIDs ?? []).map((id) => notificationReadKey({ id }))])])
+      if (next.size === current.size) return current
       saveReadAlertKeys(next)
       return next
     })
-    if (entry.source === "request" || entry.source === "review") {
-      for (const noticeID of entry.absorbedNoticeIDs ?? []) {
-        void remote.store.readNotification(noticeID)
-      }
-      return
-    }
-    void remote.store.readNotification(entry.id)
+  }
+  const markRead = (entry: NotificationItemState) => {
+    recordRead([entry])
+    if (!derivedFromSession(entry) && !awaitsResolution(entry)) void remote.store.readNotification(entry.id)
+  }
+  const dismissAlert = (entry: NotificationItemState) => {
+    recordRead([entry])
+    if (!derivedFromSession(entry)) void remote.store.readNotification(entry.id)
   }
   const markAllRead = (entries: readonly NotificationItemState[]) => {
-    setReadKeys((current) => {
-      const next = new Set(current)
-      for (const entry of entries) next.add(notificationReadKey(entry))
-      saveReadAlertKeys(next)
-      return next
-    })
-    void remote.store.readAllNotifications()
+    recordRead(entries)
+    if (!entries.some((entry) => awaitsResolution(entry) || (entry.absorbedSyncedCount ?? 0) > 0)) {
+      void remote.store.readAllNotifications()
+      return
+    }
+    for (const entry of entries) if (!derivedFromSession(entry) && !awaitsResolution(entry)) void remote.store.readNotification(entry.id)
   }
-  return { readKeys, markRead, markAllRead }
+  return { readKeys, markRead, dismissAlert, markAllRead }
 }
 
 export function NotificationsInboxPage(props: {
@@ -508,12 +517,13 @@ export function NotificationsInboxPage(props: {
     setPush(result.status)
     setPushBusy(false)
   }
-  const { readKeys, markRead, markAllRead } = useReadAlerts()
+  const { readKeys, markRead, dismissAlert, markAllRead } = useReadAlerts()
   const notifications = createMemo(() => joinActionableNotifications({
     notices: remote.state().notifications,
     view: remote.state().view,
     activeDeviceID: remote.state().activeDeviceID,
     sessions: remote.state().sessions,
+    status: remote.state().sessionStatus,
     readKeys: readKeys(),
     now: clock(),
   }))
@@ -523,7 +533,7 @@ export function NotificationsInboxPage(props: {
   const dismiss = (entry: NotificationItemState, event: MouseEvent) => {
     const focused = document.activeElement === event.currentTarget
     const index = notifications().findIndex((item) => item.id === entry.id)
-    markRead(entry)
+    dismissAlert(entry)
     if (focused) queueMicrotask(() => {
       const controls = root?.querySelectorAll<HTMLButtonElement>(".yc-notification__dismiss")
       controls?.[Math.min(index, controls.length - 1)]?.focus()
@@ -580,12 +590,13 @@ export function NotificationCenter(props: { readonly onOpenSession: (sessionID: 
     setPushBusy(false)
     if (focused && !alerts()?.action) trigger?.focus()
   }
-  const { readKeys, markRead, markAllRead } = useReadAlerts()
+  const { readKeys, markRead, dismissAlert, markAllRead } = useReadAlerts()
   const notifications = createMemo(() => joinActionableNotifications({
     notices: remote.state().notifications,
     view: remote.state().view,
     activeDeviceID: remote.state().activeDeviceID,
     sessions: remote.state().sessions,
+    status: remote.state().sessionStatus,
     readKeys: readKeys(),
     now: clock(),
   }))
@@ -642,7 +653,7 @@ export function NotificationCenter(props: { readonly onOpenSession: (sessionID: 
   const dismiss = (entry: NotificationItemState, event: MouseEvent) => {
     const focused = document.activeElement === event.currentTarget
     const index = notifications().findIndex((item) => item.id === entry.id)
-    markRead(entry)
+    dismissAlert(entry)
     if (focused) queueMicrotask(() => {
       const controls = root?.querySelectorAll<HTMLButtonElement>(".yc-notification__dismiss")
       controls?.[Math.min(index, controls.length - 1)]?.focus()

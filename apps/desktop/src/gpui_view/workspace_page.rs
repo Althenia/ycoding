@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{path::Path, rc::Rc};
 
 use gpui::{
     AnyElement, App, Div, FontWeight, Role, Stateful, Window, canvas as drawing, div, prelude::*,
@@ -10,7 +10,11 @@ use super::{
     project_page::message,
 };
 use crate::{
-    gpui_host::{atelier::empty::paint_mountains, shell as host_shell},
+    gpui_host::{
+        atelier::empty::paint_mountains,
+        icons::{Icon, icon},
+        shell as host_shell,
+    },
     presentation::ShellPalette,
     ui::{self, DisplayValue, Intent, Read},
 };
@@ -32,17 +36,26 @@ pub struct WorkspaceActions {
     pub open_screen: Option<Rc<dyn Fn(usize)>>,
 }
 
-fn middle_truncate(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars || max_chars <= 3 {
-        return text.to_owned();
-    }
-    let keep = max_chars - 1;
-    let head_len = keep / 2;
-    let tail_len = keep - head_len;
-    let head: String = text.chars().take(head_len).collect();
-    let tail: String = text.chars().skip(count - tail_len).collect();
-    format!("{head}…{tail}")
+fn icon_label(glyph: Icon, label: &'static str, color: u32) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(icon(glyph, 16., color))
+        .child(label)
+}
+
+fn bordered_action(button: Stateful<Div>, palette: ShellPalette) -> Stateful<Div> {
+    button
+        .flex()
+        .items_center()
+        .h(px(38.))
+        .px_4()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(rgb(palette.divider))
+        .bg(rgb(palette.chrome))
+        .text_color(rgb(palette.ink))
 }
 
 fn field<'a>(row: &'a ui::DisplayRow, key: &str) -> Option<&'a DisplayValue> {
@@ -91,6 +104,7 @@ fn owner(row: &ui::DisplayRow, connection: &ui::Connection) -> Option<String> {
 pub(super) struct Catalog {
     pub(super) state: ui::State,
     pub(super) submit: Rc<dyn Fn(Intent)>,
+    pub(super) rail: Option<AnyElement>,
     pub(super) actions: WorkspaceActions,
     pub(super) palette: ShellPalette,
 }
@@ -100,6 +114,7 @@ impl RenderOnce for Catalog {
         let Self {
             state,
             submit,
+            rail,
             actions,
             palette,
         } = self;
@@ -127,7 +142,7 @@ impl RenderOnce for Catalog {
                 }
             }
         };
-        shell(body, &actions, palette)
+        shell(body, rail, &actions, palette)
     }
 }
 
@@ -201,7 +216,12 @@ fn coord_nav(actions: &WorkspaceActions, palette: ShellPalette) -> Stateful<Div>
         .children(items)
 }
 
-fn shell(body: AnyElement, actions: &WorkspaceActions, palette: ShellPalette) -> AnyElement {
+fn shell(
+    body: AnyElement,
+    rail: Option<AnyElement>,
+    actions: &WorkspaceActions,
+    palette: ShellPalette,
+) -> AnyElement {
     div()
         .id("workspace-rows")
         .role(Role::Group)
@@ -210,7 +230,7 @@ fn shell(body: AnyElement, actions: &WorkspaceActions, palette: ShellPalette) ->
         .flex_1()
         .min_h_0()
         .min_w_0()
-        .child(coord_nav(actions, palette))
+        .child(rail.unwrap_or_else(|| coord_nav(actions, palette).into_any_element()))
         .child(
             div()
                 .id("workspace-body-scroll")
@@ -224,14 +244,64 @@ fn shell(body: AnyElement, actions: &WorkspaceActions, palette: ShellPalette) ->
                 .pt_6()
                 .pb_8()
                 .overflow_y_scroll()
-                .child(desk::page_title(
-                    "Project coordination · Workspaces",
-                    "Workspaces",
-                    palette,
-                ))
+                .child(heading(palette))
                 .child(body),
         )
         .into_any_element()
+}
+
+fn mono_label(text: &'static str, color: u32) -> Div {
+    div()
+        .font_family(MONO)
+        .text_size(px(crate::presentation::tokens::LABEL.size))
+        .line_height(px(crate::presentation::tokens::LABEL.line))
+        .text_color(rgb(color))
+        .child(text)
+}
+
+fn heading(palette: ShellPalette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap(px(crate::presentation::tokens::TIGHT))
+        .child(mono_label("PROJECT COORDINATION", palette.secondary_ink))
+        .child(
+            div()
+                .font_family(desk::SERIF)
+                .text_size(px(crate::presentation::tokens::PAGE_TITLE.size))
+                .line_height(px(crate::presentation::tokens::PAGE_TITLE.line))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.ink))
+                .child("Workspaces"),
+        )
+}
+
+fn home_path(path: &str, home: Option<&Path>) -> String {
+    match home.and_then(|home| Path::new(path).strip_prefix(home).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.to_owned(),
+    }
+}
+
+fn place(row: &ui::DisplayRow, connection: &ui::Connection) -> String {
+    let reported = [field_text(row, "owner"), field_text(row, "machine")]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    if !reported.is_empty() {
+        return reported.join(" · ");
+    }
+    [
+        owner(row, connection),
+        field_text(row, "branch").map(|branch| format!("branch {branch}")),
+        sessions(row),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
 }
 
 fn hero_card(
@@ -240,7 +310,7 @@ fn hero_card(
     palette: ShellPalette,
 ) -> Stateful<Div> {
     let full_path = directory(row).unwrap_or_else(|| crate::view::safe_text(&row.title));
-    let display_path = middle_truncate(&full_path, 48);
+    let shown_path = home_path(&full_path, std::env::home_dir().as_deref());
     let subtitle = [
         owner(row, connection),
         field_text(row, "branch").map(|branch| format!("branch {branch}")),
@@ -296,15 +366,16 @@ fn hero_card(
                 .min_w_0()
                 .max_w(gpui::relative(0.68))
                 .px_6()
-                .child(desk::stat_label("Current workspace", palette))
+                .child(mono_label("CURRENT WORKSPACE", palette.current_ink))
                 .child(
                     div()
-                        .text_size(px(22.))
-                        .line_height(px(28.))
+                        .text_size(px(28.))
+                        .line_height(px(34.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.ink))
                         .truncate()
-                        .child(display_path),
+                        .text_ellipsis_middle()
+                        .child(shown_path),
                 )
                 .when(!subtitle.is_empty(), |copy| {
                     copy.child(
@@ -343,31 +414,22 @@ fn catalog(
     let expanded = *details_open.read(cx);
     let selected_row = &rows[list.selected];
     let selected_dir = directory(selected_row);
-    let roots = rows
-        .iter()
-        .filter_map(|row| field_text(row, "worktree"))
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
+    let home = std::env::home_dir();
     let entries = rows.iter().enumerate().map(|(index, row)| {
         let selected = index == list.selected;
         let title = crate::view::safe_text(&row.title);
-        let meta = [
-            owner(row, connection),
-            Some(title.clone()),
-            field_text(row, "branch").map(|branch| format!("branch {branch}")),
-            sessions(row),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
+        let path = home_path(
+            &directory(row).unwrap_or_else(|| title.clone()),
+            home.as_deref(),
+        );
+        let unavailable = matches!(field(row, "available"), Some(DisplayValue::Flag(false)));
         let body = div()
             .w_full()
             .flex()
             .items_center()
-            .justify_between()
-            .gap_4()
+            .gap(px(14.))
             .font_weight(FontWeight::NORMAL)
+            .child(icon(Icon::Folder, 18., palette.accent_graphic))
             .child(
                 div()
                     .flex()
@@ -379,40 +441,44 @@ fn catalog(
                         div()
                             .min_w_0()
                             .truncate()
-                            .font_family(MONO)
-                            .text_size(px(13.5))
-                            .line_height(px(20.))
+                            .text_ellipsis_middle()
+                            .text_size(px(15.))
+                            .line_height(px(22.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.ink))
-                            .child(directory(row).unwrap_or_else(|| title.clone())),
+                            .child(path),
                     )
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.5))
+                            .text_size(px(13.))
                             .line_height(px(18.))
                             .text_color(rgb(palette.secondary_ink))
-                            .child(meta),
+                            .child(place(row, connection)),
                     ),
             )
+            .when(unavailable, |body| {
+                body.child(
+                    div()
+                        .debug_selector(move || format!("workspace-row-unavailable-{index}"))
+                        .flex_none()
+                        .child(desk::status_label("unavailable", Status::Failed, palette)),
+                )
+            })
+            .when(selected, |body| {
+                body.child(
+                    div()
+                        .debug_selector(move || format!("workspace-row-check-{index}"))
+                        .flex_none()
+                        .child(icon(Icon::Check, 16., palette.current_ink)),
+                )
+            })
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
+                    .debug_selector(move || format!("workspace-row-chevron-{index}"))
                     .flex_none()
-                    .children(availability(row, palette))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(rgb(if selected {
-                                palette.current_ink
-                            } else {
-                                palette.tertiary_ink
-                            }))
-                            .child(if selected { "✓" } else { "›" }),
-                    ),
+                    .child(icon(Icon::ChevronRight, 16., palette.secondary_ink)),
             );
         super::action_button_with_context(
             format!("workspace-row-{index}"),
@@ -423,18 +489,14 @@ fn catalog(
         )
         .track_focus(&list.focus[index])
         .w_full()
-        .px(px(20.))
-        .py(px(12.))
+        .px(px(6.))
+        .py(px(14.))
         .rounded_none()
-        .border_t_1()
+        .bg(gpui::transparent_black())
+        .shadow(Vec::new())
+        .border_b_1()
         .border_color(rgb(palette.divider))
         .hover(move |style| host_shell::raise(style, palette))
-        .when(selected, |row| {
-            row.bg(rgb(palette.selected))
-                .pl(px(17.))
-                .border_l(px(3.))
-                .border_color(rgb(palette.accent_graphic))
-        })
     });
     let register = div()
         .id("workspace-register")
@@ -445,27 +507,7 @@ fn catalog(
         .flex()
         .flex_col()
         .min_w_0()
-        .bg(rgb(palette.chrome))
-        .border_1()
-        .border_color(rgb(palette.divider))
-        .rounded(px(10.))
-        .overflow_hidden()
         .on_key_down(list.on_key())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .px(px(20.))
-                .py(px(10.))
-                .text_size(px(crate::presentation::tokens::LABEL.size))
-                .text_color(rgb(palette.tertiary_ink))
-                .child(format!("WORKSPACES ({})", rows.len()))
-                .child(match roots {
-                    1 => "1 root".to_owned(),
-                    count => format!("{count} roots"),
-                }),
-        )
         .children(entries);
 
     let add_folder = actions.add_folder.clone();
@@ -483,23 +525,26 @@ fn catalog(
         .items_center()
         .gap_2()
         .child(
-            super::action_button(
-                "workspace-add-folder".into(),
-                "Add folder".into(),
-                "Add folder".into(),
-                None,
-                Rc::new(move || {
-                    if let Some(add_folder) = &add_folder {
-                        add_folder();
-                    }
-                }),
+            bordered_action(
+                super::action_button_with_body(
+                    "workspace-add-folder".into(),
+                    icon_label(Icon::Plus, "Add folder", palette.ink),
+                    "Add folder".into(),
+                    None,
+                    Rc::new(move || {
+                        if let Some(add_folder) = &add_folder {
+                            add_folder();
+                        }
+                    }),
+                ),
+                palette,
             )
             .debug_selector(|| "workspace-add-folder".into()),
         )
         .child(
-            super::action_button(
+            super::action_button_with_body(
                 "workspace-new-chat".into(),
-                "New chat".into(),
+                icon_label(Icon::Chat, "New chat", palette.on_accent),
                 "New chat in selected workspace".into(),
                 None,
                 Rc::new(move || {
@@ -508,29 +553,45 @@ fn catalog(
                     }
                 }),
             )
+            .flex()
+            .items_center()
+            .h(px(38.))
+            .px_4()
+            .rounded(px(8.))
+            .bg(rgb(palette.accent_solid))
+            .text_color(rgb(palette.on_accent))
+            .font_weight(FontWeight::SEMIBOLD)
+            .hover(move |style| style.bg(rgb(palette.accent_solid_hover)))
+            .active(move |style| style.bg(rgb(palette.accent_solid_hover)))
             .debug_selector(|| "workspace-new-chat".into()),
         )
         .child(
-            super::action_button(
-                "workspace-new-project".into(),
-                "New project".into(),
-                "New project".into(),
-                None,
-                Rc::new(move || {
-                    if let Some(open) = &open_new_project {
-                        open(82);
-                    }
-                }),
+            bordered_action(
+                super::action_button(
+                    "workspace-new-project".into(),
+                    "New project".into(),
+                    "New project".into(),
+                    None,
+                    Rc::new(move || {
+                        if let Some(open) = &open_new_project {
+                            open(82);
+                        }
+                    }),
+                ),
+                palette,
             )
             .debug_selector(|| "workspace-new-project".into()),
         )
         .child(
-            super::action_button(
-                "workspace-refresh".into(),
-                "Refresh".into(),
-                "Refresh workspaces".into(),
-                None,
-                Rc::new(move || refresh_submit(Intent::Refresh)),
+            bordered_action(
+                super::action_button(
+                    "workspace-refresh".into(),
+                    "Refresh".into(),
+                    "Refresh workspaces".into(),
+                    None,
+                    Rc::new(move || refresh_submit(Intent::Refresh)),
+                ),
+                palette,
             )
             .debug_selector(|| "workspace-refresh".into()),
         );
@@ -935,5 +996,58 @@ fn entry(
             .child(content)
             .into_any_element(),
         None => content.into_any_element(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(fields: &[(&str, &str)]) -> ui::DisplayRow {
+        ui::DisplayRow {
+            title: "Atlas".into(),
+            details: DisplayValue::Fields(
+                fields
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), DisplayValue::Text((*value).into())))
+                    .collect(),
+            ),
+            session_id: None,
+        }
+    }
+
+    #[test]
+    fn a_folder_inside_home_reads_from_a_tilde_and_others_read_in_full() {
+        let home = Some(Path::new("/Users/sample"));
+        assert_eq!(home_path("/Users/sample/Code/atlas", home), "~/Code/atlas");
+        assert_eq!(home_path("/Users/sample", home), "~");
+        assert_eq!(
+            home_path("/Users/sample-two/atlas", home),
+            "/Users/sample-two/atlas"
+        );
+        assert_eq!(home_path("/srv/atlas", None), "/srv/atlas");
+    }
+
+    #[test]
+    fn a_row_names_the_reported_owner_and_machine_or_else_what_the_record_does_report() {
+        let connection = ui::Connection {
+            mode: Some(ui::Mode::Shared),
+            ..Default::default()
+        };
+        assert_eq!(
+            place(
+                &record(&[
+                    ("owner", "V"),
+                    ("machine", "MacBook Pro"),
+                    ("branch", "main")
+                ]),
+                &connection
+            ),
+            "V · MacBook Pro"
+        );
+        assert_eq!(
+            place(&record(&[("branch", "main")]), &connection),
+            "Shared runtime · branch main"
+        );
     }
 }

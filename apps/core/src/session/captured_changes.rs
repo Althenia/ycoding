@@ -22,7 +22,7 @@ use ycoding_store::{
 const MAX_LIMIT: usize = 200;
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 const PAGE: usize = 128;
-const FILE_TOOLS: [&str; 3] = ["edit", "patch", "apply_patch"];
+const FILE_TOOLS: [&str; 4] = ["edit", "write", "patch", "apply_patch"];
 const SUBAGENT: &str = "subagent";
 const SUBAGENT_CONTROL: &str = "subagent_control";
 

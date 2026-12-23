@@ -231,12 +231,12 @@ async fn a_cancelled_mutation_holding_handler_capacity_refuses_only_the_next_req
                     session_id: support::text(missing),
                 },
                 payload: v5::SessionSwitchModelRequestPayload {
-                    model: v5::ModelRef {
+                    model: Some(v5::ModelRef {
                         provider_id: support::text("fixture"),
                         id: support::text("model"),
                         profile: None,
                         variant: Some(support::text("low")),
-                    },
+                    }),
                 },
             }
             .encode_to_vec(),
@@ -817,6 +817,7 @@ async fn critical_writes_succeed_on_authorized_session_before_ordinary_pressure_
                     params: v5::SessionPermissionListRequestParams {
                         session_id: support::text(session_id),
                     },
+                    query: None,
                 }
                 .encode_to_vec(),
             )
@@ -870,12 +871,12 @@ async fn critical_writes_succeed_on_authorized_session_before_ordinary_pressure_
                 session_id: support::text(session_id),
             },
             payload: v5::SessionSwitchModelRequestPayload {
-                model: v5::ModelRef {
+                model: Some(v5::ModelRef {
                     provider_id: support::text("fixture"),
                     id: support::text("code"),
                     profile: None,
                     variant: Some(support::text("high")),
-                },
+                }),
             },
         }
         .encode_to_vec()

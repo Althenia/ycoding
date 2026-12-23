@@ -277,7 +277,7 @@ describe("remote request budget integration", () => {
       }))
       const expired = await Promise.all(queued(1))
       expect(expired).toEqual(Array.from({ length: intentQueueBudget }, () => ({
-        status: "failed", error: { code: "timeout", message: "The request timed out." },
+        status: "failed", error: { code: "timeout", message: "The request timed out before it was sent." },
       })))
       expect(fixture.requests).toHaveLength(pacedBudget - 1)
       let settled = 0
@@ -285,11 +285,19 @@ describe("remote request budget integration", () => {
         settled += 1
         return outcome
       }))
-      expect(await transport.request("session.prompt", {
-        sessionID: "ses_test",
-        input: { text: "Overflow intent prompt" },
-      })).toEqual({ status: "unavailable", reason: "in-flight-limit" })
-      expect(await transport.request("session.active")).toEqual({ status: "unavailable", reason: "in-flight-limit" })
+      const stopOverflow = new AbortController()
+      let overflowSettled = 0
+      const overflow = [
+        transport.request("session.prompt", { sessionID: "ses_test", input: { text: "Overflow intent prompt" }, signal: stopOverflow.signal }),
+        transport.request("session.active", { signal: stopOverflow.signal }),
+      ].map((pending) => pending.then((outcome) => {
+        overflowSettled += 1
+        return outcome
+      }))
+      await Bun.sleep(5)
+      expect(overflowSettled).toBe(0)
+      stopOverflow.abort()
+      expect(await Promise.all(overflow)).toEqual(overflow.map(() => ({ status: "unavailable", reason: "cancelled" })))
       expect(fixture.core.closes).toEqual([])
       expect(settled).toBe(0)
       expect(fixture.requests).toHaveLength(pacedBudget - 1)

@@ -19,6 +19,10 @@ beforeAll(async () => {
     const ready = await fetch(`http://127.0.0.1:${port}/verify/remote.html`).then((response) => response.ok, () => false)
     if (ready) {
       browser = await launchBrowser(browserPath, 390, 844)
+      const warm = await browser.openPage()
+      await warm.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings`)
+      for (let waited = 0; waited < 600 && !await warm.evaluate(`document.querySelector('.route-panel--active > .preferences') !== null`, decodeBoolean); waited += 1) await Bun.sleep(50)
+      await warm.close()
       return
     }
     await Bun.sleep(100)
@@ -33,6 +37,13 @@ afterAll(async () => {
 }, 30_000)
 
 type VerifyPage = Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>
+
+async function openSettingsMore(page: VerifyPage, summary: string): Promise<void> {
+  const details = `[...document.querySelectorAll('.route-panel--active details.preferences__more, .route-panel:not([inert]) details.preferences__more')].find(node => node.querySelector('summary')?.textContent?.trim() === ${JSON.stringify(summary)})`
+  for (let attempt = 0; attempt < 80 && !await page.evaluate(`${details} !== undefined`, Boolean); attempt += 1) await Bun.sleep(50)
+  await page.evaluate(`(() => { const node = ${details}; if (node && !node.open) node.querySelector('summary').click() })()`)
+  for (let attempt = 0; attempt < 80 && !await page.evaluate(`(${details}?.open === true && ${details}.children.length > 1)`, Boolean); attempt += 1) await Bun.sleep(50)
+}
 
 async function openMachineSettings(page: VerifyPage): Promise<void> {
   const settingsActive = `document.querySelector('.route-panel--active > .preferences') !== null`
@@ -53,6 +64,9 @@ async function openMachineSettings(page: VerifyPage): Promise<void> {
   for (let attempt = 0; attempt < 40 && !await page.evaluate(machineButtonVisible, decodeBoolean); attempt += 1) await Bun.sleep(50)
   if (!await page.evaluate(machineButtonVisible, decodeBoolean)) throw new Error("Machine & pairing navigation button did not become visible")
   await page.evaluate(`${machineButton}.click()`)
+  for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.route-panel--active select[aria-label="Active machine"]') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(50)
+  if (!await page.evaluate(`document.querySelector('.route-panel--active select[aria-label="Active machine"]')?.getClientRects().length > 0`, decodeBoolean)) throw new Error("Active machine switcher is not visible on Machine & pairing")
+  await openSettingsMore(page, "Machine names, safety details and monitoring")
   for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.route-panel--active [aria-labelledby="machine-settings"]') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(50)
   if (!await page.evaluate(`document.querySelector('.route-panel--active [aria-labelledby="machine-settings"]') !== null`, decodeBoolean)) throw new Error("Machine & pairing section did not mount")
 }
@@ -158,6 +172,10 @@ describe("machine settings row", () => {
         const current = `[...document.querySelectorAll('[aria-labelledby="machine-settings"] .machine-row__item[aria-current="true"] .machine-row__name')].map(name => name.textContent.trim()).join()`
         expect(await page.evaluate(current)).toBe("Studio Mac")
         await page.evaluate(`[...document.querySelectorAll('[aria-labelledby="machine-settings"] .machine-row__item')].find(item => item.querySelector('.machine-row__name').textContent === 'Dev Linux').querySelector('.machine-row__connect').click()`)
+        const active = `document.querySelector('.route-panel--active select[aria-label="Active machine"]')?.selectedOptions[0]?.textContent?.trim() ?? ''`
+        for (let attempt = 0; attempt < 40 && await page.evaluate(active) !== "Dev Linux"; attempt += 1) await Bun.sleep(50)
+        expect(await page.evaluate(active)).toBe("Dev Linux")
+        await openSettingsMore(page, "Machine names, safety details and monitoring")
         for (let attempt = 0; attempt < 40 && await page.evaluate(current) !== "Dev Linux"; attempt += 1) await Bun.sleep(50)
         expect(await page.evaluate(current)).toBe("Dev Linux")
       } finally { await page.close() }

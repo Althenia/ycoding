@@ -187,6 +187,13 @@ const MAPPED: &[(&str, &str)] = &[
 ];
 
 const EXCLUDED: &[&str] = &[
+    "mcp.list",
+    "mcp.add",
+    "mcp.connect",
+    "mcp.disconnect",
+    "integration.switches.get",
+    "integration.switches.set",
+    "update.get",
     "session.skills",
     "session.resolveSkillConflict",
     "session.archive",
@@ -232,6 +239,8 @@ const EXCLUDED: &[&str] = &[
     "coordination.list",
     "coordination.settings",
     "coordination.update",
+    "coordination.recipients.get",
+    "coordination.recipients.set",
     "dots.get",
     "dots.set",
     "dots.attach",
@@ -266,6 +275,10 @@ const EXCLUDED: &[&str] = &[
     "session.pending.remove",
     "session.pending.steer",
     "session.regenerate",
+    "session.revert.clear",
+    "session.revert.stage",
+    "vcs.branch",
+    "vcs.diff",
     "session.scenario.list",
     "session.scenario.save",
 ];
@@ -658,14 +671,14 @@ fn bound_operations_and_exclusions_partition_the_relay_allowlist() {
     assert!(bound.is_disjoint(&excluded));
     assert_eq!(bound.len(), 68);
     let partition = bound.union(&excluded).copied().collect::<BTreeSet<_>>();
-    assert_eq!(relay.len(), 147);
+    assert_eq!(relay.len(), 160);
     assert_eq!(partition, relay);
     let remote = OPERATION_IDS_BY_ROLE
         .iter()
         .find(|(role, _)| *role == v5::PeerRole::RemoteClient as i32)
         .unwrap()
         .1;
-    assert_eq!(remote.len(), 151);
+    assert_eq!(remote.len(), 164);
     for (name, id) in [
         ("remote.mcp.get", 3054),
         ("remote.mcp.set", 3055),

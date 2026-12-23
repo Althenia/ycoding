@@ -133,6 +133,8 @@ async fn auto_reconciliation_rejects_an_existing_permission_after_its_session_be
         source: None,
         escalation: None,
         coordination_escalation: None,
+        root_session_id: None,
+        created: None,
     };
     let wait = permissions
         .ask(request, None)
@@ -700,4 +702,171 @@ async fn the_updated_event_is_published_only_after_a_joining_member_holds_the_ma
         .await
         .unwrap();
     published();
+}
+
+fn in_own_process(test: &str) -> bool {
+    const CHILD: &str = "YCODING_MEMBER_AUTONOMY_TEST";
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        return true;
+    }
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, test)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success()
+            && String::from_utf8_lossy(&result.stdout).contains("running 1 test"),
+        "child test failed:\n{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    false
+}
+
+#[compio::test]
+async fn a_member_created_by_the_master_starts_in_the_saved_execution_default() {
+    if !in_own_process("a_member_created_by_the_master_starts_in_the_saved_execution_default") {
+        return;
+    }
+    let world = world(&[]);
+    let group = world
+        .service
+        .create(c::CreateInput {
+            name: "Docs".into(),
+            master_session_id: sid("ses_master"),
+            member_session_ids: vec![],
+            outcome: None,
+        })
+        .await
+        .unwrap();
+    world.service.activate(&group.id).unwrap();
+    promote_master(&world).await;
+    world
+        .autonomy
+        .set_execution(&sid("ses_master"), ExecutionMode::FullAccess)
+        .await
+        .unwrap();
+    let client = world.fixture.store.client();
+    let sessions = SessionStore::new(client);
+    let jobs = job::Jobs::new();
+    let execution = Execution::install(
+        sessions.clone(),
+        Arc::new(Counted(Arc::new(AtomicUsize::new(0)))),
+        jobs.clone(),
+        None,
+    )
+    .unwrap();
+    let runtime = Runtime::new(Options {
+        coordination: world.service.clone(),
+        sessions,
+        execution,
+        decisions: Arc::new(NoDecisions),
+        jobs,
+        validate_model: Arc::new(|_, _| Box::pin(async { Ok(()) })),
+        model_services: Arc::new(|_| {
+            Box::pin(async {
+                Err(coordination::Error::refused(
+                    "model switching is outside this autonomy fixture",
+                ))
+            })
+        }),
+        creator: Some(std::sync::Arc::new(FullAccessByDefault)),
+    });
+    let input = CreateInput {
+        id: sid("ses_lane_member"),
+        agent_permissions: permission::Ruleset::default(),
+        target: coordination::runtime::CreateTarget::Worktree {
+            name: "lane-member".into(),
+            repository: None,
+        },
+        owner_session_id: None,
+        title: None,
+        prompt: None,
+        model: None,
+    };
+    let created = runtime
+        .create(
+            &sid("ses_master"),
+            input.clone(),
+            Some(coordination::runtime::CreateProvider::Worktree(Box::new(
+                |name| {
+                    Box::pin(async move {
+                        Ok(CreatedWorktree {
+                            directory: format!("/synthetic/{}", name.as_str().unwrap())
+                                .as_str()
+                                .into(),
+                            branch: name,
+                        })
+                    }) as Future<'static, CreatedWorktree>
+                },
+            ))),
+        )
+        .await
+        .unwrap();
+    assert!(
+        world
+            .service
+            .get(&group.id)
+            .unwrap()
+            .member_session_ids
+            .contains(&created.session_id)
+    );
+    assert_eq!(
+        world.autonomy.execution(&created.session_id).unwrap(),
+        ExecutionMode::FullAccess
+    );
+    world
+        .autonomy
+        .set_execution(&created.session_id, ExecutionMode::Sandboxed)
+        .await
+        .unwrap();
+    runtime
+        .create(&sid("ses_master"), input, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        world.autonomy.execution(&created.session_id).unwrap(),
+        ExecutionMode::Sandboxed
+    );
+    execution.shutdown().await.unwrap();
+}
+
+struct FullAccessByDefault;
+
+impl coordination::runtime::MemberCreator for FullAccessByDefault {
+    fn default_execution(&self) -> coordination::runtime::Future<'_, ExecutionMode> {
+        Box::pin(async { Ok(ExecutionMode::FullAccess) })
+    }
+    fn agent_permissions(
+        &self,
+        _: session::Id,
+        _: ycoding_schema::agent::Id,
+    ) -> coordination::runtime::Future<'_, Option<permission::Ruleset>> {
+        unreachable!()
+    }
+    fn worktree_allowed(&self, _: session::Id) -> coordination::runtime::Future<'_, bool> {
+        unreachable!()
+    }
+    fn create_worktree(
+        &self,
+        _: coordination::runtime::CreateContext,
+        _: ycoding_schema::LosslessString,
+        _: Option<ycoding_schema::LosslessString>,
+    ) -> coordination::runtime::Future<'_, coordination::runtime::CreatedWorktree> {
+        unreachable!()
+    }
+    fn directory(
+        &self,
+        _: coordination::runtime::CreateContext,
+    ) -> coordination::runtime::Future<'_, coordination::runtime::CreateDirectory> {
+        unreachable!()
+    }
+    fn attach_location(
+        &self,
+        _: coordination::runtime::CreateContext,
+        _: session::Id,
+    ) -> coordination::runtime::Future<'_, coordination::runtime::AuthorizeLocation> {
+        unreachable!()
+    }
 }

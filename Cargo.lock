@@ -11503,6 +11503,7 @@ dependencies = [
  "http",
  "maitake-sync",
  "prost",
+ "ring",
  "rusqlite",
  "see",
  "serde",

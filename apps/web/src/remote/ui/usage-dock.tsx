@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { carryDockPeriod, readDockRange, writeDockRange } from "./usage-period"
 import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
 import { usageRead } from "../queries"
@@ -60,7 +61,8 @@ function quotaResetLabel(window: UsageWindow, timeZone: string | undefined): str
 
 export function UsageDock(props: UsageDockProps): JSX.Element {
   const remote = useRemote()
-  const [range, setRange] = createSignal<UsageDockRange>(props.initialRange ?? "7d")
+  let entry: UsageDockRange = props.initialRange ?? "7d"
+  const [range, setRange] = createSignal<UsageDockRange>(readDockRange(entry) ?? entry)
   const [metric, setMetric] = createSignal<UsageDockMetric>(props.initialMetric ?? "tokens")
   const [quotasOpen, setQuotasOpen] = createSignal(props.initialOpenQuota ?? false)
   const [quotaOverrides, setQuotaOverrides] = createSignal<Readonly<Record<string, boolean>>>({})
@@ -133,7 +135,8 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
   const applyPreset = (detail: unknown) => {
     const preset = resolveUsageDockScreen(detail)
     if (!preset) return
-    setRange(preset.range)
+    entry = preset.range
+    setRange(readDockRange(entry) ?? entry)
     setMetric(preset.metric)
     setQuotasOpen(preset.quotasOpen)
     setQuotaOverrides({})
@@ -163,6 +166,7 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
   })
 
   const selectRange = (next: UsageDockRange) => {
+    writeDockRange(entry, next)
     setRange(next)
     setSelectedIndex(undefined)
   }
@@ -340,7 +344,7 @@ export function UsageDock(props: UsageDockProps): JSX.Element {
         <small>{metric() === "cost" ? "Spend" : "Tokens"}</small>
       </div>
       <For each={projects()} fallback={<p class="focus-meta">{projectError() ?? "No project usage rows for this period."}</p>}>{row =>
-        <button type="button" class="usage-dock__project-btn" onClick={() => props.onOpenProject?.(row.key)}>
+        <button type="button" class="usage-dock__project-btn" onClick={() => { carryDockPeriod(range(), bounds()); props.onOpenProject?.(row.key) }}>
           <span>{row.label}</span>
           <span>{row.valueText} <Icon name="chevron-right" size={14} /></span>
         </button>

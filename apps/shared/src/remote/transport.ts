@@ -142,6 +142,7 @@ export type RemoteTransportHandlers = {
   readonly onResync?: (sessionID: string, messageID?: string) => void
   readonly onStatus?: (status: RemoteTransportStatus) => void
   readonly onSessions?: () => void
+  readonly onIndexResumed?: () => void
   readonly onSessionStatus?: (status: {
     readonly running: readonly string[]
     readonly attention: readonly string[]
@@ -162,7 +163,6 @@ export type RemoteTransportRequest = {
   readonly workspaceID?: string
   readonly input?: Readonly<Record<string, unknown>>
   readonly timeoutMs?: number
-  readonly waitForSlot?: true
   readonly signal?: AbortSignal
   readonly hydrateLive?: false
   readonly httpBulk?: { readonly deviceID: string; readonly fetch?: BulkFetch }
@@ -400,6 +400,7 @@ function assembleTrackBatch(owner: Owner, requestID: number, batch: EventBatch) 
 const neverWritten = new WeakSet<RemoteRequestOutcome>()
 const streamTimedOut: RemoteRequestOutcome = { status: "unknown", error: { code: "outcome_unknown", message: "The stream did not settle before its deadline" } }
 const readTimedOut: RemoteRequestOutcome = { status: "failed", error: { code: "timeout", message: "The request timed out." } }
+const unsentTimedOut: RemoteRequestOutcome = { status: "failed", error: { code: "timeout", message: "The request timed out before it was sent." } }
 // Track rejection reasons that name a lost or replaced machine connection rather than the Session.
 const agentReasons: ReadonlySet<string> = new Set([
   "agent-unavailable",
@@ -1483,6 +1484,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           if (value.indexNeedsResync) {
             value.indexNeedsResync = false
             handlers.onSessions?.()
+            handlers.onIndexResumed?.()
           }
           return
         }
@@ -1684,6 +1686,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             if (value.indexNeedsResync) {
               value.indexNeedsResync = false
               handlers.onSessions?.()
+              handlers.onIndexResumed?.()
             }
             handlers.onIndexNotices?.(notices)
           }
@@ -1878,7 +1881,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         if (queued.settled) return
         if (queued.lane && switches(operation)) refuseDependentSends(value, queued.lane, operation, queued)
         remove()
-        const outcome = deadline !== undefined && now() >= deadline ? readTimedOut : result
+        const outcome = deadline !== undefined && now() >= deadline ? unsentTimedOut : result
         const totalMs = Math.max(0, Math.round(now() - started))
         reportTiming({
           operation: requestedOperation,
@@ -1899,7 +1902,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       }
       const onTimeout = () => {
         if (queued.settled) return
-        finish(readTimedOut)
+        finish(unsentTimedOut)
         if (subscriptionID) scheduleSupervisedCleanup(value, input.sessionID, subscriptionID, false, (deadline ?? now()) + supervisedCleanupCapMs)
         if ((queued.lane || rosterSessionID) && currentOwner(value)) pump(value)
       }
@@ -2000,7 +2003,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         const totalMs = Math.max(0, Math.round(now() - started))
         reportTiming({ operation: requestedOperation, outcome: "failed", queueMs: totalMs, settlementMs: 0, totalMs })
       }
-      return Promise.resolve(readTimedOut)
+      return Promise.resolve(unsentTimedOut)
     }
     const trackWithdrawal = value.moqMode === "tracks" && operation === "event.unsubscribe" && typeof subscriptionID === "string" && subscriptionID.startsWith("track:")
     if (
@@ -2116,7 +2119,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     if (!admitted.requestID) {
       process(value, admitted.decisions)
       if (!deferPump) pump(value)
-      return Promise.resolve({ status: "unavailable", reason: "request-limit" })
+      return Promise.resolve({ status: "unavailable", reason: value.connection.state === "established" ? "request-limit" : "not-connected" })
     }
     const id = admitted.requestID
     if (bulk) value.connection.expectHttpBulk(id)
@@ -2130,7 +2133,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       const stream = prepared.codec.operation.streaming === Streaming.EVENTS
       const mutation = prepared.codec.operation.mutation === MutationClass.MUTATION && !targetID
       const timeoutOutcome = (): RemoteRequestOutcome => {
-        if (!entry.sent) return readTimedOut
+        if (!entry.sent) return unsentTimedOut
         if (stream) return streamTimedOut
         if (mutation) return { status: "unknown", error: { code: "outcome_unknown", message: "The transmitted request did not settle before its deadline" } }
         return readTimedOut
@@ -2295,7 +2298,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     if (input.signal?.aborted) return unavailable("cancelled")
     if (deadline !== undefined && now() >= deadline) {
       reportTiming({ operation: requestedOperation, outcome: "failed", queueMs: 0, settlementMs: 0, totalMs: 0 })
-      return Promise.resolve(readTimedOut)
+      return Promise.resolve(unsentTimedOut)
     }
     if (!value || current.kind !== "open" || !acceptInput(value)) return unavailable("not-connected")
     if (!remotePayloadCodecs.has(operation)) {
@@ -2353,12 +2356,10 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     const withdrawing = operation === "event.unsubscribe" && typeof subscriptionID === "string" && pendingWithdrawal(value, subscriptionID)
     const blocked = waitingForSwitch(value, operation, input.sessionID)
     const rosterSessionID = input.signal && (operation === "session.subagent.list" || operation === "session.team.shell.list") ? input.sessionID : undefined
-    if (!track && (withdrawing || blocked || rosterAdmission(value, rosterSessionID, started) !== undefined || !hasRoom(value, operation, bytes) ||
+    const urgent = !withdrawing && requestPriority(operation) === "decision" && hasRoom(value, operation, bytes) &&
+      !Array.from(value.queuedOrdinary).some(item => requestPriority(item.operation) === "decision")
+    if (!track && !urgent && (withdrawing || blocked || rosterAdmission(value, rosterSessionID, started) !== undefined || !hasRoom(value, operation, bytes) ||
       value.queuedWithdrawals.size || Array.from(value.queuedOrdinary).some(item => rosterAdmission(value, item.rosterSessionID, started) === undefined))) {
-      const waitForSlot = input.waitForSlot && prepared.codec.operation.mutation === MutationClass.READ
-      if (!waitForSlot && !blocked && operation !== "event.unsubscribe" && !hasRoom(value, operation, bytes) && !value.queuedWithdrawals.size &&
-        ![...value.pending.values()].some((entry) => entry.withdrawalID))
-        return unavailable("in-flight-limit")
       const queued = enqueueRequest(value, requestedOperation, operation, {
         sessionID: input.sessionID, signal: input.signal, hydrateLive: input.hydrateLive,
         httpBulk: input.httpBulk, moqAttachment: input.moqAttachment,
@@ -2378,9 +2379,9 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     const outcome = await send(operation, input, deadline)
     if (!neverWritten.has(outcome) || input.signal?.aborted) return outcome
     if (operation === "event.unsubscribe") return { status: "unavailable", reason: "connection-changed" }
-    if (deadline !== undefined && now() >= deadline) return readTimedOut
+    if (deadline !== undefined && now() >= deadline) return unsentTimedOut
     const retryOwner = await untilOpen(input.signal, deadline)
-    if (deadline !== undefined && now() >= deadline) return readTimedOut
+    if (deadline !== undefined && now() >= deadline) return unsentTimedOut
     if (input.signal?.aborted) return { status: "unavailable", reason: "cancelled" }
     if (!retryOwner) return outcome
     const changed: RemoteRequestOutcome = { status: "unavailable", reason: "connection-changed" }
@@ -2398,7 +2399,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
         issuedRevision,
       })
       const admitted = await Promise.race([admission, stopped.promise])
-      if (deadline !== undefined && now() >= deadline) return readTimedOut
+      if (deadline !== undefined && now() >= deadline) return unsentTimedOut
       if (input.signal?.aborted) return { status: "unavailable", reason: "cancelled" }
       return admitted && currentOwner(retryOwner) ? send(operation, input, deadline) : changed
     } finally {

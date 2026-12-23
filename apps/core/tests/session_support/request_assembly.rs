@@ -88,9 +88,13 @@ fn analyzer(input: &Services) -> ycoding_core::session::image_analyzer::Service 
     )
 }
 
+#[path = "untitled.rs"]
+mod untitled;
+
 #[compio::test]
 async fn first_admitted_root_prompt_automatically_renames_without_extra_model_work() {
     let store = support::store();
+    untitled::apply(&store, "ses_one");
     let service = Service::new(store.client());
     admit(&service).await;
     let (endpoint, requests, server) = server(vec![TEXT]).await;
@@ -166,12 +170,14 @@ async fn first_prompt_title_skips_off_children_and_explicit_renames_and_survives
     use ycoding_core::tools::policy::helper::TitleMode;
     for case in ["local", "off", "child", "renamed"] {
         let store = support::store();
+        untitled::apply(&store, "ses_one");
         let service = Service::new(store.client());
         if case == "child" {
             store
                 .submit(|tx| {
                     let mut row = support::record("ses_one");
                     row.parent_id = Some("ses_two".into());
+                    row.title = untitled::TITLE.into();
                     ycoding_store::session::SessionTable::put(tx, &row)
                 })
                 .unwrap()
@@ -214,7 +220,7 @@ async fn first_prompt_title_skips_off_children_and_explicit_renames_and_survives
         } else if case == "renamed" {
             "Chosen title"
         } else {
-            "Test"
+            untitled::TITLE
         };
         assert_eq!(
             service.get(&id).unwrap().unwrap().title.as_str(),
@@ -242,6 +248,7 @@ async fn model_title_uses_selected_helper_account_and_ordinary_ledger_once_even_
     use ycoding_core::tools::policy::helper::{ModelSelection, Role, TitleMode};
     for failed in [false, true] {
         let store = support::store();
+        untitled::apply(&store, "ses_one");
         let service = Service::new(store.client());
         admit(&service).await;
         let (chat_endpoint, chats, chat_server) = server(vec![TEXT, TEXT]).await;
@@ -375,6 +382,7 @@ async fn in_flight_title_respects_same_value_explicit_rename_and_cancellation_wi
     };
     for cancelled in [false, true] {
         let store = support::store();
+        untitled::apply(&store, "ses_one");
         let service = Service::new(store.client());
         admit(&service).await;
         let (endpoint, chats, chat_server) = server(vec![TEXT, TEXT]).await;
@@ -469,7 +477,7 @@ async fn in_flight_title_respects_same_value_explicit_rename_and_cancellation_wi
             .unwrap()
             .unwrap();
         } else {
-            rename(&service, "Test").await;
+            rename(&service, untitled::TITLE).await;
         }
         release.wake();
         let outcome = running.await.unwrap();
@@ -477,7 +485,7 @@ async fn in_flight_title_respects_same_value_explicit_rename_and_cancellation_wi
         coordinator.shutdown().await.unwrap();
         assert_eq!(
             service.get(&id).unwrap().unwrap().title.as_str(),
-            Some("Test")
+            Some(untitled::TITLE)
         );
         let title = provider_requests(&store)
             .into_iter()
@@ -499,7 +507,7 @@ async fn in_flight_title_respects_same_value_explicit_rename_and_cancellation_wi
         );
         assert_eq!(
             service.get(&id).unwrap().unwrap().title.as_str(),
-            Some("Test")
+            Some(untitled::TITLE)
         );
         chat_server.await.unwrap();
         stop.send(()).unwrap();

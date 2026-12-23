@@ -9,12 +9,12 @@ import { watchVisualViewport } from "../../ui/visual-viewport"
 import { catalogKey, type CatalogTarget, type CatalogView, type FileOption } from "../catalog"
 import { autonomyCategories, nextApprovalMode, nextExecutionMode, type AutonomyMode } from "../autonomy"
 import { useRemote } from "../context"
-import { defaultComposerModel, readPreferredModel, readRecentModels, rememberRecentModel, writePreferredModel } from "../preferences"
+import { forgetPreferredModel, preferredComposerModel, readPreferredModel, readRecentModels, rememberRecentModel, writePreferredModel } from "../preferences"
 import { contextWindowDisplay, generationSpeedDisplay } from "../projection"
 import { processingGlowActive } from "./status-footer-model"
 import { nextMessagePrediction, acceptNextMessagePrediction, heldModelSwitch, heldSend, recordedPrompt } from "../view-model"
 import type { ModelRefView, SessionView } from "../projection"
-import { applyMention, autocompleteBound, createDraftRevisions, createSelectionSlots, autocompleteGap, effortLabel, footerModelName, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
+import { applyMention, autocompleteBound, createDraftRevisions, createSelectionSlots, autocompleteGap, effortLabel, autoModelLabel, footerModelName, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
 import { ComposerPicker } from "./composer-picker"
 import { attachmentCapacitySummary, attachmentIsImage, attachmentLimit, encodeAttachment, type ComposerAttachment } from "./composer-attachment"
 import { ModelControl } from "./model-control"
@@ -57,6 +57,9 @@ export function MiniComposer(props: {
   readonly onSubmit: (value: ComposerSubmission) => void | boolean | Promise<void | boolean>
   readonly interruptPending?: boolean
   readonly onInterrupt?: () => void
+  readonly justSent?: boolean
+  readonly stopping?: boolean
+  readonly onStopJustSent?: () => void
   readonly onCycleApproval?: () => void
   readonly phoneSummary?: boolean
   readonly metadataMount?: HTMLElement
@@ -330,7 +333,11 @@ export function MiniComposer(props: {
     const preferred = readAgentsSkillsScope(scope).defaultAgent
     return primaryAgents().find(item => item.id === preferred)?.id
   }
-  const requestedModel = () => model() ?? (sessionTarget() ? currentModel() : defaultComposerModel(catalog(), readPreferredModel()))
+  const [preference, setPreference] = createSignal(0)
+  const requestedModel = () => {
+    preference()
+    return model() ?? (sessionTarget() ? currentModel() : preferredComposerModel(catalog(), readPreferredModel()))
+  }
   const modelChoice = createMemo<ReturnType<typeof modelSelection>>(() => {
     if (sessionTarget() && (!current() || requestedModel() === undefined)) return { model: model() }
     return catalog()?.status === "ready" ? modelSelection(catalog()!.models, requestedModel()) : { model: requestedModel() }
@@ -361,6 +368,27 @@ export function MiniComposer(props: {
     setModel(chosen)
     writePreferredModel(undefined, chosen)
     setRecentModels(rememberRecentModel(undefined, chosen))
+  }
+  const autoControl = () => {
+    if (!sessionTarget()) return {
+      active: selectedModel() === undefined,
+      using: targetCatalog()?.agents.find((item) => item.id === selectedAgent())?.model ?? catalog()?.defaultModel,
+      choose: () => {
+        setModel(undefined)
+        forgetPreferredModel()
+        setPreference((value) => value + 1)
+      },
+    }
+    const session = current()
+    if (session === undefined) return undefined
+    return {
+      active: session.model === undefined && model() === undefined,
+      using: activeView()?.contextWindow?.model ?? catalog()?.defaultModel,
+      choose: () => {
+        setModel(undefined)
+        void remote.store.switchModel(undefined)
+      },
+    }
   }
   const activeView = () => {
     const sessionID = props.target && "sessionID" in props.target ? props.target.sessionID : undefined
@@ -398,7 +426,10 @@ export function MiniComposer(props: {
     (forcedModelSwitches()[modelKey() ?? ""] !== undefined || changingModel() || !sameModel(selectedModel(), currentModel()))
   const diagnosticsModel = () => modelPending() ? selectedModel() : current()?.model ?? selectedModel()
   const speeds = createMemo(() => modelSpeeds(catalog()?.models ?? [], selectedModel()))
-  const modelName = () => footerModelName(selectedModel(), speeds()?.base)
+  const modelName = () => {
+    const auto = autoControl()
+    return auto?.active ? autoModelLabel(catalog()?.models ?? [], auto.using) : footerModelName(selectedModel(), speeds()?.base)
+  }
   const mobileLabel = () => `${primaryAgents().find((item) => item.id === selectedAgent())?.name ?? selectedAgent() ?? "Default agent"} · ${modelName()}${selectedModel()?.variant ? ` · ${effortLabel(selectedModel()!.variant!)}` : ""}${selectedModel()?.profile ? ` · profile ${selectedModel()?.profile}` : ""}`
   const contextLabel = () => {
     const value = contextWindow()
@@ -827,6 +858,11 @@ export function MiniComposer(props: {
         return
       }
       if (!props.running && predictionSource()) dismissPrediction()
+      if (!props.running && props.justSent && !event.repeat && !event.defaultPrevented && props.onStopJustSent) {
+        event.preventDefault()
+        if (window.dispatchEvent(new CustomEvent("ycoding:collapse-decision-dock", { cancelable: true }))) props.onStopJustSent()
+        return
+      }
       if (props.running && !props.interruptPending && props.onInterrupt) {
         event.preventDefault()
         if (window.dispatchEvent(new CustomEvent("ycoding:collapse-decision-dock", { cancelable: true }))) props.onInterrupt()
@@ -842,7 +878,7 @@ export function MiniComposer(props: {
       void send()
     }
   }
-  const modelPicker = () => <ModelControl models={catalog()?.models ?? []} selected={selectedModel()} selectionKey={modelKey()} recent={recentModels()} pending={modelPending()} disabled={props.disabled || catalog()?.status !== "ready" || sessionTarget() && current() === undefined} rememberedVariant={rememberedVariant} onChange={chooseModel} />
+  const modelPicker = () => <ModelControl models={catalog()?.models ?? []} selected={selectedModel()} selectionKey={modelKey()} auto={autoControl()} recent={recentModels()} pending={modelPending()} disabled={props.disabled || catalog()?.status !== "ready" || sessionTarget() && current() === undefined} rememberedVariant={rememberedVariant} onChange={chooseModel} />
   return <>
     <Show when={pathPickerOpen()}><Portal>
       <RemotePathPicker
@@ -859,7 +895,7 @@ export function MiniComposer(props: {
         <Modal class="overlay--sheet overlay--agent-model" label="Choose agent and model" returnFocus={mobileTrigger!} onClose={() => setMobileOpen(false)}>
         <section ref={mobileSheet} class="composer__selection-sheet">
           <Show when={contextWindow()}>{(value) => <div class="composer__context-summary"><strong>Context window</strong><div class="composer__context-bar" aria-hidden="true"><span class="composer__context-bar-fill" style={{ width: `${Math.min(100, value().fraction * 100)}%` }} /></div><span>{contextLabel()}</span><span>{value().tokens}</span></div>}</Show>
-          <div class="composer__selection-options"><ComposerPicker label="Agent" icon="user" placeholder="Default agent" value={selectedAgent()} pending={agentPending()} options={primaryAgents().map((item) => ({ value: item.id, label: item.name, detail: item.description }))} disabled={props.disabled || targetCatalog()?.status !== "ready"} onChange={setAgent} /><ModelControl models={catalog()?.models ?? []} selected={selectedModel()} selectionKey={modelKey()} recent={recentModels()} pending={modelPending()} disabled={props.disabled || catalog()?.status !== "ready" || sessionTarget() && current() === undefined} rememberedVariant={rememberedVariant} onChange={chooseModel} /></div>
+          <div class="composer__selection-options"><ComposerPicker label="Agent" icon="user" placeholder="Default agent" value={selectedAgent()} pending={agentPending()} options={primaryAgents().map((item) => ({ value: item.id, label: item.name, detail: item.description }))} disabled={props.disabled || targetCatalog()?.status !== "ready"} onChange={setAgent} /><ModelControl models={catalog()?.models ?? []} selected={selectedModel()} selectionKey={modelKey()} auto={autoControl()} recent={recentModels()} pending={modelPending()} disabled={props.disabled || catalog()?.status !== "ready" || sessionTarget() && current() === undefined} rememberedVariant={rememberedVariant} onChange={chooseModel} /></div>
         </section>
         </Modal>
     </Portal></Show>
@@ -946,6 +982,7 @@ export function MiniComposer(props: {
       <p class="composer__attachment-disclosure visually-hidden">Device files only · browser cannot read host paths</p>
       <Show when={voiceStatus()}>{status => <p class="field__hint composer__voice-status" data-state={status().error ? "error" : undefined} role="status">{status().text}</p>}</Show>
       <Show when={props.interruptPending}><p class="field__hint" role="status">Interrupting…</p></Show>
+      <Show when={props.stopping}><p class="field__hint" role="status">Stopping the prompt you just sent…</p></Show>
       <Show when={pendingSend()}>{item => <p class="field__hint" role="status">{item().requestedModel && item().phase === "preparing" ? `Preparing ${footerModelName(item().requestedModel, undefined)}${item().requestedModel?.variant ? ` · ${item().requestedModel?.variant}` : ""} · ` : ""}Sending {item().label}…</p>}</Show>
       <Show when={!pendingSend() && modelPending()}><p class="field__hint" role="status">Next send: {modelText()}</p></Show>
       <Show when={unresolved() === props.text}><p class="field__hint" role="status">{targetCatalog()?.status === "ready" || targetCatalog()?.commandStatus === "ready" && targetCatalog()?.commands.some(item => props.text.trim().split(/\s/, 1)[0] === `/${item.name}`) ? "Catalog updated. Send again to continue." : catalog()?.status === "loading" && catalog()?.commandStatus !== "error" ? "Checking slash commands… Draft not sent." : "Command not verified. Draft not sent."}</p></Show>
@@ -1073,7 +1110,7 @@ export function Composer(props: { readonly footer?: JSX.Element; readonly glow?:
     if (release) onCleanup(release)
   })
   return <div class="mini-composer__mount" ref={composerMount}>
-    <MiniComposer phoneSummary activeWorkspaceTool={props.activeWorkspaceTool} meetingActive={props.meetingActive} footer={props.footer} glow={props.glow} voiceScope={props.voiceScope} registerPaletteModel={props.registerPaletteModel} metadataMount={props.metadataMount} companionContextOpen={props.companionContextOpen} onOpenContext={props.onOpenContext} target={props.sessionID ? { sessionID: props.sessionID } : undefined} text={text()} onText={(value) => { if (props.sessionID) { draftRevisions.edit(props.sessionID); remote.store.setDraft(props.sessionID, value) } }} disabled={!props.canSend || !props.sessionID} sendDisabled={props.sendDisabled} running={props.running} onCycleApproval={() => { const sessionID = props.sessionID; const view = remote.state().view; if (sessionID && view?.autonomy) void approve(nextApprovalMode(view.autonomy.effective ?? view.autonomy), sessionID) }} interruptPending={remote.state().mutations.some((entry) => entry.kind === "interrupt" && entry.sessionID === props.sessionID && entry.state === "sending")} onInterrupt={() => { if (props.sessionID) void remote.store.interrupt(props.sessionID) }} onSubmit={async (value) => {
+    <MiniComposer phoneSummary activeWorkspaceTool={props.activeWorkspaceTool} meetingActive={props.meetingActive} footer={props.footer} glow={props.glow} voiceScope={props.voiceScope} registerPaletteModel={props.registerPaletteModel} metadataMount={props.metadataMount} companionContextOpen={props.companionContextOpen} onOpenContext={props.onOpenContext} target={props.sessionID ? { sessionID: props.sessionID } : undefined} text={text()} onText={(value) => { if (props.sessionID) { draftRevisions.edit(props.sessionID); remote.store.setDraft(props.sessionID, value) } }} disabled={!props.canSend || !props.sessionID} sendDisabled={props.sendDisabled} running={props.running} onCycleApproval={() => { const sessionID = props.sessionID; const view = remote.state().view; if (sessionID && view?.autonomy) void approve(nextApprovalMode(view.autonomy.effective ?? view.autonomy), sessionID) }} interruptPending={remote.state().mutations.some((entry) => entry.kind === "interrupt" && entry.sessionID === props.sessionID && entry.state === "sending")} onInterrupt={() => { if (props.sessionID) void remote.store.interrupt(props.sessionID) }} justSent={!!props.sessionID && remote.state().justSent?.[props.sessionID] !== undefined} stopping={!!props.sessionID && remote.state().justSent?.[props.sessionID]?.stop === true} onStopJustSent={() => remote.store.stopJustSent()} onSubmit={async (value) => {
       const sessionID = props.sessionID
       const draft = text()
       if (!sessionID) return false

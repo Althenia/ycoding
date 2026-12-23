@@ -22,6 +22,206 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.4.3",
+    date: "2026-12-23",
+    title: "Auto model selection, new terminal pages, and Desktop design updates",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      {
+        tag: "Added",
+        text: "Choose Auto in the terminal or Desktop model picker to return a Session to the agent's or the default model. Earlier turns keep the model they recorded.",
+      },
+      {
+        tag: "Added",
+        text: "`/files` or `/artifacts` opens a full-screen terminal browser for the Session workspace, attachments, written files and completed tool results, with inline text and image previews and save a copy.",
+      },
+      {
+        tag: "Added",
+        text: "Running tasks (`/running`) and Team and processes (`/processes`) show agents and shells as one tree under their lead Session in the terminal.",
+      },
+      {
+        tag: "Added",
+        text: "The terminal Subagents tab can steer an active agent, restart or remove a stopped one, and undo the last removal.",
+      },
+      {
+        tag: "Added",
+        text: "`/system` opens a terminal System overview with the connection, host, measured round trip and links to every management page.",
+      },
+      {
+        tag: "Added",
+        text: "The terminal `/diff` viewer adds This turn and Captured changes, and a Needs work mark beside Mark reviewed.",
+      },
+      {
+        tag: "Added",
+        text: "Undo in the terminal opens a review that lists the files it will restore and asks before changing anything.",
+      },
+      {
+        tag: "Added",
+        text: "A terminal keyboard shortcut editor, opened from Help or Settings, records new keys and applies them at once.",
+      },
+      {
+        tag: "Added",
+        text: "Terminal Settings search and the command palette open Meeting defaults, Privacy & permissions and Start YCoding.",
+      },
+      {
+        tag: "Added",
+        text: "The terminal context breakdown adds turn history.",
+      },
+      {
+        tag: "Added",
+        text: "Terminal Usage adds a seven-day token chart, a four-week spend chart and `z` to switch between UTC and local time.",
+      },
+      {
+        tag: "Added",
+        text: "Terminal Usage rows open the matching Session, its owner Session or the matching project workspace.",
+      },
+      {
+        tag: "Added",
+        text: "A saved interactive scenario appears in a Saved lane on the terminal Board.",
+      },
+      {
+        tag: "Added",
+        text: "Desktop lists MCP servers with their state and failure reason and connects or disconnects each one, and adds machine-wide switches for plugins and MCP servers.",
+      },
+      {
+        tag: "Added",
+        text: "The Desktop Team page filters agents and shells by project folder, machine and state.",
+      },
+      {
+        tag: "Added",
+        text: "Desktop can restart a subagent that was cancelled.",
+      },
+      {
+        tag: "Added",
+        text: "Desktop App & diagnostics adds switches for automatic updates and connection details.",
+      },
+      {
+        tag: "Changed",
+        text: "Terminal notification choices are now set for each Project (Delivery scope: all Sessions or Master only, This machine, Master, and the categories) instead of one list of Masters for everything. Your earlier choice is copied into every Project that is still at its default settings.",
+      },
+      {
+        tag: "Changed",
+        text: "Desktop Workspaces and the shared page rail follow the new design, with a Find a page search box.",
+      },
+      {
+        tag: "Changed",
+        text: "Pending decisions in the terminal are grouped by the Session that asks, show how long each has waited, and say why the decision model left a review to you.",
+      },
+      {
+        tag: "Changed",
+        text: "`/goal` with a goal running opens it for editing with its current text and no longer stops it.",
+      },
+      {
+        tag: "Changed",
+        text: "On first use of a terminal at least 120 columns wide, Focus opens with the Context panel.",
+      },
+      {
+        tag: "Changed",
+        text: "Terminal composer cards show model, sessions and voice controls.",
+      },
+      {
+        tag: "Changed",
+        text: "The terminal voice panel names the audio output device in use.",
+      },
+      {
+        tag: "Fixed",
+        text: "Permission requests from subagents now reach the lead Session in the terminal and Desktop, including subagents working in another folder.",
+      },
+      {
+        tag: "Fixed",
+        text: "One Escape right after sending a prompt stops that prompt in the terminal and Desktop and keeps your draft.",
+      },
+      {
+        tag: "Fixed",
+        text: "When the runtime permanently refuses a prompt or an attachment, the terminal returns your text and attachments with the reason.",
+      },
+      {
+        tag: "Fixed",
+        text: "After a jump in the terminal, Return to reading takes you back to where you were.",
+      },
+      {
+        tag: "Fixed",
+        text: "Automatic titling no longer replaces a Session title you chose.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, `Stop` on a running shell from `Agent detail` stops it, but the page keeps showing it as `running` with `Stop failed`, and `Restart` then needs two presses.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, after Undo while the Board is open, your files are restored, but the Board doesn't show the `Revert staged` notice and the undone turn still looks finished. Switch to the Focus view to see the notice.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, if joining a Google Meet from a link fails, the Meeting chat doesn't say so. `/meetings` shows only `Outcome unknown · check the room before acting again`, without the reason. Nothing claims you joined.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, a message sent from the Board to steer a running turn is delivered but not shown on the Board, in 0.4.2 as well.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal diff viewer, pressing `y` shows no confirmation. Paste to check what was copied.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In the terminal, if no answer to your choice on a permission request arrives within 5 seconds, it says `The earlier decision was not recorded. Choose again.` and the request stays open. Nothing is allowed by it. We saw this in two runs on a busy Mac.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: If you restart the service while a subagent's command is running, the Session can keep showing that it is working and the subagent as running, with no Recovery card asking you to continue or stop. It does not happen every time, and 0.4.2 does it too. We have not tried a way out of this state.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: In Desktop, `Manage` on a Session that isn't selected opens with an empty title box. Select the Session first.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: Captured changes leave out files the agent created or replaced with its `write` tool, in 0.4.2 as well. Undo still restores them, and the terminal's Undo review lists them.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: The redesign isn't finished: button names, controls and details still differ from the planned design.",
+      },
+      {
+        tag: "Changed",
+        text: "Known problem: The connection to the hosted Web app can drop. In one browser check of each version it dropped 10 times on 0.4.3 and twice on 0.4.2. 0.4.3 reconnected by itself and every step passed.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: 54 of the 135 Desktop checks have not been completed, because they need a Mac that is unlocked and not in use. They cover typing in the composer, menus and dialogs, search, goals, side chats and the usage pages.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Meeting capture, which needs a real Google account and permission to record the microphone or system audio.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Voice chat and voice choices, which need a real cloud voice account, a microphone and audio output.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Live Control, which also needs the macOS Accessibility and Screen Recording permissions.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Signing in to a real model provider, linking a ChatGPT account for Dots and pairing the Chrome extension.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: Listing Sessions from a second computer.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: A model list that fails to load and is then retried.",
+      },
+      {
+        tag: "Changed",
+        text: "Not tested in this release: The voice audio cue with the screen locked or off. Its automated check passes only with the screen awake and unlocked, and the cause is not proven.",
+      },
+    ],
+  },
+  {
     version: "0.4.2",
     date: "2026-12-22",
     title: "Decision history, Desktop workspaces, and terminal reliability",

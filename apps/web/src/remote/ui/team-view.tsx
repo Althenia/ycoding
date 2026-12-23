@@ -8,6 +8,7 @@ import { TeamChildren } from "./team-children"
 import { claimSessionToolJump, onSessionToolScreen } from "./session-tool-nav"
 import { SwarmHierarchy } from "./swarm-board"
 import { SwarmPane } from "./swarm-pane"
+import { latestBranch } from "./agent-branch"
 import { AgentDetailView, OpsShellRow, OpsTaskRow, OpsFilterBar, OpsUndoBar, ShellOutputView, ShellsOpsView, SubagentsOpsView, TeamTreeOpsView } from "./team-ops-views"
 import { isServer } from "solid-js/web"
 import { createDocumentVisibility } from "./visibility"
@@ -174,6 +175,7 @@ export function TeamView(props: {
   readonly sheet: boolean
   readonly onClose: () => void
   readonly onOpen: (sessionID: string) => void
+  readonly onReadBranch?: (sessionID: string, signal: AbortSignal) => Promise<string | undefined>
   readonly onCancel: (childID: string) => Promise<TeamActionOutcome>
   readonly connectionKey?: string
   readonly connected?: boolean
@@ -560,6 +562,7 @@ type WorkspaceProps = {
   readonly onRemoveShell?: (shellID: string) => Promise<TeamActionOutcome>
   readonly onRestoreShell?: (shellID: string) => Promise<TeamActionOutcome>
   readonly onRestartShell?: (shellID: string, expectedPid?: number) => Promise<TeamActionOutcome>
+  readonly onReadBranch?: (sessionID: string, signal: AbortSignal) => Promise<string | undefined>
 }
 
 export function TeamOpsWorkspace(props: WorkspaceProps): JSX.Element {
@@ -718,10 +721,13 @@ function FamilyWorkspace(props: WorkspaceProps): JSX.Element {
     onCleanup(stop)
   })
   const stop = (row: TeamSubagent) => stopOwnedWork(row, props.data(), child => props.onCancel(child.sessionID), process => props.onKillShell(process.id, process.pid))
+  const [starting, setStarting] = createSignal<TeamSubagent>()
   const toggleTask = (row: TeamSubagent, running: boolean) => run(row.sessionID, async () => {
     if (!ownsTask(row) || running !== isTaskRunning(row) || running && !canCancelSubagent(row.state)) return unavailable()
     if (running) return stop(row)
-    return props.onResumeSubagent?.(row.sessionID) ?? unavailable()
+    if (!props.onResumeSubagent) return unavailable()
+    setStarting(row)
+    return props.onResumeSubagent(row.sessionID).finally(() => setStarting(undefined))
   })
   const toggleShell = (row: TeamShell, running: boolean) => run(row.id, async () => {
     if (!ownsShell(row) || running !== isShellRunning(row)) return unavailable()
@@ -796,6 +802,10 @@ function FamilyWorkspace(props: WorkspaceProps): JSX.Element {
     const row = inspectedTask()
     return row && taskExecution(row)
   })
+  const [agentBranch, setAgentBranch] = createSignal<string>()
+  const openBranch = latestBranch((sessionID, signal) => props.onReadBranch?.(sessionID, signal) ?? Promise.resolve(undefined), setAgentBranch)
+  createEffect(on(createMemo(() => connected() ? inspectedTask()?.sessionID : undefined), openBranch))
+  onCleanup(() => openBranch(undefined))
   let returnFocus: HTMLElement | undefined
   let backButton: HTMLButtonElement | undefined
   let panel: HTMLElement | undefined
@@ -831,10 +841,11 @@ function FamilyWorkspace(props: WorkspaceProps): JSX.Element {
           <button ref={backButton} type="button" class="op-page__back" onClick={props.onBackToWorkspace}><Icon name="arrow-left" size={16} />{props.workspaceLabel ?? "Back to workspace"}</button>
         </header>
         <Show when={!connected()}><p role="status">Reconnect the machine to control these tasks.</p></Show>
+        <Show when={!inspecting() && starting()}>{task => <p class="team-view__note" role="status">Starting {task().description}…</p>}</Show>
         <Show when={!inspecting() && error()}>{message => <p class="team-view__error" role="alert">{message()}</p>}</Show>
         <Show when={undo()}>{item => <OpsUndoBar label={item().label} disabled={!canControl()} onUndo={restore} />}</Show>
         <Show when={props.data().status !== "ready" && props.mode !== "shells"}><p role="status">{props.data().status === "loading" ? "Loading subagents…" : "Subagents unavailable."}</p></Show>
-        <Show when={props.data().shellStatus !== "ready" && props.mode !== "subagents"}><p role="status">{props.data().shellStatus === "loading" ? "Loading shells…" : "Shells unavailable."}</p></Show>
+        <Show when={props.data().shellStatus !== "ready" && props.mode !== "subagents"}><p role="status">{props.data().shellStatus === "loading" ? "Loading shells…" : props.data().shellStatus === "unsupported" ? "Shells unavailable on this machine." : "Shells unavailable."}<Show when={props.data().shellStatus === "error" && props.onRefreshShells}>{refresh => <> <button type="button" class="button button--secondary button--small" disabled={!connected()} onClick={() => void refresh()()}>Try again</button></>}</Show></p></Show>
         <Show when={props.mode === "team"} fallback={
           <div class="team-ops">
             <OpsFilterBar projects={projects()} machines={machines()} filters={filters()} showState machineMenuOpen={machineMenu()} onFilterChange={setFilters} onMachineMenuOpenChange={setMachineMenu} />
@@ -872,8 +883,8 @@ function FamilyWorkspace(props: WorkspaceProps): JSX.Element {
           <Show when={agentKey()} keyed>{key => {
             const row = () => inspectedTask()!
             const available = () => !disposed && canControl() && agentKey() === key && !!ownsTask(row())
-            return <AgentDetailView task={row()} rootID={props.data().rootID} parentName={row().parentID === props.data().rootID ? props.leadName : task(row().parentID)?.agent} linkedShells={displayData().shells.filter(item => item.ownerID === row().sessionID)}
-              projects={projects()} machines={machines()} now={now} canMessage={!!props.onMessageSubagent} canResume={!!props.onResumeSubagent}
+            return <AgentDetailView task={row()} branch={agentBranch()} rootID={props.data().rootID} parentName={row().parentID === props.data().rootID ? props.leadName : task(row().parentID)?.agent} linkedShells={displayData().shells.filter(item => item.ownerID === row().sessionID)}
+              projects={projects()} machines={machines()} now={now} canMessage={!!props.onMessageSubagent} canResume={!!props.onResumeSubagent} restarting={starting()?.sessionID === row().sessionID}
               disabled={!available()} onBack={back} onOpenSession={props.onOpen} onOpenProject={props.onOpenProject} onSelectShell={selectShell} onOpenParent={openOwner}
               onSteer={props.onMessageSubagent ? text => run(row().sessionID, async () => agentKey() === key && ownsTask(row()) && canCancelSubagent(row().state) ? props.onMessageSubagent!(row().sessionID, text, "steer") : unavailable()) : undefined}
               onStop={() => available() ? toggleTask(row(), true) : Promise.resolve(unavailable())} onRestart={props.onResumeSubagent ? () => available() ? toggleTask(row(), false) : Promise.resolve(unavailable()) : undefined}

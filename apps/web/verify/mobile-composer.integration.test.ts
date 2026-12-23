@@ -61,7 +61,7 @@ for (const [width, height] of viewports) for (const theme of ["light", "dark"]) 
       await wait(page, `document.querySelector('${composer} .mini-composer__interrupt') !== null`)
       const layout = await page.evaluate(`(() => {
         const mount = document.querySelector('${composer}'), row = mount.querySelector('.composer__row').getBoundingClientRect()
-        const named = { attach: '.composer__attach', delivery: '.composer__delivery-toggle', interrupt: '.mini-composer__interrupt', autonomy: '.session-status__autonomous-trigger', goal: '.session-status__goal-trigger' }
+        const named = { attach: '.composer-shortcut[aria-label="Add to conversation"]', delivery: '.composer__delivery-toggle', interrupt: '.mini-composer__interrupt', autonomy: '.session-status__autonomous-trigger', goal: '.session-status__goal-trigger' }
         const boxes = Object.entries(named).map(([name, selector]) => [name, mount.querySelector(selector).getBoundingClientRect()])
         const auto = mount.querySelector('.session-status__autonomous-trigger')
         return {
@@ -89,7 +89,7 @@ for (const [width, height] of viewports) for (const theme of ["light", "dark"]) 
       expect(layout.chips).toEqual([])
       expect(layout.codes).toBe(false)
       expect(layout.trigger).toBe("Mixed")
-      expect(layout.names).toEqual(["Attach files", "Steer mode; switch to Queue", "Interrupt the running step", "Approval: Mixed · Permissions Auto, Guardrails Auto, Answers Manual", "Goal active"])
+      expect(layout.names).toEqual(["Add to conversation", "Steer mode; switch to Queue", "Interrupt the running step", "Approval: Mixed · Permissions Auto, Guardrails Auto, Answers Manual", "Goal active"])
       expect(layout.draftLabel).toBe("Message your agent")
       expect(layout.draftHeight).toBeGreaterThanOrEqual(44)
       if (width < 768) expect(layout.summaryHeight).toBeLessThanOrEqual(320)
@@ -203,7 +203,7 @@ test("send follows the draft, a missing connection disables editing without hidi
       await type(page, `${composer} textarea`, "Check the mobile layout")
       expect(await page.evaluate(`${send}.disabled`)).toBe(false)
       await page.evaluate(`window.composerPredictionEnabled(false)`)
-      expect(await page.evaluate(`({ field: document.querySelector('${composer} textarea').disabled, send: ${send}.disabled, attach: document.querySelector('${composer} .composer__attach').disabled, autonomy: document.querySelector('${composer} .session-status__autonomous-trigger').disabled, label: document.querySelector('${composer} .session-status__autonomous-trigger').getAttribute('aria-label') })`)).toEqual({ field: true, send: true, attach: true, autonomy: false, label: "Approval: Always Ask" })
+      expect(await page.evaluate(`({ field: document.querySelector('${composer} textarea').disabled, send: ${send}.disabled, attach: [...document.querySelectorAll('${composer} .composer-shortcuts [role="menuitem"]')].find(item => item.textContent.trim() === 'Attach a file').disabled, autonomy: document.querySelector('${composer} .session-status__autonomous-trigger').disabled, label: document.querySelector('${composer} .session-status__autonomous-trigger').getAttribute('aria-label') })`)).toEqual({ field: true, send: true, attach: true, autonomy: false, label: "Approval: Always Ask" })
       await page.evaluate(`window.composerPredictionEnabled(true); window.composerFailCatalogs()`)
       await wait(page, `document.querySelector('${composer} button[aria-label="Retry agent and model catalog"]') !== null`)
       expect(await page.evaluate(`(() => { const retry = document.querySelector('${composer} button[aria-label="Retry agent and model catalog"]').getBoundingClientRect(), row = document.querySelector('${composer} .composer__row').getBoundingClientRect(), trigger = document.querySelector('${composer} .composer__mobile-trigger'); return { height: retry.height, inside: retry.left >= row.left - 1 && retry.right <= row.right + 1, trigger: trigger === null || trigger.disabled } })()`)).toMatchObject({ inside: true, trigger: true })

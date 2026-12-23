@@ -1,4 +1,4 @@
-import { batch, createSignal } from "solid-js"
+import { batch, createSignal, createEffect, createMemo, on } from "solid-js"
 import { decodeLossless, encodeLossless, isSessionID, type LosslessString } from "@ycoding-ai/remote"
 import { browserStorage, readStored, writeStored } from "../lib/storage"
 import {
@@ -448,6 +448,10 @@ class RequestFailure extends Error {
 }
 type AgentHold = Pick<Room, "workspaceID" | "meetingID" | "sessionID"> & { deviceID: string; agent: string }
 type RoomRead = { scope: QueryScope; revision: number; notes: boolean; abort: AbortController; result: Promise<void> }
+
+export function createMeetingScreenLoad(sources: ReadonlyArray<() => string | number | boolean | undefined>, load: () => void) {
+  createEffect(on(createMemo(() => JSON.stringify(sources.map((source) => source()))), () => load()))
+}
 
 export function createMeetingWorkspace(link: Pick<RemoteLink, "request" | "hasMatchingContract">, connection: () => QueryScope | undefined) {
   const [room, setRoom] = createSignal<Room>()

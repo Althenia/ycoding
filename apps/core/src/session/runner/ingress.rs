@@ -450,6 +450,91 @@ impl Local {
         store.publish(event).await?;
         Ok(())
     }
+    /// `None` returns the Session to Auto: the next Step resolves the agent's or default model.
+    pub async fn clear_model(
+        &self,
+        coordinator: &Coordinator,
+        id: &session::Id,
+    ) -> Result<model_switch::Outcome, IngressError> {
+        let services = &self.0.services;
+        let boundary = super::super::step_boundary::for_client(&services.store.client);
+        let selection = boundary.selection(id);
+        let _ordered = selection.ordered().await;
+        let _boundary = boundary.boundary_guard(id).await;
+        let session = self.require_session(id).await?;
+        if session.time.archived.is_some() {
+            return Err(IngressError::Invalid(
+                "Session changed during selection".into(),
+            ));
+        }
+        let Some(current) = session.model else {
+            return Ok(model_switch::Outcome::Switched);
+        };
+        let saved = self
+            .read_ingress(|local| {
+                local
+                    .0
+                    .services
+                    .credentials
+                    .all()
+                    .map_err(|error| IngressError::Invalid(error.to_string()))
+            })
+            .await?;
+        let resolved = services
+            .models
+            .catalog()
+            .default_selection(&saved)
+            .unwrap_or(current);
+        let _transition = coordinator.transition(id).now_or_never().ok_or_else(|| {
+            IngressError::Invalid(
+                "Session transition in progress; retry the model selection".into(),
+            )
+        })??;
+        let applied = ObjectEncoder::new()
+            .field("revision", &projector::random_event_id()?)
+            .field("state", "applied")
+            .finish();
+        let event = projector::random_event_id()?;
+        let owner = id.clone();
+        let now = services.clock.now();
+        services
+            .store
+            .client
+            .submit(move |tx| {
+                ycoding_store::resources::set_kv(
+                    tx,
+                    &model_switch::intent_key(&owner),
+                    &ycoding_store::session::Document::new(applied)?,
+                    now,
+                )?;
+                projector::append(
+                    tx,
+                    &NewEvent {
+                        id: event.as_lossless().clone(),
+                        aggregate_id: owner.as_lossless().clone(),
+                        created: now,
+                        type_: "session.model.selected.1".into(),
+                        data: ObjectEncoder::new()
+                            .field("sessionID", &owner)
+                            .field("model", &resolved)
+                            .field("automatic", &true)
+                            .finish(),
+                    },
+                )?;
+                Ok(())
+            })?
+            .await?;
+        drop(_transition);
+        drop(_boundary);
+        if let Some(sdk) = services
+            .claude
+            .as_ref()
+            .and_then(|host| host.accounts.sdk())
+        {
+            sdk.cancel(id.as_lossless()).await;
+        }
+        Ok(model_switch::Outcome::Switched)
+    }
     pub async fn switch_model(
         &self,
         coordinator: &Coordinator,

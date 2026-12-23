@@ -72,6 +72,8 @@ await mock.module("../context", () => ({
         sourceEpoch: "ep_1",
         messages: [],
         capturedChanges: sampleFiles,
+        requests: [],
+        requestsStatus: "ready",
         review: sampleReview,
       },
     }),
@@ -186,7 +188,8 @@ test("FocusChanges wires DiffCompare, ReviewChangesPanel, and ChangesRestore for
   expect(source).toContain("ChangesRestore")
   expect(source).toContain('screen === 22')
   expect(source).toContain('screen === 98')
-  expect(source).toContain('availability="unavailable"')
+  expect(source).toContain('changeRevert("session.revert.stage"')
+  expect(source).toContain('changeRevert("session.revert.clear"')
   expect(source).toContain('persistence="session-local"')
   expect(source).toContain('data-changes-section=')
   expect(source).not.toContain("localStorage")

@@ -570,14 +570,7 @@ impl Desktop {
                     window,
                     cx,
                 );
-                let field = div()
-                    .id(FILE_SEARCH)
-                    .role(Role::TextInput)
-                    .aria_label("Search workspace files")
-                    .w_full()
-                    .min_w_0()
-                    .child(search);
-                self.render_workspace_files(palette, field.into_any_element())
+                self.render_workspace_files(palette, search)
             }
             Screen::CompareRevisions if self.files_panel.review => self.render_file_review(palette),
             Screen::CompareRevisions => self.render_compare_revisions(palette, available),
@@ -875,7 +868,7 @@ impl Desktop {
                 panel = panel.child(note("Reading file content…", palette));
             }
             Read::Failed(error) => {
-                panel = panel.child(alert(error, palette));
+                panel = panel.child(div().id("files-preview").child(alert(error, palette)));
             }
             Read::Unavailable => {}
             Read::Ready(preview) => {
@@ -1751,7 +1744,7 @@ impl Desktop {
             panel = panel.child(note(status, palette));
         }
         if let Some(error) = &state.restore_error {
-            panel = panel.child(alert(error, palette));
+            panel = panel.child(div().id("files-restore-error").child(alert(error, palette)));
         }
         panel
     }
@@ -2658,7 +2651,11 @@ fn note(text: &str, palette: ShellPalette) -> Div {
     div()
         .text_xs()
         .text_color(rgb(palette.secondary_ink))
-        .child(text.to_owned())
+        .child(crate::gpui_view::spoken(
+            Role::Label,
+            text.to_owned(),
+            text.to_owned(),
+        ))
 }
 
 fn alert(text: &str, palette: ShellPalette) -> gpui::Stateful<Div> {

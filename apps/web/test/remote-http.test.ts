@@ -59,6 +59,37 @@ describe("remote HTTP integration", () => {
     ])
   })
 
+  test("replaces and revokes a pending enrollment code by its ID with same-origin POST", async () => {
+    const sent: { readonly url: string; readonly method: string | undefined; readonly credentials: RequestCredentials | undefined; readonly body: BodyInit | null | undefined }[] = []
+    const http = createRemoteHttp({ fetch: Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push({ url: typeof input === "string" ? input : input instanceof URL ? input.href : input.url, method: init?.method, credentials: init?.credentials, body: init?.body })
+      if (sent.length === 1) return Response.json({ enrollmentID: "enr_next", code: "AAAA-BBBB-CCCC-DDDD-EEEE", expiresAt: 9 })
+      return sent.length === 2 ? new Response(null, { status: 204 })
+        : Response.json({ error: { message: "Enrollment code was already used" } }, { status: 409 })
+    }, { preconnect: () => {} }) })
+    expect(await http.createEnrollment("enr_old")).toEqual({ ok: true, value: { enrollmentID: "enr_next", code: "AAAA-BBBB-CCCC-DDDD-EEEE", expiresAt: 9 } })
+    expect(await http.revokeEnrollment("enr_next")).toEqual({ ok: true, value: undefined })
+    expect(await http.revokeEnrollment("enr_used")).toEqual({ ok: false, status: 409, message: "Enrollment code was already used", kind: "http" })
+    expect(sent).toEqual([
+      { url: "/api/devices/enrollments/enr_old/replace", method: "POST", credentials: "same-origin", body: undefined },
+      { url: "/api/devices/enrollments/enr_next/revoke", method: "POST", credentials: "same-origin", body: undefined },
+      { url: "/api/devices/enrollments/enr_used/revoke", method: "POST", credentials: "same-origin", body: undefined },
+    ])
+  })
+
+  test("reads pending enrollment codes as ID and times only and rejects a malformed reply", async () => {
+    const sent: { readonly url: string; readonly method: string | undefined; readonly credentials: RequestCredentials | undefined }[] = []
+    const http = createRemoteHttp({ fetch: Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      sent.push({ url: typeof input === "string" ? input : input instanceof URL ? input.href : input.url, method: init?.method, credentials: init?.credentials })
+      return sent.length === 1
+        ? Response.json({ enrollments: [{ enrollmentID: "enr_a", createdAt: 1, expiresAt: 9, code: "AAAA" }, { enrollmentID: "", createdAt: 1, expiresAt: 9 }] })
+        : Response.json({ devices: [] })
+    }, { preconnect: () => {} }) })
+    expect(await http.enrollments()).toEqual({ ok: true, value: [{ enrollmentID: "enr_a", createdAt: 1, expiresAt: 9 }] })
+    expect((await http.enrollments()).ok).toBe(false)
+    expect(sent[0]).toEqual({ url: "/api/devices/enrollments", method: undefined, credentials: "same-origin" })
+  })
+
   test("removes one or all revoked devices with same-origin DELETE and reports refusal", async () => {
     const sent: { readonly url: string; readonly method: string | undefined; readonly credentials: RequestCredentials | undefined }[] = []
     const http = createRemoteHttp({ fetch: Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {

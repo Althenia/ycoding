@@ -436,8 +436,14 @@ final class OverlayCanvas: NSView {
     }
 }
 
+extension UserDefaults {
+    @objc dynamic var ScreenHighlights: Bool { object(forKey: "ScreenHighlights") as? Bool ?? true }
+}
+
 @MainActor
 final class LiveOverlay {
+    private let highlights: UserDefaults
+    private var highlightWatch: NSKeyValueObservation?
     private let target: InteractionTarget
     private let placement: (InteractionTarget) -> WindowPlacement?
     private let panel: NSPanel
@@ -451,7 +457,9 @@ final class LiveOverlay {
     private var ticker: Timer?
     private var expiry: Timer?
 
-    init(target: InteractionTarget, placement: @escaping (InteractionTarget) -> WindowPlacement? = WindowHost.placement) {
+    init(target: InteractionTarget, placement: @escaping (InteractionTarget) -> WindowPlacement? = WindowHost.placement,
+         highlights: UserDefaults = .standard) {
+        self.highlights = highlights
         self.target = target
         self.placement = placement
         panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
@@ -473,6 +481,18 @@ final class LiveOverlay {
                 MainActor.assumeIsolated { self?.changed() }
             }))
         }
+        highlightWatch = highlights.observe(\.ScreenHighlights) { [weak self] _, _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.hideHighlightsIfOff() } }
+        }
+    }
+
+    private func hideHighlightsIfOff() {
+        guard !highlights.ScreenHighlights else { return }
+        canvas.model.clearLayers()
+        anchor = nil
+        canvas.needsDisplay = true
+        hideIfEmpty()
+        schedule()
     }
 
     var windowNumber: Int { panel.windowNumber }
@@ -489,6 +509,10 @@ final class LiveOverlay {
     }
 
     func show(_ anchor: OverlayAnchor, id: String? = nil, expiresMs: Int? = nil) -> Bool {
+        guard highlights.ScreenHighlights else {
+            hideHighlightsIfOff()
+            return false
+        }
         if let current = self.anchor, current.revision != anchor.revision || current.placement != anchor.placement { canvas.model.clearLayers() }
         self.anchor = anchor
         canvas.model.show(id: id, shapes: anchor.shapes, at: canvas.clock(), expiresMs: expiresMs)

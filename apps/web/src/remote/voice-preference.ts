@@ -1,5 +1,5 @@
 import { voiceCatalog, type VoiceOptions, type VoiceRoute, type VoiceStream } from "@ycoding-ai/remote"
-import { createSignal } from "solid-js"
+import { batch, createSignal } from "solid-js"
 import { browserStorage, readStored, writeStored, type StorageLike } from "../lib/storage"
 import type { VoiceChoice } from "./voice-session"
 
@@ -170,8 +170,10 @@ export { voiceConnection }
 
 export function setVoiceConnection(connection: VoiceConnection | undefined) {
   const changed = voiceConnection()?.runtime !== connection?.runtime
-  updateVoiceConnection(connection)
-  if (changed) setVoicePreferences(readVoicePreferences(browserStorage(), connection?.runtime))
+  batch(() => {
+    updateVoiceConnection(connection)
+    if (changed) setVoicePreferences(readVoicePreferences(browserStorage(), connection?.runtime))
+  })
 }
 
 export type VoiceAccount = {

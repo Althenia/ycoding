@@ -484,6 +484,8 @@ mod tests {
                     projects: vec![project("proj_a", "ses_a"), project("proj_b", "ses_b")],
                     global: None,
                     roots: Vec::new(),
+                    recipients: Default::default(),
+                    adopted: false,
                 }),
                 0,
             );

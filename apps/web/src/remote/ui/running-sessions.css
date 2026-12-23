@@ -96,7 +96,7 @@
   padding: var(--yc-space-3) var(--yc-space-4);
   border: 0 none transparent;
   border-radius: var(--yc-radius-card);
-  background: var(--yc-plane-recess);
+  background: var(--yc-plane-sheet);
 }
 
 @media (hover: hover) {

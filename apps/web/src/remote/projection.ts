@@ -344,7 +344,7 @@ export type RemoteMessageView =
       readonly created: number
       readonly completed?: number
       readonly error?: string
-      readonly retry?: { readonly attempt: number; readonly at: number; readonly code: string }
+      readonly retry?: { readonly attempt: number; readonly at: number; readonly code: string; readonly message?: string }
       readonly rating?: ReplyRating
     }
   | { readonly kind: "system"; readonly id: string; readonly text: string; readonly source?: string; readonly metadata?: Readonly<Record<string, unknown>>; readonly created: number; readonly guardrail?: DecisionProvenanceView }
@@ -404,6 +404,8 @@ export type PendingRequestView =
   | {
       readonly kind: "permission"
       readonly id: string
+      readonly sessionID?: string
+      readonly created?: number
       readonly action: string
       readonly resources: readonly string[]
       readonly save?: readonly string[]
@@ -431,6 +433,7 @@ export type PendingRequestView =
       readonly kind: "form"
       readonly id: string
       readonly form: FormView
+      readonly created?: number
       readonly projectEscalation?: ProjectEscalationView
       readonly askedAt: number
     }
@@ -505,7 +508,18 @@ export function autonomyModeParts(autonomy: Pick<SessionAutonomyView, "permissio
   ]
 }
 
+export type StagedRevert = { readonly messageID: string; readonly files: readonly string[] }
+
+export function readStagedRevert(value: unknown): StagedRevert | undefined {
+  if (!isRecord(value) || typeof value.messageID !== "string" || !value.messageID.startsWith("msg_")) return undefined
+  return {
+    messageID: value.messageID,
+    files: Array.isArray(value.files) ? value.files.flatMap((file: unknown) => isRecord(file) && typeof file.file === "string" ? [file.file] : []) : [],
+  }
+}
+
 export type SessionView = {
+  readonly revert?: StagedRevert
   readonly scenarios?: ScenarioIndex
   readonly scope?: "bound" | "standalone"
   readonly prediction?: { readonly sessionID: string; readonly sourceMessageID: string; readonly text: string }
@@ -513,6 +527,7 @@ export type SessionView = {
   readonly title?: string
   readonly agent?: string
   readonly model?: ModelRefView
+  readonly autoModel?: boolean
   readonly generationSpeed?: GenerationSpeedHistoryView
   readonly contextWindow?: ContextWindowView
   readonly contextHistory?: readonly ContextPoint[]
@@ -528,6 +543,7 @@ export type SessionView = {
   readonly lifecycle?: LifecycleState
   readonly skillRevision?: number
   readonly requests: readonly PendingRequestView[]
+  readonly requestsStatus?: "ready" | "error"
   readonly projectEscalations?: Readonly<Record<string, ProjectEscalationView>>
   readonly capturedChanges?: RemoteCapturedChangesPage["data"]
   readonly review?: { readonly status: "ready" | "unsupported" | "error"; readonly items: readonly ReviewItemView[] }
@@ -1244,10 +1260,11 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
     case "session.agent.selected":
       return { ...view, agent: stringField(data.agent) ?? view.agent, updatedAt: now }
     case "session.model.selected": {
-      const selected = readModelRef(data.model)
+      const auto = event.metadata?.["ycoding.automaticModel"] === true
+      const selected = auto ? undefined : readModelRef(data.model)
       const measured = view.contextWindow?.model
       const stale = selected !== undefined && measured !== undefined && (selected.providerID !== measured.providerID || selected.id !== measured.id)
-      return { ...view, model: selected ?? view.model, ...(stale ? { contextWindow: undefined } : {}), updatedAt: now }
+      return { ...view, model: auto ? undefined : selected ?? view.model, autoModel: auto, ...(stale ? { contextWindow: undefined } : {}), updatedAt: now }
     }
     case "session.diagnostics.updated": {
       if (stringField(data.sessionID) !== view.id || !isRecord(data.diagnostics)) return view
@@ -1498,16 +1515,17 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       return replaceMessage(view, { ...reply, rating: readRating(data.rating) })
     }
     case "session.revert.staged":
-      return pushNotice(view, "revert", "Revert staged", now)
+      return { ...pushNotice(view, "revert", "Revert staged", now), revert: readStagedRevert(data.revert) }
     case "session.revert.cleared":
-      return pushNotice(view, "revert", "Revert cleared", now)
+      return { ...pushNotice(view, "revert", "Revert cleared", now), revert: undefined }
     case "session.revert.committed":
       return { ...pushNotice(view, "revert", `Revert committed to ${stringField(data.to) ?? "boundary"}`, now),
-        contextWindow: undefined }
+        revert: undefined, contextWindow: undefined }
     case "permission.asked":
       return pushRequest(view, {
         kind: "permission",
         id: stringField(data.id) ?? "permission",
+        ...requestOrigin(data),
         action: stringField(data.action) ?? "unknown action",
         resources: stringList(data.resources),
         ...permissionSave(data.save),
@@ -1519,6 +1537,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
     case "coordination.request.escalated":
       return attachProjectEscalation(view, data)
     case "permission.replied":
+    case "permission.cancelled":
     case "permission.deferred":
     case "guardrail.deferred":
       return removeRequest(view, stringField(data.requestID))
@@ -1555,7 +1574,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
     case "form.created": {
       const form = readForms([data.form])[0]
       if (form === undefined || form.sessionID !== view.id) return view
-      return pushRequest(view, { kind: "form", id: form.id, form, ...(isRecord(data.form) ? projectEscalationOf(data.form) : {}), askedAt: now })
+      return pushRequest(view, { kind: "form", id: form.id, form, ...(isRecord(data.form) ? { ...projectEscalationOf(data.form), ...requestCreated(data.form) } : {}), askedAt: now })
     }
     case "form.assessed": {
       const assessment = readFormAssessment(data.assessment)
@@ -1859,7 +1878,8 @@ function readAssistantRetry(value: unknown): Extract<RemoteMessageView, { kind: 
   if (!isRecord(value)) return undefined
   const attempt = positiveInteger(value.attempt)
   const at = numberField(value.at)
-  return attempt === undefined || at === undefined || at < 0 ? undefined : { attempt, at, code: readError(value.error)?.code ?? "unknown" }
+  const error = readError(value.error)
+  return attempt === undefined || at === undefined || at < 0 ? undefined : { attempt, at, code: error?.code ?? "unknown", ...(error ? { message: error.message } : {}) }
 }
 
 function applyStatus(view: SessionView, data: Record<string, unknown>, now: number): SessionView {
@@ -2270,7 +2290,7 @@ export function readProjectedMessage(value: unknown): RemoteMessageView | undefi
     return { kind: "notice", id, notice: "agent-switched", text: `Agent: ${stringField(value.agent) ?? "unknown"}`, created }
   }
   if (type === "model-switched") {
-    return { kind: "notice", id, notice: "model-switched", text: `Model: ${modelLabel(readModelRef(value.model)) ?? "unknown"}`, created }
+    return { kind: "notice", id, notice: "model-switched", text: `Model: ${value.model === undefined ? "Auto" : modelLabel(readModelRef(value.model)) ?? "unknown"}`, created }
   }
   if (type === "skill") {
     return { kind: "notice", id, notice: "skill", text: `Skill: ${stringField(value.name) ?? stringField(value.skill) ?? "unknown"}`, created }
@@ -2440,6 +2460,7 @@ export type SessionSnapshot = {
   readonly model?: ModelRefView
   readonly archived?: boolean
   readonly removed?: boolean
+  readonly revert?: StagedRevert
   readonly prediction?: { readonly sessionID: string; readonly sourceMessageID: string; readonly text: string }
   /** Highest durable sequence covered by the snapshot; events at or below it are duplicates. */
   readonly watermark?: number
@@ -2494,10 +2515,12 @@ export function readSnapshot(payload: unknown, verifiedRows?: WeakMap<object, Re
   const contextWindow = readAssistantContext(assistant)
   const contextHistory = boundContextHistory(payload.messages.flatMap((item): ContextPoint[] => {
     if (!isRecord(item) || !isRecord(item.time)) return []
+    if (item.type === "compaction") {
+      const created = numberField(item.time.created)
+      return item.status === "completed" && created !== undefined ? [compactionPoint(created, item)] : []
+    }
     const completed = numberField(item.time.completed)
-    if (completed === undefined) return []
-    if (item.type === "compaction") return item.status === "completed" ? [compactionPoint(completed, item)] : []
-    return item.type === "assistant" ? [contextPoint(completed, readModelRef(item.model), readAssistantContext(item))] : []
+    return item.type === "assistant" && completed !== undefined ? [contextPoint(completed, readModelRef(item.model), readAssistantContext(item))] : []
   }))
   const generationSpeed = readGenerationSpeed(payload.generationSpeed)
   const rawPrediction = isRecord(payload.prediction) ? payload.prediction : undefined
@@ -2510,7 +2533,7 @@ export function readSnapshot(payload: unknown, verifiedRows?: WeakMap<object, Re
   return {
     messages,
     ...(isSessionID(session.id) ? { sessionID: session.id } : {}),
-    ...(validSession ? { scope: session.scope === "standalone" ? "standalone" as const : "bound" as const } : {}),
+    ...(validSession ? { scope: session.scope === "standalone" ? "standalone" as const : "bound" as const, revert: readStagedRevert(session.revert) } : {}),
     ...(watermarkSessionID === undefined ? {} : { watermarkSessionID }),
     ...(payload.before === undefined ? {} : { before: payload.before }),
     ...(headToken !== undefined && allMessages.length === payload.messages.length ? { headToken } : {}),
@@ -2621,6 +2644,7 @@ export function readPermissionRequests(payload: unknown, now: number): readonly 
       {
         kind: "permission" as const,
         id,
+        ...requestOrigin(item),
         action: stringField(item.action) ?? "unknown action",
         resources: stringList(item.resources),
         ...permissionSave(item.save),
@@ -2631,6 +2655,15 @@ export function readPermissionRequests(payload: unknown, now: number): readonly 
       },
     ]
   })
+}
+
+function requestCreated(value: Record<string, unknown>): { readonly created?: number } {
+  return typeof value.created === "number" && Number.isFinite(value.created) ? { created: value.created } : {}
+}
+
+function requestOrigin(value: Record<string, unknown>): { readonly sessionID?: string; readonly created?: number } {
+  const sessionID = stringField(value.sessionID)
+  return { ...(sessionID === undefined ? {} : { sessionID }), ...requestCreated(value) }
 }
 
 function permissionSave(value: unknown): { readonly save?: readonly string[] } {
@@ -2698,7 +2731,7 @@ export function readFormRequests(payload: unknown, now: number): readonly Extrac
   const raw = Array.isArray(payload) ? payload : readDataList(payload)
   return readForms(raw).map((form) => {
     const source = raw.find((item) => isRecord(item) && item.id === form.id)
-    return { kind: "form", id: form.id, form, ...(isRecord(source) ? projectEscalationOf(source) : {}), askedAt: now }
+    return { kind: "form", id: form.id, form, ...(isRecord(source) ? { ...projectEscalationOf(source), ...requestCreated(source) } : {}), askedAt: now }
   })
 }
 
@@ -2753,5 +2786,6 @@ export function guardrailContextAvailable(request: PendingRequestView): boolean 
 
 /** Replaces the request queue with an authoritative list read. */
 export function replaceRequests(view: SessionView, requests: readonly PendingRequestView[]): SessionView {
-  return { ...view, requests: [...requests] }
+  const firstSeen = new Map(view.requests.map((request) => [request.id, request.askedAt]))
+  return { ...view, requests: requests.map((request) => ({ ...request, askedAt: firstSeen.get(request.id) ?? request.askedAt })) }
 }

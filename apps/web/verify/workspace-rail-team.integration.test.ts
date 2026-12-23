@@ -142,7 +142,7 @@ test("owned controls keep the typography floor and expose dismissible keyboard t
 }, 15000)
 
 for (const [name, query, ready] of [
-  ["Projects", "scenario=coordination-projects-1440", ".project-card"],
+  ["Projects", "scenario=coordination-projects-1440", ".project-box"],
   ["Sessions", "scenario=session-list-1440", ".sessions-table"],
   ["Workspaces", "view=workspaces", ".workspaces-page"],
   ["Usage", "scenario=usage-quotas-1440", ".usage-page"],
@@ -212,7 +212,7 @@ test("Sessions sheet preserves complete long session names in non-overlapping ro
   } finally { await page.close() }
 }, 20000)
 
-for (const query of ["account=signedout", "invite"]) test(`auth composition centers its native content without submission for ${query}`, async () => {
+for (const query of ["invite"]) test(`auth composition centers its native content without submission for ${query}`, async () => {
   const page = await browser.openPage()
   try {
     await page.navigate(query === "invite" ? `http://127.0.0.1:${port}/remote/invite#${"A".repeat(43)}` : `http://127.0.0.1:${port}/verify/remote.html?${query}`)
@@ -222,6 +222,21 @@ for (const query of ["account=signedout", "invite"]) test(`auth composition cent
     expect(geometry.offset).toBeLessThanOrEqual(1)
     expect(geometry.overflow).toBe(false)
     expect(geometry.heading).toBe(true)
+  } finally { await page.close() }
+}, 15000)
+
+test("signed-out sign-in places its panel near the top of the content column as v3 does (W106)", async () => {
+  const page = await browser.openPage()
+  try {
+    await page.setViewport(1440, 900)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?account=signedout`)
+    for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.sign-in__panel')`); attempt++) await Bun.sleep(25)
+    await page.evaluate(`document.querySelector('.fixture__banner')?.remove();document.querySelector('.fixture__controls')?.remove()`)
+    const geometry = await page.evaluate(`(()=>{const panel=document.querySelector('.sign-in__panel').getBoundingClientRect(),content=document.querySelector('.sign-in__content'),style=getComputedStyle(content),frame=content.getBoundingClientRect(),left=frame.left+parseFloat(style.paddingLeft),right=frame.left+content.clientWidth-parseFloat(style.paddingRight),heading=document.querySelector('.sign-in__heading').getBoundingClientRect();return{centre:Math.abs((panel.left+panel.right)/2-(left+right)/2),gap:Math.abs(panel.top-heading.bottom-innerHeight*0.06),width:panel.width,overflow:document.documentElement.scrollWidth>innerWidth}})()`, (value: unknown) => { const record = decodeRecord(value); return { centre: decodeNumber(record["centre"]), gap: decodeNumber(record["gap"]), width: decodeNumber(record["width"]), overflow: decodeBoolean(record["overflow"]) } })
+    expect(geometry.centre).toBeLessThanOrEqual(1)
+    expect(geometry.gap).toBeLessThanOrEqual(1)
+    expect(geometry.width).toBeLessThanOrEqual(475)
+    expect(geometry.overflow).toBe(false)
   } finally { await page.close() }
 }, 15000)
 

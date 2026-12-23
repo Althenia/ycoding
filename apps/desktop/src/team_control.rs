@@ -92,7 +92,12 @@ impl Outcome {
     pub fn from_result(result: Result<(), &WorkspaceError>) -> Self {
         match result {
             Ok(()) => Self::Confirmed,
-            Err(error) if matches!(error, WorkspaceError::NotConfirmed(_)) => {
+            Err(error)
+                if matches!(
+                    error,
+                    WorkspaceError::NotConfirmed(_) | WorkspaceError::Reported(_)
+                ) =>
+            {
                 Self::NotConfirmed(error.to_string())
             }
             Err(error) => Self::Failed(error.to_string()),
@@ -392,7 +397,7 @@ impl ShellControls {
                     entry.replacement = replacement;
                 }
             }
-            Err(error @ WorkspaceError::NotConfirmed(_)) => {
+            Err(error @ (WorkspaceError::NotConfirmed(_) | WorkspaceError::Reported(_))) => {
                 entry.phase = Phase::NotConfirmed(error.to_string())
             }
             Err(error) => entry.phase = Phase::Failed(error.to_string()),

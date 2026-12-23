@@ -134,8 +134,8 @@ test("the selected Project starts with outcomes, not execution or member managem
     summary: { id: project.id, name: project.name, revision: project.revision, active: project.active, created: project.created, updated: project.updated, masterSessionID: project.master.sessionID, memberCount: project.members.length, settings: project.settings },
   }])} />)
   const sectionTitles = [...html.matchAll(/<h3\b[^>]*>([^<]+)<\/h3>/g)].map((match) => match[1]?.replaceAll("&amp;", "&"))
-  expect(sectionTitles).toEqual(["Outcome", "Next", "Inbox", "Priorities & blocks", "Responsibilities", "Verified results", "Recorded decisions", "Project context"])
-  expect(html).toContain("Open Master conversation")
+  expect(sectionTitles).toEqual(["Outcome", "Next", "Priorities & blocks", "Responsibilities", "Verified results", "Inbox", "Recorded decisions", "Project context"])
+  expect(html).toContain("Open Master")
   expect(html).toContain('aria-label="Open session Member to review"')
   expect(html).not.toContain("Capacity &amp; activity")
   expect(html).not.toContain('aria-label="Delete session Member"')
@@ -185,7 +185,7 @@ test("Home keeps same-key decisions in their published scopes before and after s
 test("the populated Home preserves server order, sections and reported provenance without making decisions", () => {
   const html = knownHome()
   expect(section(html, "outcome")).toContain("Keep the runtime order")
-  expect(section(html, "next")).toContain("Review the pending requests in Inbox.")
+  expect(section(html, "outcome")).toContain("Review the pending requests in Inbox.")
   expect(section(html, "inbox")).toContain("Approve workspace access")
   expect(section(html, "priorities")).toContain("Still needs review")
   expect(section(html, "priorities")).not.toContain("Watch readiness")
@@ -259,7 +259,7 @@ test("Ledger: Projects uses a two-pane Atelier master-detail workspace with open
   expect(css).toMatch(/@media \(min-width:768px\) \{[^@]*\.projects-shell \{[^}]*grid-template-columns:15\.5rem minmax\(0,1fr\)/)
   expect(css).toMatch(/@media \(min-width:1024px\) \{[^@]*\.projects-shell \{[^}]*grid-template-columns:18\.75rem minmax\(0,1fr\)/)
   expect(css).toMatch(/\.project-card h2 \{[^}]*font-family:var\(--yc-font-serif\)/)
-  expect(home).toContain('class="button button--secondary project-open" aria-label={`Open Master conversation for ${props.project.name}`}')
+  expect(home).toContain('class={`button button--${props.primary ? "primary" : "secondary"} project-open`} aria-label={`Open Master conversation for ${props.project.name}`}')
   expect(home).not.toContain('class="button button--primary project-open"')
 })
 
@@ -357,7 +357,7 @@ test("Screen 83 ProjectHomeView exposes Members, Settings, and Open board shortc
     />
   ))
   const sectionTitles = [...html.matchAll(/<h3\b[^>]*>([^<]+)<\/h3>/g)].map((match) => match[1]?.replaceAll("&amp;", "&"))
-  expect(sectionTitles).toEqual(["Outcome", "Next", "Inbox", "Priorities & blocks", "Responsibilities", "Verified results", "Recorded decisions", "Project context"])
+  expect(sectionTitles).toEqual(["Outcome", "Next", "Priorities & blocks", "Responsibilities", "Verified results", "Inbox", "Recorded decisions", "Project context"])
   expect(html).toContain("Members")
   expect(html).toContain("Settings")
   expect(html).toContain("Open board")
@@ -1197,4 +1197,20 @@ test("Screen 83 ProjectHomeView renders Project context heading and an Inbox jum
   ))
   expect(html).toContain(">Project context</h3>")
   expect(html).toContain(">Inbox</button>")
+})
+
+test("Project Home, members and settings open as focused pages that keep every Project action reachable", () => {
+  const remote = { scope: () => undefined, state: () => ({ notificationFilter: { scope: "all" } }), store: { queryClient: new QueryClient() } } as unknown as ProjectsData["remote"]
+  const data = () => projectData([{ detail: project, name: project.name }] as never, true, undefined, remote)
+  const html = (tab: "home" | "sessions" | "settings") => renderToString(() => <ProjectsPage data={data()} projectID={project.id} initialTab={tab} />)
+  for (const tab of ["home", "sessions", "settings"] as const) {
+    expect(html(tab)).not.toContain("projects-rail")
+    expect(html(tab)).not.toContain('role="tablist"')
+    expect(html(tab)).toContain("All projects")
+    expect(html(tab)).toContain("Execution")
+  }
+  expect(html("home")).toContain("Open Master")
+  expect(html("sessions")).toContain('aria-label="Detach Member"')
+  for (const text of ["Add existing", "New member", "Project Home"]) expect(html("sessions")).toContain(text)
+  for (const text of ["Concurrent members", "Notify", "Project members", "Done", "More project settings"]) expect(html("settings")).toContain(text)
 })

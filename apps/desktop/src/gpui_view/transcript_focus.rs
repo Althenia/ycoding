@@ -330,6 +330,16 @@ pub(super) fn older_history(state: &ui::State, submit: &Rc<dyn Fn(Intent)>) -> V
     rows
 }
 
+fn attachment_again(repeat: usize, control: AnyElement) -> AnyElement {
+    if repeat == 0 {
+        return control;
+    }
+    div()
+        .id(("attachment-again", repeat))
+        .child(control)
+        .into_any_element()
+}
+
 pub(super) fn attachment_controls(
     state: &ui::State,
     message: &ui::Message,
@@ -342,10 +352,13 @@ pub(super) fn attachment_controls(
     let Some(session) = &state.chat.session else {
         return controls;
     };
+    let mut attached = std::collections::HashMap::<&str, usize>::new();
     for part in &message.parts {
         let ui::MessagePart::Attachment { name, digest, .. } = part else {
             continue;
         };
+        let repeat = attached.entry(digest.as_str()).or_default();
+        let first_control = controls.len();
         if !state.attachment.as_ref().is_some_and(|item| item.pending) {
             let label = format!("Save attachment: {}", crate::view::safe_text(name));
             let button_id = format!("save-{}-{digest}", message.id);
@@ -397,6 +410,12 @@ pub(super) fn attachment_controls(
                 );
             }
         }
+        let own = controls.split_off(first_control);
+        controls.extend(
+            own.into_iter()
+                .map(|control| attachment_again(*repeat, control)),
+        );
+        *repeat += 1;
     }
     controls
 }
@@ -2119,6 +2138,71 @@ pub fn gate_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn one_file_attached_twice_keeps_two_save_buttons_apart(cx: &mut gpui::TestAppContext) {
+        struct Fixture;
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                crate::gpui_view::node_log::take();
+                let mut state = ui::State::default();
+                state.chat.session = Some(ui::SessionRow {
+                    id: "ses_a".into(),
+                    title: "Session".into(),
+                    directory: None,
+                    parent_id: None,
+                    origin: None,
+                    activity: 0,
+                    archived: false,
+                    removed: false,
+                    pinned: false,
+                    ordinary: true,
+                    status_known: true,
+                    running: false,
+                    waiting: false,
+                });
+                let attachment = ui::MessagePart::Attachment {
+                    name: "notes.txt".into(),
+                    mime: "text/plain".into(),
+                    digest: "same".into(),
+                    bytes: 4,
+                };
+                let message = ui::Message {
+                    id: "sent".into(),
+                    created: 1,
+                    streaming: false,
+                    author: "You".into(),
+                    text: String::new(),
+                    from_user: true,
+                    delivery: ui::DeliveryStatus::Read,
+                    parts: vec![attachment.clone(), attachment],
+                    rating: None,
+                };
+                let save: Rc<dyn Fn(u64, String, String, String)> = Rc::new(|_, _, _, _| {});
+                let submit: Rc<dyn Fn(Intent)> = Rc::new(|_| {});
+                div().children(attachment_controls(
+                    &state,
+                    &message,
+                    Some(1),
+                    &save,
+                    &submit,
+                    crate::presentation::shell_palette("dark", true),
+                ))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(|_, _| Fixture);
+        cx.run_until_parked();
+        let nodes = crate::gpui_view::node_log::take();
+        let shared = nodes
+            .iter()
+            .filter(|node| node.contains("save-sent-same"))
+            .count();
+        assert_eq!(shared, 2, "{nodes:?}");
+        let distinct: std::collections::HashSet<_> = nodes.iter().collect();
+        assert_eq!(distinct.len(), nodes.len(), "{nodes:?}");
+    }
 
     #[test]
     fn the_jump_chip_shows_only_when_the_reader_is_detached_from_the_live_edge() {

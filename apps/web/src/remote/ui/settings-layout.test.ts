@@ -73,7 +73,7 @@ describe("icon-led Settings sections", () => {
     const tsx = await read("settings.tsx")
     const icons = tsx.slice(tsx.indexOf("const sectionIcons = {"), tsx.indexOf("} as const satisfies"))
     for (const [category, icon] of [["Machine", "monitor"], ["Appearance", "sparkles"], ["Notifications", "bell"], ["Permissions", "shield"], ["App", "monitor"]]) expect(icons).toContain(`${category}: "${icon}"`)
-    expect(tsx).toContain('<Section id="permission-settings" category="Permissions" title="Permissions" hint="Rules you saved with Always allow.">')
+    expect(tsx).toContain('<SettingsRow label="Saved permissions" hint="Rules you saved with Always allow.">')
     expect(tsx).toContain('hint="Notification settings for this browser."')
   })
 
@@ -104,7 +104,6 @@ describe("icon-led Settings sections", () => {
       "app-settings",
       "privacy-mac-grants",
       "privacy-data-settings",
-      "permission-settings",
       "latency-settings",
       "account-settings",
       "device-settings",
@@ -210,7 +209,7 @@ describe("Ledger Settings composition", () => {
     expect(tsx).toContain('<input type="checkbox" role="switch" aria-labelledby="machine-awake-label"')
     expect(rule(css, ".settings__action")).toContain("border-radius: var(--yc-radius-control)")
     expect(css).not.toContain("settings__pill")
-    expect(tsx).toContain('<button type="button" class="settings__action" aria-expanded={open()} aria-controls="permission-settings-rules"')
+    expect(tsx).toContain('<button type="button" class="button preferences__select-action" aria-expanded={open()} aria-controls="permission-settings-rules"')
   })
 })
 
@@ -243,12 +242,12 @@ describe("v3 Settings page W102, W25, and presentation contracts", () => {
     expect(pageTsx).toContain('<SwitchControl')
     expect(pageTsx).toMatch(/label="Sandbox"[\s\S]{0,180}disabled=\{!enabled\(\)\}/)
     const resetGuard = pageTsx.match(/<Show when=\{([^}]+)\}>\s*<button type="button" class="preferences__reset"/)?.[1] ?? ""
-    for (const condition of ["current().id === 49", "current().id === 50", "current().id === 52", "voiceOverview()"]) {
+    for (const condition of ["[49, 50, 51, 52, 54, 57, 58, 59, 60, 61, 62, 63]", "voiceOverview()"]) {
       expect(resetGuard).toContain(condition)
     }
-    for (const id of [49, 50, 52, 56]) {
+    for (const id of [49, 50, 51, 52, 56, 57, 62]) {
       const arm = pageTsx.match(new RegExp(`<Match when=\\{current\\(\\)\\.id === ${id}\\}>((?:(?!<\\/Match>)[\\s\\S])*)<\\/Match>`))?.[1] ?? ""
-      expect(arm, `Match arm ${id} must register reset handler`).toContain("registerReset={(handler) => { pageReset = handler }}")
+      expect(arm, `Match arm ${id} must register reset handler`).toContain("registerReset={registerReset}")
     }
     expect(pageTsx).not.toContain(">Reset shortcuts</button>")
     expect(pageCss).toContain(".preferences__person-avatar")

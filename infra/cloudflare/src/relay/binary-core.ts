@@ -75,6 +75,7 @@ import {
   frameReservation,
   remoteEventTypes,
 } from "../../../../apps/shared/src/remote/index"
+import { noticeAudience } from "../../../../apps/shared/src/remote/index"
 import type { RemoteNotice, RemoteAlertDetail, RemoteQuota } from "../../../../apps/shared/src/remote/index"
 import type { NoticeEvent, NoticeStore } from "./notice-store"
 import type { PushEvent, PushOutcome, QuotaPushEvent } from "../push/send"
@@ -1588,6 +1589,7 @@ export function createRelay(deps: RelayDeps) {
     owner: Peer,
     events: readonly NoticeEvent[],
     detailOf?: (sessionID: string) => RemoteAlertDetail,
+    audienceOf?: (sessionID: string) => ReturnType<typeof addressedTo>,
   ) {
     const appended = deps.notices.append(events)
     const repeated = deps.notices.repeat(
@@ -1611,6 +1613,7 @@ export function createRelay(deps: RelayDeps) {
             deviceID: owner.identity.deviceID,
             noticeID: notice.id,
             ...detail,
+            ...audienceOf?.(notice.sessionID),
           },
           presentation: create(PresentationSchema, {
             kind: { case: "notice", value: { notice: noticeRecord(notice), detail: wireDetail(detail) } },
@@ -1681,6 +1684,7 @@ export function createRelay(deps: RelayDeps) {
               const title = status.details?.items.find((item) => item.sessionId === sessionID)?.title
               return title === undefined ? {} : { title: decodeLossless(title) }
             },
+            (sessionID) => addressedTo(status.details?.items.find((item) => item.sessionId === sessionID)),
           )
         heldInputs.delete(key)
         if (![...forwards].some((entry) => entry.from === peer && entry.ordinal === frame.deliveryOrdinal))
@@ -1725,6 +1729,7 @@ export function createRelay(deps: RelayDeps) {
                 deviceID: peer.identity.deviceID,
                 noticeID: notice.id,
                 ...detail,
+                ...addressedTo(control.value.items.find((item) => item.sessionId === notice.sessionID)),
               },
               presentation: create(PresentationSchema, {
                 kind: { case: "notice", value: { notice: noticeRecord(notice), detail: wireDetail(detail) } },
@@ -3676,6 +3681,9 @@ function attentionNeed(need: AttentionNeed | undefined): RemoteAlertDetail["need
           [AttentionNeed.BLOCKED]: "blocked",
         } as const
       )[need]
+}
+function addressedTo(item: { readonly audience?: { readonly muted: boolean; readonly excludedSubscriptionIds: readonly string[] } } | undefined) {
+  return noticeAudience(item?.audience && { muted: item.audience.muted, excludedSubscriptionIds: [...item.audience.excludedSubscriptionIds] })
 }
 function wireDetail(detail: RemoteAlertDetail) {
   return {

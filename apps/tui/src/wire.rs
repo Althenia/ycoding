@@ -26,6 +26,10 @@ pub(crate) fn encode(value: Value) -> Domain {
     from_json(convert(value))
 }
 
+pub(crate) fn rows(reply: &Value) -> impl Iterator<Item = &Value> {
+    reply["data"].as_array().into_iter().flatten()
+}
+
 pub(crate) fn decode(value: Domain) -> io::Result<Value> {
     fn convert(value: &JsonValue) -> Option<Value> {
         Some(match value {
@@ -171,6 +175,31 @@ pub(crate) fn logical_identifier(raw: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_team_shell_reply_as_the_protocol_carries_it_lists_its_shells() {
+        let name = ycoding_protocol::OPERATIONS
+            .iter()
+            .find(|operation| operation.diagnostic_name == "session.team.shell.list")
+            .unwrap()
+            .result_type
+            .clone();
+        let reply = json!({"truncated":false,"data":[{"id":"sh_child","ownerID":"ses_task_child","command":"sleep 900","status":"running","startedAt":1}]});
+        let bytes = ycoding_protocol::domain_json::encode(
+            &name,
+            &encode(reply),
+            ycoding_protocol::limits::INLINE_BODY_BYTES as usize,
+        )
+        .unwrap();
+        let carried =
+            decode(ycoding_protocol::domain_json::decode(&name, &bytes).unwrap()).unwrap();
+        assert_eq!(
+            rows(&carried)
+                .map(|shell| (shell["id"].as_str(), shell["ownerID"].as_str()))
+                .collect::<Vec<_>>(),
+            [(Some("sh_child"), Some("ses_task_child"))]
+        );
+    }
 
     #[test]
     fn session_read_distinguishes_unavailability_from_invalid_input_and_absence() {

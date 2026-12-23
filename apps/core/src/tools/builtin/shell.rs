@@ -270,6 +270,24 @@ fn signal(result: Option<job::BlockResult>, background: &WaitQueue) {
     }
 }
 
+struct Abandoned {
+    shell: Arc<platform::shell::Shell>,
+    id: Option<Id>,
+}
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        let shell = self.shell.clone();
+        crate::exec::spawn(async move {
+            let _ = shell.remove(&id).await;
+        })
+        .detach();
+    }
+}
+
 pub struct ShellTool {
     pub shell: Arc<platform::shell::Shell>,
     pub configuration: Arc<Configuration>,
@@ -487,6 +505,10 @@ impl ShellTool {
                 .map_err(|_| generic());
         }
 
+        let mut abandoned = Abandoned {
+            shell: self.shell.clone(),
+            id: Some(id.clone()),
+        };
         let background = Arc::new(WaitQueue::new());
         let lease = self.jobs.foreground(&job, background.clone());
         let mut waiting = std::pin::pin!(self.shell.wait(&id).fuse());
@@ -538,11 +560,15 @@ impl ShellTool {
                 }
             }
         };
+        if !matches!(exit, Exit::Cancelled) {
+            abandoned.id = None;
+        }
         match exit {
             Exit::Cancelled => {
                 if self.shell.remove(&id).await.is_err() {
                     let _ = self.shell.retain_until_exit(&id, lease);
                 }
+                abandoned.id = None;
                 Err(Failure::Cancelled)
             }
             Exit::Settled(Err(_)) => {

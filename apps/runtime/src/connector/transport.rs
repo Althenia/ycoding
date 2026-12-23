@@ -1,4 +1,8 @@
-use super::{ConnectionFailure, Control, Credentials, Error, Intent, Peer, State, lock, quota};
+use super::{
+    ConnectionFailure, Control, Credentials, Error, Intent, Peer, State,
+    feeds::{Local, local_fault},
+    lock, quota,
+};
 use crate::dispatch::{
     ReadFailure, SlotPermit, WriteSlots, availability_read_deadline, completion_channels,
     normal_response_headroom, operation_priority, run_mutation, run_read, spawn_read_stream,
@@ -17,10 +21,7 @@ use std::{
 };
 use ycoding_core::exec::{CancellationToken, TaskError, TaskHandle};
 use ycoding_core::ycoding_store::analytics::operations::{self, Metric, Outcome};
-use ycoding_core::{
-    event_feed::{Payload, Scope, Subscriber},
-    ycoding_schema::session,
-};
+use ycoding_core::{event_feed::Payload, ycoding_schema::session};
 use ycoding_moq::tungstenite::client::IntoClientRequest;
 use ycoding_moq::{
     Incoming, Mapping, PublishDoneCode, REQUEST_ERROR_DOES_NOT_EXIST, REQUEST_ERROR_INTERNAL_ERROR,
@@ -572,7 +573,7 @@ const QUOTA_REFRESH: Duration = Duration::from_secs(60);
 
 struct Pacing {
     quota: quota::Quota,
-    feed: Option<Subscriber>,
+    feed: Option<Local>,
     serial: u64,
     wake: Arc<WaitQueue>,
 }
@@ -582,24 +583,25 @@ impl Pacing {
         let Some(core) = environment.services.core.as_ref() else {
             return;
         };
-        if self.feed.is_none() {
-            let wake = self.wake.clone();
-            self.feed = core
-                .events
-                .subscribe_types(Scope::Global, quota::TYPES, move || wake.wake())
-                .ok();
+        let now = Instant::now();
+        let feed = self.feed.get_or_insert_with(|| {
+            Local::new(
+                "quota_feed_overflow",
+                &core.events,
+                quota::TYPES,
+                self.wake.clone(),
+            )
+        });
+        let millis = ids::now_millis().max(0) as u64;
+        if feed.drain(&core.events, now, |item| {
+            self.quota.offer_item(item, millis);
+        }) {
+            self.quota.refresh();
         }
-        let now = ids::now_millis().max(0) as u64;
-        while let Some(feed) = &self.feed {
-            match feed.next() {
-                Ok(Some(item)) => self.quota.offer_item(&item, now),
-                Ok(None) => return,
-                Err(_) => {
-                    tracing::warn!("quota pace subscription overflowed; resubscribing");
-                    self.feed = None;
-                }
-            }
-        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.feed.as_ref().and_then(Local::deadline)
     }
 }
 
@@ -934,7 +936,7 @@ async fn connect(
         })
         .inspect_err(|error| startup_failure(*error, StartupStage::Socket))?;
     if !control.current(intent.generation) {
-        return Err(Error::Transport);
+        return Err(local_fault("intent_changed"));
     }
     let tracks = carrier.mapping() == Mapping::Tracks;
     let mut track_requests = if tracks {
@@ -989,24 +991,22 @@ async fn connect(
         bound_tracks: BTreeMap::new(),
     };
     let wake = tasks.pacing.wake.clone();
-    let notification_wake = wake.clone();
-    let subscriber = core
-        .events
-        .subscribe_types(Scope::Global, notifications::TYPES, move || {
-            notification_wake.wake()
-        })
-        .map_err(|_| Error::Transport)?;
-    let coordination = core
-        .events
-        .subscribe_types(Scope::Global, notifications::COORDINATION_TYPES, {
-            let wake = wake.clone();
-            move || wake.wake()
-        })
-        .map_err(|_| Error::Transport)?;
+    let mut subscriber = Local::new(
+        "notification_feed_overflow",
+        &core.events,
+        notifications::TYPES,
+        wake.clone(),
+    );
+    let mut coordination = Local::new(
+        "coordination_feed_overflow",
+        &core.events,
+        notifications::COORDINATION_TYPES,
+        wake.clone(),
+    );
     let _view_progress = core
         .sessions
         .wake_on_view_progress(Arc::downgrade(&wake))
-        .map_err(|_| Error::Transport)?;
+        .map_err(|_| local_fault("view_progress"))?;
     let mut usage_published = core.usage_published.as_ref().map(watch::Sender::subscribe);
     driver.machine.start(0).map_err(|_| Error::Incompatible)?;
     let (completions, mut results) =
@@ -1027,7 +1027,7 @@ async fn connect(
     let mut renewal: Option<crate::dispatch::Boxed<Result<super::Credential, Error>>> = None;
     loop {
         if !control.current(intent.generation) {
-            return Err(Error::Transport);
+            return Err(local_fault("intent_changed"));
         }
         if !driver.established && Instant::now() >= ready_by {
             return Err(ConnectionFailure::HandshakeTimedOut.into());
@@ -1052,8 +1052,9 @@ async fn connect(
             });
             let woke = std::mem::take(&mut woken) || usage_changed;
             let mut raised = false;
-            while let Some(item) = subscriber.next().map_err(|_| Error::Transport)? {
-                driver.notification_event(&item);
+            let now = Instant::now();
+            let missed = subscriber.drain(&core.events, now, |item| {
+                driver.notification_event(item);
                 if matches!(&item.payload, Payload::Ephemeral(event) if matches!(event.data.name(), "shell.created" | "shell.exited" | "shell.deleted"))
                 {
                     shell_invalidation
@@ -1063,8 +1064,13 @@ async fn connect(
                     event.type_.as_str(),
                     Some("session.created.2" | "session.deleted.2" | "session.updated.1" | "session.archived.2" | "session.unarchived.2")
                 ));
+            });
+            if missed {
+                driver.notification_gap();
+                raised = true;
+                shell_invalidation.get_or_insert_with(Instant::now);
             }
-            while coordination.next().map_err(|_| Error::Transport)?.is_some() {
+            if coordination.drain(&core.events, now, |_| raised = true) {
                 raised = true;
             }
             invalidation_pending |= raised || usage_changed;
@@ -1124,7 +1130,7 @@ async fn connect(
             }
         }
         if !control.current(intent.generation) {
-            return Err(Error::Transport);
+            return Err(local_fault("intent_changed"));
         }
         driver.feed_events()?;
         driver.feed_responses(&dispatcher)?;
@@ -1150,6 +1156,17 @@ async fn connect(
             Some(ready_by)
         };
         if let Some(due) = shell_invalidation {
+            deadline = Some(deadline.map_or(due, |value| value.min(due)));
+        }
+        for due in [
+            subscriber.deadline(),
+            coordination.deadline(),
+            tasks.pacing.deadline(),
+            driver.events.lag_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             deadline = Some(deadline.map_or(due, |value| value.min(due)));
         }
         if let Some(due) = driver.machine.next_deadline() {
@@ -1292,7 +1309,7 @@ async fn connect(
                         credentials.renew_after(current_expires_at),
                     )
                     .await
-                    .map_err(|_| Error::Transport)
+                    .map_err(|_| local_fault("credential_renewal_timeout"))
                     .and_then(|result| result)
                 }));
             }
@@ -1382,7 +1399,7 @@ async fn connect(
             Event::Notification(finished) => driver.notification_finished(finished),
             Event::Completed(result) => {
                 let Ok((done, settled)) = result else {
-                    return Err(Error::Transport);
+                    return Err(local_fault("completion_channel_closed"));
                 };
                 let id = match done {
                     Done::Request(id) => id,
@@ -1412,7 +1429,8 @@ async fn connect(
                     let bytes = match incoming {
                         Incoming::Frame(bytes) => bytes,
                         Incoming::Closed { code: None, .. } => {
-                            tracing::debug!(
+                            tracing::warn!(
+                                cause = "relay_closed_without_code",
                                 established = driver.established,
                                 "remote session ended without a close code"
                             );
@@ -1442,11 +1460,16 @@ async fn connect(
                                 Outcome::Busy,
                                 crate::wire_trace::connection_key(&driver.epoch),
                             );
-                            tracing::debug!(length, "remote frame exceeds the frame cap");
+                            tracing::warn!(
+                                cause = "frame_over_cap",
+                                length,
+                                "remote frame exceeds the frame cap"
+                            );
                             return Err(Error::Incompatible);
                         }
                         Incoming::Failed => {
-                            tracing::debug!(
+                            tracing::warn!(
+                                cause = "carrier_failed",
                                 established = driver.established,
                                 "remote MoQ carrier failed without a close"
                             );
@@ -1506,8 +1529,11 @@ async fn connect(
                                     tracing::warn!(
                                         local_digest = CONTRACT_DIGEST,
                                         peer_digest,
-                                        "Contract digest differs"
+                                        "Contract digest differs; values an older relay cannot read are withheld"
                                     );
+                                    driver.events.older_peer = true;
+                                    driver.dynamic_tracks.older_peer = true;
+                                    driver.notifications.older_peer = true;
                                 }
                                 lifetime.established(
                                     &driver.epoch,
@@ -1872,7 +1898,7 @@ fn pump_outgoing(
         };
         let length = bytes.len() as u64;
         if !control.current(generation) {
-            return Err(Error::Transport);
+            return Err(local_fault("pump_outgoing_failed"));
         }
         let decisions = driver
             .machine
@@ -2156,7 +2182,7 @@ impl Driver {
                         let result = &mut response.result;
                         let descriptor = dispatcher
                             .descriptor(result.operation_id)
-                            .ok_or(Error::Transport)?;
+                            .ok_or_else(|| local_fault("feed_responses_failed"))?;
                         self.forget_deferred(&result.request_id);
                         result.outcome = Some(v5::result::Outcome::Error(
                             crate::Failure::Unavailable(
@@ -2204,7 +2230,7 @@ impl Driver {
         if queued + bulk.body.len() > limits::BULK_MESSAGE_BYTES as usize {
             let descriptor = dispatcher
                 .descriptor(bulk.operation_id)
-                .ok_or(Error::Transport)?;
+                .ok_or_else(|| local_fault("complete_failed"))?;
             tracing::warn!(
                 operation = %descriptor.diagnostic_name,
                 "result refused because queued bulk transfers exceed the message bound"
@@ -2232,7 +2258,10 @@ impl Driver {
 
     fn push_transfer(&mut self, bulk: Bulk) -> Result<(), Error> {
         let id = format!("connector-{}", self.next_transfer);
-        self.next_transfer = self.next_transfer.checked_add(1).ok_or(Error::Transport)?;
+        self.next_transfer = self
+            .next_transfer
+            .checked_add(1)
+            .ok_or_else(|| local_fault("transfer_id_exhausted"))?;
         self.active_transfers
             .insert(id.clone(), (bulk.request_id.clone(), bulk.body.len()));
         self.transfers.push_back(Transfer {

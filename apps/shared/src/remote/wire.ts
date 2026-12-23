@@ -92,6 +92,7 @@ export function prepareRemoteRequest(
         ]
       if (meeting && field.name === "query") return [field.name, {}]
       if (operation === "session.archive" && field.name === "payload") return [field.name, request.input === undefined ? undefined : input]
+      if (operation === "session.permission.list" && field.name === "query") return [field.name, request.input === undefined ? undefined : input]
       if (field.name === "query" || field.name === "payload") return [field.name, input]
       return [field.name, input[field.name]]
     }),

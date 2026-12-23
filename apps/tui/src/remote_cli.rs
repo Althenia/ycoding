@@ -1,3 +1,4 @@
+use crate::account::{DEFAULT_RELAY, code, enrollment, origin, server_failure};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -7,7 +8,6 @@ use std::{
 };
 use ycoding_client::{Client, Scope};
 
-const DEFAULT_RELAY: &str = "https://ycoding.althenia.app";
 const CONNECT_DEADLINE: Duration = Duration::from_secs(60);
 const CONNECT_POLL: Duration = Duration::from_millis(500);
 const SESSION_PAGES: usize = 20;
@@ -294,20 +294,6 @@ async fn machine(client: &Client, operation: &str, request: Value) -> io::Result
     crate::wire::decode(result)
 }
 
-fn origin(text: &str) -> io::Result<String> {
-    let invalid = || {
-        error(format!(
-            "Invalid relay origin: {text}. Use an https origin such as {DEFAULT_RELAY}"
-        ))
-    };
-    let url = url::Url::parse(text.trim()).map_err(|_| invalid())?;
-    let origin = url.origin();
-    if !origin.is_tuple() || !matches!(url.scheme(), "https" | "http") {
-        return Err(invalid());
-    }
-    Ok(origin.ascii_serialization())
-}
-
 fn read_code() -> io::Result<String> {
     let line = if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
         hidden_line("Enrollment code: ")?
@@ -338,35 +324,6 @@ fn hidden_line(prompt: &str) -> io::Result<String> {
     unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &saved) };
     read?;
     Ok(line)
-}
-
-fn code(line: &str) -> io::Result<String> {
-    let code = line.trim().to_ascii_uppercase();
-    if code.is_empty() {
-        return Err(error("An enrollment code is required"));
-    }
-    Ok(code)
-}
-
-fn enrollment(
-    enrollment_id: &str,
-    name: Option<&str>,
-    relay: &str,
-    replace: bool,
-    code: &str,
-) -> io::Result<Value> {
-    let mut payload = json!({
-        "relayOrigin": origin(relay)?,
-        "enrollmentID": enrollment_id.trim(),
-        "code": code,
-    });
-    if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
-        payload["name"] = json!(name);
-    }
-    if replace {
-        payload["replace"] = json!(true);
-    }
-    Ok(json!({ "payload": payload }))
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -480,44 +437,6 @@ fn sessions(items: &[Value]) -> String {
             )
         })
         .collect()
-}
-
-fn server_failure(type_name: &str, value: &Value) -> String {
-    let code = text(value, "code");
-    let described = match (text(value, "_tag"), code) {
-        ("RemoteEnrollmentError", "invalid_origin") => {
-            Some("The relay origin is not a valid https origin.")
-        }
-        ("RemoteEnrollmentError", "invalid_code") => Some(
-            "The enrollment code is invalid. Enter the one-use code exactly as shown, like ABCD-EFGH-JKLM-NPQR-STUV.",
-        ),
-        ("RemoteEnrollmentError", "already_enrolled") => Some(
-            "This machine is already enrolled. Run ycoding remote status, or pass --replace to enroll it again.",
-        ),
-        ("RemoteEnrollmentError", "relay_rejected") => Some(
-            "The relay rejected the enrollment. The code may be expired or already used; create a new enrollment in Settings, Devices.",
-        ),
-        ("RemoteEnrollmentError", "relay_unavailable") => {
-            Some("The relay could not be reached. Check the relay origin and network, then retry.")
-        }
-        ("RemoteEnrollmentError", "key_failed") => Some("The device key could not be generated."),
-        ("RemoteEnrollmentError", "store_failed") => {
-            Some("The device enrollment could not be saved in the YCoding state directory.")
-        }
-        ("RemoteEnrollmentPartialFailure", _) => Some(
-            "The relay enrolled this device but it could not be saved locally. Create a new enrollment and run ycoding remote enroll again with --replace.",
-        ),
-        _ => None,
-    };
-    if let Some(described) = described {
-        return described.into();
-    }
-    message(value)
-        .map(str::to_owned)
-        .unwrap_or_else(|| match text(value, "_tag") {
-            "" => type_name.to_owned(),
-            tag => tag.to_owned(),
-        })
 }
 
 #[cfg(test)]

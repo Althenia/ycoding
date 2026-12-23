@@ -6,7 +6,7 @@ fn canonical_owner_limits_match_the_selected_core_and_meeting_budgets() {
     let meeting = Options::meeting();
     assert_eq!(
         (core.cache_bytes, core.queue_capacity, core.max_snapshots),
-        (128 * 1024 * 1024, 256, 64)
+        (32 * 1024 * 1024, 256, 64)
     );
     assert_eq!(
         (
@@ -22,7 +22,7 @@ fn canonical_owner_limits_match_the_selected_core_and_meeting_budgets() {
             ..core
         },
         Options {
-            cache_bytes: core.cache_bytes + 1,
+            cache_bytes: 128 * 1024 * 1024 + 1,
             ..core
         },
         Options {

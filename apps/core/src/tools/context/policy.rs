@@ -166,6 +166,8 @@ impl LeafPolicy {
             source: Some(identity.source.clone()),
             escalation: None,
             coordination_escalation: None,
+            root_session_id: None,
+            created: None,
         };
         let result = futures_util::select! {
             result = self.permissions.assert_with_review(request, Some(identity.agent.clone()), consume_review,identity.provider).fuse() => Ok(result),

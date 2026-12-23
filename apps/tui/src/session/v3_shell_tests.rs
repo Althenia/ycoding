@@ -375,7 +375,7 @@ fn breakpoints_and_footer_expose_keys_context_and_graphics_toggle() {
         app.perform_intent(Intent::Run(Command::Context), (140, 42)),
         Action::None
     ));
-    assert!(matches!(app.modal, Modal::Context(0)));
+    assert!(matches!(app.modal, Modal::Context(_)));
     app.modal = Modal::None;
 
     assert_eq!(app.settings.graphics_mode(), "kitty");

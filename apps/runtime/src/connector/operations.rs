@@ -54,6 +54,36 @@ pub(crate) async fn authorize(
             .query
             .location
             .is_some(),
+        "vcs.branch" => decode_compatible::<v5::VcsBranchRequest>(&request.payload)
+            .map_err(|_| Failure::Invalid("Invalid branch read".into()))?
+            .query
+            .location
+            .is_some(),
+        "vcs.diff" => decode_compatible::<v5::VcsDiffRequest>(&request.payload)
+            .map_err(|_| Failure::Invalid("Invalid diff read".into()))?
+            .query
+            .location
+            .is_some(),
+        "mcp.list" => decode_compatible::<v5::McpListRequest>(&request.payload)
+            .map_err(|_| Failure::Invalid("Invalid MCP request".into()))?
+            .query
+            .location
+            .is_some(),
+        "mcp.add" => decode_compatible::<v5::McpAddRequest>(&request.payload)
+            .map_err(|_| Failure::Invalid("Invalid MCP request".into()))?
+            .query
+            .location
+            .is_some(),
+        "mcp.connect" => decode_compatible::<v5::McpConnectRequest>(&request.payload)
+            .map_err(|_| Failure::Invalid("Invalid MCP request".into()))?
+            .query
+            .location
+            .is_some(),
+        "mcp.disconnect" => decode_compatible::<v5::McpDisconnectRequest>(&request.payload)
+            .map_err(|_| Failure::Invalid("Invalid MCP request".into()))?
+            .query
+            .location
+            .is_some(),
         "session.create" => {
             let query = decode_compatible::<v5::SessionCreateRequest>(&request.payload)
                 .map_err(|_| Failure::Invalid("Invalid Session creation".into()))?;
@@ -228,6 +258,8 @@ pub(crate) async fn authorize(
             | "session.pending.edit"
             | "session.deleteMessage"
             | "session.regenerate"
+            | "session.revert.stage"
+            | "session.revert.clear"
             | "session.skill"
             | "session.attachment.upload"
             | "session.switchModel"

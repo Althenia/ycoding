@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test"
+import { renderToString } from "solid-js/web"
+import { SharedWorkspaceFrame } from "./shared-workspace"
 import { parseStylesheet, type Rule } from "../../styles/css-rules"
 
 const consentCssPath = new URL("./telemetry-consent.css", import.meta.url)
@@ -20,42 +22,29 @@ function declarationsFor(rules: readonly Rule[], selector: string, condition?: s
   return result
 }
 
-test("telemetry-consent.css preserves consent choice visibility and prevents scroll-container top clipping", async () => {
+test("the consent card takes its own row above the working column, so no turn passes under it", async () => {
   const { source, rules } = await readConsentRules()
   expect(source).not.toMatch(/display\s*:\s*none/)
   expect(source).not.toMatch(/visibility\s*:\s*hidden/)
+  expect(source).not.toMatch(/position\s*:\s*(sticky|fixed|absolute)/)
+  expect(declarationsFor(rules, ".workspace:has(> .telemetry-consent)")["grid-template-rows"]).toBe("auto minmax(0, 1fr)")
 
-  const base = declarationsFor(rules, ".telemetry-consent")
-  expect(base.position).toBe("sticky")
-  expect(base["inset-block-start"]).toBe("0")
-  expect(base.flex).toBe("none")
-  expect(base["box-sizing"]).toBe("border-box")
-  expect(base["min-inline-size"]).toBe("0")
-  expect(base["scroll-margin-block-start"]).toBe("var(--yc-space-4)")
+  const html = renderToString(() => <SharedWorkspaceFrame topBar="top" workspaceLead={<section class="telemetry-consent">card</section>}><div class="workspace__scroll">turns</div></SharedWorkspaceFrame>)
+  expect(html.indexOf("telemetry-consent")).toBeGreaterThan(-1)
+  expect(html.indexOf("telemetry-consent")).toBeLessThan(html.indexOf("<main"))
 
-  const settingsHost = declarationsFor(
-    rules,
-    ".app--settings .workspace__scroll:has(> .telemetry-consent):has(> .route-panel--active > .preferences)",
-  )
-  expect(settingsHost.display).toBe("flex")
-  expect(settingsHost["flex-direction"]).toBe("column")
+  const shell = await Bun.file(new URL("./shell.tsx", import.meta.url)).text()
+  expect(shell).toMatch(/workspaceLead=\{[^\n]*<ConsentNotice \/>/)
+})
 
-  const settingsPanel = declarationsFor(
-    rules,
-    ".app--settings .workspace__scroll:has(> .telemetry-consent) > .route-panel:has(> .preferences)",
-  )
-  expect(settingsPanel.flex).toBe("1 1 0")
-  expect(settingsPanel["block-size"]).toBe("auto")
-  expect(settingsPanel["min-block-size"]).toBe("0")
-
-  const opsHost = declarationsFor(rules, ".workspace__scroll:has(> .telemetry-consent):has(> .op-page)")
-  expect(opsHost.display).toBe("flex")
-  expect(opsHost["flex-direction"]).toBe("column")
-
-  const opsPanel = declarationsFor(rules, ".workspace__scroll:has(> .telemetry-consent) > .op-page")
-  expect(opsPanel.flex).toBe("1 1 0")
-  expect(opsPanel["block-size"]).toBe("auto")
-  expect(opsPanel["min-block-size"]).toBe("0")
+test("Newest prompt has a reserved strip of its own instead of floating over controls", async () => {
+  const board = parseStylesheet("board.css", await Bun.file(new URL("./board.css", import.meta.url)).text()).rules
+  const bar = declarationsFor(board, ".canvas__bar")
+  expect(bar["block-size"]).toBe("var(--yc-control-h-dense)")
+  expect(bar.flex).toBe("none")
+  expect(bar.background).toBe("var(--yc-plane-canvas)")
+  expect(declarationsFor(board, ".canvas > .canvas__bar")["margin-block-end"]).toBeUndefined()
+  expect(declarationsFor(board, ".canvas__bar", "@media (pointer: coarse)")["block-size"]).toBe("var(--yc-hit-min)")
 })
 
 test("telemetry-consent.css keeps narrow-viewport consent actions legible without borders or raw colors", async () => {

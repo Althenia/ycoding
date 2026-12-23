@@ -1,4 +1,5 @@
 import { For, Show, createMemo, type JSX } from "solid-js"
+import { answerProse } from "./intelligent/answer"
 import { useRemote } from "../context"
 import { createRemoteQuery } from "../query"
 import type { AssistantPart, RemoteMessageView } from "../projection"
@@ -15,7 +16,7 @@ function ChildPart(props: { readonly part: () => AssistantPart }): JSX.Element {
   const reasoning = () => { const part = props.part(); return part.kind === "reasoning" ? part.text : undefined }
   const tool = () => { const part = props.part(); return part.kind === "tool" ? part : undefined }
   return <>
-    <Show when={prose()}>{(text) => <Markdown text={text()} />}</Show>
+    <Show when={prose()}>{(text) => <Markdown text={answerProse(text())} />}</Show>
     <Show when={reasoning()}>{(text) => <details class="transcript-reasoning"><summary>Reasoning</summary><Markdown text={text()} /></details>}</Show>
     <Show when={tool()}>{(part) => <details class="transcript-tool"><summary>{part().name} · {part().status}</summary>
       <Show when={part().inputText ?? (part().input ? JSON.stringify(part().input, null, 2) : undefined)}>{(text) => <pre tabindex="0">{text()}</pre>}</Show>

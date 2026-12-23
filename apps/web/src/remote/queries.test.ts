@@ -423,6 +423,36 @@ describe("Projects reads and changes", () => {
     expect(changed).toHaveLength(4)
   })
 
+  test("Restart retries only the Project subagent that did not start, with the same message", async () => {
+    const state = new Map([["ses_a1", "running"], ["ses_b1", "running"]])
+    let answer = false
+    const sent: (Record<string, unknown> | undefined)[] = []
+    const task = (id: string) => ({ sessionID: id, parentID: "ses_lead", description: "Audit", state: state.get(id), revision: 3, time: { created: 10, updated: 11 } })
+    const { queries } = incidents((operation, request) => {
+      if (operation === "coordination.get") return { status: "ok", value: { data: detail } }
+      if (operation === "session.subagent.list") return { status: "ok", value: { data: { data: request?.sessionID === "ses_lead" ? [task("ses_a1"), task("ses_b1")] : [], cursor: {} } } }
+      if (operation === "session.team.shell.list") return { status: "ok", value: { data: [] } }
+      const id = String(request?.input?.childID)
+      if (operation === "session.subagent.cancel") {
+        state.set(id, "cancelled")
+        return { status: "ok", value: { data: task(id) } }
+      }
+      sent.push(request?.input)
+      if (!answer && id === "ses_a1") {
+        state.set(id, "running")
+        return { status: "unknown", error: { code: "outcome_unknown", message: "Socket closed" } }
+      }
+      if (!answer) return { status: "failed", error: { code: "invalid_message", message: "Busy" } }
+      return { status: "ok", value: { data: task(id) } }
+    })
+    expect(await queries.controlProjectTasks(scope, detail.id, 4, "stop")).toEqual({ status: "ok" })
+    expect((await queries.controlProjectTasks(scope, detail.id, 4, "restart")).status).toBe("failed")
+    answer = true
+    expect(await queries.controlProjectTasks(scope, detail.id, 4, "restart")).toEqual({ status: "ok" })
+    expect(sent.map(input => input?.childID)).toEqual(["ses_a1", "ses_b1", "ses_b1"])
+    expect(sent[2]).toEqual(sent[1])
+  })
+
   test("slow subagent reads do not block shell discovery, and a repeated Stop cannot execute twice", async () => {
     const reading = Promise.withResolvers<void>()
     const pending = Promise.withResolvers<RemoteRequestOutcome>()

@@ -1,23 +1,21 @@
 import type { RemoteCapturedChangesPage } from "@ycoding-ai/remote"
-import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, untrack, type JSX } from "solid-js"
 import { CustomSelect } from "../../ui/custom-select"
 import { Modal } from "../../ui/modal"
 import { useRemote } from "../context"
 import { describeOutcome } from "../outcome"
-import { readFsBrowse } from "../queries"
-import type { FileFindResult } from "../catalog"
 import { ArtifactPreview, type PreviewTarget } from "./artifact-preview"
-import { resolveFileReference } from "./transcript-links"
 import { readCapturedChangesPage } from "../projection"
 import { summarizeFileChanges } from "../file-change-diff"
-import { ChangesRestore, type RestoreBoundary } from "./changes-restore"
-import { DiffCompare } from "./diff-compare"
+import { ChangesRestore, type RestoreBoundary, type RestoreOutcome, type StagedRestore } from "./changes-restore"
+import { DiffCompare, type RevisionDiffSource, type RevisionKind } from "./diff-compare"
+import { readBranchHeads, readRevisionDiff } from "./revision-diff"
 import { FileChangeRow } from "./file-change-card"
 import { onScreenEvent } from "./intelligent/screen-events"
 import { promptUnits } from "./prompt-units"
 import type { ReadingRoom } from "./reading-room"
 import { ReviewChangesPanel, type FileReviewMark, type ReviewableChangeFile } from "./review-changes-panel"
-import { WorkspaceFiles, isSafeWorkspacePath } from "./workspace-files"
+import { SessionFiles, createSessionFiles } from "./session-files"
 import "./focus-changes.css"
 
 type Files = RemoteCapturedChangesPage["data"]
@@ -84,6 +82,9 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
   const [preview, setPreview] = createSignal<PreviewTarget>()
   const [filesOpen, setFilesOpen] = createSignal(false)
   const [inspectPath, setInspectPath] = createSignal<string>()
+  const [compared, setCompared] = createSignal<RevisionKind>("captured")
+  const [restoreTurn, setRestoreTurn] = createSignal("")
+  const [reread, setReread] = createSignal(0)
   const [reviewMarks, setReviewMarks] = createSignal<ReadonlyMap<string, FileReviewMark>>(new Map())
   const navRefs = new Map<string, HTMLButtonElement>()
   const sectionRefs = new Map<ChangesSection, HTMLButtonElement>()
@@ -101,6 +102,8 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
     setCopyStatus(undefined)
     setFilesOpen(false)
     setInspectPath(undefined)
+    setCompared("captured")
+    setRestoreTurn("")
     setFull(undefined)
     setReviewMarks(new Map())
     setPreview(undefined)
@@ -130,6 +133,7 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
     if (!sessionID || !current || loading() || state().connection.kind !== "connected" || sessionID !== scopedView()?.id) return
     const fence = remote.store.selectionFence()
     const signal = controller().signal
+    setReread(value => value + 1)
     const seen = new Set<string>()
     const files: Files[number][] = []
     setLoading(true)
@@ -187,19 +191,82 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
       patchHash: computePatchHash(file),
     })),
   )
+  const restorableTurns = createMemo(() => {
+    const placed = new Set((changes() ?? []).map(file => file.placementMessageID))
+    return units().flatMap((unit, index) => unit.promptID && unit.messageIDs.some(id => placed.has(id))
+      ? [{ unit, index, promptID: unit.promptID, label: `Turn ${index + 1}` }]
+      : [])
+  })
+  const restoreTarget = createMemo(() => restorableTurns().find(item => item.unit.id === (restoreTurn() || turn()?.id)) ?? restorableTurns().at(-1))
   const restoreBoundary = createMemo((): RestoreBoundary | undefined => {
     const sessionID = state().activeSessionID
-    const list = files()
-    if (!sessionID || list.length === 0) return undefined
-    const boundaryMessageID = turn()?.messageIDs[0] ?? list[0]!.placementMessageID
+    const target = restoreTarget()
+    if (!sessionID || !target) return undefined
+    const covered = new Set(units().slice(target.index).flatMap(unit => unit.messageIDs))
     return {
       sessionID,
-      messageID: boundaryMessageID,
+      messageID: target.promptID,
       revisionEpoch: scopedView()?.sourceEpoch,
-      label: scopeLabel(),
-      files: list,
+      label: target.label,
+      files: (changes() ?? []).filter(file => covered.has(file.placementMessageID)),
     }
   })
+  const stagedRestore = createMemo((): StagedRestore | undefined => {
+    const revert = scopedView()?.revert
+    if (!revert) return undefined
+    const index = units().findIndex(unit => unit.promptID === revert.messageID)
+    return { messageID: revert.messageID, label: index < 0 ? "an earlier turn" : `Turn ${index + 1}`, files: revert.files }
+  })
+  const connected = createMemo(() => state().connection.kind === "connected")
+  const restoreRefusal = () => {
+    if (!connected()) return "Reconnect to the device to undo or redo changes."
+    if (state().selectedSessionInfo?.id === state().activeSessionID && state().selectedSessionInfo?.parentID) return "Subagent Sessions are read-only."
+    if (scopedView()?.status === "running") return "Wait for the Session to finish before changing its files."
+    return undefined
+  }
+  const changeRevert = async (operation: "session.revert.stage" | "session.revert.clear", input: Record<string, unknown>): Promise<RestoreOutcome> => {
+    const sessionID = state().activeSessionID
+    const current = remote.scope()
+    if (!sessionID || !current || sessionID !== scopedView()?.id) return { status: "error", message: "Connect to the device first." }
+    const outcome = await remote.store.link.request(current, operation, { sessionID, input, timeoutMs: 60_000 })
+    setReread(value => value + 1)
+    if (outcome.status === "ok") return { status: "ok" }
+    if (outcome.status === "unavailable" && outcome.reason !== "not-connected")
+      return { status: "unknown", message: "The result is unknown. Refresh and check the files before trying again." }
+    return { status: "error", message: describeOutcome(outcome, operation === "session.revert.stage" ? "Undo" : "Redo") }
+  }
+  const readComparison = async (kind: "working" | "branch", signal: AbortSignal): Promise<RevisionDiffSource> => {
+    const sessionID = state().activeSessionID
+    const current = remote.scope()
+    if (!sessionID || !current || !connected()) return { status: "unavailable", files: [], reason: "Reconnect to the device to read this diff." }
+    const branch = kind === "branch" ? await remote.store.link.request(current, "vcs.branch", { sessionID, signal }) : undefined
+    if (branch && branch.status !== "ok") return { status: "error", files: [], reason: describeOutcome(branch, "Branch diff") }
+    const heads = branch ? readBranchHeads(branch.value) : undefined
+    if (branch && !heads?.default) return { status: "unavailable", files: [], reason: "This folder has no default branch to compare with." }
+    const result = await remote.store.link.request(current, "vcs.diff", { sessionID, input: { mode: kind, context: 3 }, signal, timeoutMs: 30_000 })
+    if (result.status !== "ok") return { status: "error", files: [], reason: describeOutcome(result, kind === "branch" ? "Branch diff" : "Working diff") }
+    const files = readRevisionDiff(result.value, kind)
+    if (!files) return { status: "error", files: [], reason: "The diff could not be read. Refresh to retry." }
+    return {
+      status: "ready",
+      files,
+      label: heads ? `${heads.current ?? "Detached HEAD"} against ${heads.default}` : "Uncommitted changes",
+    }
+  }
+  const comparison = createMemo(() => {
+    const signal = controller().signal
+    const kind = compared()
+    reread()
+    connected()
+    if (section() !== "compare" || kind === "captured") return undefined
+    const [source, setSource] = createSignal<RevisionDiffSource>({ status: "loading", files: [] })
+    void untrack(() => readComparison(kind, signal)).then(next => { if (!signal.aborted) setSource(next) })
+    return { kind, source }
+  })
+  const comparisonSource = (kind: RevisionKind) => {
+    const read = comparison()
+    return read?.kind === kind ? read.source() : undefined
+  }
   const totals = createMemo(() => summarizeFileChanges(files()))
   const current = createMemo(() => files().find(file => key(file) === selected()) ?? (selected() === "" ? undefined : files()[0]))
   const currentKey = createMemo(() => {
@@ -207,38 +274,9 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
     return active ? key(active) : undefined
   })
   const checks = () => props.room.events().filter(node => node.check && (!turn() || node.unitID === turn()?.id))
-  const fileTarget = createMemo(() => {
-    const deviceID = state().activeDeviceID
-    const sessionID = state().activeSessionID
-    return deviceID && sessionID ? { deviceID, sessionID } : undefined
-  })
-  const sessionDirectory = createMemo(() => {
-    const current = state()
-    if (!current.activeSessionID) return undefined
-    const selected = current.selectedSessionInfo
-    if (selected?.id === current.activeSessionID && selected.directory) return selected.directory
-    return current.sessions?.find(session => session.id === current.activeSessionID)?.directory
-  })
-  const listDirectory = async (folder: string, signal: AbortSignal): Promise<FileFindResult & { readonly truncated?: boolean }> => {
-    const current = remote.scope()
-    const root = sessionDirectory()?.replaceAll("\\", "/").replace(/\/+$/, "")
-    if (!current || !root || (folder && !isSafeWorkspacePath(folder))) return { status: "failed", message: "Session folder unavailable." }
-    const directory = folder ? `${root}/${folder}` : root
-    const fence = remote.store.selectionFence()
-    const outcome = await remote.store.link.request(current, "fs.browse", { input: { directory, includeFiles: true, showHidden: false }, signal, timeoutMs: 10_000 })
-    if (signal.aborted || remote.store.selectionFence() !== fence) return { status: "failed", message: "Session changed while reading the folder." }
-    if (outcome.status !== "ok") return { status: "failed", message: describeOutcome(outcome, "Folder browser") }
-    const listing = readFsBrowse(outcome.value)
-    if (!listing || listing.directory.replaceAll("\\", "/") !== directory) return { status: "failed", message: "The machine returned a different folder. Refresh to retry." }
-    return {
-      status: "ok",
-      files: listing.entries.flatMap(entry => {
-        if (!isSafeWorkspacePath(entry.name) || /[\\/]/.test(entry.name) || entry.path.replaceAll("\\", "/") !== `${directory}/${entry.name}`) return []
-        return [{ path: folder ? `${folder}/${entry.name}` : entry.name, kind: entry.type, uri: entry.path }]
-      }),
-      truncated: listing.truncated,
-    }
-  }
+  const sessionFiles = createSessionFiles()
+  const fileTarget = sessionFiles.target
+  const sessionDirectory = sessionFiles.directory
   onCleanup(onScreenEvent(screen => {
     if (screen === 96) {
       setFull(undefined)
@@ -389,6 +427,10 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
           turnScope={scopeLabel()}
           captured={files()}
           capturedStatus={changes() !== undefined ? "ready" : loading() || state().live?.status === "loading" ? "loading" : "unavailable"}
+          working={comparisonSource("working")}
+          branch={comparisonSource("branch")}
+          defaultRevision={untrack(compared)}
+          onSelectRevision={setCompared}
           defaultLayout={mode() === "Unified" ? "Unified" : "Split"}
           onOpenFile={inspectFileByPath}
           onOpenReview={openReview}
@@ -413,9 +455,17 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
       <Match when={section() === "restore"}>
         <ChangesRestore
           boundary={restoreBoundary()}
-          availability="unavailable"
+          staged={stagedRestore()}
+          availability={restoreRefusal() ? "unavailable" : "available"}
+          unavailableReason={restoreRefusal()}
+          onUndo={boundary => changeRevert("session.revert.stage", { messageID: boundary.messageID, staged: scopedView()?.revert?.messageID ?? "" })}
+          onRedo={staged => changeRevert("session.revert.clear", { staged: staged.messageID })}
           onBack={() => setSection("changes")}
-        />
+        >
+          <Show when={!stagedRestore() && restorableTurns().length > 1}>
+            <CustomSelect label="Undo from" value={restoreTarget()?.unit.id ?? ""} placeholder="Latest turn" options={restorableTurns().map(item => ({ value: item.unit.id, label: item.label })).reverse()} surfaceClass="focus-options" onChange={setRestoreTurn} />
+          </Show>
+        </ChangesRestore>
       </Match>
       <Match when={section() === "changes"}>
         <Show when={files().length > 0}>
@@ -451,25 +501,13 @@ export function FocusChanges(props: { readonly room: ReadingRoom }): JSX.Element
         <details class="focus-workspace-files" open={filesOpen()} onToggle={event => setFilesOpen(event.currentTarget.open)}>
           <summary>Workspace files</summary>
           <Show when={filesOpen() && fileTarget()}>{target => (
-            <WorkspaceFiles
-              deviceID={target().deviceID}
-              sessionID={target().sessionID}
-              connected={state().connection.kind === "connected"}
+            <SessionFiles
+              target={target()}
+              files={sessionFiles}
               focusPath={inspectPath()}
-              sessionDirectory={sessionDirectory()}
-              listDirectory={sessionDirectory() ? listDirectory : undefined}
               onViewChanges={() => setSection("compare")}
-              onOpenArtifact={(path, opener) => setPreview({
-                reference: resolveFileReference({ raw: path, path }, sessionDirectory()),
-                deviceID: target().deviceID,
-                sessionID: target().sessionID,
-                generation: state().generation,
-                opener,
-                changed: files().some(file => file.path === path),
-              })}
-              search={(query) => remote.store.findFiles({ sessionID: target().sessionID }, query, 50)}
-              readFile={(path, signal) => remote.store.loadSessionFile({ deviceID: target().deviceID, sessionID: target().sessionID, path }, signal)}
-              openFile={(path) => remote.store.openSessionHtml({ deviceID: target().deviceID, sessionID: target().sessionID, path })}
+              onPreview={setPreview}
+              changed={(path) => files().some(file => file.path === path)}
             />
           )}</Show>
         </details>

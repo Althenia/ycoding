@@ -67,7 +67,7 @@ test("a primary action reads differently at rest, hover, press and keyboard focu
     expect(rest.translate).toBe("none")
     expect(hover.translate).toBe("0px -1px")
     expect(hover.shadow).not.toBe(rest.shadow)
-    expect(press.scale).toBe("0.97")
+    expect(press.scale).toBe("0.96")
     expect(focus.shadow).not.toBe(rest.shadow)
     expect(focus.shadow).not.toBe(hover.shadow)
     expect((await look(page)).scale).not.toBe("0.97")

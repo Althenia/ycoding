@@ -108,15 +108,16 @@ test("macAccessStatusLabel reflects actual capability state without inventing gr
 })
 
 test("QuickSettings preserves existing controls and exposes scope, preferences, privacy, and honest Mac access links", () => {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
+  const store = createRemoteStore({
+    http: createRemoteHttp(),
+    createTransport: () => { throw new Error("Rendering must not connect") },
+  })
   const html = renderToString(() => (
+    <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}>
     <QuickSettings
       scopeLabel="Release planning"
-      autonomyLabel="Always Ask"
-      autonomyDisabled={false}
-      onToggleAutonomy={() => {}}
-      sandboxLabel="Sandboxed"
-      sandboxDisabled={false}
-      onToggleSandbox={() => {}}
       goalLabel="Off"
       agentLabel="Default agent"
       reasoningLabel="High"
@@ -125,11 +126,18 @@ test("QuickSettings preserves existing controls and exposes scope, preferences, 
       onOpenAgent={() => {}}
       jump={() => {}}
     />
+    </RemoteProvider>
   ))
+  store.dispose()
+  if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+  else Reflect.deleteProperty(globalThis, "window")
   expect(html).toContain("All settings")
   expect(html).toContain("Release planning")
-  expect(html).toContain("Autonomy · Always Ask")
-  expect(html).toContain("Sandbox · Sandboxed")
+  expect(html.match(/role="switch"/g)).toHaveLength(2)
+  expect(html).toContain('aria-label="Autonomy"')
+  expect(html).toContain('aria-label="Sandbox"')
+  expect(html).not.toContain("Session controls")
+  expect(html.indexOf("Workspace defaults")).toBeLessThan(html.indexOf('aria-label="Autonomy"'))
   expect(html).toContain("Goal · Off")
   expect(html).toContain("Default agent")
   expect(html).toContain("Reasoning · High")

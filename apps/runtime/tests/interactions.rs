@@ -54,6 +54,7 @@ fn session_list(session: &str) -> v5::SessionPermissionListRequest {
         params: v5::SessionPermissionListRequestParams {
             session_id: text(session),
         },
+        query: None,
     }
 }
 

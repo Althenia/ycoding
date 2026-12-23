@@ -1,0 +1,34 @@
+.preferences__switch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: none;
+  min-block-size: 36px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.preferences__switch-track {
+  position: relative;
+  display: block;
+  inline-size: 40px;
+  block-size: 23px;
+  border-radius: 14px;
+  background: var(--pref-switch-off, var(--yc-line-divider));
+}
+.preferences__switch-track::after {
+  content: "";
+  position: absolute;
+  inset-block-start: 3px;
+  inset-inline-start: 3px;
+  inline-size: 17px;
+  block-size: 17px;
+  border-radius: 50%;
+  background: #ffffff;
+}
+.preferences__switch[aria-checked="true"] .preferences__switch-track { background: var(--yc-accent-ink); }
+.preferences__switch[aria-checked="true"] .preferences__switch-track::after {
+  background: var(--pref-bg, var(--yc-plane-chrome));
+  transform: translateX(17px);
+}
+.preferences__switch:disabled { opacity: 0.55; }

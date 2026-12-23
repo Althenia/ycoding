@@ -21,6 +21,40 @@ mod workspace_page;
 pub use crate::view::RailFilter;
 pub use crate::view::RequestKey;
 pub(crate) use desk::page_title;
+
+thread_local! {
+    static SPOKEN: std::cell::RefCell<std::collections::HashMap<gpui::SharedString, u32>> =
+        std::cell::RefCell::default();
+}
+
+pub(crate) fn begin_spoken_frame() {
+    SPOKEN.with_borrow_mut(std::collections::HashMap::clear);
+}
+
+fn spoken_id(name: &gpui::SharedString) -> gpui::SharedString {
+    let seen = SPOKEN.with_borrow_mut(|seen| {
+        let count = seen.entry(name.clone()).or_default();
+        *count += 1;
+        *count
+    });
+    format!("spoken-{seen}-{name}").into()
+}
+
+pub(crate) fn spoken(
+    role: Role,
+    name: impl Into<gpui::SharedString>,
+    shown: impl Into<gpui::SharedString>,
+) -> gpui::Stateful<Div> {
+    let name = name.into();
+    let id = spoken_id(&name);
+    #[cfg(test)]
+    spoken_log::record(&id);
+    gpui::div()
+        .id(id)
+        .role(role)
+        .aria_label(name)
+        .child(shown.into())
+}
 pub use transcript_focus::{focus_sheet, gate_decision, live_activity, running_tool};
 pub use transcript_selection::TranscriptUi;
 use transcript_selection::{
@@ -48,6 +82,16 @@ pub(crate) fn frame_motion() -> bool {
 }
 
 pub(crate) trait SceneProbe: ParentElement + Sized {
+    #[cfg(test)]
+    fn node_probe(self) -> Self {
+        self.child(node_log::probe())
+    }
+
+    #[cfg(not(test))]
+    fn node_probe(self) -> Self {
+        self
+    }
+
     fn scene_probe(self, _name: &str) -> Self {
         #[cfg(feature = "visual-fixture")]
         if crate::gpui_host::visual_fixture::probing() {
@@ -211,6 +255,7 @@ fn action_button_with_context(
         .active(move |style| style.bg(rgb(palette.selected)).shadow(Vec::new()))
         .focus_visible(move |style| style.shadow(crate::gpui_host::shell::glow(palette)))
         .child(body)
+        .node_probe()
         .on_a11y_action(gpui::AccessibleAction::Click, move |_, _, cx| {
             a11y(cx);
         })
@@ -513,12 +558,14 @@ fn user_bubble_shell(id: &str, palette: crate::presentation::ShellPalette) -> Di
 pub fn workspace_catalog(
     state: &ui::State,
     submit: Rc<dyn Fn(Intent)>,
+    rail: Option<AnyElement>,
     actions: WorkspaceActions,
     palette: crate::presentation::ShellPalette,
 ) -> AnyElement {
     workspace_page::Catalog {
         state: state.clone(),
         submit,
+        rail,
         actions,
         palette,
     }
@@ -568,7 +615,7 @@ pub fn workspace_rows(
             .into_any_element();
     }
     if state.page == ui::Page::Workspaces {
-        return workspace_catalog(state, submit, WorkspaceActions::default(), palette);
+        return workspace_catalog(state, submit, None, WorkspaceActions::default(), palette);
     }
     if state.page == ui::Page::Projects {
         return project_page::Page {
@@ -2702,6 +2749,47 @@ impl RenderOnce for ReasoningCode {
 }
 
 #[cfg(test)]
+pub(crate) mod spoken_log {
+    thread_local! {
+        static IDS: std::cell::RefCell<Vec<gpui::SharedString>> = std::cell::RefCell::default();
+    }
+
+    pub(crate) fn record(id: &gpui::SharedString) {
+        IDS.with_borrow_mut(|ids| ids.push(id.clone()));
+    }
+
+    pub(crate) fn take() -> Vec<gpui::SharedString> {
+        IDS.take()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod node_log {
+    use gpui::Styled as _;
+
+    thread_local! {
+        static NODES: std::cell::RefCell<Vec<String>> = std::cell::RefCell::default();
+    }
+
+    pub(crate) fn probe() -> impl gpui::IntoElement {
+        gpui::canvas(
+            |_, window, _| {
+                window.with_global_id("node-log".into(), |id, _| {
+                    NODES.with_borrow_mut(|nodes| nodes.push(format!("{:?}", &**id)));
+                });
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    pub(crate) fn take() -> Vec<String> {
+        NODES.take()
+    }
+}
+
+#[cfg(test)]
 mod conversation_layout_tests {
     use super::*;
     use gpui::{Context, MouseButton, TestAppContext, px, size};
@@ -3096,5 +3184,20 @@ mod conversation_layout_tests {
         let disabled_bounds = cx.debug_bounds("disabled-composer-button").unwrap();
         cx.simulate_click(disabled_bounds.center(), Default::default());
         assert_eq!(disabled_count.get(), 0);
+    }
+}
+
+#[cfg(test)]
+mod spoken_tests {
+    use super::*;
+
+    #[test]
+    fn text_repeated_in_one_frame_gets_distinct_ids_that_hold_across_frames() {
+        let name = gpui::SharedString::from("Diff unavailable for this file.");
+        begin_spoken_frame();
+        let first = [spoken_id(&name), spoken_id(&name)];
+        assert_ne!(first[0], first[1]);
+        begin_spoken_frame();
+        assert_eq!([spoken_id(&name), spoken_id(&name)], first);
     }
 }

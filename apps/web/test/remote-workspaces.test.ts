@@ -88,7 +88,7 @@ describe("remote workspace session creation", () => {
       expect(await h.store.createSession({ workspaceID: workspace.id, prompt: { text: "Inspect", files } })).toBe(created.id)
       await waitFor(() => h.relay.requests.some((request) => request.operation === "session.attachment.upload") && h.store.state().upload === undefined)
       const mutation = h.store.state().mutations[0]!
-      expect(mutation).toMatchObject({ sessionID: created.id, state: "sending", input: { files } })
+      expect(mutation).toMatchObject({ sessionID: created.id, state: "failed", detail: "Upload failed", input: { files } })
       expect(h.store.state().mutationToasts ?? []).toEqual([])
       expect(h.store.state().sessionCreation).toBeUndefined()
       expect(h.relay.requests.some((request) => request.operation === "session.prompt")).toBe(false)

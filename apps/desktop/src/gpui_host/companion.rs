@@ -119,6 +119,14 @@ impl PendingOpen {
     }
 }
 
+fn empty_state(text: &'static str) -> gpui::Stateful<gpui::Div> {
+    gpui::div()
+        .id("companion-empty-state")
+        .role(gpui::Role::Status)
+        .aria_label(text)
+        .child(text)
+}
+
 fn is_deferred_open(action: &Action) -> bool {
     matches!(
         action,
@@ -144,12 +152,14 @@ pub(super) struct Panel {
     pub(super) turn: Option<String>,
     pub(super) expanded_child: Option<String>,
     pub(super) selected_source: Option<String>,
+    child_reread_owed: bool,
     pending_child: bool,
     pending_compaction: bool,
     selected_job: Option<String>,
     pub(super) expanded_category: Option<&'static str>,
     pub(super) selected_turn: Option<usize>,
     full: bool,
+    pub(super) page: Option<Tab>,
     tab_menu: bool,
     pub(super) expanded: Vec<&'static str>,
     guardrail_details: Vec<HistoryKey>,
@@ -160,6 +170,7 @@ pub(super) struct Panel {
     context_scroll: ScrollHandle,
     pub(super) usage_dock: Option<usage_dock::State>,
     usage_dock_synced: bool,
+    usage_ranges: usage_dock::Chosen,
     autonomy_draft: Option<(ui::AutonomyModes, ui::AutonomyModes)>,
     pub(super) pending_open: PendingOpen,
     pub preview: Option<(crate::interaction::Owner, crate::interaction::Generation)>,
@@ -190,12 +201,14 @@ impl Panel {
             turn: None,
             expanded_child: None,
             selected_source: None,
+            child_reread_owed: false,
             pending_child: false,
             pending_compaction: false,
             selected_job: None,
             expanded_category: None,
             selected_turn: None,
             full: false,
+            page: None,
             tab_menu: false,
             expanded: Vec::new(),
             guardrail_details: Vec::new(),
@@ -206,6 +219,7 @@ impl Panel {
             context_scroll: ScrollHandle::new(),
             usage_dock: None,
             usage_dock_synced: false,
+            usage_ranges: usage_dock::Chosen::default(),
             autonomy_draft: None,
             pending_open: PendingOpen::default(),
             preview: None,
@@ -271,6 +285,12 @@ impl Desktop {
             && self.companion.state.open
             && self.visible_companion_tab() == Tab::Changes
             && self.companion.full
+    }
+
+    pub(super) fn companion_page(&self) -> bool {
+        self.companion.usage_dock.is_none()
+            && self.companion.state.open
+            && self.companion.page == Some(self.visible_companion_tab())
     }
 
     fn close_usage_dock(&mut self) {
@@ -518,6 +538,17 @@ impl Desktop {
                 .as_ref()
                 .is_none_or(|(current, _)| current != id)
         });
+        let failed = data.child_context.as_ref().is_some_and(|(current, read)| {
+            selected.as_ref() == Some(current) && matches!(read, Read::Failed(_))
+        });
+        let reread = reread_after_reconnect(
+            &mut self.companion.child_reread_owed,
+            matches!(
+                self.state.connection.phase,
+                ui::ConnectionPhase::Ready { .. }
+            ),
+            failed,
+        );
         self.companion.pending_child = false;
         if self.companion.selected_source != selected {
             self.companion.expanded_category = None;
@@ -526,7 +557,9 @@ impl Desktop {
             self.companion.selected_turn = None;
             self.companion.selected_source.clone_from(&selected);
         }
-        if missing && let Some(id) = selected {
+        if (missing || reread)
+            && let Some(id) = selected
+        {
             self.read_companion(Query::ChildContext(id));
         }
     }
@@ -814,7 +847,7 @@ impl Desktop {
                 match dock_action {
                     DockAction::Range(range) => {
                         if let Some(dock) = &mut self.companion.usage_dock {
-                            dock.set_range(range);
+                            dock.set_range(range, &mut self.companion.usage_ranges);
                         }
                         self.write(Intent::Usage(crate::usage::Control::SetLedgerRange(range)));
                         self.read_companion(Query::DockProjects(range));
@@ -1049,6 +1082,11 @@ impl Desktop {
                 }
                 None
             }
+            Action::FullChanges if self.companion_page() => {
+                self.companion.page = None;
+                window.focus(&self.companion.focus, cx);
+                None
+            }
             Action::FullChanges => {
                 self.companion.full = !self.companion.full;
                 if self.companion.reading {
@@ -1196,6 +1234,7 @@ impl Desktop {
             }
         } else if was_open && !open {
             self.companion.full = false;
+            self.companion.page = None;
             if !self.atelier_workspace()
                 && let Some(owner) = self.companion.owner.clone()
             {
@@ -1309,10 +1348,12 @@ impl Desktop {
             }
             Action::OpenUsageScreen(id) => {
                 if let Some(dock) = &mut self.companion.usage_dock {
-                    if !dock.apply_screen(id) {
+                    if !dock.apply_screen(id, self.companion.usage_ranges) {
                         return;
                     }
-                } else if let Some(dock) = usage_dock::State::for_screen(id) {
+                } else if let Some(dock) =
+                    usage_dock::State::for_screen(id, self.companion.usage_ranges)
+                {
                     self.companion.usage_dock = Some(dock);
                 } else {
                     return;
@@ -1521,7 +1562,9 @@ impl Desktop {
                     Tab::Changes => "companion-changes-empty",
                     Tab::Context => "companion-context-empty",
                 };
-                column().scene_probe(empty_probe).child(tab.new_chat_text())
+                column()
+                    .scene_probe(empty_probe)
+                    .child(empty_state(tab.new_chat_text()))
             }
         } else if self.companion.owner.is_none() && data.is_none() {
             column().child(status(
@@ -1545,6 +1588,44 @@ impl Desktop {
                 }
                 Tab::Context => self.companion_context(data, palette, goal_field),
             }
+        };
+        let content = if self.companion_page() {
+            let title = match tab {
+                Tab::Activity | Tab::Running => "Notifications inbox",
+                Tab::Review => "Team review",
+                Tab::Changes | Tab::Context => "Files & results",
+            };
+            column()
+                .w_full()
+                .max_w(px(860.))
+                .mx_auto()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .id("companion-page-title")
+                                .role(Role::Heading)
+                                .aria_label(title)
+                                .text_size(px(28.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.ink))
+                                .child(title),
+                        )
+                        .child(self.button(
+                            "companion-page-dock",
+                            "Show in side panel",
+                            None,
+                            super::Action::Companion(Action::FullChanges),
+                        )),
+                )
+                .child(content)
+        } else {
+            content
         };
         let sender = self.sender.clone();
         let system = window.text_system().clone();
@@ -2668,7 +2749,9 @@ impl Desktop {
                 });
             }
             for file in files {
-                body = body.child(self.compact_change_row(
+                body = body.child(compact_change_row(
+                    &self.sender,
+                    self.companion.path.as_deref(),
                     display,
                     &file.path,
                     &file.patch,
@@ -2697,96 +2780,13 @@ impl Desktop {
         if origins.groups.is_empty() {
             return body.child("No file changes yet.");
         }
-        for group in &origins.groups {
-            if group.files.is_empty() {
-                body = body.child(self.compact_change_row(
-                    display,
-                    &group.path,
-                    "",
-                    Some((group.additions, group.deletions)),
-                ));
-            }
-            for file in &group.files {
-                let patch = file.patch.as_deref();
-                body = body.child(self.compact_change_row(
-                    display,
-                    &file.path,
-                    patch.unwrap_or_default(),
-                    patch.map(crate::atelier::count_patch),
-                ));
-            }
-        }
-        body
-    }
-
-    fn compact_change_row(
-        &self,
-        display: PatchDisplay,
-        path: &str,
-        patch: &str,
-        counts: Option<(u64, u64)>,
-    ) -> Div {
-        let palette = display.palette;
-        let open = self.companion.path.as_deref() == Some(path);
-        let sender = self.sender.clone();
-        let selection = (!open).then(|| path.to_owned());
-        let mut name = view::safe_text(path);
-        let mut line = div()
-            .flex()
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(rgb(palette.secondary_ink))
-                    .child(if open { "⌄" } else { "›" }),
-            )
-            .child(div().flex_1().min_w_0().child(name.clone()));
-        if let Some((added, removed)) = counts {
-            name.push_str(&format!(" · +{added} −{removed}"));
-            line = line.child(
-                shell::mono()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .text_size(px(12.))
-                    .child(
-                        div()
-                            .text_color(rgb(palette.success_ink))
-                            .child(format!("+{added}")),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(palette.danger_ink))
-                            .child(format!("−{removed}")),
-                    ),
-            );
-        }
-        let button = gpui_view::action_button_with_body(
-            format!("companion-file-{path}"),
-            line,
-            name,
-            None,
-            Rc::new(move || {
-                let _ = sender.try_send(super::Action::Companion(Action::File(selection.clone())));
-            }),
+        captured_change_rows(
+            body,
+            &origins.groups,
+            self.companion.path.as_deref(),
+            &self.sender,
+            display,
         )
-        .bg(rgb(palette.sheet))
-        .aria_expanded(open)
-        .min_w_0()
-        .px_0()
-        .py_2()
-        .rounded_none()
-        .hover(move |style| crate::gpui_host::shell::raise(style, palette));
-        column()
-            .gap_0()
-            .border_t_1()
-            .border_color(rgb(palette.subtle))
-            .child(button)
-            .when(open, |body| {
-                body.child(display_patch(path, patch, display).scene_probe("reading-patch"))
-            })
     }
 
     fn companion_context(
@@ -2995,7 +2995,20 @@ impl Desktop {
                     body.child(context_metric("Session cost", &cost, palette))
                         .child(step_cache_rows(context.cache.as_ref(), palette))
                 }
-                Some((_, Read::Failed(error))) => body.child(status(&view::safe_text(error), true)),
+                Some((_, Read::Failed(error))) => {
+                    body.child(status(&view::safe_text(error), true)).child(
+                        shell::text_action(
+                            self.companion_button(
+                                format!("companion-context-retry-{}", child.session_id),
+                                "Retry",
+                                None,
+                                Action::Read(Query::ChildContext(child.session_id.clone())),
+                            ),
+                            palette,
+                        )
+                        .px_0(),
+                    )
+                }
                 _ => body.child(status("Reading agent context…", false)),
             };
         }
@@ -3560,15 +3573,15 @@ impl Desktop {
                     .gap_x_2()
                     .py_1()
                     .text_color(rgb(palette.secondary_ink))
-                    .child(panels::caps("Task", palette).flex_1())
+                    .child(panels::caps_label("Task", palette).flex_1())
                     .child(
-                        panels::caps("Cost", palette)
+                        panels::caps_label("Cost", palette)
                             .flex_none()
                             .w(px(72.))
                             .text_right(),
                     )
                     .child(
-                        panels::caps("Status", palette)
+                        panels::caps_label("Status", palette)
                             .flex_none()
                             .w(px(88.))
                             .text_right(),
@@ -3858,7 +3871,7 @@ fn context_heading(label: &str, palette: presentation::ShellPalette) -> gpui::St
         .role(Role::Heading)
         .aria_label(label.to_owned())
         .pb_1()
-        .child(panels::caps(label, palette))
+        .child(panels::caps_label(label, palette))
 }
 
 fn usage_rows(
@@ -5465,6 +5478,109 @@ fn surface(
         .child(body)
 }
 
+fn captured_change_rows(
+    body: Div,
+    groups: &[crate::captured_origin::Group],
+    open_path: Option<&str>,
+    sender: &Sender<super::Action>,
+    display: PatchDisplay,
+) -> Div {
+    let row = |path: &str, patch: &str, counts| {
+        compact_change_row(sender, open_path, display, path, patch, counts)
+    };
+    let row = &row;
+    let rows = groups.iter().flat_map(|group| {
+        let summary = group
+            .files
+            .is_empty()
+            .then(|| row(&group.path, "", Some((group.additions, group.deletions))));
+        let files = group.files.iter().map(move |file| {
+            let patch = file.patch.as_deref();
+            row(
+                &file.path,
+                patch.unwrap_or_default(),
+                patch.map(crate::atelier::count_patch),
+            )
+        });
+        summary.into_iter().chain(files)
+    });
+    body.children(
+        rows.enumerate()
+            .map(|(index, row)| row.id(("captured-row", index))),
+    )
+}
+
+fn compact_change_row(
+    sender: &Sender<super::Action>,
+    open_path: Option<&str>,
+    display: PatchDisplay,
+    path: &str,
+    patch: &str,
+    counts: Option<(u64, u64)>,
+) -> Div {
+    let palette = display.palette;
+    let open = open_path == Some(path);
+    let sender = sender.clone();
+    let selection = (!open).then(|| path.to_owned());
+    let mut name = view::safe_text(path);
+    let mut line = div()
+        .flex()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .child(
+            div()
+                .flex_none()
+                .text_color(rgb(palette.secondary_ink))
+                .child(if open { "⌄" } else { "›" }),
+        )
+        .child(div().flex_1().min_w_0().child(name.clone()));
+    if let Some((added, removed)) = counts {
+        name.push_str(&format!(" · +{added} −{removed}"));
+        line = line.child(
+            shell::mono()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .text_size(px(12.))
+                .child(
+                    div()
+                        .text_color(rgb(palette.success_ink))
+                        .child(format!("+{added}")),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(palette.danger_ink))
+                        .child(format!("−{removed}")),
+                ),
+        );
+    }
+    let button = gpui_view::action_button_with_body(
+        format!("companion-file-{path}"),
+        line,
+        name,
+        None,
+        Rc::new(move || {
+            let _ = sender.try_send(super::Action::Companion(Action::File(selection.clone())));
+        }),
+    )
+    .bg(rgb(palette.sheet))
+    .aria_expanded(open)
+    .min_w_0()
+    .px_0()
+    .py_2()
+    .rounded_none()
+    .hover(move |style| crate::gpui_host::shell::raise(style, palette));
+    column()
+        .gap_0()
+        .border_t_1()
+        .border_color(rgb(palette.subtle))
+        .child(button)
+        .when(open, |body| {
+            body.child(display_patch(path, patch, display).scene_probe("reading-patch"))
+        })
+}
+
 fn full_patch_region(
     scroll: &ScrollHandle,
     groups: impl IntoIterator<Item = Div>,
@@ -5839,6 +5955,14 @@ fn captured_patch(path: &str, patch: &str, wrap: bool) -> gpui::Stateful<Div> {
 }
 
 #[track_caller]
+fn reread_after_reconnect(owed: &mut bool, online: bool, failed: bool) -> bool {
+    if !online {
+        *owed = true;
+        return false;
+    }
+    failed && std::mem::take(owed)
+}
+
 fn status(value: &str, error: bool) -> gpui::Stateful<Div> {
     div()
         .id(std::panic::Location::caller())
@@ -5909,6 +6033,67 @@ fn apply_context_screen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn a_file_changed_in_two_turns_keeps_two_captured_rows_apart(cx: &mut gpui::TestAppContext) {
+        struct Fixture(Sender<super::super::Action>);
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                crate::gpui_view::node_log::take();
+                let groups = ["turn-1", "turn-2"].map(|message| crate::captured_origin::Group {
+                    message: message.into(),
+                    path: "src/lib.rs".into(),
+                    status: "modified".into(),
+                    additions: 1,
+                    deletions: 0,
+                    files: vec![crate::captured_origin::File {
+                        path: "src/lib.rs".into(),
+                        patch: None,
+                    }],
+                });
+                let display = PatchDisplay {
+                    view: presentation::DiffView::Unified,
+                    wrap: true,
+                    available: 600.,
+                    palette: presentation::shell_palette("dark", true),
+                };
+                captured_change_rows(div(), &groups, None, &self.0, display)
+            }
+        }
+
+        let (sender, _actions) = async_channel::unbounded();
+        let (_, cx) = cx.add_window_view(move |_, _| Fixture(sender));
+        cx.run_until_parked();
+        let nodes = crate::gpui_view::node_log::take();
+        let shared = nodes
+            .iter()
+            .filter(|node| node.contains("companion-file-src/lib.rs"))
+            .count();
+        assert_eq!(shared, 2, "{nodes:?}");
+        let distinct: std::collections::HashSet<_> = nodes.iter().collect();
+        assert_eq!(distinct.len(), nodes.len(), "{nodes:?}");
+    }
+
+    #[test]
+    fn a_failed_child_read_is_read_again_once_after_the_machine_reconnects() {
+        let mut owed = false;
+        assert!(!reread_after_reconnect(&mut owed, true, true));
+        assert!(!reread_after_reconnect(&mut owed, false, true));
+        assert!(!reread_after_reconnect(&mut owed, true, false));
+        assert!(reread_after_reconnect(&mut owed, true, true));
+        assert!(!reread_after_reconnect(&mut owed, true, true));
+    }
+
+    #[test]
+    fn a_companion_without_a_session_exposes_its_empty_state_to_accessibility() {
+        assert_eq!(
+            empty_state("Activity is available after a Session starts.")
+                .into_element()
+                .a11y_role(),
+            Some(gpui::Role::Status)
+        );
+    }
 
     #[test]
     fn review_waiting_age_uses_the_request_clock_without_inventing_missing_times() {

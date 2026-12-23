@@ -56,7 +56,7 @@ impl Service {
         cancellation: &Cancellation,
     ) -> Result<(), String> {
         let agents = self.agents.snapshot();
-        if session.parent_id.is_some() {
+        if session.parent_id.is_some() || !super::lifecycle::untitled(&session.title) {
             return Ok(());
         }
         let prefix = rename_prefix(&session.id);

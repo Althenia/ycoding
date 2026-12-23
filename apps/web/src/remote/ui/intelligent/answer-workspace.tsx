@@ -113,7 +113,7 @@ export function GroupWorkspace(props: { readonly answer: WorkingAnswer; readonly
       <section class="prompt-view__lane prompt-view__lane--chat" data-lane="chat" aria-label="Conversation">
         <header class="prompt-view__lane-head"><span>Conversation</span></header>
         <Show when={props.answer.prompt}>{prompt => <p class="prompt-view__user" data-workspace-prompt>{prompt()}</p>}</Show>
-        <div class="prompt-view__assistant" data-workspace-prose>{answerProse(props.answer.text)}</div>
+        <div class="prompt-view__assistant" data-workspace-prose>{answerProse(props.answer.text, true)}</div>
         <p class="prompt-view__hint">Ask a follow-up below. The answer in the middle updates in place.</p>
       </section>
       <section class="prompt-view__lane prompt-view__lane--result" data-lane="result" aria-label="Working result">

@@ -239,6 +239,8 @@ pub async fn authorize(
         source: Some(call.source.clone()),
         escalation: None,
         coordination_escalation: None,
+        root_session_id: None,
+        created: None,
     };
     permissions
         .assert(request, Some(call.agent.clone()))

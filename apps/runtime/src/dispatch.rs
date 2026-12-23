@@ -657,6 +657,40 @@ impl Invocation {
             .await
     }
 
+    pub(crate) async fn default_location_info_async(
+        &self,
+    ) -> Result<ycoding_core::ycoding_schema::location::Info, Failure> {
+        let (directory, workspace) = self.default_location()?;
+        self.core()?
+            .locations
+            .info_async(&directory, workspace.as_ref())
+            .await
+    }
+
+    fn default_location(&self) -> Result<(LosslessString, Option<LosslessString>), Failure> {
+        if let Some(location) = &self.core()?.platform_default_location {
+            return Ok((
+                location.directory.as_lossless().clone(),
+                location
+                    .workspace_id
+                    .as_ref()
+                    .map(|id| id.as_lossless().clone()),
+            ));
+        }
+        let unavailable = || Failure::Unavailable("Default machine placement unavailable".into());
+        let mut directory = std::env::current_dir().map_err(|_| unavailable())?;
+        if directory.parent().is_none() {
+            directory = self
+                .core()?
+                .roots
+                .as_ref()
+                .ok_or_else(unavailable)?
+                .data
+                .clone();
+        }
+        Ok((directory.to_str().ok_or_else(unavailable)?.into(), None))
+    }
+
     pub(crate) async fn usage_location(
         &self,
         requested: Option<&v5::LocationQueryLocation>,
@@ -695,24 +729,7 @@ impl Invocation {
                 )
             }
             Some(v5::scope::Target::Machine(_)) => {
-                let (directory, workspace) = if let Some(location) = &core.platform_default_location
-                {
-                    (
-                        location.directory.as_lossless().clone(),
-                        location
-                            .workspace_id
-                            .as_ref()
-                            .map(|id| id.as_lossless().clone()),
-                    )
-                } else {
-                    let directory = std::env::current_dir().map_err(|_| {
-                        Failure::Unavailable("Default machine placement unavailable".into())
-                    })?;
-                    let directory = directory.to_str().ok_or_else(|| {
-                        Failure::Unavailable("Default machine placement unavailable".into())
-                    })?;
-                    (directory.into(), None)
-                };
+                let (directory, workspace) = self.default_location()?;
                 if let Some(requested) = requested {
                     let requested_directory = requested
                         .directory

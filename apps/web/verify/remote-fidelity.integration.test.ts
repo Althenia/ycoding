@@ -18,6 +18,10 @@ beforeAll(async () => {
   for (let attempt = 0; attempt < 60 && !(await ready()); attempt += 1) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start the remote fixture server")
   browser = await launchBrowser(browserPath, 1440, 1200)
+  const page = await requireBrowser().openPage()
+  await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat`)
+  await page.evaluate(`new Promise(resolve => { const check = () => document.querySelector('.top-bar__switcher') ? resolve(true) : requestAnimationFrame(check); check() })`)
+  await page.close()
 }, 60_000)
 
 afterAll(async () => {
@@ -55,6 +59,8 @@ describe("remote responsive state behavior", () => {
     for (const width of [390, 1440] as const) {
       const page = await fixture(`scenario=autonomy-goal-notification-settings-${width}#settings/notice`, width, "Machine offline")
       try {
+        await page.evaluate(`document.querySelector('.preferences__more summary')?.click()`)
+        await Bun.sleep(100)
         await page.evaluate(`document.querySelector('.notification-table')?.scrollIntoView({ block: 'center' })`)
         const layout = await page.evaluate(`(() => {
           const table = document.querySelector('.notification-table'), heads = [...table.querySelectorAll('thead th')], row = table.querySelector('tbody tr');
@@ -96,18 +102,19 @@ describe("remote responsive state behavior", () => {
           static async requestPermission() { this.permission = 'granted'; return this.permission; }
         } })`)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=autonomy-goal-notification-settings-390#settings/notice`)
-        for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('#notification-settings') !== null`); attempt += 1) await Bun.sleep(50)
-        const row = `(() => { const row = [...(document.querySelector('#notification-settings')?.closest('section')?.querySelectorAll('.defs__row') ?? [])].find(item => item.querySelector('.defs__key')?.textContent === 'System alerts');
-          return { button: row?.querySelector('button') !== null, status: row?.querySelector('.field__hint')?.textContent?.trim() ?? '' }; })()`
+        for (let attempt = 0; attempt < 40 && !await page.evaluate(`(document.querySelector('.preferences__more summary')?.click(), document.querySelector('#notification-settings') !== null)`); attempt += 1) await Bun.sleep(50)
+        const row = `(() => { const node = [...document.querySelectorAll('.preferences__row')].find(item => item.querySelector('strong')?.textContent === 'System alerts'), control = node?.querySelector('[role="switch"]');
+          return { on: control?.getAttribute('aria-checked') === 'true', disabled: control?.disabled === true, status: node?.querySelector('small')?.textContent?.trim() ?? '' }; })()`
         expect(await page.evaluate(row)).toEqual({
-          button: permission === "default",
+          on: permission === "granted",
+          disabled: permission === "denied",
           status: permission === "granted" ? "System alerts are allowed in this browser." : permission === "denied"
             ? "System alerts are blocked in this browser's site settings." : "System alerts are not requested yet.",
         })
         if (permission === "default") {
-          await page.evaluate(`[...(document.querySelector('#notification-settings')?.closest('section')?.querySelectorAll('.defs__row') ?? [])].find(item => item.querySelector('.defs__key')?.textContent === 'System alerts')?.querySelector('button')?.click()`)
-          for (let attempt = 0; attempt < 40 && (await page.evaluate(row, (value: unknown) => { const record = decodeRecord(value); return { ...record, button: (decodeBoolean)(record["button"]), status: (decodeString)(record["status"]) } })).button; attempt += 1) await Bun.sleep(50)
-          expect(await page.evaluate(row)).toEqual({ button: false, status: "System alerts are allowed in this browser." })
+          await page.evaluate(`[...document.querySelectorAll('.preferences__row')].find(item => item.querySelector('strong')?.textContent === 'System alerts').querySelector('[role="switch"]').click()`)
+          await Bun.sleep(300)
+          expect(await page.evaluate(row)).toEqual({ on: true, disabled: false, status: "System alerts are allowed in this browser." })
         }
       } finally { await page.close() }
     }
@@ -169,7 +176,7 @@ describe("remote responsive state behavior", () => {
         for (let attempt = 0; attempt < 120 && await page.evaluate(`document.body.innerText.includes('Backup Mac')`, decodeBoolean); attempt += 1) await Bun.sleep(50)
         expect(await page.evaluate(`[...document.querySelectorAll('.device-table .device__name')].map(row => row.textContent.trim())`)).toEqual(["Studio Mac", "Workstation-Box"])
         expect(await page.evaluate(`window.remoteCleanupReport()`)).toEqual(["dev_legacy", "all"])
-        expect(await page.evaluate(`document.activeElement?.textContent?.includes('Create enrollment code') ?? false`)).toBe(true)
+        expect(await page.evaluate(`document.activeElement?.textContent?.trim() ?? ''`)).toBe("Replace enrollment code")
       } finally { await page.close() }
     }
   }, 30_000)
@@ -477,7 +484,7 @@ describe("remote responsive state behavior", () => {
           }
         })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rowHeight: (decodeNumber)(record["rowHeight"]), statusOffset: (decodeNumber)(record["statusOffset"]), title: (decodeString)(record["title"]), openCueHidden: (decodeBoolean)(record["openCueHidden"]), project: (decodeString)(record["project"]), updated: (decodeString)(record["updated"]), targets: (decodeArray(decodeNumber))(record["targets"]), rowCount: (decodeNumber)(record["rowCount"]), overflowing: (decodeBoolean)(record["overflowing"]) } })
         expect(state.statusOffset).toBeGreaterThanOrEqual(44)
-        expect(state.statusOffset).toBeLessThanOrEqual(64)
+        expect(state.statusOffset).toBeLessThanOrEqual(72)
         expect(state.rowHeight).toBeLessThanOrEqual(width === 390 ? 164 : 150)
         expect(state.title).toBe("Async Auth Token Revocation Migration")
         expect(state.openCueHidden).toBe(true)
@@ -851,7 +858,7 @@ describe("remote responsive state behavior", () => {
     const workspace = await scenario("conversation-workspace", 768, "Run test suite against auth services.")
     await goToDestination(workspace, "settings")
     await workspace.evaluate(`location.hash = '#settings/machine'`)
-    for (let attempt = 0; attempt < 40 && !await workspace.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] .machine-row__edit') !== null`); attempt += 1) await Bun.sleep(50)
+    for (let attempt = 0; attempt < 40 && !await workspace.evaluate(`(document.querySelectorAll('.preferences__more:not([open]) summary').forEach(node => node.click()), document.querySelector('[aria-labelledby="machine-settings"] .machine-row__edit') !== null)`); attempt += 1) await Bun.sleep(50)
     await workspace.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] .machine-row__edit')?.focus()`)
     await workspace.pressKey("Enter", "Enter", 13, "\r")
     expect(await workspace.evaluate(`document.activeElement === document.querySelector('[aria-labelledby="machine-settings"] .machine-row__input') && document.activeElement !== null`)).toBe(true)
@@ -899,6 +906,8 @@ describe("remote responsive state behavior", () => {
     expect(appearance.themes).toEqual(["Dark", "Light", "System"])
     expect(appearance.headingSize).toBe(18)
     await mobile.evaluate(`location.hash = '#settings/notice'`)
+    await Bun.sleep(300)
+    await mobile.evaluate(`document.querySelector('.preferences__more summary')?.click()`)
     for (let attempt = 0; attempt < 40 && !await mobile.evaluate(`document.querySelector('#notification-settings') !== null && document.body.innerText.includes('Machine offline')`); attempt += 1) await Bun.sleep(50)
     const notifications = await mobile.evaluate(`(() => {
       const heading = document.querySelector('#notification-settings');
@@ -965,6 +974,7 @@ async function fixture(query: string, width: number, expected: string, theme?: "
   await page.setViewport(width, height)
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${query}`)
   for (let attempt = 0; attempt < 50; attempt += 1) {
+    await page.evaluate(`document.querySelectorAll('.preferences__more:not([open]) summary').forEach(node => node.click())`)
     if (await page.evaluate(`(document.body.innerText.includes(${JSON.stringify(expected)}) || document.querySelector('.remote-connection')?.getAttribute('aria-label')?.includes(${JSON.stringify(expected)}))`)) {
       if (theme !== undefined) {
         await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)

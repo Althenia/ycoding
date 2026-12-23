@@ -249,7 +249,10 @@ export function CommandPalette(props: {
       case "refreshInteraction": remote.store.refreshInteraction(); return
       case "skill": void remote.store.activateSkill(intent.skill); return
       case "draft": props.handlers.draft(intent.text); return
-      case "go": props.handlers.go(intent.view); return
+      case "go":
+        props.handlers.go(intent.view)
+        requestAnimationFrame(() => { if (document.activeElement === document.body) fallbackOpener().focus({ preventScroll: true }) })
+        return
       case "openSession": props.handlers.openSession(intent.sessionID); return
       case "team": props.handlers.openTeam(); return
       case "atelierView": props.handlers.atelierView(intent.view); return

@@ -1,4 +1,5 @@
 import type { ProviderAuthOperation } from "@ycoding-ai/remote"
+import { McpServersSection } from "./mcp-servers-section"
 import { createEffect, createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch, untrack, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
 import { pwaInstall } from "../../pwa/install"
@@ -11,6 +12,8 @@ import type { LatencySample } from "../latency"
 import { createProviderAuth, type ProviderAuthState } from "../provider-auth"
 import { remoteKeys, usageRead, type QueryScope } from "../queries"
 import { createRemoteQuery } from "../query"
+import { MachineUpdateSection } from "./machine-update"
+import type { MachineUpdateState } from "../update-state"
 import type { SkillScope } from "../store"
 import type { RemoteRequestOutcome, RemoteTransportStatus } from "../transport"
 import { dotsConnectionView, summarizeConnection, type RemoteConnectionState } from "../view-model"
@@ -436,7 +439,7 @@ function McpServersPage(props: ManagementPageProps): JSX.Element {
           </section>
         )}
       </Show>
-      <p class="mg-note">To add or disconnect an MCP server, open MCP servers in YCoding Desktop on the connected machine.</p>
+      <McpServersSection target={props.target} />
     </div>
   )
 }
@@ -845,7 +848,7 @@ function MachineManagerPage(props: ManagementPageProps): JSX.Element {
 }
 
 export function formatMemoryBytes(bytes: number | undefined): string {
-  if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return "Unreported"
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return "Memory not reported"
   if (bytes < 1024) return `${Math.round(bytes)} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
@@ -853,7 +856,7 @@ export function formatMemoryBytes(bytes: number | undefined): string {
 }
 
 export function formatCpuPercent(pct: number | undefined): string {
-  if (pct === undefined || !Number.isFinite(pct) || pct < 0) return "Unreported"
+  if (pct === undefined || !Number.isFinite(pct) || pct < 0) return "CPU not reported"
   return `${pct.toFixed(1)}%`
 }
 
@@ -1036,7 +1039,7 @@ function UpdatesPage(props: { readonly update?: ReturnType<typeof createAppUpdat
       <div class="mg-band">
         <span class="mg-band__kicker">Web client</span>
         <h2 class="mg-band__title">{pwaInstall.isInstalled() ? "Installed app" : "Browser"}</h2>
-        <span class="mg-band__meta">Check Desktop versions, progress, and restart on the connected machine.</span>
+        <span class="mg-band__meta">This browser's own build, and the update state of the connected machine.</span>
       </div>
       <section class="mg-detail" aria-label="Web client update status">
         <h2>Web client update</h2>
@@ -1045,8 +1048,6 @@ function UpdatesPage(props: { readonly update?: ReturnType<typeof createAppUpdat
           <dd role="status">{statusLabel()}</dd>
           <dt>Details</dt>
           <dd>{statusDetail()}</dd>
-          <dt>Desktop</dt>
-          <dd>Managed on the connected machine.</dd>
         </dl>
         <Show when={currentUpdate().pending()}>
           <div class="mg-actions">
@@ -1057,9 +1058,18 @@ function UpdatesPage(props: { readonly update?: ReturnType<typeof createAppUpdat
           </div>
         </Show>
       </section>
+      <MachineUpdate />
       <AppSettings />
     </div>
   )
+}
+
+function MachineUpdate(): JSX.Element {
+  const remote = useRemote()
+  const reachable = () => remote.state().transport.kind === "open" && remote.state().connection.kind === "connected"
+  const query = createRemoteQuery(remote.store.queryClient, () => remote.queries.machineUpdate(remote.scope(), reachable()))
+  const state = (): MachineUpdateState => (!reachable() ? { read: "idle" } : query().data ?? { read: "loading" })
+  return <MachineUpdateSection state={state()} />
 }
 
 export function ManagementPage(props: ManagementPageProps): JSX.Element {

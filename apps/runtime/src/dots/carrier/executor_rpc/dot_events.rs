@@ -3963,6 +3963,7 @@ mod tests {
                     })]),
                     coordination_escalation: None,
                     assessment: None,
+                    created: None,
                 },
             })),
         });
@@ -5316,6 +5317,7 @@ mod tests {
                     })]),
                     coordination_escalation: None,
                     assessment: None,
+                    created: None,
                 },
             })),
         });
@@ -5339,6 +5341,7 @@ mod tests {
                     })]),
                     coordination_escalation: None,
                     assessment: None,
+                    created: None,
                 },
             })),
         });
@@ -5733,6 +5736,7 @@ mod tests {
                 })]),
                 coordination_escalation: None,
                 assessment: None,
+                created: None,
             })
             .unwrap();
 
@@ -5937,6 +5941,7 @@ mod tests {
                     })]),
                     coordination_escalation: None,
                     assessment: None,
+                    created: None,
                 },
             })),
         });
@@ -5960,6 +5965,7 @@ mod tests {
                     })]),
                     coordination_escalation: None,
                     assessment: None,
+                    created: None,
                 },
             })),
         });
@@ -7218,6 +7224,7 @@ mod tests {
                     })]),
                     coordination_escalation: None,
                     assessment: None,
+                    created: None,
                 },
             })),
         });

@@ -31,7 +31,7 @@ pub fn local_spend_snapshots(rows: &[LocalSpendRow], now: i64) -> Result<Vec<Sna
         .map(|(provider, used)| {
             let label = match provider.0.as_str() {
                 Some("anthropic") => "Anthropic",
-                Some("openai") => "Openai",
+                Some("openai") => "OpenAI",
                 _ => unreachable!(),
             };
             let mut snapshot = empty(provider, label, now, "local_session", "stable");

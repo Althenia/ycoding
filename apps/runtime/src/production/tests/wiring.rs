@@ -13,6 +13,7 @@ async fn production_runner_titles_only_the_first_promoted_prompt_and_uses_refere
     let (endpoint, requests, stop, server) = provider(vec![TEXT.into(), TEXT.into()]).await;
     let f = fixture("{}", &policy(&endpoint, "{}"));
     std::fs::write(f.directory().join("ycoding.json"), format!(r#"{{"model":{{"providerID":"openai","model":"gpt-runtime"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"baseURL":"{endpoint}"}}}}}},"references":{{"manual":{{"path":".","description":"Production reference requirement"}}}}}}"#)).unwrap();
+    f.untitle("ses_one");
     let locations = f.locations();
     let held = f.services(&locations);
     admit(&f, "ses_one", "first_title").await;

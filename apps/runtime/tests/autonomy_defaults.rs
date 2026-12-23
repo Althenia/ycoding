@@ -2,7 +2,7 @@ mod support;
 
 use std::time::Duration;
 use support::{wire::*, *};
-use ycoding_core::session::autonomy::DecisionMode;
+use ycoding_core::session::autonomy::{DecisionMode, ExecutionMode};
 use ycoding_core::ycoding_schema::session;
 use ycoding_protocol::v5;
 
@@ -19,6 +19,8 @@ fn change(
             permissions,
             guardrails,
             answers,
+            execution: None,
+            include_execution: None,
         },
     }
 }
@@ -64,7 +66,7 @@ async fn saved_defaults_apply_to_new_root_sessions_only() {
             &mut client,
             "autonomyDefaults.get",
             machine(),
-            v5::AutonomyDefaultsGetRequest {},
+            v5::AutonomyDefaultsGetRequest { query: None },
         )
         .await;
         assert_eq!(
@@ -106,7 +108,7 @@ async fn saved_defaults_apply_to_new_root_sessions_only() {
             &mut client,
             "autonomyDefaults.get",
             machine(),
-            v5::AutonomyDefaultsGetRequest {},
+            v5::AutonomyDefaultsGetRequest { query: None },
         )
         .await;
         assert_eq!(unchanged.data.permissions, MANUAL);
@@ -203,6 +205,53 @@ async fn saved_defaults_apply_to_new_root_sessions_only() {
                 DecisionMode::Manual,
                 DecisionMode::Manual
             )
+        );
+        let mut full_access = change(None, None, None);
+        full_access.payload.execution =
+            Some(v5::AutonomyDefaultsExecution::AutonomydefaultsExecutionFullAccess as i32);
+        let _: v5::AutonomyDefaultsSetResult =
+            ask(&mut client, "autonomyDefaults.set", machine(), full_access).await;
+        let unconfined: v5::SessionCreateResult = ask(
+            &mut client,
+            "session.create",
+            location_scope(directory),
+            create(None, directory),
+        )
+        .await;
+        let execution = |id: &str| {
+            world()
+                .core
+                .autonomy
+                .execution(&session::Id::new(id).unwrap())
+                .unwrap()
+        };
+        assert_eq!(
+            execution(&units(&unconfined.data.id)),
+            ExecutionMode::FullAccess
+        );
+        assert_eq!(execution(&units(&after.data.id)), ExecutionMode::Sandboxed);
+        let plain: v5::AutonomyDefaultsGetResult = ask(
+            &mut client,
+            "autonomyDefaults.get",
+            machine(),
+            v5::AutonomyDefaultsGetRequest { query: None },
+        )
+        .await;
+        assert_eq!(plain.data.execution, None);
+        let asked: v5::AutonomyDefaultsGetResult = ask(
+            &mut client,
+            "autonomyDefaults.get",
+            machine(),
+            v5::AutonomyDefaultsGetRequest {
+                query: Some(v5::AutonomyDefaultsGetRequestQuery {
+                    include_execution: Some(true),
+                }),
+            },
+        )
+        .await;
+        assert_eq!(
+            asked.data.execution,
+            Some(v5::AutonomyDefaultsExecution::AutonomydefaultsExecutionFullAccess as i32)
         );
         server.shutdown().await.unwrap();
     })

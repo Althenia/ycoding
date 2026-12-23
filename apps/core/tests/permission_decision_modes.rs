@@ -32,6 +32,8 @@ fn request(session: &ycoding_schema::session_id::SessionId, explicit: bool) -> p
         source: None,
         escalation: None,
         coordination_escalation: None,
+        root_session_id: None,
+        created: None,
     }
 }
 

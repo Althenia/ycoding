@@ -325,7 +325,7 @@ impl Home {
         let mut lines = Vec::new();
         let mut index = 0;
         let mut add = |lines: &mut Vec<_>, entry: &Entry| {
-            let text = safe(&entry.text);
+            let text = safe(&named(project, entry));
             let marker = if entry.session_id.is_some() {
                 " ›"
             } else {
@@ -391,7 +391,7 @@ impl Home {
             .as_ref()
             .filter(|_| cursor > 0)
             .map(|entry| {
-                let mut detail = wrap(&safe(&entry.text), measure);
+                let mut detail = wrap(&safe(&named(project, entry)), measure);
                 if let Some(meta) = &entry.detail {
                     detail.extend(wrap(&safe(meta), measure));
                 }
@@ -455,6 +455,20 @@ impl Home {
         }
         canvas.frame(None)
     }
+}
+
+fn named(project: &Project, entry: &Entry) -> String {
+    entry
+        .session_id
+        .as_deref()
+        .and_then(|session| {
+            let member = std::iter::once(&project.master)
+                .chain(&project.members)
+                .find(|member| member.session == session && !member.title.is_empty())?;
+            let rest = entry.text.strip_prefix(session)?;
+            Some(format!("{}{rest}", member.title))
+        })
+        .unwrap_or_else(|| entry.text.clone())
 }
 
 #[cfg(test)]
@@ -671,5 +685,25 @@ mod tests {
                 Outcome::Open(id) if id == "ses_reader"
             ));
         }
+    }
+
+    #[test]
+    fn a_member_is_named_instead_of_its_session_id() {
+        let group = Project::parse(&json!({
+            "id":"cgrp_demo", "name":"Client release", "revision":4, "active":false,
+            "master":{"sessionID":"ses_lead", "title":"Lead", "pending":[]},
+            "members":[{"sessionID":"ses_reader", "title":"Reader worker", "pending":[]}]
+        }))
+        .unwrap();
+        let mut home = Home::default();
+        home.result = Some(Ok(brief()));
+        let size = (140, 40);
+        let frame = home.render(Canvas::new(size), size, &group, None);
+        let text = testing::grid(&frame).rows().join("\n");
+        assert!(
+            text.contains("Reader worker \u{b7} waiting")
+                && !text.contains("ses_reader \u{b7} waiting"),
+            "{text}"
+        );
     }
 }

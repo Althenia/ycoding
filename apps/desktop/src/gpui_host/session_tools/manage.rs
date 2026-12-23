@@ -13,6 +13,36 @@ pub(super) struct SessionSummary<'a> {
     pub has_revert: bool,
 }
 
+pub(super) fn record_for<'a>(
+    session: Option<&'a ui::SessionRow>,
+    target: &str,
+) -> Option<&'a ui::SessionRow> {
+    session.filter(|row| row.id == target)
+}
+
+pub(super) fn title_fill(
+    record: Option<&ui::SessionRow>,
+    shown: &str,
+    filled: &str,
+    typed: bool,
+) -> Option<String> {
+    record
+        .filter(|row| !typed && (shown.is_empty() || shown == filled) && row.title != shown)
+        .map(|row| row.title.clone())
+}
+
+fn title_heading(title: &str, palette: ShellPalette) -> gpui::Stateful<Div> {
+    let title = view::safe_text(title);
+    div()
+        .id("manage-session-title")
+        .role(Role::Heading)
+        .aria_label(title.clone())
+        .text_size(px(16.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(palette.ink))
+        .child(title)
+}
+
 pub(super) fn rename_validation(current: &str, proposed: &str) -> Result<String, &'static str> {
     let trimmed = proposed.trim();
     if trimmed.is_empty() {
@@ -167,13 +197,7 @@ pub(super) fn render(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(
-                    div()
-                        .text_size(px(16.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.ink))
-                        .child(view::safe_text(summary.title)),
-                )
+                .child(title_heading(summary.title, palette))
                 .child(header_meta),
         )
         .child(
@@ -389,6 +413,23 @@ mod tests {
     }
 
     #[test]
+    fn an_untouched_empty_title_field_is_filled_and_typed_text_is_kept() {
+        let record = row(false, false, true);
+        assert_eq!(
+            title_fill(Some(&record), "", "Release planning", false),
+            Some("Release planning".to_owned())
+        );
+        assert_eq!(
+            title_fill(Some(&record), "", "Release planning", true),
+            None
+        );
+        assert_eq!(
+            title_fill(Some(&record), "Mine", "Release planning", false),
+            None
+        );
+    }
+
+    #[test]
     fn rename_validation_trims_and_rejects_empty_unchanged_and_control() {
         assert_eq!(
             rename_validation("Release planning", "  Mac beta  "),
@@ -526,5 +567,66 @@ mod tests {
             rx.try_recv(),
             Ok(Event::Manage(ui::SessionManage::Delete))
         ));
+    }
+}
+
+#[cfg(test)]
+mod title_tests {
+    use super::*;
+
+    fn record(id: &str, title: &str) -> ui::SessionRow {
+        ui::SessionRow {
+            id: id.into(),
+            title: title.into(),
+            directory: None,
+            parent_id: None,
+            origin: None,
+            activity: 0,
+            archived: false,
+            removed: false,
+            pinned: false,
+            ordinary: true,
+            status_known: true,
+            running: false,
+            waiting: false,
+        }
+    }
+
+    #[test]
+    fn a_record_that_arrives_after_opening_fills_the_empty_title() {
+        let loading = record("ses_b", "");
+        assert_eq!(title_fill(Some(&loading), "", "", false), None);
+        let loaded = record("ses_b", "Beta");
+        assert_eq!(
+            title_fill(record_for(Some(&loaded), "ses_b"), "", "", false),
+            Some("Beta".into())
+        );
+        assert!(rename_validation(&loaded.title, "Beta two").is_ok());
+    }
+
+    #[test]
+    fn a_typed_title_is_never_replaced_by_the_arriving_record() {
+        let loaded = record("ses_b", "Beta");
+        assert_eq!(title_fill(Some(&loaded), "Mine", "", false), None);
+        assert_eq!(title_fill(Some(&loaded), "", "", true), None);
+    }
+
+    #[test]
+    fn another_sessions_record_never_fills_the_page_while_switching() {
+        let previous = record("ses_a", "Alpha");
+        assert_eq!(record_for(Some(&previous), "ses_b"), None);
+        assert_eq!(
+            title_fill(record_for(Some(&previous), "ses_b"), "", "", false),
+            None
+        );
+    }
+
+    #[test]
+    fn the_manage_page_title_is_exposed_as_a_heading() {
+        let palette = crate::presentation::shell_palette("dark", true);
+        assert_eq!(
+            title_heading("Beta", palette).into_element().a11y_role(),
+            Some(Role::Heading)
+        );
     }
 }

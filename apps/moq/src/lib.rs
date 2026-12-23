@@ -190,6 +190,8 @@ pub enum Error {
     Transport(String),
 }
 
+const DROPPED_CLOSE_CODE: u16 = 1011;
+
 pub struct Carrier {
     mapping: Mapping,
     outgoing: Option<async_channel::Sender<Bytes>>,
@@ -331,7 +333,16 @@ impl Carrier {
 
 impl Drop for Carrier {
     fn drop(&mut self) {
-        let _ = self.task.take();
+        if let Some(close) = self.close.take() {
+            let (done, _) = oneshot::channel();
+            if close
+                .send((DROPPED_CLOSE_CODE, "local_fault".into(), done))
+                .is_ok()
+                && let Some(task) = self.task.take()
+            {
+                task.detach();
+            }
+        }
     }
 }
 

@@ -1544,6 +1544,7 @@ mod tests {
                 execution,
                 locations: locations.downgrade(),
                 settings: crate::coordination::default_settings(),
+                configuration: None,
             });
             core.coordination_runtime = Some(runtime);
             let feed = core.events.clone();

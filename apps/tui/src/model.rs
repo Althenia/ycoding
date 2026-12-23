@@ -190,7 +190,7 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
     };
     let compact = size.1 < 16;
     let query = filter.text();
-    let choices = options(
+    let choices = list_options(
         &app.models,
         stage,
         &query,
@@ -265,6 +265,7 @@ fn dialog_state(app: &crate::session::App, size: (usize, usize)) -> Option<Picke
                         && value["variant"].is_string()
                         && value["variant"] == selected["variant"]
                 }
+                Pick::Selection(value) if value.is_null() => crate::target::is_auto(app),
                 _ => false,
             };
             if current {
@@ -966,6 +967,21 @@ fn catalog_rows(
     rows
 }
 
+/// The picker's rows: Auto leads the top-level list unless the filter rules it out.
+pub(crate) fn list_options(
+    models: &[Value],
+    stage: &Stage,
+    filter: &str,
+    preference: Option<&crate::cycle::Preference>,
+    providers: &[Value],
+) -> Vec<OptionRow> {
+    let mut rows = options(models, stage, filter, preference, providers);
+    if matches!(stage, Stage::List) && "auto".starts_with(&filter.trim().to_lowercase()) {
+        rows.insert(0, OptionRow::new("Auto", Pick::Selection(Value::Null)));
+    }
+    rows
+}
+
 pub(crate) fn options(
     models: &[Value],
     stage: &Stage,
@@ -1337,7 +1353,7 @@ mod tests {
         app.providers = providers;
         app.actions.models = Some(preference);
         if let Modal::Models { selected, .. } = &mut app.modal {
-            *selected = 3;
+            *selected = 4;
         }
         let picker = dialog_state(&app, (120, 48)).unwrap();
         assert_eq!(picker.options[picker.select.selected].title, "Zulu new");
@@ -1449,7 +1465,7 @@ mod tests {
                 (panel.x..panel.x + panel.width)
                     .all(|col| { buffer.cell((col as u16, row as u16)).unwrap().bg == active })
             );
-            assert_eq!(hit(&app, size, row, right), Some(0));
+            assert_eq!(hit(&app, size, row, right), Some(1));
             app.press(Key::Click { col: right, row }, size);
             assert!(matches!(
                 &app.modal,
@@ -1504,7 +1520,7 @@ mod tests {
         app.transcript.info =
             json!({"title":"Working session","model":{"providerID":"fixture","id":"model-000"}});
         app.modal = crate::session::Modal::Models {
-            selected: 80,
+            selected: 81,
             filter: crate::terminal::Editor::default(),
             stage: Stage::List,
         };
@@ -1536,7 +1552,7 @@ mod tests {
             .enumerate()
             .find_map(|(row, line)| line.text.find("model-080").map(|col| (row, col)))
             .unwrap();
-        assert_eq!(hit(&app, (120, 40), row, col), Some(80));
+        assert_eq!(hit(&app, (120, 40), row, col), Some(81));
         assert_eq!(hit(&app, (120, 40), row, 0), None);
         for small in [(60, 20), (40, 8)] {
             let frame = crate::view::frame(&app, small);
@@ -1548,7 +1564,7 @@ mod tests {
                 .unwrap_or_else(|| {
                     panic!("selected model is clipped at {small:?}: {:?}", frame.lines)
                 });
-            assert_eq!(hit(&app, small, row, col), Some(80));
+            assert_eq!(hit(&app, small, row, col), Some(81));
         }
     }
 
@@ -2100,5 +2116,18 @@ mod tests {
         assert!(speed_text.contains("Standard"), "{speed_text}");
         assert!(speed_text.contains("Fast"), "{speed_text}");
         assert!(!speed_text.contains("Ultrafast"), "{speed_text}");
+    }
+
+    #[test]
+    fn auto_leads_the_top_level_list_unless_the_filter_names_something_else() {
+        for (filter, offered) in [("", true), ("au", true), ("gpt", false)] {
+            let rows = super::list_options(&[], &super::Stage::List, filter, None, &[]);
+            assert_eq!(
+                rows.first().is_some_and(|row| row.title == "Auto"
+                    && matches!(&row.pick, super::Pick::Selection(value) if value.is_null())),
+                offered,
+                "{filter}"
+            );
+        }
     }
 }

@@ -324,10 +324,10 @@ fn generated_role_allowlists_are_closed_and_match_descriptors() {
             );
         }
         match v5::PeerRole::try_from(*role).unwrap() {
-            v5::PeerRole::RemoteClient => assert_eq!(ids.len(), 151),
-            v5::PeerRole::Relay => assert_eq!(ids.len(), 147),
+            v5::PeerRole::RemoteClient => assert_eq!(ids.len(), 164),
+            v5::PeerRole::Relay => assert_eq!(ids.len(), 160),
             v5::PeerRole::Agent | v5::PeerRole::Server => assert!(ids.is_empty()),
-            v5::PeerRole::LocalClient => assert_eq!(ids.len(), 281),
+            v5::PeerRole::LocalClient => assert_eq!(ids.len(), 286),
         }
     }
     for operation in OPERATIONS

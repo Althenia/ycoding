@@ -110,6 +110,7 @@ pub(crate) struct Voice {
     route_token: Option<String>,
     generation: u64,
     device: Option<Device>,
+    pub(crate) output: Option<String>,
     phase: Phase,
     pending_mute: Option<bool>,
     error: Option<String>,
@@ -732,6 +733,11 @@ impl Voice {
                 self.preferences.locale.label(),
             );
             lines.push(row(&pref_line, SUBDUED, PANEL, false));
+            let output = self.output.as_ref().map_or_else(
+                || "Output · system default".to_owned(),
+                |name| format!("Output · {} (system default)", terminal::safe(name)),
+            );
+            lines.push(row(&output, SUBDUED, PANEL, false));
             let choices = capabilities.voice_route_choices();
             if stale && !choices.is_empty() {
                 lines.push(row(
@@ -877,6 +883,26 @@ mod tests {
             Ok(Device::Fake(fake.clone()))
         });
         fake
+    }
+
+    #[test]
+    fn the_voice_panel_names_the_system_output_device_and_offers_no_choice() {
+        let size = (80, 24);
+        let mut app = session();
+        app.capabilities = ready_caps();
+        app.voice.sync_capabilities(&app.capabilities);
+        app.voice.output = Some("Studio Display Speakers".into());
+        let shown = text(&app, size);
+        assert!(
+            shown.contains("Output · Studio Display Speakers (system default)"),
+            "{shown}"
+        );
+        app.voice.output = None;
+        assert!(
+            text(&app, size).contains("Output · system default"),
+            "{}",
+            text(&app, size)
+        );
     }
 
     #[test]

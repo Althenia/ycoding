@@ -1092,6 +1092,17 @@ fn send_label(app: &App) -> Vec<Seg> {
     )]
 }
 
+fn stop_label(app: &App) -> Option<Vec<Seg>> {
+    (app.transcript.running && app.draft.text().trim().is_empty()).then(|| {
+        let key = key_label(app, "session_interrupt").unwrap_or_else(|| "Esc".into());
+        vec![seg(
+            format!("{key} stop"),
+            style(ERROR, RAISED, true),
+            Some(Intent::Run(Command::Interrupt)),
+        )]
+    })
+}
+
 /// A row of the raised card: desk margins, the accent bar in column 1 and the raised fill.
 fn raised(line: &Line, width: usize, accent: Color) -> Line {
     let mut cells = terminal::cells(line, width);
@@ -1212,18 +1223,18 @@ pub(crate) fn composer(
     let mut spots = Vec::new();
     let row = lines.len();
     let fill = style(TEXT, RAISED, false);
+    let stop = stop_label(app);
     let right = if send {
-        send_label(app)
+        stop.unwrap_or_else(|| send_label(app))
     } else {
-        key_label(app, "board_compose")
-            .map(|key| {
-                vec![seg(
-                    format!("{key} to write"),
-                    style(LABEL, RAISED, false),
-                    None,
-                )]
-            })
-            .unwrap_or_default()
+        let write = key_label(app, "board_compose")
+            .map(|key| seg(format!("{key} to write"), style(LABEL, RAISED, false), None));
+        let mut right = stop.unwrap_or_default();
+        if !right.is_empty() && write.is_some() {
+            right.push(seg("  ", fill, None));
+        }
+        right.extend(write);
+        right
     };
     let available = width.saturating_sub(TEXT_COLUMN + 1 + measure(&right));
     let mut segs = Vec::new();
@@ -1233,6 +1244,26 @@ pub(crate) fn composer(
             style(INFO, RAISED, true),
             Some(Intent::Run(Command::Meetings)),
         ));
+    }
+    let controls = [
+        ("model", Command::Models),
+        ("sessions", Command::Sessions),
+        ("voice", Command::Voice),
+    ]
+    .into_iter()
+    .flat_map(|(label, command)| {
+        [
+            seg("  ", fill, None),
+            seg(
+                label,
+                style(LABEL, RAISED, false),
+                Some(Intent::Run(command)),
+            ),
+        ]
+    })
+    .collect::<Vec<_>>();
+    if measure(&segs) + measure(&controls) < available {
+        segs.extend(controls);
     }
     segs.push(seg(
         " ".repeat(available.saturating_sub(measure(&segs))),

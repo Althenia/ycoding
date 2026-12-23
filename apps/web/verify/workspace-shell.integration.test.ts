@@ -19,13 +19,17 @@ beforeAll(async () => {
   for (let attempt = 0; attempt < 80 && !await ready(); attempt += 1) await Bun.sleep(100)
   if (!await ready()) throw new Error("Vite did not start the workspace fixture")
   browser = await launchBrowser(browserPath, 1440, 900)
-}, 30_000)
+  const page = await requireBrowser().openPage()
+  await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat`)
+  await page.evaluate(`new Promise(resolve => { const check = () => document.querySelector('.top-bar__switcher') ? resolve(true) : requestAnimationFrame(check); check() })`)
+  await page.close()
+}, 60_000)
 
 afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
-})
+}, 30_000)
 
 describe("quiet workspace", () => {
   test("UI correction: waiting, running and pinned Sessions keep activity priority inside workspace groups", async () => {
@@ -438,6 +442,9 @@ describe("quiet workspace", () => {
     try {
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=usage`)
       await until(page, `document.body.innerText.includes('Usage')`)
+      await until(page, `document.querySelector('details.usage-controls > summary') !== null`)
+      await page.evaluate(`document.querySelector('details.usage-controls > summary').click()`)
+      await until(page, `document.querySelector('.usage-refresh')?.getClientRects().length > 0`)
       const text = await page.evaluate(`document.body.innerText`)
       expect(text).toContain('7 days')
       expect(text).toContain('30 days')
@@ -475,6 +482,7 @@ describe("quiet workspace", () => {
       for (const width of [390, 1440]) {
         await page.setViewport(width, 900)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/system`)
+        await openSettingsMore(page, "About closing this browser and installing")
         await until(page, `document.querySelector('[aria-labelledby="app-settings"]') !== null && document.querySelector('.top-bar__end .remote-connection-label')?.textContent?.trim() === 'Connected'`)
         const bar = await page.evaluate(`(() => {
           const end = document.querySelector('.top-bar__end')
@@ -858,6 +866,13 @@ describe("quiet workspace", () => {
 function requireBrowser() {
   if (!browser) throw new Error("Browser unavailable")
   return browser
+}
+
+async function openSettingsMore(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, summary: string): Promise<void> {
+  const details = `[...document.querySelectorAll('.route-panel--active details.preferences__more, .route-panel:not([inert]) details.preferences__more')].find(node => node.querySelector('summary')?.textContent?.trim() === ${JSON.stringify(summary)})`
+  for (let attempt = 0; attempt < 80 && !await page.evaluate(`${details} !== undefined`, Boolean); attempt += 1) await Bun.sleep(50)
+  await page.evaluate(`(() => { const node = ${details}; if (node && !node.open) node.querySelector('summary').click() })()`)
+  for (let attempt = 0; attempt < 80 && !await page.evaluate(`(${details}?.open === true && ${details}.children.length > 1)`, Boolean); attempt += 1) await Bun.sleep(50)
 }
 
 async function until(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, expression: string) {

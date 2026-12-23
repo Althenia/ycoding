@@ -925,8 +925,32 @@ impl Service {
         delivery: &str,
         attribution: &Attribution,
     ) -> Result<Task, Error> {
+        self.send_expected(
+            parent_id,
+            child_id,
+            message_id,
+            text,
+            delivery,
+            attribution,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_expected(
+        &self,
+        parent_id: &session::Id,
+        child_id: &session::Id,
+        message_id: &session_message::Id,
+        text: &str,
+        delivery: &str,
+        attribution: &Attribution,
+        expected_run: Option<u64>,
+    ) -> Result<Task, Error> {
         let _guard = self.lock(child_id.as_lossless()).await;
         let row = self.owned(parent_id, child_id)?;
+        self.check_run(child_id, expected_run)?;
         if review_fold::stopped_recovery(&self.sessions.client.snapshot()?, child_id)?.is_some() {
             return Err(Error::Conflict(
                 "Continue the stopped recovery through its native control.".into(),
@@ -1820,13 +1844,48 @@ impl Service {
         }
     }
 
+    pub fn run_of(&self, child_id: &session::Id) -> Result<u64, Error> {
+        let name = super::projection::run_key(child_id.as_lossless());
+        let row = self
+            .sessions
+            .client
+            .snapshot()?
+            .get::<ycoding_store::resources::KvTable>(&crate::session::key(&name))?;
+        Ok(super::projection::run_number(
+            row.as_ref().map(|row| row.value.value()),
+        ))
+    }
+
+    fn check_run(&self, child_id: &session::Id, expected: Option<u64>) -> Result<(), Error> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        let current = self.run_of(child_id)?;
+        if current != expected {
+            return Err(Error::Conflict(format!(
+                "Run {expected} is no longer current; this task is on run {current}. Refresh before acting."
+            )));
+        }
+        Ok(())
+    }
+
     pub async fn cancel(
         &self,
         parent_id: &session::Id,
         child_id: &session::Id,
     ) -> Result<Task, Error> {
+        self.cancel_expected(parent_id, child_id, None).await
+    }
+
+    pub async fn cancel_expected(
+        &self,
+        parent_id: &session::Id,
+        child_id: &session::Id,
+        expected_run: Option<u64>,
+    ) -> Result<Task, Error> {
         let _guard = self.lock(child_id.as_lossless()).await;
         let row = self.owned(parent_id, child_id)?;
+        self.check_run(child_id, expected_run)?;
         let state = state_of(&row);
         if state == "cancelled" {
             return self.present(&row);

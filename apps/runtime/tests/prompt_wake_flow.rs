@@ -271,12 +271,12 @@ async fn flow(host: &production_owner::Host) {
                 session_id: support::text("ses_wake"),
             },
             payload: v5::SessionSwitchModelRequestPayload {
-                model: v5::ModelRef {
+                model: Some(v5::ModelRef {
                     provider_id: support::text("openai"),
                     id: support::text("switched-model"),
                     variant: Some(support::text("high")),
                     profile: None,
-                },
+                }),
             },
         },
     )

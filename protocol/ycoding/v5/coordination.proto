@@ -264,6 +264,24 @@ message coordination_update_Result {
   required Coordination_Info data = 1;
 }
 
+message Coordination_Recipients {
+  required string scope = 1;
+  repeated string categories = 2;
+  required bool machine = 3;
+  required bool master = 4;
+  repeated string excludedSubscriptionIDs = 5;
+}
+
+message coordination_recipients_get_Request_params { required LosslessString groupID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/coordination.ts#Coordination.GroupID" utf16_min: 6 utf16_max: 96 }]; }
+message coordination_recipients_get_Request { required coordination_recipients_get_Request_params params = 1; }
+message coordination_recipients_get_Result { required Coordination_Recipients data = 1; }
+message coordination_recipients_set_Request_params { required LosslessString groupID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/coordination.ts#Coordination.GroupID" utf16_min: 6 utf16_max: 96 }]; }
+message coordination_recipients_set_Request {
+  required coordination_recipients_set_Request_params params = 1;
+  required Coordination_Recipients payload = 2;
+}
+message coordination_recipients_set_Result { required Coordination_Recipients data = 1; }
+
 message coordination_delete_Request_params {
   required LosslessString groupID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/coordination.ts#Coordination.GroupID" utf16_min: 6 utf16_max: 96 }];
 }
@@ -587,6 +605,42 @@ service server_coordination {
     option (ycoding.v5.operation) = {
       operation_id: 6004
       diagnostic_name: "coordination.update"
+      error_types: "ycoding.v5.CoordinationError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: MACHINE
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc coordination_recipients_get(coordination_recipients_get_Request) returns (coordination_recipients_get_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 6011
+      diagnostic_name: "coordination.recipients.get"
+      error_types: "ycoding.v5.CoordinationError"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: MACHINE
+      mutation: READ
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: TYPED_BULK
+      sensitivity: PRIVATE
+    };
+  }
+  rpc coordination_recipients_set(coordination_recipients_set_Request) returns (coordination_recipients_set_Result) {
+    option (ycoding.v5.operation) = {
+      operation_id: 6012
+      diagnostic_name: "coordination.recipients.set"
       error_types: "ycoding.v5.CoordinationError"
       error_types: "ycoding.v5.UnauthorizedError"
       error_types: "ycoding.v5.InvalidRequestError"

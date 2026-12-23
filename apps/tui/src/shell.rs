@@ -117,6 +117,8 @@ fn location(info: &Value) -> io::Result<Location> {
 
 pub(crate) async fn list(client: &Client, id: &str) -> io::Result<Vec<Shell>> {
     let root = root(client, session(client, id).await?).await?;
+    let family = field(&root, "id").ok_or_else(invalid)?.to_owned();
+    let mut places = BTreeMap::new();
     let mut members = VecDeque::from([root]);
     let mut seen = BTreeSet::new();
     let mut at = BTreeMap::<(String, Option<String>), BTreeMap<String, String>>::new();
@@ -136,6 +138,7 @@ pub(crate) async fn list(client: &Client, id: &str) -> io::Result<Vec<Shell>> {
             };
             format!("{agent} · {}", field(&parent, "title").unwrap_or_default())
         };
+        places.insert(parent_id.to_owned(), (place.clone(), label.clone()));
         at.entry((place.directory, place.workspace_id))
             .or_default()
             .insert(parent_id.to_owned(), label);
@@ -199,6 +202,46 @@ pub(crate) async fn list(client: &Client, id: &str) -> io::Result<Vec<Shell>> {
                     info: info.clone(),
                 });
             }
+        }
+    }
+    if let Ok(retained) = read(
+        client,
+        "session.team.shell.list",
+        Scope::Session(family),
+        json!({}),
+    )
+    .await
+    {
+        for item in crate::wire::rows(&retained) {
+            let (Some(id), Some(owner), Some(status)) = (
+                field(item, "id"),
+                field(item, "ownerID"),
+                field(item, "status"),
+            ) else {
+                continue;
+            };
+            if status == "running" || shells.iter().any(|shell| shell.id == id) {
+                continue;
+            }
+            let Some((location, label)) = places.get(owner) else {
+                continue;
+            };
+            shells.push(Shell {
+                id: id.into(),
+                owner: owner.into(),
+                label: label.clone(),
+                location: location.clone(),
+                info: json!({
+                    "id": id,
+                    "status": status,
+                    "command": item["command"],
+                    "cwd": item["cwd"],
+                    "pid": item["pid"],
+                    "exit": item["exit"],
+                    "metadata": {"sessionID": owner},
+                    "time": {"started": item["startedAt"], "completed": item["completedAt"]},
+                }),
+            });
         }
     }
     Ok(shells)

@@ -560,7 +560,11 @@ test("track cleanup bypasses saturated RPC slots and a history page does not hyd
 
     const controller = new AbortController()
     const occupying = f.transport.request("session.list", { signal: controller.signal })
-    expect(await f.transport.request("workspace.list")).toMatchObject({ status: "unavailable", reason: "in-flight-limit" })
+    const stopWaiting = new AbortController()
+    const waiting = f.transport.request("workspace.list", { signal: stopWaiting.signal })
+    expect(socket.requests().filter((request) => request.operation === "workspace.list")).toEqual([])
+    stopWaiting.abort()
+    expect(await waiting).toEqual({ status: "unavailable", reason: "cancelled" })
     expect((await f.transport.request("event.unsubscribe", { sessionID, input: { subscription_id: `track:${requestID}` } })).status).toBe("ok")
     expect(socket.trackEvents).toContainEqual({ type: "unsubscribe", requestID, track: "session/ses_a/live" })
     controller.abort()

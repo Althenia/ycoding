@@ -437,6 +437,8 @@ async fn sleep_entry_over_the_wire_converts_live_location_requests_and_waking_ke
                     source: None,
                     escalation: None,
                     coordination_escalation: None,
+                    root_session_id: None,
+                    created: None,
                 },
                 Some("build".into()),
             )

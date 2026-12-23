@@ -178,7 +178,7 @@ function SheetBody(props: { readonly sheet: CanvasSheet; readonly handlers: Shee
       <header class="board-sheet__head"><p class="board-sheet__kicker board-sheet__kicker--agent"><span class="board-sheet__pulse" aria-hidden="true" />{unit.agent ?? "Agent"}<Show when={unit.model}>{(model) => <span class="board-sheet__more"> · {model()}</span>}</Show></p><StatusMark status={unit.status} label={statusWord[unit.status]} /></header>
       <Show when={unit.status === "running"} fallback={<>
         <Show when={!inResult() || hasTypedAnswer(unit.final?.text)}>
-          <Show when={unit.partial ?? unit.final}>{answer => <p class="board-sheet__summary">{answerProse(answer().text)}</p>}</Show>
+          <Show when={unit.partial ?? unit.final}>{answer => <p class="board-sheet__summary">{answerProse(answer().text, hasTypedAnswer(unit.final?.text))}</p>}</Show>
           <Show when={responseReason(unit)}>{reason => <p class="board-sheet__summary">{reason()}</p>}</Show>
         </Show>
         <Show when={unit.final}>{final => <AnswerBoard unit={unit.id} messageID={final().messageID} ordinal={final().ordinal} text={final().text} />}</Show>

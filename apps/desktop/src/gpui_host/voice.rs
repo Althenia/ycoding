@@ -25,6 +25,9 @@ pub(super) enum Action {
     Toggle(Scope),
     Close,
     Lab(super::voice_lab::Action),
+    Prefer(crate::voice_audio::Persona, crate::voice_audio::Cue),
+    Sample,
+    Output(Option<crate::voice_audio::OutputChoice>),
     Mute(u64, bool),
     Interrupt(u64),
     Confirm(Destination),
@@ -73,6 +76,7 @@ pub(super) struct Voice {
 
 impl Voice {
     pub(super) fn new(prefs: Prefs, cx: &App) -> Self {
+        use_output(&prefs);
         Self {
             scope: None,
             preview_scope: None,
@@ -565,6 +569,51 @@ impl Desktop {
                 window.focus(&self.voice.entry_focus, cx);
             }
             Action::Lab(action) => self.voice_lab_action(action, window, cx),
+            Action::Output(choice) => {
+                self.voice.prefs.output = choice;
+                use_output(&self.voice.prefs);
+                if self
+                    .voice
+                    .prefs
+                    .save(&self.voice_preference_path())
+                    .is_err()
+                {
+                    self.show_saved(
+                        "Voice & audio could not be saved. The choice applies only to this window."
+                            .into(),
+                        window,
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+            Action::Sample => {
+                self.voice_lab_action(super::voice_lab::Action::Open, window, cx);
+                if let Some(sample) = self.voice.prefs.voice().map(str::to_owned) {
+                    self.voice_lab_action(
+                        super::voice_lab::Action::PreviewVoice(sample),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            Action::Prefer(persona, cue) => {
+                self.voice.prefs = preferred(&self.voice.prefs, persona, cue);
+                if self
+                    .voice
+                    .prefs
+                    .save(&self.voice_preference_path())
+                    .is_err()
+                {
+                    self.show_saved(
+                        "Voice & audio could not be saved. The choice applies only to this window."
+                            .into(),
+                        window,
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
             Action::Mute(generation, muted)
                 if self.voice.accepts(generation)
                     && self.voice.can_mute()
@@ -1004,6 +1053,24 @@ impl Desktop {
     }
 }
 
+pub(super) fn use_output(prefs: &Prefs) {
+    ycoding_client::voice_device::prefer_output(
+        prefs.output.as_ref().map(|output| output.uid.as_str()),
+    );
+}
+
+fn preferred(
+    saved: &Prefs,
+    persona: crate::voice_audio::Persona,
+    cue: crate::voice_audio::Cue,
+) -> Prefs {
+    Prefs {
+        persona,
+        cue,
+        ..saved.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1025,6 +1092,27 @@ mod tests {
         assert_eq!(
             display_failure("\t\n"),
             "Voice chat stopped without a reason from the device. Start voice chat to try again."
+        );
+    }
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+    use crate::voice_audio::{Cue, Persona};
+
+    #[test]
+    fn a_choice_on_the_page_changes_only_persona_and_sounds() {
+        let saved = Prefs::default();
+        let next = preferred(&saved, Persona::Coach, Cue::Off);
+        assert_eq!((next.persona, next.cue), (Persona::Coach, Cue::Off));
+        assert_eq!(
+            Prefs {
+                persona: saved.persona,
+                cue: saved.cue,
+                ..next
+            },
+            saved
         );
     }
 }

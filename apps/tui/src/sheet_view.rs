@@ -9,11 +9,12 @@ use crate::{
     dialog::{self, style},
     graphics::{Picture, Slice},
     projects::Canvas,
-    session::App,
+    session::{App, SendState},
     sheet::{self, Board, Key, Outcome, Tone, View},
     terminal::{self, Line},
 };
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
+use std::{borrow::Cow, collections::BTreeMap};
 
 const PANEL: Color = dialog::PANEL;
 pub(crate) const PHOTO_ROWS: usize = 6;
@@ -57,8 +58,9 @@ pub(crate) fn model(app: &App) -> Board {
         .as_ref()
         .filter(|page| Some(&page.parent) == app.id.as_ref())
         .map_or(&[][..], |page| page.tasks.as_slice());
+    let messages = with_unsent(app);
     let input = sheet::Input {
-        messages: &app.transcript.messages,
+        messages: &messages,
         tasks,
         changes: &app.changes,
         gates,
@@ -68,8 +70,60 @@ pub(crate) fn model(app: &App) -> Board {
     };
     match app.sheets.view {
         View::Timeline => sheet::timeline(input),
-        _ => sheet::board(input),
+        _ => {
+            let mut board = sheet::board(input);
+            board.saved = saved(app, &board);
+            board
+        }
     }
+}
+
+fn with_unsent(app: &App) -> Cow<'_, [Value]> {
+    let unsent = app
+        .local_submissions()
+        .filter(|submission| {
+            submission.is_sending()
+                && submission.state != SendState::Rejected
+                && app.transcript.find(&submission.id).is_none()
+                && app.transcript.pending(&submission.id).is_none()
+        })
+        .map(|submission| {
+            json!({"id": submission.id, "type": "user", "text": submission.text(),
+                "unsent": true, "time": {}})
+        })
+        .collect::<Vec<_>>();
+    if unsent.is_empty() {
+        return Cow::Borrowed(&app.transcript.messages);
+    }
+    Cow::Owned([app.transcript.messages.clone(), unsent].concat())
+}
+
+fn saved(app: &App, board: &Board) -> Vec<sheet::Saved> {
+    let mut items = app
+        .saved_answers
+        .scenarios(app.id.as_deref().unwrap_or_default())
+        .into_iter()
+        .map(sheet::Saved::Scenario)
+        .collect::<Vec<_>>();
+    if items.is_empty() {
+        return items;
+    }
+    let files = board
+        .units
+        .iter()
+        .flat_map(|unit| &unit.changes)
+        .map(|change| (&change.path, (change.additions, change.deletions)))
+        .collect::<BTreeMap<_, _>>();
+    items.extend(
+        files
+            .into_iter()
+            .map(|(path, (additions, deletions))| sheet::Saved::File {
+                path: path.clone(),
+                additions,
+                deletions,
+            }),
+    );
+    items
 }
 
 /// The focused sheet: the newest unit's gate or agent sheet while following, otherwise the
@@ -88,12 +142,9 @@ pub(crate) fn focus(app: &App, board: &Board) -> Option<Key> {
             .map(|index| Key::Prompt(board.units[index].id.clone()));
     }
     let newest = board.columns.len().checked_sub(1);
-    board.resolve(
-        app.sheets
-            .focus
-            .as_ref()
-            .filter(|key| app.sheets.pinned || board.column_of(key) == newest),
-    )
+    board.resolve(app.sheets.focus.as_ref().filter(|key| {
+        app.sheets.pinned || matches!(key, Key::Saved(_)) || board.column_of(key) == newest
+    }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,7 +170,7 @@ pub(crate) fn outcome_ink(outcome: Outcome) -> Color {
         Outcome::Running => INFO,
         Outcome::Waiting | Outcome::Failed => ERROR,
         Outcome::Done => SUCCESS,
-        Outcome::Interrupted | Outcome::NoReply => SUBDUED,
+        Outcome::Interrupted | Outcome::NoReply | Outcome::Unsent => SUBDUED,
     }
 }
 
@@ -389,6 +440,40 @@ fn body(
         stacked: false,
     };
     Some(match key {
+        Key::Saved(index) => {
+            let open = key_label(app, "board_open");
+            let (title, mut rows, right, action) = match board.saved.get(*index)? {
+                sheet::Saved::Scenario(row) => (
+                    "SCENARIO".to_owned(),
+                    wrapped(
+                        &format!("{} · revision {}", row.label, row.revision),
+                        width,
+                        2,
+                        TEXT,
+                        true,
+                    ),
+                    None,
+                    "explore",
+                ),
+                sheet::Saved::File {
+                    path,
+                    additions,
+                    deletions,
+                } => (
+                    format!("CHANGED · {}", basename(path)),
+                    wrapped(path, width, 2, TEXT, false),
+                    Some((format!("+{additions}/−{deletions}"), SUCCESS)),
+                    "read",
+                ),
+            };
+            if let Some(open) = open {
+                rows.push(Row::text(
+                    terminal::trim_cells(&format!("{open} to {action}"), width),
+                    SUBDUED,
+                ));
+            }
+            plain(title, rows, right)
+        }
         Key::Folio => {
             let mut rows = Vec::new();
             let folios = sheet::folios(&board.units[..start.min(board.units.len())]);
@@ -543,6 +628,7 @@ fn body(
                 Outcome::Waiting => footer("◆ waiting for your decision", ERROR, None),
                 Outcome::Interrupted => footer("◌ interrupted", SUBDUED, None),
                 Outcome::NoReply => footer("○ no reply", SUBDUED, None),
+                Outcome::Unsent => footer("○ waiting to send", SUBDUED, None),
                 _ if summary.is_empty() => footer(
                     "no file changes",
                     SUBDUED,
@@ -825,6 +911,7 @@ fn minimap(board: &Board, unit: usize, focus: Option<&Key>, pinned: bool, width:
                     Key::Diff(_) => "DIFF".into(),
                     Key::Shell(_) => "SHELL".into(),
                     Key::Gate(_) => "◆".into(),
+                    Key::Saved(_) => "SAVED".into(),
                 };
                 let act = Some(Intent::Sheet(key.clone()));
                 if Some(key) == focus {
@@ -1855,7 +1942,10 @@ pub(crate) fn region(
         let keys = board
             .columns
             .get(unit)
-            .map_or_else(Vec::new, |column| column.sheets.clone());
+            .map_or_else(Vec::new, |column| column.sheets.clone())
+            .into_iter()
+            .chain((0..board.saved.len()).map(Key::Saved))
+            .collect::<Vec<_>>();
         let stack = Stack::new(Stack::of(
             app,
             &board,
@@ -1883,14 +1973,20 @@ pub(crate) fn region(
         stack_wires(&mut canvas, &board, &stack, (1, y), &clip, (pulse, motion));
         return (canvas.frame(None).lines, spots);
     }
-    let lane_width = (width.saturating_sub(4 + (sheet::LANES - 1) * sheet::GUTTER) / sheet::LANES)
-        .clamp(sheet::LANE_MIN, sheet::LANE_MAX);
-    let span = sheet::LANES * lane_width + (sheet::LANES - 1) * sheet::GUTTER;
+    let (count, narrowest) = if board.saved.is_empty() {
+        (sheet::LANES, sheet::LANE_MIN)
+    } else {
+        (sheet::COLUMNS, sheet::SAVED_LANE_MIN)
+    };
+    let lane_width = (width.saturating_sub(4 + (count - 1) * sheet::GUTTER) / count)
+        .clamp(narrowest, sheet::LANE_MAX);
+    let span = count * lane_width + (count - 1) * sheet::GUTTER;
     let x0 = width.saturating_sub(span) / 2;
     let inner = lane_width.saturating_sub(4);
     let lanes = board.lanes(unit);
     let stacks = lanes
         .iter()
+        .take(count)
         .enumerate()
         .map(|(lane, keys)| {
             if app.sheets.lane_collapsed(lane) {
@@ -1932,11 +2028,18 @@ pub(crate) fn region(
         plural(lanes[1].len(), "agent"),
         artifact_count,
         format!("{} pending", lanes[3].len()),
+        plural(lanes[sheet::LANES].len(), "item"),
     ];
     for (lane, stack) in stacks.iter().enumerate() {
         let x = x0 + lane * (lane_width + sheet::GUTTER);
         let collapsed = app.sheets.lane_collapsed(lane);
-        let base_caption = ["01 PROMPT", "02 AGENTS", artifact_label, "04 GATE"][lane];
+        let base_caption = [
+            "01 PROMPT",
+            "02 AGENTS",
+            artifact_label,
+            "04 GATE",
+            "05 SAVED",
+        ][lane];
         let caption = if collapsed {
             format!("▸ {base_caption}")
         } else {
@@ -1974,11 +2077,13 @@ pub(crate) fn region(
             },
             false,
         );
-        spots.push(Hotspot {
-            row: top - 1,
-            cols: x..x + lane_width,
-            intent: Intent::Lane(lane),
-        });
+        if lane < sheet::LANES {
+            spots.push(Hotspot {
+                row: top - 1,
+                cols: x..x + lane_width,
+                intent: Intent::Lane(lane),
+            });
+        }
         if collapsed {
             if rows > 0 {
                 canvas.text(

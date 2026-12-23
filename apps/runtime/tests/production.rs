@@ -2227,6 +2227,7 @@ impl RefreshFlow<'_> {
                         params: v5::SessionPermissionListRequestParams {
                             session_id: support::text("ses_production"),
                         },
+                        query: None,
                     }
                     .encode_to_vec(),
                 )

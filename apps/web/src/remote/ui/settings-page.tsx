@@ -1,5 +1,9 @@
 import { createEffect, createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch, type JSX } from "solid-js"
 import { Icon } from "../../ui/icon"
+import { SessionDefaultSwitches } from "./session-defaults"
+import { SegmentedControl, SettingsRow } from "./settings-rows"
+import { AccountPage, ControlPage, DiagnosticsPage, IntegrationsPage, MachinePage, ModelsPage } from "./settings-v3-pages"
+import { SwitchControl } from "./switch-control"
 import { approvalWord, autonomyCategories, autonomyModes, readAutonomyMode } from "../autonomy"
 import { catalogKey, type CatalogTarget } from "../catalog"
 import { useRemote } from "../context"
@@ -10,12 +14,10 @@ import { agentsSkillsScopeKey, readAgentsSkillsScope, updateAgentsSkillsScope, t
 import type { PaletteModelBinding } from "./command-palette-model"
 import { navigateWorkspace } from "./composer-shortcuts"
 import { MeetingDefaults } from "./meeting-settings"
-import { ModelControl } from "./model-control"
 import { resolveVoicePageScreen } from "./voice-audio-page"
-import { QuotaInterval } from "./quota-interval"
 import { parseScreenHash, screenByNumber } from "./screen-index-model"
 import { createManagementNavigation, ManagementPage } from "./management-pages"
-import { AccountSettings, AppSettings, AppearanceSettings, DeviceSettings, ExternalNotificationSettings, LatencySettings, MachineSettings, NotificationSettings, OfficeSettings, PermissionSettings, VoiceSettings } from "./settings"
+import { AppearanceSettings, DeviceSettings, ExternalNotificationSettings, NotificationSettings, OfficeSettings, PermissionSettings, VoiceSettings } from "./settings"
 import { allSettingsPages, isManagementPage, managementMatches, managementPages, settingsDestination, settingsGroups, settingsMatches, settingsPages, type SettingsPageInfo } from "./settings-navigation"
 import { useTheme } from "../../theme/theme-store"
 import { accents, actionKeys, bindWorkspaceKey, displayDefaults, pasteCollapseModes, resetWorkspaceAppearance, toolCallModes, updateWorkspaceDisplay, workspaceActions, workspaceChord, workspaceDisplay, type PasteCollapseMode, type ToolCallMode, type WorkspaceAction, type WorkspaceDisplay } from "./workspace-display"
@@ -52,58 +54,6 @@ export function bindWorkspaceDisplay() {
       delete root.dataset.textSize
     })
   })
-}
-
-function SettingsRow(props: { label: string; hint?: string; hintID?: string; children: JSX.Element }) {
-  return <div class="preferences__row"><span class="preferences__copy"><strong>{props.label}</strong><Show when={props.hint}><small id={props.hintID}>{props.hint}</small></Show></span>{props.children}</div>
-}
-
-function SegmentedControl<T extends string>(props: {
-  readonly label: string
-  readonly options: readonly { readonly value: T; readonly label: string }[]
-  readonly value: T
-  readonly onChange: (value: T) => void
-}) {
-  const index = () => Math.max(0, props.options.findIndex((option) => option.value === props.value))
-  return (
-    <div
-      class="preferences__seg"
-      role="group"
-      aria-label={props.label}
-      style={{ "--seg-count": String(props.options.length), "--seg-index": String(index()) }}
-    >
-      <For each={props.options}>
-        {(option) => (
-          <button type="button" aria-pressed={props.value === option.value} onClick={() => props.onChange(option.value)}>
-            {option.label}
-          </button>
-        )}
-      </For>
-    </div>
-  )
-}
-
-function SwitchControl(props: {
-  readonly label: string
-  readonly checked: boolean
-  readonly disabled?: boolean
-  readonly describedBy?: string
-  readonly onToggle: () => void
-}) {
-  return (
-    <button
-      type="button"
-      class="preferences__switch"
-      role="switch"
-      aria-label={props.label}
-      aria-checked={props.checked}
-      disabled={props.disabled}
-      aria-describedby={props.describedBy}
-      onClick={props.onToggle}
-    >
-      <span class="preferences__switch-track" aria-hidden="true" />
-    </button>
-  )
 }
 
 function formatShortcut(chord: string, mac: boolean): string {
@@ -346,8 +296,12 @@ function WorkspaceSettings(props: {
     setGoalStatus("Requested goal stop.")
   }
   return <>
+    <section class="preferences__group" aria-labelledby="workspace-defaults-heading">
+      <h2 id="workspace-defaults-heading">Workspace defaults</h2>
+      <SessionDefaultSwitches />
+    </section>
     <section class="preferences__group" aria-labelledby="workspace-current-session">
-      <h2 id="workspace-current-session">{autonomy() ? "Live session" : "Session defaults"}</h2>
+      <h2 id="workspace-current-session">Live session</h2>
       <p class="preferences__scope">
         {autonomy()
           ? `Live session · changes apply immediately to ${sessionLabel()}.`
@@ -609,19 +563,6 @@ function AgentsSkillsSettings(props: SettingsProps & {
   </>
 }
 
-function CatalogSettings(props: SettingsProps & { integrations: boolean }) {
-  const remote = useRemote()
-  const catalog = () => props.target && remote.state().catalogs[catalogKey(props.target)]
-  createEffect(() => { if (props.target && !catalog()) void remote.store.loadCatalog(props.target) })
-  return <><Show when={props.target} fallback={<section class="preferences__group"><div class="preferences__row"><span class="preferences__copy"><strong>Workspace</strong><small>Choose a workspace to load models, agents, skills, and integrations.</small></span><button type="button" class="button preferences__select-action" onClick={() => navigateWorkspace(81)}>Choose a workspace</button></div></section>}>{(target) =>
-    <Show when={catalog()?.status === "ready" && catalog()} fallback={<section class="preferences__group"><p role="status" class="preferences__notice">{catalog()?.status === "loading" ? "Loading catalog…" : "The catalog is unavailable."} <button type="button" class="button" disabled={catalog()?.status === "loading"} onClick={() => void remote.store.loadCatalog(target(), { refresh: true })}>Refresh catalog</button></p></section>}>{(data) =>
-      <Switch fallback={<><section class="preferences__group" aria-labelledby="models-conversation-heading"><h2 id="models-conversation-heading">Conversation</h2><SettingsRow label="Model & reasoning" hint="Independent of the selected voice."><Show when={props.binding} fallback={<button type="button" class="button" onClick={() => navigateWorkspace(77)}>Choose a model</button>}>{(model) => <ModelControl models={data().models} selected={model().selected()} recent={model().recent()} selectionKey={model().key} rememberedVariant={model().rememberedVariant} onChange={model().choose} />}</Show></SettingsRow></section>
-        <section class="preferences__group" aria-labelledby="provider-registry-heading"><h2 id="provider-registry-heading">Provider registry</h2><For each={Array.from(new Set(data().models.map((model) => model.providerID)))}>{(provider) => <SettingsRow label={provider}>{data().models.filter((model) => model.providerID === provider).length} models</SettingsRow>}</For>
-        <div class="preferences__row"><span class="preferences__copy"><strong>Connect provider</strong><small>Add or manage provider credentials for this machine.</small></span><button type="button" class="button preferences__select-action" onClick={(event) => props.connect(target(), event.currentTarget)}>Connect provider</button></div></section><QuotaInterval variant="settings" status="unavailable" /></>}>
-        <Match when={props.integrations}><section class="preferences__group" aria-labelledby="mcp-resources-heading"><h2 id="mcp-resources-heading">MCP resources</h2><For each={data().resources} fallback={<p class="preferences__notice">No resources advertised by this workspace.</p>}>{(resource) => <p class="preferences__row">{resource.name}</p>}</For></section></Match>
-      </Switch>}</Show>}</Show><Show when={props.integrations}><section class="preferences__group" aria-labelledby="dots-connection-heading"><h2 id="dots-connection-heading">Dots</h2><div class="preferences__row"><span class="preferences__copy"><strong>Dots connection</strong><small>Manage personal assistants for this machine.</small></span><button type="button" class="button preferences__select-action" onClick={(event) => props.dots(event.currentTarget)}>Dots connection</button></div></section></Show></>
-}
-
 export function SettingsPage(props: SettingsProps) {
   const remote = useRemote()
   const navigationScope = createMemo(() => JSON.stringify([remote.state().owner?.id, remote.state().activeDeviceID, props.target && catalogKey(props.target)]))
@@ -633,7 +574,8 @@ export function SettingsPage(props: SettingsProps) {
   const [list, showList] = createSignal(false)
   const motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)")
   const [reducedMotion, setReducedMotion] = createSignal(motionQuery.matches)
-  let pageReset: (() => void) | undefined
+  const [pageReset, setPageReset] = createSignal<() => void>()
+  const registerReset = (handler: (() => void) | undefined) => { setPageReset(() => handler) }
   onMount(() => {
     const syncMotion = (event: MediaQueryListEvent) => setReducedMotion(event.matches)
     motionQuery.addEventListener("change", syncMotion)
@@ -839,29 +781,32 @@ export function SettingsPage(props: SettingsProps) {
       <button type="button" class="preferences__back" onClick={backToList}><Icon name="chevron-left" size={17} />{management() ? "All pages" : "All settings"}</button>
       <Show when={origin()}>{(frame) => <button type="button" class="preferences__origin" onClick={returnToOrigin}><Icon name="arrow-left" size={16} />Back to {frame().page.title}</button>}</Show>
       <div class="preferences__heading">
-        <Show when={management() || pairingScreen()}><span class="mg-kicker">{management() ? "Management" : "Access & navigation"}</span></Show>
-        <h1 ref={title} tabIndex={-1}>{pairingScreen() ? "Pair a device" : current().title}</h1>
-        <Show when={current().id === 49 || current().id === 50 || current().id === 52 || voiceOverview()}>
-          <button type="button" class="preferences__reset" aria-label={current().id === 49 ? "Reset Appearance settings" : current().id === 50 ? "Reset local tool grouping and paste preferences" : `Reset ${current().title}`} onClick={() => pageReset?.()}>
+        <div class="preferences__title">
+          <Show when={management() || pairingScreen()}><span class="mg-kicker">{management() ? "Management" : "Access & navigation"}</span></Show>
+          <h1 ref={title} tabIndex={-1}>{pairingScreen() ? "Pair a device" : current().title}</h1>
+        </div>
+        <Show when={!pairingScreen() && ([49, 50, 51, 52, 54, 57, 58, 59, 60, 61, 62, 63].includes(current().id) || voiceOverview())}>
+          <button type="button" class="preferences__reset" aria-label={current().id === 49 ? "Reset Appearance settings" : current().id === 50 ? "Reset local tool grouping and paste preferences" : `Reset ${current().title}`} disabled={!pageReset()} title={pageReset() ? undefined : "Nothing on this page is stored in this browser."} onClick={() => pageReset()?.()}>
             <Icon name="reset" size={15} />Reset
           </button>
         </Show>
       </div>
       <div class="settings"><Switch>
         <Match when={management()}><ManagementPage navigation={navigation()} pageID={current().id} phoneLayout={props.phoneLayout} target={props.target} connect={props.connect} dots={props.dots} onOpenPage={drillTo} onOpenSession={props.onOpenSession} /></Match>
-        <Match when={current().id === 49}><DisplaySettings reducedMotion={reducedMotion()} registerReset={(handler) => { pageReset = handler }} /></Match>
-        <Match when={current().id === 50}><WorkspaceSettings goalDrafts={goalDrafts} setGoalDraft={setGoalDraft} registerReset={(handler) => { pageReset = handler }} onOpenModels={(source) => drillTo(settingsPages[5]!, source)} /></Match>
-        <Match when={current().id === 51}><NotificationSettings /><ExternalNotificationSettings /></Match>
-        <Match when={current().id === 52}><KeyboardSettings registerReset={(handler) => { pageReset = handler }} /></Match>
+        <Match when={current().id === 49}><DisplaySettings reducedMotion={reducedMotion()} registerReset={registerReset} /></Match>
+        <Match when={current().id === 50}><WorkspaceSettings goalDrafts={goalDrafts} setGoalDraft={setGoalDraft} registerReset={registerReset} onOpenModels={(source) => drillTo(settingsPages[5]!, source)} /></Match>
+        <Match when={current().id === 51}><NotificationSettings registerReset={registerReset} onOpenVoice={(source) => drillTo(settingsPages.find((page) => page.id === 56)!, source)}><ExternalNotificationSettings /></NotificationSettings></Match>
+        <Match when={current().id === 52}><KeyboardSettings registerReset={registerReset} /></Match>
         <Match when={current().id === 53}><OfficeSettings office={props.office} /><Show when={props.phoneLayout}><p class="preferences__notice">Phones use the simplified Office floor; the detailed interactive map is available on wider screens.</p></Show></Match>
-        <Match when={[54, 60].includes(current().id)}><CatalogSettings {...props} integrations={current().id === 60} /></Match>
+        <Match when={current().id === 54}><ModelsPage target={props.target} binding={props.binding} connect={props.connect} /></Match>
+        <Match when={current().id === 60}><IntegrationsPage target={props.target} dots={props.dots} openPrivacy={(source) => drillTo(settingsPages.find((page) => page.id === 61)!, source)} /></Match>
         <Match when={current().id === 55}><AgentsSkillsSettings {...props} onOpenWorkspace={(source) => drillTo(settingsPages[1]!, source)} onOpenSkillsManager={(source) => drillTo(managementPages[4]!, source)} /></Match>
-        <Match when={current().id === 56}><VoiceSettings screen={voiceScreen()} registerReset={(handler) => { pageReset = handler }} /></Match>
-        <Match when={current().id === 57}><MeetingDefaults /></Match>
-        <Match when={current().id === 58}><section class="preferences__group" aria-labelledby="control-pill-heading"><h2 id="control-pill-heading">Control pill</h2><SettingsRow label="Stop immediately" hint="Interrupt active control."><kbd>Esc</kbd></SettingsRow><div class="preferences__row"><span class="preferences__copy"><strong>Live Control</strong><small>Open the Live Control surface and screen overlays.</small></span><button type="button" class="button preferences__select-action" onClick={() => navigateWorkspace(43)}>Manage Live Control</button></div></section></Match>
-        <Match when={current().id === 59}><MachineSettings phoneLayout={props.phoneLayout} recovery={accessScreen() === 68} compact /></Match>
+        <Match when={current().id === 56}><VoiceSettings screen={voiceScreen()} registerReset={registerReset} /></Match>
+        <Match when={current().id === 57}><MeetingDefaults registerReset={registerReset} /></Match>
+        <Match when={current().id === 58}><ControlPage openPrivacy={(source) => drillTo(settingsPages.find((page) => page.id === 61)!, source)} /></Match>
+        <Match when={current().id === 59}><MachinePage phoneLayout={props.phoneLayout} recovery={accessScreen() === 68} openDevices={(source) => drillTo(settingsPages[14]!, source)} /></Match>
         <Match when={current().id === 61}><PermissionSettings onOpenDiagnostics={(source) => drillTo(settingsPages[13]!, source)} /></Match>
-        <Match when={current().id === 62}><AppSettings /><LatencySettings /></Match>
+        <Match when={current().id === 62}><DiagnosticsPage registerReset={registerReset} openMachine={(source) => drillTo(settingsPages.find((page) => page.id === 59)!, source)} openPrivacy={(source) => drillTo(settingsPages.find((page) => page.id === 61)!, source)} /></Match>
         <Match when={current().id === 63}>
           <Show when={accessScreen() === 66}>
             <section class="preferences__group" data-invite-required aria-labelledby="invite-required-title">
@@ -869,11 +814,9 @@ export function SettingsPage(props: SettingsProps) {
               <p class="settings__hint">Open the private invitation link from the workspace owner. Review the issuer and destination before accepting. Accepting replaces this browser’s current account.</p>
             </section>
           </Show>
-          <Show when={!pairingScreen()}><AccountSettings /></Show>
-          <DeviceSettings
-            pairingCard={pairingScreen()}
-            onCancelPairing={pairingScreen() ? () => open(settingsPages[14]!, true, { resetOrigin: true }) : undefined}
-          />
+          <Show when={pairingScreen()} fallback={<AccountPage expanded={accessScreen() === 65} openMachine={(source) => drillTo(settingsPages.find((page) => page.id === 59)!, source)} />}>
+            <DeviceSettings pairingCard onCancelPairing={() => open(settingsPages[14]!, true, { resetOrigin: true })} />
+          </Show>
         </Match>
       </Switch></div>
       <Show when={relatedLinks().length}><section class="preferences__group" aria-labelledby="related-pages-heading"><h2 id="related-pages-heading">Related pages</h2><For each={relatedLinks()}>{(entry) => <button type="button" class="preferences__link" onClick={(event) => { if (entry.target) drillTo(entry.target, event.currentTarget); else navigateWorkspace(entry.id) }}>{entry.name}<Icon name="chevron-right" /></button>}</For></section></Show>

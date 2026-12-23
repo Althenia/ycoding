@@ -1328,6 +1328,18 @@ const DIRECT_ROWS: &[Row] = &[
         &[],
     ),
     (
+        "coordination_recipients_get",
+        Some("coordination.recipients.get"),
+        "Read who a Project's notifications go to.",
+        &[],
+    ),
+    (
+        "coordination_recipients_set",
+        Some("coordination.recipients.set"),
+        "Change who a Project's notifications go to.",
+        &[],
+    ),
+    (
         "coordination_delete",
         Some("coordination.delete"),
         "Delete a coordination group.",
@@ -1569,10 +1581,11 @@ fn build(row: &Row, allow_location: bool) -> Spec {
 }
 
 fn scope(name: &str, descriptor: &v5::OperationDescriptor) -> Scope {
+    let relayed = ROWS.iter().any(|row| row.0 == name);
     let relay = descriptor
         .role_scopes
         .iter()
-        .find(|entry| entry.role == v5::PeerRole::Relay as i32)
+        .find(|entry| relayed && entry.role == v5::PeerRole::Relay as i32)
         .map_or_else(|| vec![descriptor.scope], |entry| entry.scopes.clone());
     let has = |kind: v5::ScopeKind| relay.contains(&(kind as i32));
     if has(v5::ScopeKind::Workspace) && (name.starts_with("workspace_") || name == "session_create")

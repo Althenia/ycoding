@@ -201,7 +201,20 @@ pub(crate) fn fold(
             let mut session = tx
                 .get::<SessionTable>(&key(&event.aggregate_id))?
                 .ok_or(Error::Rejected("Session not found"))?;
-            let model: ycoding_schema::model::Ref = object.field("model").map_err(record_error)?;
+            let automatic = object
+                .optional::<bool>("automatic")
+                .map_err(record_error)?
+                .unwrap_or(false);
+            let Some(model) = object
+                .optional::<ycoding_schema::model::Ref>("model")
+                .map_err(record_error)?
+                .filter(|_| !automatic)
+            else {
+                session.model = None;
+                session.profile_binding = None;
+                session.time_updated = event.created;
+                return SessionTable::put(tx, &session);
+            };
             insert_message(
                 tx,
                 event,

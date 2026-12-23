@@ -151,7 +151,7 @@ function entryKindLabel(kind: string): string {
   return "File"
 }
 
-export function ArtifactPreview(props: { target: PreviewTarget; close: () => void }) {
+export function ArtifactPreview(props: { target: PreviewTarget; close: () => void; inline?: boolean }) {
   const remote = useRemote()
   const target = props.target
   const rawPath = target.reference.resolvedPath
@@ -275,6 +275,7 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
 
   let closeButton: HTMLButtonElement | undefined
   onMount(() => {
+    if (props.inline) return
     closeButton?.focus({ preventScroll: true })
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return
@@ -671,9 +672,9 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
     return `${entryKindLabel(resolved.kind)} · ${formatArtifactSize(resolved.size)}`
   })
 
-  return <Portal>
-    <section class="artifact-preview" data-expanded={expanded()} aria-label={`Preview ${activeName()}`}>
-      <header>
+  const surface = () => <>
+    <section class="artifact-preview" data-inline={props.inline ? "true" : undefined} data-expanded={expanded()} aria-label={`Preview ${activeName()}`}>
+      <Show when={!props.inline || isFolderRoot()}><header>
         <Show when={selectedEntry() && isFolderRoot()}>
           <button type="button" class="button button--ghost" aria-label="Back to folder" title="Browse files" onClick={backToFolder}><Icon name="arrow-left" /><Show when={selectedEntry()?.kind === "report"}>Browse files</Show></button>
         </Show>
@@ -681,12 +682,14 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
           <strong title={resolution()?.resolvedPath ?? rawPath}>{activeName()}</strong>
           <Show when={metaSummary()}>{(meta) => <span class="artifact-preview__meta">{meta()}</span>}</Show>
         </div>
+        <Show when={!props.inline}>
         <button type="button" class="button button--ghost button--icon" aria-label="Refresh preview" title="Refresh" onClick={() => setRefresh(v => v + 1)}><Icon name="refresh" /></button>
         <button type="button" class="button button--ghost button--icon" aria-label="Open preview in new tab" title="Open in new tab" disabled={!content()} onClick={newTab}><Icon name="external" /></button>
         <button type="button" class="button button--ghost button--icon" aria-label="Full window" title="Full window" aria-pressed={expanded()} onClick={() => setExpanded(!expanded())}><Icon name="maximize" /></button>
         <Show when={content()}>{item => <a class="button button--ghost button--icon" aria-label="Download original" title="Download original" href={item().download} download={item().name}><Icon name="download" /></a>}</Show>
         <button type="button" ref={closeButton} class="button button--ghost button--icon" aria-label="Close preview" title="Close" onClick={props.close}><Icon name="close" /></button>
-      </header>
+        </Show>
+      </header></Show>
       <Show when={error()}>{(issue) => (
         <div class="artifact-preview__alert" role="alert" data-error-kind={issue().kind}>
           <span>{issue().message}</span>
@@ -739,6 +742,7 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
         <Show when={target.changed}><button type="button" class="button button--ghost" onClick={() => { props.close(); window.dispatchEvent(new CustomEvent("ycoding:open-companion", { detail: "changes" })) }}>Changes</button></Show>
         <Show when={isHtml() && !selectedEntry() && content() && (legacyMode() || resolution()?.actions.includes("open_native"))}><button type="button" class="button button--ghost" onClick={() => setConfirm(true)}>Open on Session machine…</button></Show>
       </div></Show>
+      <Show when={props.inline ? content() : undefined}>{item => <a class="button button--secondary artifact-preview__download" href={item().download} download={item().name}><Icon name="download" />Download {item().name}</a>}</Show>
     </section>
     <Show when={popup()} keyed>{tab => <Portal mount={tab.document.body}>
       <div class="artifact-preview" data-expanded="true">
@@ -748,7 +752,8 @@ export function ArtifactPreview(props: { target: PreviewTarget; close: () => voi
         </div>
       </div>
     </Portal>}</Show>
-  </Portal>
+  </>
+  return props.inline ? surface() : <Portal>{surface()}</Portal>
 }
 
 function Player(props: { src: string; type: string; fail: (reason: string) => void }) {

@@ -67,6 +67,7 @@ enum Tool {
     None,
     Echo,
     Select(&'static str),
+    Auto,
 }
 
 #[derive(Default)]
@@ -820,6 +821,29 @@ async fn selecting_another_model_during_the_drain_clears_the_switch_state() {
         [reference("fake-model"), reference("spare")]
     );
     assert_eq!(count(&events, "session.step.rerouted"), 1);
+    finish(fixture).await;
+}
+
+#[compio::test]
+async fn returning_to_auto_during_a_turn_keeps_that_steps_model_and_survives_a_reopen() {
+    let fixture = fixture(Setup {
+        fallbacks: "{}",
+        selected: Some("spare"),
+        replies: vec![Reply::Stream(TOOL), Reply::Stream(TEXT)],
+        tool: Tool::Auto,
+        ..Setup::default()
+    })
+    .await;
+    admit(&fixture.service, "input", "Return to Auto").await;
+    fixture.coordinator.run(&id()).await.unwrap();
+
+    assert_eq!(requested(&fixture.requests), ["spare", "fake-model"]);
+    assert_eq!(
+        started_models(&events(&fixture.store)),
+        [reference("spare"), reference("fake-model")]
+    );
+    let reopened = Service::new(fixture.store.client());
+    assert_eq!(reopened.get(&id()).unwrap().unwrap().model, None);
     finish(fixture).await;
 }
 
@@ -1780,7 +1804,8 @@ fn registry(store: &Store, tool: Tool) -> (Arc<Registry>, Box<dyn std::any::Any>
     let selection = match tool {
         Tool::None => return (registry, Box::new(())),
         Tool::Echo => None,
-        Tool::Select(model) => Some(model),
+        Tool::Select(model) => Some(Some(model)),
+        Tool::Auto => Some(None),
     };
     let service = Service::new(store.client());
     let registration = registry
@@ -1807,7 +1832,8 @@ fn registry(store: &Store, tool: Tool) -> (Arc<Registry>, Box<dyn std::any::Any>
                                         type_: "session.model.selected.1".into(),
                                         data: ObjectEncoder::new()
                                             .field("sessionID", "ses_one")
-                                            .field("model", &reference(model))
+                                            .field("model", &reference(model.unwrap_or("fake-model")))
+                                            .optional("automatic", &model.is_none().then_some(true))
                                             .finish(),
                                     })
                                     .await

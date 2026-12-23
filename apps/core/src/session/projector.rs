@@ -620,6 +620,10 @@ fn fold_decoded(
             let id = ycoding_schema::session::Id::new(event.aggregate_id.clone())
                 .map_err(record_error)?;
             ycoding_store::resources::remove_kv(tx, &super::model_switch::intent_key(&id))?;
+            ycoding_store::resources::remove_kv(
+                tx,
+                &super::orchestration::run_key(id.as_lossless()),
+            )?;
             tx.delete::<ycoding_store::resources::KvTable>(&key(
                 &super::question_settlement::pending_key(&id),
             ))?;

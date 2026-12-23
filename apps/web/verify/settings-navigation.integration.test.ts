@@ -37,6 +37,7 @@ afterAll(async () => {
 
 async function until(page: Page, expression: string, label: string, attempts = 240) {
   for (let attempt = 0; attempt < attempts; attempt += 1) {
+    await page.evaluate(`document.querySelectorAll('.preferences__more:not([open]) summary').forEach(node => node.click())`)
     if (await page.evaluate(expression) === true) return
     await Bun.sleep(25)
   }
@@ -196,7 +197,7 @@ describe("Web 49-63 Settings navigation and presentation", () => {
           const visibleH1s = [...inner.querySelectorAll('h1')].filter(el => el.getClientRects().length > 0).map(el => el.textContent?.trim() ?? '')
           const relatedSection = inner.querySelector('section[aria-labelledby="related-pages-heading"]')
           const relatedLinks = [...(relatedSection?.querySelectorAll('.preferences__link') ?? [])].map(btn => btn.textContent?.trim() ?? '')
-          const resetBtn = inner.querySelector('.meeting-settings__head button')
+          const resetBtn = inner.querySelector('.preferences__reset')
           return {
             visibleH1s,
             relatedTop: relatedSection ? parseFloat(getComputedStyle(relatedSection).marginTop) : null,
@@ -627,7 +628,7 @@ test("Voice & audio overview keeps one Settings heading, opens Choose a voice, a
 test("signed-in access destinations identify the machine, account, invitation prerequisite, pairing and recovery without mutation", async () => {
   const page = await openSettings("#screen/64", 375, 812, true)
   try {
-    for (const [screen, selector] of [[64, "#machine-settings"], [65, "#account-settings"], [66, "[data-invite-required]"], [67, "[data-pairing-card]"], [68, "[data-connection-recovery]"]] as const) {
+    for (const [screen, selector] of [[64, ".access-start"], [65, "#account-settings"], [66, "[data-invite-required]"], [67, "[data-pairing-card]"], [68, "[data-connection-recovery]"]] as const) {
       await page.evaluate(`location.hash = 'screen/${screen}'`)
       await until(page, `!!document.querySelector('${selector}')?.getClientRects().length`, `access destination ${screen}`)
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`, decodeBoolean)).toBe(true)

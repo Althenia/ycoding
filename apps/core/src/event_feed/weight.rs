@@ -132,11 +132,12 @@ records! {
 
     permission::Request {
         id, session_id, action, resources, save, metadata, source, escalation, coordination_escalation,
+        root_session_id,
     }
-    permission::RepliedData { session_id, request_id, reply }
+    permission::RepliedData { session_id, request_id, reply, root_session_id }
     permission::Reply { 0 }
-    permission::CancelledData { session_id, request_id }
-    permission::DeferredData { session_id, request_id, item_id }
+    permission::CancelledData { session_id, request_id, root_session_id }
+    permission::DeferredData { session_id, request_id, item_id, root_session_id }
     guardrail::Request {
         id, root_session_id, session_id, action, resources, rule_ids, reason, risk,
         escalation, coordination_escalation, metadata, source,

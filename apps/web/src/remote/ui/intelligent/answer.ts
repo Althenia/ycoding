@@ -1,4 +1,4 @@
-import { AtelierStream } from "@ycoding-ai/remote/atelier"
+import { AtelierSpec, AtelierStream } from "@ycoding-ai/remote/atelier"
 import type { SessionView } from "../../projection"
 import { blockScope } from "./block-state"
 import type { Spec } from "./engine"
@@ -7,9 +7,20 @@ export type AnswerBlock = { readonly id: string; readonly revision: number; read
 
 const FENCE = "```ycoding-ui"
 
-export function answerProse(text: string): string {
+export function answerProse(text: string, viewsShown = false): string {
   if (!text.includes(FENCE)) return text
-  return AtelierStream.compile(text).segments.flatMap(segment => segment.type === "text" ? [segment.text.trim()] : []).filter(Boolean).join("\n\n")
+  const compiled = AtelierStream.compile(text)
+  return compiled.segments.map(segment => {
+    if (segment.type === "text") return segment.text.trim()
+    if (segment.type === "pending") return "Interactive view"
+    if (segment.type === "issue") {
+      const issue = compiled.issues[segment.index]
+      return issue ? AtelierSpec.messages[issue.code] : "Malformed UI component"
+    }
+    if (segment.type === "legacy") return compiled.legacy[segment.index]?.title ?? ""
+    const block = compiled.blocks.find(entry => entry.id === segment.id)
+    return !block || viewsShown && block.state.type !== "invalid" ? "" : block.spec.fallback
+  }).filter(Boolean).join("\n\n")
 }
 
 export function answerBlocks(messageID: string, ordinal: number, text: string): readonly AnswerBlock[] {

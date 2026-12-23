@@ -5,8 +5,8 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use gpui::{
-    AnimationExt as _, AnyElement, App, Bounds, Div, FontWeight, Role, SharedString, Stateful,
-    Window, div, prelude::*, px, rgb, rgba,
+    AnimationExt as _, AnyElement, App, Bounds, Div, FontWeight, Role, ScrollHandle, SharedString,
+    Stateful, Window, div, prelude::*, px, rgb, rgba,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1995,6 +1995,21 @@ pub(super) fn render(
 
 const SEARCH: &str = "office-page-search";
 
+pub(super) fn begin_rail_on_whole_row(scroll: ScrollHandle, window: &Window, cx: &mut App) {
+    window.defer(cx, move |window, _| {
+        let edge = scroll.bounds().top() - scroll.offset().y;
+        let first = (0..scroll.children_count())
+            .filter_map(|index| scroll.bounds_for_item(index).map(|item| (index, item)))
+            .find(|(_, item)| item.bottom() > edge);
+        if let Some((index, item)) = first
+            && item.top() < edge
+        {
+            scroll.scroll_to_top_of_item(index + 1);
+            window.refresh();
+        }
+    });
+}
+
 fn pages(query: &str) -> impl Iterator<Item = &'static screen_index::ScreenEntry> + use<> {
     let query = query.trim().to_lowercase();
     screen_index::GROUPS
@@ -2278,28 +2293,33 @@ impl Desktop {
         if query.is_empty() {
             let height = f32::from(window.viewport_size().height);
             let rail = self.office_store.rail.clone();
-            let _ = window.use_keyed_state(("office-rail-center", height as usize), cx, |_, _| {
-                let chrome = if width <= 700. { 54. } else { 65. };
-                let review = if self.screen_index.review_at.is_some() {
-                    46.
-                } else {
-                    0.
-                };
-                let viewport = (height - chrome - review - 24. - 41. - 53. - 32.).max(0.);
-                let mut center = 19.5;
-                let mut group = None;
-                for item in pages("") {
-                    if group != Some(item.group) {
-                        center += 44.;
-                        group = Some(item.group);
+            let _ = window.use_keyed_state(
+                ("office-rail-center", height as usize),
+                cx,
+                |window, cx| {
+                    let chrome = if width <= 700. { 54. } else { 65. };
+                    let review = if self.screen_index.review_at.is_some() {
+                        46.
+                    } else {
+                        0.
+                    };
+                    let viewport = (height - chrome - review - 24. - 41. - 12. - 53. - 32.).max(0.);
+                    let mut center = 19.5;
+                    let mut group = None;
+                    for item in pages("") {
+                        if group != Some(item.group) {
+                            center += 44.;
+                            group = Some(item.group);
+                        }
+                        if item.id == 87 {
+                            break;
+                        }
+                        center += 41.;
                     }
-                    if item.id == 87 {
-                        break;
-                    }
-                    center += 41.;
-                }
-                rail.set_offset(gpui::point(px(0.), px((viewport * 0.5 - center).min(0.))));
-            });
+                    rail.set_offset(gpui::point(px(0.), px((viewport * 0.5 - center).min(0.))));
+                    begin_rail_on_whole_row(rail.clone(), window, cx);
+                },
+            );
         }
         if !query.is_empty() {
             let _ = window.use_keyed_state(
@@ -2341,17 +2361,7 @@ impl Desktop {
             } else {
                 palette.secondary_ink
             };
-            let icon = match item.id {
-                81..=83 => icons::Icon::Folder,
-                84 => icons::Icon::People,
-                85 => icons::Icon::Sliders,
-                86 => icons::Icon::Inspector,
-                87 => icons::Icon::Grid,
-                _ => screen_index::GROUPS
-                    .iter()
-                    .find(|group| group.title == item.group)
-                    .map_or(icons::Icon::Grid, |group| group.icon),
-            };
+            let icon = screen_index::entry_icon(item);
             let send = self.office_handler();
             nav = nav.child(
                 action_button_with_body(
@@ -2408,6 +2418,7 @@ impl Desktop {
                 div()
                     .flex()
                     .flex_none()
+                    .mb(px(12.))
                     .h(px(41.))
                     .gap(px(9.))
                     .items_center()

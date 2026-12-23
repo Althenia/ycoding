@@ -19,7 +19,7 @@ beforeAll(async () => {
   browser = await launchBrowser(browserPath, 1440, 900)
   captures = await mkdtemp(join(tmpdir(), "ycoding-review-box-"))
 }, 30_000)
-afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited; if (captures) await rm(captures, { recursive: true }) })
+afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited; if (captures) await rm(captures, { recursive: true }) }, 30_000)
 
 const box = ".review-box"
 const item = (id: string) => `${box} [data-review-item="${id}"]`
@@ -254,6 +254,13 @@ test("a failed decision keeps the form input and the item visible without automa
   } finally { await page.close() }
 }, 30_000)
 
+async function openSettingsMore(page: Page, summary: string): Promise<void> {
+  const details = `[...document.querySelectorAll('.route-panel--active details.preferences__more, .route-panel:not([inert]) details.preferences__more')].find(node => node.querySelector('summary')?.textContent?.trim() === ${JSON.stringify(summary)})`
+  for (let attempt = 0; attempt < 80 && !await page.evaluate(`${details} !== undefined`, Boolean); attempt += 1) await Bun.sleep(50)
+  await page.evaluate(`(() => { const node = ${details}; if (node && !node.open) node.querySelector('summary').click() })()`)
+  for (let attempt = 0; attempt < 80 && !await page.evaluate(`(${details}?.open === true && ${details}.children.length > 1)`, Boolean); attempt += 1) await Bun.sleep(50)
+}
+
 async function openMachineSettings(page: Page) {
   await wait(page, `document.querySelector('.top-bar__switcher') !== null`)
   await page.evaluate(`document.querySelector('.top-bar__switcher').click()`)
@@ -268,6 +275,7 @@ async function openMachineSettings(page: Page) {
   })()`)
   await wait(page, `[...document.querySelectorAll('nav button, nav a, [role="tab"]')].some(el => el.textContent?.trim() === 'Machine & pairing' && el.getClientRects().length > 0)`)
   await page.evaluate(`[...document.querySelectorAll('nav button, nav a, [role="tab"]')].find(el => el.textContent?.trim() === 'Machine & pairing').click()`)
+  await openSettingsMore(page, "Machine names, safety details and monitoring")
 }
 
 test("keep-awake stays in Machine settings instead of the conversation header", async () => {
@@ -280,6 +288,7 @@ test("keep-awake stays in Machine settings instead of the conversation header", 
       expect(await page.evaluate(`!document.querySelector('.top-bar').innerText.includes('keep-awake') && document.querySelector('.keep-awake-indicator') === null`)).toBe(true)
       await openMachineSettings(page)
       await wait(page, `document.querySelector('input[aria-labelledby="machine-awake-label"]')?.checked === true`)
+      await wait(page, `document.querySelector('.route-panel--active button[role="switch"][aria-label="Keep machine awake"]')?.getAttribute('aria-checked') === 'true'`)
     } finally { await page.close() }
   }
 }, 120_000)
@@ -298,6 +307,7 @@ test("Machine settings reflect the palette's keep-awake change without reloading
     await wait(page, `window.remoteMutationReport().some(entry => entry.operation === 'keepAwake.set')`)
     await openMachineSettings(page)
     await wait(page, `document.querySelector('input[aria-labelledby="machine-awake-label"]')?.checked === true`)
+      await wait(page, `document.querySelector('.route-panel--active button[role="switch"][aria-label="Keep machine awake"]')?.getAttribute('aria-checked') === 'true'`)
     await page.evaluate(`document.querySelector('input[aria-labelledby="machine-awake-label"]').click()`)
     await wait(page, `window.remoteMutationReport().filter(entry => entry.operation === 'keepAwake.set').length === 2`)
     await page.evaluate(`history.back()`)

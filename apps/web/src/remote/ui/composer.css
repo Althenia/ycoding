@@ -534,3 +534,5 @@
   .composer .composer__actions > :is(.composer-shortcut, .composer__sessions),
   .composer .composer-toolbar__items > .composer-shortcut { inline-size:var(--yc-hit-min); block-size:var(--yc-hit-min); min-inline-size:var(--yc-hit-min); min-block-size:var(--yc-hit-min); }
 }
+.model-control__auto { flex:none; }
+.model-control__auto + .model-control__name { min-inline-size:0; }

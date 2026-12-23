@@ -389,8 +389,26 @@ pub enum Gate {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputChoice {
+    pub uid: String,
+    pub name: String,
+}
+
+pub fn missing_output_note(
+    chosen: Option<&OutputChoice>,
+    present: &[ycoding_client::voice_device::OutputDevice],
+) -> Option<String> {
+    let chosen = chosen?;
+    (!present.iter().any(|device| device.uid == chosen.uid))
+        .then(|| format!("{} is not connected. Using System default.", chosen.name))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Prefs {
+    #[serde(default, skip_serializing)]
+    pub output: Option<OutputChoice>,
     pub version: u8,
     pub source: Source,
     pub chat: Cloud,
@@ -414,6 +432,7 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            output: None,
             version: 2,
             source: Source::GeminiLive,
             chat: Cloud::GeminiLive,
@@ -436,6 +455,10 @@ impl Default for Prefs {
 #[serde(deny_unknown_fields)]
 struct Legacy {
     provider: Cloud,
+}
+
+fn output_path(preferences: &Path) -> std::path::PathBuf {
+    preferences.with_file_name("voice-output.json")
 }
 
 impl Prefs {
@@ -466,7 +489,10 @@ impl Prefs {
                 ..Self::default()
             });
         }
-        let saved: Self = serde_json::from_slice(&bytes).map_err(|_| DEFAULTS_NOTICE)?;
+        let mut saved: Self = serde_json::from_slice(&bytes).map_err(|_| DEFAULTS_NOTICE)?;
+        if let Ok(Some(chosen)) = crate::preferences::read_bounded(&output_path(path)) {
+            saved.output = serde_json::from_slice(&chosen).ok();
+        }
         if saved.version != 2
             || saved
                 .route_token
@@ -496,7 +522,17 @@ impl Prefs {
     pub(crate) fn save(&self, path: &Path) -> Result<(), ()> {
         let mut bytes = serde_json::to_vec(self).map_err(|_| ())?;
         bytes.push(b'\n');
-        crate::preferences::write_atomic(path, &bytes, "voice-preferences")
+        crate::preferences::write_atomic(path, &bytes, "voice-preferences")?;
+        let chosen = output_path(path);
+        let Some(output) = &self.output else {
+            return match std::fs::remove_file(chosen) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(()),
+                _ => Ok(()),
+            };
+        };
+        let mut bytes = serde_json::to_vec(output).map_err(|_| ())?;
+        bytes.push(b'\n');
+        crate::preferences::write_atomic(&chosen, &bytes, "voice-output-preferences")
     }
 
     pub fn set_source(&mut self, source: Source) {

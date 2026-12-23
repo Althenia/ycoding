@@ -5,6 +5,7 @@ import type { FormAnswerView, ReviewItemView, ReviewReason, SessionView } from "
 import { permissionDisplay } from "../projection"
 import type { ReviewDecision } from "../store"
 import { SkillConflict } from "./skill-conflict"
+import { WaitingRequests } from "./pending-decisions"
 import { FormRequest } from "./form-request"
 import { DecisionActions } from "./decision-actions"
 import { TeamAnswerForm } from "./subagent-bar"
@@ -217,7 +218,7 @@ export function ReviewBox(props: {
         <Show when={failed()}><p class="request__note" role="alert">Review items could not be loaded. <button type="button" class="button button--secondary button--small" onClick={() => void remote.store.reloadReview()}>Retry</button></p></Show>
         <Show when={props.review() === undefined}><p role="status">Gathering what needs you…</p></Show>
         <Show when={props.review()?.status === "unsupported"}><p role="status">Review is unavailable on this machine.</p></Show>
-        <Show when={!failed() && props.review()?.status === "ready" && items().length === 0}><p>Nothing waiting on you.</p></Show>
+        <WaitingRequests reviews={items().length} reviewsReady={!failed() && props.review()?.status === "ready"} empty="" onOpenSession={props.onOpenSession} />
         <div class="review-box__layout" classList={{ "review-box__layout--detail": detail() }}>
           <ul ref={list} class="review-box__list"><For each={items().map((item) => item.itemID)}>{(id, index) => {
             const item = () => items().find((entry) => entry.itemID === id)
@@ -332,7 +333,7 @@ export function TeamReviewPage(props: {
         <Show when={failed()}><p class="request__note" role="alert">Review items could not be loaded. <button type="button" class="button button--secondary button--small" onClick={() => void remote.store.reloadReview()}>Retry</button></p></Show>
         <Show when={props.review() === undefined}><p role="status">Gathering what needs you…</p></Show>
         <Show when={props.review()?.status === "unsupported"}><p role="status">Review is unavailable on this machine.</p></Show>
-        <Show when={!failed() && props.review()?.status === "ready" && items().length === 0}><p>Nothing waiting on you.</p></Show>
+        <WaitingRequests reviews={items().length} reviewsReady={!failed() && props.review()?.status === "ready"} empty="" onOpenSession={props.onOpenSession} />
         <div class="review-box__layout" classList={{ "review-box__layout--detail": detail() }}>
           <ul ref={list} class="review-box__list"><For each={items().map((item) => item.itemID)}>{(id, index) => {
             const item = () => items().find((entry) => entry.itemID === id)

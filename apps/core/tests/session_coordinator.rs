@@ -122,13 +122,13 @@ fn runtime_drop_discards_pending_wakes_and_releases_admitted_waiters() {
     pool.shutdown();
     let (coordinator, runner, _started) = setup();
     let session = id();
-    coordinator.wake(&session).unwrap();
+    assert!(matches!(coordinator.wake(&session), Err(Error::Closed)));
     assert!(coordinator.active().is_empty());
     let mut joined = Box::pin(coordinator.run(&session));
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     assert!(matches!(
         joined.as_mut().poll(&mut context),
-        Poll::Ready(Err(Error::Panicked))
+        Poll::Ready(Err(Error::Closed))
     ));
     let mut transition =
         Box::pin(coordinator.with_transition(&session, std::future::pending::<()>()));

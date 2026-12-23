@@ -43,9 +43,25 @@ fn request(id: &str, session: &str) -> question::Request {
 }
 
 fn input(id: &str, session: &str) -> form::Info {
+    form(
+        id,
+        session,
+        r#"{"key":"pick","type":"string","options":[{"value":"one","label":"One (Recommended)"},{"value":"two","label":"Two"}]}"#,
+    )
+}
+
+fn external(id: &str, session: &str) -> form::Info {
+    form(
+        id,
+        session,
+        r#"{"key":"ack","type":"external","url":"https://example.test/setup"}"#,
+    )
+}
+
+fn form(id: &str, session: &str, field: &str) -> form::Info {
     form::Info::decode(
         &parse_json(&format!(
-            r#"{{"id":"{id}","sessionID":"{session}","title":"Confirm","fields":[{{"key":"ack","type":"external","url":"https://example.test/setup"}}]}}"#
+            r#"{{"id":"{id}","sessionID":"{session}","title":"Confirm","fields":[{field}]}}"#
         ))
         .unwrap(),
     )
@@ -174,6 +190,14 @@ fn questions_and_forms_answer_only_with_the_asking_sessions_own_toggle() {
     }
     assert_eq!(published(&fixture, "question.asked"), 3);
     assert_eq!(published(&fixture, "form.replied"), 3);
+
+    let acknowledgement = external("frm_external", "ses_goal_on");
+    let wait = forms.ask(acknowledgement.clone()).unwrap();
+    assert!(matches!(
+        forms.state(&acknowledgement.id).unwrap(),
+        form::State::Pending
+    ));
+    drop(wait);
 }
 
 #[test]

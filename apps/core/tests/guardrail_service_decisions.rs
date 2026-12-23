@@ -363,6 +363,8 @@ async fn guardrails_auto_does_not_change_manual_permission_asks_or_denies() {
         source: None,
         escalation: None,
         coordination_escalation: None,
+        root_session_id: None,
+        created: None,
     };
     let pending = permissions.ask(request("per_ask"), None).unwrap();
     assert_eq!(pending.effect, Effect::Ask);

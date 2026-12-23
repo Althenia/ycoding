@@ -2,20 +2,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, Div, FontWeight, Role, ScrollHandle, Stateful, Window, div, prelude::*, px, rgb,
+    App, Context, Div, FontWeight, Role, ScrollHandle, Stateful, Window, canvas as drawing, div,
+    prelude::*, px, rgb,
 };
 
 use super::{
     Action as HostAction, Desktop, Root, column, gpui_view, icons, live_control, management,
-    panels, shell, ui, view,
+    panels, services::Form, settings_pages::pref_toggle_button, shell, ui, view,
 };
+use crate::gpui_host::atelier::empty::paint_mountains;
 use crate::gpui_view::SceneProbe;
 use crate::presentation::{ShellPalette, tokens};
-use crate::ui::{DisplayValue, Intent, Mode, Read};
+use crate::ui::{CredentialAction, DisplayValue, Intent, Mode, Read};
 
 const MONO: &str = crate::fonts::MONO_FAMILY;
 const RAIL_BREAKPOINT: f32 = 760.;
-const ACCOUNT_SEARCH: &str = "management-account-search";
+const PLUGIN_LIST_HEIGHT: f32 = 300.;
 const MCP_SEARCH: &str = "management-mcp-search";
 const SKILL_SEARCH: &str = "management-skill-search";
 const PLUGIN_SEARCH: &str = "management-plugin-search";
@@ -100,35 +102,18 @@ impl Page {
         }
     }
 
-    pub(super) fn summary(self) -> &'static str {
-        match self {
-            Self::Overview => "Connection · Sessions · Projects · Devices",
-            Self::ProviderRegistry => "Providers · Models · Profiles · Methods",
-            Self::ProviderAccounts => "Profiles · Defaults · OAuth refresh",
-            Self::McpServers => "Servers · Resources · Templates",
-            Self::Skills => "Installed · Active · Conflict pairs",
-            Self::Plugins => "Read-only inventory · Restart to apply",
-            Self::Dots => "Access grant · Attachment · Linked threads",
-            Self::BrowserTargets => "Paired Chrome · Isolated browser · Live Control",
-            Self::MachineManager => "Backend mode · Remote relay · Pairing",
-            Self::RuntimeDiagnostics => "Latency samples · Monitoring · Saved permissions",
-            Self::Updates => "Desktop version · Check · Install · Restart",
-        }
-    }
-
     pub(super) fn icon(self) -> icons::Icon {
         match self {
             Self::Overview => icons::Icon::Inspector,
-            Self::ProviderRegistry => icons::Icon::Grid,
+            Self::ProviderRegistry => icons::Icon::CloudOff,
             Self::ProviderAccounts => icons::Icon::People,
-            Self::McpServers => icons::Icon::Lines,
-            Self::Skills => icons::Icon::Check,
-            Self::Plugins => icons::Icon::Folder,
-            Self::Dots => icons::Icon::Chat,
-            Self::BrowserTargets => icons::Icon::Search,
-            Self::MachineManager => icons::Icon::Sliders,
-            Self::RuntimeDiagnostics => icons::Icon::Gauge,
-            Self::Updates => icons::Icon::Refresh,
+            Self::McpServers | Self::Plugins => icons::Icon::Cube,
+            Self::Skills => icons::Icon::Layers,
+            Self::Dots => icons::Icon::MessagesSquare,
+            Self::BrowserTargets => icons::Icon::Globe,
+            Self::MachineManager => icons::Icon::Monitor,
+            Self::RuntimeDiagnostics => icons::Icon::Activity,
+            Self::Updates => icons::Icon::Download,
         }
     }
 
@@ -145,25 +130,19 @@ impl Page {
             Self::RuntimeDiagnostics | Self::Updates => None,
         }
     }
-
-    pub(super) fn missing_notes(self) -> &'static [&'static str] {
-        match self {
-            Self::Overview => &["runtime.info (daemon uptime and shared-runtime health breakdown)"],
-            Self::ProviderRegistry => &["provider.endpoint.create / remove via dedicated form"],
-            Self::ProviderAccounts => &[],
-            Self::McpServers => &[],
-            Self::Skills => &["skill enable/disable toggle (no v5 RPC)"],
-            Self::Plugins => &["plugin enable/disable/install/remove (no v5 RPC)"],
-            Self::Dots => &[],
-            Self::BrowserTargets => &[],
-            Self::MachineManager => &["device host OS and architecture metadata"],
-            Self::RuntimeDiagnostics => &[
-                "runtime.diagnostics (server queue depth, projection delay, active stream count, routing table)",
-            ],
-            Self::Updates => &["update.rollback"],
-        }
-    }
 }
+
+const MANAGE: [Page; 9] = [
+    Page::ProviderRegistry,
+    Page::McpServers,
+    Page::Skills,
+    Page::Plugins,
+    Page::Dots,
+    Page::BrowserTargets,
+    Page::MachineManager,
+    Page::RuntimeDiagnostics,
+    Page::Updates,
+];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum ProviderFilter {
@@ -214,6 +193,7 @@ pub(super) enum Action {
     ProviderFilter(ProviderFilter),
     SelectProvider(String),
     SelectAccount(String),
+    ConnectAccount,
     SelectMcp(String),
     SkillFilter(SkillFilter),
     SelectSkill(String),
@@ -221,6 +201,8 @@ pub(super) enum Action {
     OpenSession(String),
     OpenReleaseNotes,
     OpenLiveControl,
+    OpenIntegrations,
+    DiagnosticPreferences,
 }
 
 #[derive(Default)]
@@ -230,6 +212,7 @@ pub(super) struct State {
     pub(super) provider_filter: ProviderFilter,
     pub(super) selected_provider: Option<String>,
     pub(super) selected_account: Option<String>,
+    connecting: bool,
     pub(super) selected_mcp: Option<String>,
     pub(super) skill_filter: SkillFilter,
     pub(super) selected_skill: Option<String>,
@@ -240,7 +223,12 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn reads_diagnostics(&self) -> bool {
+        self.open == Some(Page::RuntimeDiagnostics)
+    }
+
     fn select(&mut self, page: Page) {
+        self.connecting = false;
         self.origins.clear();
         self.open = Some(page);
     }
@@ -272,16 +260,11 @@ enum Tone {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct OverviewSummary {
-    connection_label: &'static str,
-    connection_tone: Tone,
-    connection_detail: String,
-    mode_label: &'static str,
-    sessions_total: usize,
-    sessions_running: usize,
-    sessions_waiting: usize,
-    projects_total: usize,
-    models_total: Option<usize>,
-    providers_note: Option<String>,
+    status: String,
+    tone: Tone,
+    machine: String,
+    runtime: String,
+    cause: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -298,6 +281,7 @@ struct ProviderSummary {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct AccountSummary {
     key: String,
+    row_id: String,
     provider_id: String,
     provider_name: String,
     id: String,
@@ -306,6 +290,8 @@ struct AccountSummary {
     status: String,
     default_label: &'static str,
     can_refresh: bool,
+    credential: bool,
+    can_set_default: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -385,30 +371,62 @@ fn connection_summary(phase: &ui::ConnectionPhase) -> (&'static str, Tone, Strin
     }
 }
 
-fn overview_summary(state: &ui::State) -> OverviewSummary {
-    let (connection_label, connection_tone, connection_detail) =
-        connection_summary(&state.connection.phase);
-    let revision = state.connection.revision();
-    let sessions = view::visible(&state.sessions, revision)
-        .map(|page| page.items.as_slice())
-        .unwrap_or(&[]);
-    let projects_total = view::visible(&state.projects, revision).map_or(0, Vec::len);
-    let models_total = view::visible(&state.models, revision).map(|catalog| catalog.items.len());
-    let providers_note = state.connection.cause.clone();
+fn remote_host(settings: &ui::Settings) -> Option<String> {
+    if settings.mode == Mode::Own {
+        return None;
+    }
+    let endpoint = url::Url::parse(settings.shared_endpoint.as_deref()?).ok()?;
+    let host = endpoint.host_str()?;
+    (!matches!(host, "localhost" | "127.0.0.1" | "[::1]")).then(|| host.to_owned())
+}
+
+fn local_host_name() -> String {
+    let mut buffer = [0u8; 256];
+    let named = unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0;
+    let name = named
+        .then(|| std::ffi::CStr::from_bytes_until_nul(&buffer).ok())
+        .flatten()
+        .and_then(|name| name.to_str().ok())
+        .unwrap_or_default();
+    let name = name.strip_suffix(".local").unwrap_or(name);
+    if name.is_empty() {
+        "This Mac".into()
+    } else {
+        view::safe_text(name)
+    }
+}
+
+fn overview_summary(
+    state: &ui::State,
+    system: Option<&ui::SystemView>,
+    local_host: &str,
+) -> OverviewSummary {
+    let (label, tone, _) = connection_summary(&state.connection.phase);
+    let remote = remote_host(&state.settings);
+    let place = if remote.is_some() { "Remote" } else { "Local" };
+    let mut runtime = match state.settings.mode {
+        Mode::Own => "Managed local runtime",
+        Mode::Shared => "Shared runtime",
+    }
+    .to_owned();
+    if matches!(state.connection.phase, ui::ConnectionPhase::Ready { .. }) {
+        let measured = system.and_then(|view| view.sections.get(management::SERVER_ROUND_TRIP));
+        let latency = match measured {
+            Some(DisplayValue::Text(latency)) => latency,
+            _ => "latency not measured",
+        };
+        runtime = format!("{runtime} · {latency}");
+    }
+    let cause = match &state.connection.phase {
+        ui::ConnectionPhase::Failed(cause) => Some(cause.clone()),
+        _ => state.connection.cause.clone(),
+    };
     OverviewSummary {
-        connection_label,
-        connection_tone,
-        connection_detail,
-        mode_label: match state.settings.mode {
-            Mode::Own => "Own backend",
-            Mode::Shared => "Shared backend",
-        },
-        sessions_total: sessions.len(),
-        sessions_running: sessions.iter().filter(|row| row.running).count(),
-        sessions_waiting: sessions.iter().filter(|row| row.waiting).count(),
-        projects_total,
-        models_total,
-        providers_note,
+        status: format!("{label} · {place}"),
+        tone,
+        machine: remote.unwrap_or_else(|| local_host.to_owned()),
+        runtime,
+        cause,
     }
 }
 
@@ -498,11 +516,28 @@ fn provider_items(
     items
 }
 
+fn account_line(account: &AccountSummary) -> String {
+    let state = if account.default_label == "Default" {
+        "Active profile"
+    } else {
+        account.status.as_str()
+    };
+    format!("{state} · {}", account.provider_name)
+}
+
 fn account_items(system: Option<&ui::SystemView>, query: &str) -> Vec<AccountSummary> {
     let Some(view) = system else {
         return Vec::new();
     };
     let term = query.trim().to_lowercase();
+    let mut uses = std::collections::HashMap::<&str, usize>::new();
+    for provider in management::rows(view.sections.get("Providers")) {
+        for connection in management::rows(management::property(provider, "connections")) {
+            if let Some(id) = management::text(connection, "id") {
+                *uses.entry(id).or_default() += 1;
+            }
+        }
+    }
     let mut rows = Vec::new();
     for provider in management::rows(view.sections.get("Providers")) {
         let Some(provider_id) = management::text(provider, "id") else {
@@ -531,6 +566,11 @@ fn account_items(system: Option<&ui::SystemView>, query: &str) -> Vec<AccountSum
             }
             rows.push(AccountSummary {
                 key: format!("{provider_id}:{id}"),
+                row_id: if uses.get(id).is_some_and(|count| *count > 1) {
+                    format!("{provider_id}:{id}")
+                } else {
+                    id.to_owned()
+                },
                 provider_id: provider_id.to_owned(),
                 provider_name: provider_name.to_owned(),
                 id: id.to_owned(),
@@ -539,6 +579,9 @@ fn account_items(system: Option<&ui::SystemView>, query: &str) -> Vec<AccountSum
                 status: status.to_owned(),
                 default_label,
                 can_refresh,
+                credential: management::text(connection, "type") == Some("credential"),
+                can_set_default: management::CredentialDefault::from_row(connection)
+                    .can_set_default(),
             });
         }
     }
@@ -551,6 +594,16 @@ fn mcp_items(system: Option<&ui::SystemView>, query: &str) -> Vec<McpSummary> {
     };
     let term = query.trim().to_lowercase();
     let mut items = Vec::new();
+    let mut seen = std::collections::HashMap::<String, usize>::new();
+    let mut unique = |key: String| {
+        let count = seen.entry(key.clone()).or_default();
+        *count += 1;
+        if *count == 1 {
+            key
+        } else {
+            format!("{key}#{count}")
+        }
+    };
     for server in management::rows(view.sections.get("MCP servers")) {
         let name = management::text(server, "name").unwrap_or("Unnamed server");
         let state = management::text(server, "status")
@@ -561,9 +614,10 @@ fn mcp_items(system: Option<&ui::SystemView>, query: &str) -> Vec<McpSummary> {
             .or_else(|| management::text(server, "transport"))
             .unwrap_or("Server entry");
         let haystack = format!("server {name} {state} {detail}").to_lowercase();
+        let key = unique(format!("server:{name}"));
         if term.is_empty() || haystack.contains(&term) {
             items.push(McpSummary {
-                key: format!("server:{name}"),
+                key,
                 kind: "Server",
                 name: name.to_owned(),
                 detail: detail.to_owned(),
@@ -580,9 +634,10 @@ fn mcp_items(system: Option<&ui::SystemView>, query: &str) -> Vec<McpSummary> {
                 .or_else(|| management::text(row, "description"))
                 .unwrap_or("Advertised entry");
             let haystack = format!("{kind} {name} {detail}").to_lowercase();
+            let key = unique(format!("{kind}:{name}:{detail}"));
             if term.is_empty() || haystack.contains(&term) {
                 items.push(McpSummary {
-                    key: format!("{kind}:{name}:{detail}"),
+                    key,
                     kind,
                     name: name.to_owned(),
                     detail: detail.to_owned(),
@@ -871,6 +926,36 @@ fn skill_items(
     (items, conflict_count)
 }
 
+fn dots_switch(controls: &[management::Control]) -> (bool, Option<ui::SystemChange>) {
+    let on = controls.iter().any(|control| {
+        matches!(
+            control.change,
+            ui::SystemChange::DotsAccess(ui::DotsAccess::Revoke { .. })
+        )
+    });
+    let change = controls
+        .iter()
+        .find(|control| {
+            control.enabled
+                && matches!(
+                    (&control.change, on),
+                    (
+                        ui::SystemChange::DotsAccess(ui::DotsAccess::Revoke { .. }),
+                        true
+                    ) | (
+                        ui::SystemChange::DotsAccess(ui::DotsAccess::Allow { .. }),
+                        false
+                    )
+                )
+        })
+        .map(|control| control.change.clone());
+    (on, change)
+}
+
+fn round_trip_label(round_trip_ms: Option<u64>) -> String {
+    round_trip_ms.map_or_else(|| "Not measured".into(), |ms| format!("{ms} ms"))
+}
+
 fn dots_origin_sessions(sessions: &[ui::SessionRow]) -> Vec<&ui::SessionRow> {
     sessions
         .iter()
@@ -1118,6 +1203,14 @@ fn fact_row(label: &str, value: String, palette: ShellPalette) -> Div {
         )
 }
 
+fn mcp_empty_note(query: &str) -> &'static str {
+    if query.trim().is_empty() {
+        "No MCP servers, resources, or templates are reported for this folder."
+    } else {
+        "No MCP servers, resources, or templates match."
+    }
+}
+
 fn note_box(text: impl Into<gpui::SharedString>, palette: ShellPalette) -> Div {
     div()
         .min_w_0()
@@ -1131,41 +1224,6 @@ fn note_box(text: impl Into<gpui::SharedString>, palette: ShellPalette) -> Div {
         .line_height(px(19.))
         .text_color(rgb(palette.secondary_ink))
         .child(text.into())
-}
-
-fn unavailable_ops_note(page: Page, palette: ShellPalette) -> Option<Div> {
-    let notes = page.missing_notes();
-    if notes.is_empty() {
-        return None;
-    }
-    let mut box_el = column()
-        .min_w_0()
-        .gap(px(6.))
-        .px(px(14.))
-        .py(px(12.))
-        .rounded(px(tokens::RADIUS_CARD))
-        .border_1()
-        .border_color(rgb(palette.divider))
-        .bg(rgb(palette.recess))
-        .child(
-            div()
-                .font_family(MONO)
-                .text_size(px(11.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.secondary_ink))
-                .child("UNSUPPORTED IN CURRENT V5 CONTRACT"),
-        );
-    for item in notes {
-        box_el = box_el.child(
-            div()
-                .font_family(MONO)
-                .text_size(px(12.))
-                .line_height(px(18.))
-                .text_color(rgb(palette.secondary_ink))
-                .child(format!("· {item}")),
-        );
-    }
-    Some(box_el)
 }
 
 fn action_btn(
@@ -1220,6 +1278,15 @@ fn body_row_button(
         .border_color(rgb(palette.divider))
         .when(active, |row| row.bg(rgb(palette.selected)))
         .hover(move |style| style.bg(rgb(palette.hover)))
+}
+
+fn transport_label(mode: Option<Mode>) -> String {
+    let backend = match mode {
+        Some(Mode::Own) => "Own backend",
+        Some(Mode::Shared) => "Shared backend",
+        None => return "Not connected".into(),
+    };
+    format!("{backend} · WebTransport (QUIC)")
 }
 
 fn format_display_fallback(value: Option<&DisplayValue>) -> String {
@@ -1330,6 +1397,9 @@ impl Desktop {
             Action::ProviderFilter(filter) => self.management_console.provider_filter = filter,
             Action::SelectProvider(id) => self.management_console.selected_provider = Some(id),
             Action::SelectAccount(key) => self.management_console.selected_account = Some(key),
+            Action::ConnectAccount => {
+                self.management_console.connecting = !self.management_console.connecting;
+            }
             Action::SelectMcp(key) => self.management_console.selected_mcp = Some(key),
             Action::SkillFilter(filter) => self.management_console.skill_filter = filter,
             Action::SelectSkill(id) => self.management_console.selected_skill = Some(id),
@@ -1353,6 +1423,14 @@ impl Desktop {
             }
             Action::OpenLiveControl => {
                 self.handle(HostAction::Live(live_control::Action::Toggle), window, cx);
+            }
+            Action::OpenIntegrations => {
+                self.close_management(window, cx);
+                self.open_settings_page(60, window, cx);
+            }
+            Action::DiagnosticPreferences => {
+                self.close_management(window, cx);
+                self.open_settings_page(62, window, cx);
             }
         }
     }
@@ -1489,7 +1567,12 @@ impl Desktop {
         }
 
         let section_content = match page {
-            Page::Overview => self.render_overview(&state, palette),
+            Page::Overview => self.render_overview(
+                &state,
+                system,
+                f32::from(window.viewport_size().width),
+                palette,
+            ),
             Page::ProviderRegistry => {
                 self.render_provider_registry(&state, system, catalog, window, cx, palette)
             }
@@ -1502,15 +1585,22 @@ impl Desktop {
                 self.render_browser_targets(&state, revision, system, window, cx, palette)
             }
             Page::MachineManager => {
-                self.render_machine_manager(&state, revision, system, backend_settings, palette)
+                let compact = f32::from(window.viewport_size().width) <= RAIL_BREAKPOINT;
+                column()
+                    .gap(px(14.))
+                    .child(self.account_devices(true, compact, window, cx, palette))
+                    .child(self.render_machine_manager(
+                        &state,
+                        revision,
+                        system,
+                        backend_settings,
+                        palette,
+                    ))
             }
             Page::RuntimeDiagnostics => self.render_diagnostics(&state, backend_settings, palette),
             Page::Updates => self.render_updates(&state, palette),
         };
         body = body.child(section_content);
-        if let Some(missing) = unavailable_ops_note(page, palette) {
-            body = body.child(missing);
-        }
 
         shell_el.child(
             div()
@@ -1524,114 +1614,148 @@ impl Desktop {
         )
     }
 
-    fn render_overview(&self, state: &ui::State, palette: ShellPalette) -> Div {
-        let summary = overview_summary(state);
-        let mut band = card(palette)
-            .child(state_mark(
-                summary.connection_label,
-                summary.connection_tone,
-                palette,
+    fn render_overview(
+        &self,
+        state: &ui::State,
+        system: Option<&ui::SystemView>,
+        width: f32,
+        palette: ShellPalette,
+    ) -> Div {
+        let summary = overview_summary(state, system, &local_host_name());
+        let status_ink = match summary.tone {
+            Tone::Success | Tone::Accent => palette.accent_graphic,
+            Tone::Warning => palette.warning_ink,
+            Tone::Danger => palette.danger_ink,
+            Tone::Neutral => palette.secondary_ink,
+        };
+        let headline = if width >= 1100. { 36. } else { 28. };
+        let banner = div()
+            .id("management-overview-banner")
+            .scene_probe("management-overview-banner")
+            .role(Role::Group)
+            .aria_label(format!(
+                "{}, {}, {}",
+                summary.status, summary.machine, summary.runtime
             ))
+            .relative()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .w_full()
+            .min_h(px(154.))
+            .px(px(28.))
+            .py(px(20.))
+            .rounded(px(18.))
+            .border_1()
+            .border_color(rgb(palette.divider))
+            .bg(rgb(palette.chrome))
             .child(
                 div()
-                    .font_family(crate::fonts::SANS_FAMILY)
-                    .text_size(px(20.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.ink))
-                    .child(summary.mode_label),
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .w(gpui::relative(0.6))
+                    .max_w(px(462.))
+                    .child(
+                        drawing(
+                            |_, _, _| (),
+                            move |bounds, (), window, _| paint_mountains(window, bounds, palette),
+                        )
+                        .size_full(),
+                    )
+                    .child(div().absolute().inset_0().bg(gpui::linear_gradient(
+                        90.,
+                        gpui::linear_color_stop(rgb(palette.chrome), 0.),
+                        gpui::linear_color_stop(shell::alpha(palette.chrome, 0.), 0.55),
+                    ))),
             )
             .child(
-                div()
-                    .font_family(MONO)
-                    .text_size(px(12.))
-                    .text_color(rgb(palette.secondary_ink))
-                    .child(summary.connection_detail),
-            );
-        if let Some(cause) = summary.providers_note {
-            band = band.child(note_box(view::safe_text(&cause), palette));
-        }
-
-        let stats = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(12.))
-            .child(stat_card(
-                "Sessions",
-                summary.sessions_total.to_string(),
-                palette,
-            ))
-            .child(stat_card(
-                "Running",
-                summary.sessions_running.to_string(),
-                palette,
-            ))
-            .child(stat_card(
-                "Waiting",
-                summary.sessions_waiting.to_string(),
-                palette,
-            ))
-            .child(stat_card(
-                "Projects",
-                summary.projects_total.to_string(),
-                palette,
-            ))
-            .child(stat_card(
-                "Models",
-                summary
-                    .models_total
-                    .map_or_else(|| "Not loaded".into(), |count| count.to_string()),
-                palette,
-            ));
-
-        let mut grid = div().flex().flex_wrap().gap(px(12.));
-        for page in Page::ALL.into_iter().skip(1) {
-            let tx = self.sender.clone();
-            let tile = gpui_view::action_button_with_body(
-                format!("management-card-{}", page.screen_id()),
                 column()
+                    .relative()
                     .min_w_0()
-                    .gap(px(4.))
+                    .max_w(gpui::relative(0.72))
+                    .gap(px(8.))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(icons::icon(page.icon(), 16., palette.accent_graphic))
-                            .child(
-                                div()
-                                    .font_family(crate::fonts::SANS_FAMILY)
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(palette.ink))
-                                    .child(page.label()),
-                            ),
+                            .font_family(MONO)
+                            .text_size(px(11.))
+                            .text_color(rgb(status_ink))
+                            .child(summary.status.to_uppercase()),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .line_height(px(17.))
+                            .font_family(crate::fonts::SANS_FAMILY)
+                            .text_size(px(headline))
+                            .line_height(px(headline + 8.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.ink))
+                            .child(summary.machine),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.))
                             .text_color(rgb(palette.secondary_ink))
-                            .child(page.summary()),
+                            .child(summary.runtime),
                     ),
-                page.label().into(),
+            );
+
+        let mut links = column().child(
+            div()
+                .font_family(crate::fonts::SANS_FAMILY)
+                .text_size(px(19.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.ink))
+                .pb(px(14.))
+                .child("Manage"),
+        );
+        for page in MANAGE {
+            let tx = self.sender.clone();
+            let link = gpui_view::action_button_with_body(
+                format!("management-link-{}", page.screen_id()),
+                div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .gap(px(16.))
+                    .child(icons::icon(page.icon(), 18., palette.accent_graphic))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(crate::fonts::SANS_FAMILY)
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.ink))
+                            .child(page.label()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .text_color(rgb(palette.secondary_ink))
+                            .child("›"),
+                    ),
+                format!("Open {}", page.label()),
                 None,
                 Rc::new(move || {
                     let _ = tx.try_send(HostAction::Management(Action::Open(page)));
                 }),
             )
-            .flex_1()
-            .min_w(px(220.))
-            .p(px(16.))
+            .w_full()
+            .h(px(81.))
+            .px(px(4.))
             .justify_start()
-            .rounded(px(tokens::RADIUS_CARD))
-            .border_1()
+            .border_b_1()
             .border_color(rgb(palette.divider))
-            .bg(rgb(palette.chrome))
             .hover(move |style| style.bg(rgb(palette.hover)));
-            grid = grid.child(tile);
+            links = links.child(link);
         }
 
-        column().gap(px(16.)).child(band).child(stats).child(grid)
+        let mut section = column().gap(px(30.)).child(banner);
+        if let Some(cause) = summary.cause {
+            section = section.child(note_box(view::safe_text(&cause), palette));
+        }
+        section.child(links)
     }
 
     fn render_provider_registry(
@@ -1839,26 +1963,7 @@ impl Desktop {
         cx: &mut App,
         palette: ShellPalette,
     ) -> Div {
-        let search = panels::field_frame(
-            div()
-                .id(ACCOUNT_SEARCH)
-                .role(Role::TextInput)
-                .aria_label("Search provider accounts")
-                .w_full()
-                .min_w_0()
-                .child(self.field(
-                    ACCOUNT_SEARCH,
-                    "Search provider accounts",
-                    "",
-                    None,
-                    window,
-                    cx,
-                ))
-                .into_any_element(),
-            palette,
-        );
-        let query = self.field_text(ACCOUNT_SEARCH);
-        let accounts = account_items(system, &query);
+        let accounts = account_items(system, "");
         let selected_key = self
             .management_console
             .selected_account
@@ -1866,36 +1971,33 @@ impl Desktop {
             .filter(|key| accounts.iter().any(|row| row.key == *key))
             .or_else(|| accounts.first().map(|row| row.key.as_str()))
             .map(str::to_owned);
+        let enabled = !self.state.system_busy && !self.state.service_review_required;
+        let connecting = self.management_console.connecting
+            || accounts.is_empty()
+            || self.state.service_attempt.is_some();
 
-        let mut section = column()
-            .gap(px(14.))
-            .child(note_box(
-                "Credentials stay on this machine. Use the provider controls below to activate, rename, refresh OAuth profiles, or remove credentials.",
-                palette,
-            ))
-            .child(search);
+        let mut section = column().gap(px(14.));
         if accounts.is_empty() {
             section = section.child(note_box(
                 if system.is_none() {
                     view::unavailable(&self.state.system, "Provider accounts")
                 } else {
-                    "No provider profiles match the current search.".into()
+                    "No provider accounts are connected.".into()
                 },
                 palette,
             ));
         } else {
-            let mut list = card(palette).gap(px(2.));
+            let mut list = column().gap(px(2.));
             for account in &accounts {
                 let active = selected_key.as_deref() == Some(account.key.as_str());
                 let tx = self.sender.clone();
                 let key = account.key.clone();
                 list = list.child(body_row_button(
-                    format!("management-account-{}", account.id),
+                    format!("management-account-{}", account.row_id),
                     active,
                     palette,
                     div()
                         .flex()
-                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_3()
@@ -1914,26 +2016,12 @@ impl Desktop {
                                 )
                                 .child(
                                     div()
-                                        .font_family(MONO)
-                                        .text_size(px(12.))
+                                        .text_size(px(13.))
                                         .text_color(rgb(palette.secondary_ink))
-                                        .child(format!(
-                                            "{} · {} · {}",
-                                            view::safe_text(&account.provider_name),
-                                            view::safe_text(&account.kind),
-                                            view::safe_text(&account.status)
-                                        )),
+                                        .child(view::safe_text(&account_line(account))),
                                 ),
                         )
-                        .child(state_mark(
-                            account.default_label,
-                            if account.default_label == "Default" {
-                                Tone::Accent
-                            } else {
-                                Tone::Neutral
-                            },
-                            palette,
-                        )),
+                        .child(div().text_color(rgb(palette.tertiary_ink)).child("›")),
                     move || {
                         let _ =
                             tx.try_send(HostAction::Management(Action::SelectAccount(key.clone())));
@@ -1941,52 +2029,81 @@ impl Desktop {
                 ));
             }
             section = section.child(list);
-
-            if let Some(selected) = accounts
-                .iter()
-                .find(|row| Some(row.key.as_str()) == selected_key.as_deref())
-            {
-                let detail = card(palette)
-                    .child(panels::caps("Selected account", palette))
-                    .child(fact_row(
-                        "Provider",
-                        view::safe_text(&selected.provider_name),
-                        palette,
-                    ))
-                    .child(fact_row(
-                        "Profile ID",
-                        view::safe_text(&selected.id),
-                        palette,
-                    ))
-                    .child(fact_row(
-                        "Auth kind",
-                        view::safe_text(&selected.kind),
-                        palette,
-                    ))
-                    .child(fact_row(
-                        "Status",
-                        view::safe_text(&selected.status),
-                        palette,
-                    ))
-                    .child(fact_row(
-                        "Default",
-                        selected.default_label.to_owned(),
-                        palette,
-                    ))
-                    .child(fact_row(
-                        "OAuth refresh",
-                        if selected.can_refresh {
-                            "Supported"
-                        } else {
-                            "Not applicable"
-                        }
-                        .into(),
-                        palette,
-                    ));
-                section = section.child(detail);
-            }
         }
-        section.child(self.provider_forms(system, window, cx))
+
+        if let Some(selected) = accounts
+            .iter()
+            .find(|row| Some(row.key.as_str()) == selected_key.as_deref())
+        {
+            let mut detail = card(palette);
+            if selected.credential {
+                let name = self.field(
+                    &format!("service-label-{}", selected.id),
+                    "Display name",
+                    &selected.label,
+                    None,
+                    window,
+                    cx,
+                );
+                detail = detail
+                    .child(panels::caps("Display name", palette))
+                    .child(panels::field_frame(name, palette).max_w_full());
+            }
+            detail = detail.child(fact_row(
+                "Connection method",
+                if selected.kind == "oauth" {
+                    "Sign in".into()
+                } else {
+                    view::safe_text(&selected.kind)
+                },
+                palette,
+            ));
+            let mut actions = div().flex().flex_wrap().items_center().gap_2();
+            if selected.credential {
+                for (name, action, allowed) in [
+                    ("Save name", CredentialAction::Rename, true),
+                    (
+                        "Set default",
+                        CredentialAction::Activate,
+                        selected.can_set_default,
+                    ),
+                    (
+                        "Refresh credential",
+                        CredentialAction::Refresh,
+                        selected.can_refresh,
+                    ),
+                    ("Remove", CredentialAction::Remove, true),
+                ] {
+                    if allowed {
+                        actions = actions.child(self.service_button(
+                            &format!("credential-{}-{name}", selected.id),
+                            name,
+                            Form::Credential(selected.id.clone(), action),
+                            enabled,
+                            palette,
+                        ));
+                    }
+                }
+            }
+            section = section.child(detail.child(actions));
+        }
+        if !accounts.is_empty() {
+            let tx = self.sender.clone();
+            section = section.child(div().flex().child(action_btn(
+                "management-account-connect",
+                "Connect account",
+                Some(connecting),
+                false,
+                palette,
+                move || {
+                    let _ = tx.try_send(HostAction::Management(Action::ConnectAccount));
+                },
+            )));
+        }
+        if connecting {
+            section = section.child(self.provider_forms(system, window, cx));
+        }
+        section
     }
 
     fn render_mcp_servers(
@@ -1998,21 +2115,14 @@ impl Desktop {
         palette: ShellPalette,
     ) -> Div {
         let search = panels::field_frame(
-            div()
-                .id(MCP_SEARCH)
-                .role(Role::TextInput)
-                .aria_label("Search MCP servers, resources, and templates")
-                .w_full()
-                .min_w_0()
-                .child(self.field(
-                    MCP_SEARCH,
-                    "Search MCP servers, resources, and templates",
-                    "",
-                    None,
-                    window,
-                    cx,
-                ))
-                .into_any_element(),
+            self.field(
+                MCP_SEARCH,
+                "Search MCP servers, resources, and templates",
+                "",
+                None,
+                window,
+                cx,
+            ),
             palette,
         );
         let query = self.field_text(MCP_SEARCH);
@@ -2034,7 +2144,7 @@ impl Desktop {
                 if system.is_none() {
                     view::unavailable(&state.system, "MCP servers")
                 } else {
-                    "No MCP servers, resources, or templates match.".into()
+                    mcp_empty_note(&query).into()
                 },
                 palette,
             ));
@@ -2125,14 +2235,7 @@ impl Desktop {
         palette: ShellPalette,
     ) -> Div {
         let search = panels::field_frame(
-            div()
-                .id(SKILL_SEARCH)
-                .role(Role::TextInput)
-                .aria_label("Search skills")
-                .w_full()
-                .min_w_0()
-                .child(self.field(SKILL_SEARCH, "Search skills", "", None, window, cx))
-                .into_any_element(),
+            self.field(SKILL_SEARCH, "Search skills", "", None, window, cx),
             palette,
         );
         let query = self.field_text(SKILL_SEARCH);
@@ -2346,22 +2449,12 @@ impl Desktop {
         palette: ShellPalette,
     ) -> Div {
         let search = panels::field_frame(
-            div()
-                .id(PLUGIN_SEARCH)
-                .role(Role::TextInput)
-                .aria_label("Search plugins")
-                .w_full()
-                .min_w_0()
-                .child(self.field(PLUGIN_SEARCH, "Search plugins", "", None, window, cx))
-                .into_any_element(),
+            self.field(PLUGIN_SEARCH, "Search plugins", "", None, window, cx),
             palette,
         );
         let query = self.field_text(PLUGIN_SEARCH);
         let inventory = management::PluginInventory::from_view(system);
-        let mut section = column()
-            .gap(px(14.))
-            .child(note_box(management::PLUGINS_NOTE, palette))
-            .child(search);
+        let mut section = column().gap(px(14.)).child(search);
 
         match &inventory {
             management::PluginInventory::Loaded(entries) => {
@@ -2377,7 +2470,11 @@ impl Desktop {
                     section =
                         section.child(note_box("No plugins match the current search.", palette));
                 } else {
-                    let mut list = card(palette).gap(px(2.));
+                    let mut list = column()
+                        .id("management-plugin-list")
+                        .gap(px(2.))
+                        .max_h(px(PLUGIN_LIST_HEIGHT))
+                        .overflow_y_scroll();
                     for entry in &filtered {
                         let active = selected_id.as_deref() == Some(entry.id);
                         let tx = self.sender.clone();
@@ -2449,31 +2546,30 @@ impl Desktop {
                         .find(|entry| Some(entry.id) == selected_id.as_deref())
                     {
                         let tools_text = match &selected.tools {
-                            Some(tools) if tools.is_empty() => "None reported".into(),
+                            Some(tools) if tools.is_empty() => "No supplied tools".into(),
                             Some(tools) => tools
                                 .iter()
                                 .map(|tool| view::safe_text(tool))
                                 .collect::<Vec<_>>()
                                 .join(", "),
-                            None => "Not provided".into(),
+                            None => "Tools not provided".into(),
                         };
                         section = section.child(
                             card(palette)
                                 .scene_probe("management-plugin-detail")
                                 .debug_selector(|| "management-plugin-detail".into())
-                                .child(panels::caps("Selected plugin", palette))
-                                .child(fact_row("ID", view::safe_text(selected.id), palette))
-                                .child(fact_row(
-                                    "Kind",
-                                    plugin_kind_label(selected.kind).to_owned(),
-                                    palette,
-                                ))
-                                .child(fact_row(
-                                    "Mode",
-                                    "Read-only · configured in ycoding.json".into(),
-                                    palette,
-                                ))
-                                .child(fact_row("Supplied tools", tools_text, palette)),
+                                .child(
+                                    div()
+                                        .text_size(px(18.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.ink))
+                                        .child(view::safe_text(selected.id)),
+                                )
+                                .child(div().text_color(rgb(palette.secondary_ink)).child(format!(
+                                    "{} · {tools_text}",
+                                    plugin_kind_label(selected.kind)
+                                )))
+                                .child("Plugin configuration lives on the connected machine."),
                         );
                     }
                 }
@@ -2498,9 +2594,48 @@ impl Desktop {
         sessions: &[ui::SessionRow],
         palette: ShellPalette,
     ) -> Div {
-        let mut section = column()
-            .gap(px(14.))
-            .child(note_box(management::DOTS_NOTE, palette));
+        let mut section = column().gap(px(14.)).child(
+            div()
+                .relative()
+                .h(px(154.))
+                .w_full()
+                .overflow_hidden()
+                .rounded(px(tokens::RADIUS_CONTROL))
+                .border_1()
+                .border_color(rgb(palette.divider))
+                .bg(rgb(palette.chrome))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(462.))
+                        .child(
+                            drawing(
+                                |_, _, _| (),
+                                move |bounds, (), window, _| {
+                                    paint_mountains(window, bounds, palette)
+                                },
+                            )
+                            .size_full(),
+                        ),
+                )
+                .child(
+                    column()
+                        .absolute()
+                        .top(px(42.))
+                        .left(px(28.))
+                        .gap(px(4.))
+                        .child(panels::caps("Linked assistant", palette))
+                        .child(
+                            div()
+                                .text_size(px(34.))
+                                .text_color(rgb(palette.ink))
+                                .child("Dots"),
+                        ),
+                ),
+        );
         if let (Some(rev), Some(view)) = (revision, system) {
             let body = management::body_with_remote(
                 view,
@@ -2509,8 +2644,65 @@ impl Desktop {
                 state.system_busy,
                 state.remote_pending,
             );
+            let (on, toggle) = dots_switch(&body.controls);
+            let source = view.source.clone();
+            let tx = self.sender.clone();
+            let enabled = toggle.is_some();
+            section = section.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(palette.divider))
+                    .child("Available to this workspace")
+                    .child(pref_toggle_button(
+                        "management-dots-available".into(),
+                        "Available to this workspace".into(),
+                        on,
+                        enabled,
+                        palette,
+                        Rc::new(move || {
+                            if let Some(change) = toggle.clone() {
+                                let _ = tx.try_send(HostAction::SystemChange(
+                                    rev,
+                                    source.clone(),
+                                    change,
+                                ));
+                            }
+                        }),
+                    )),
+            );
+            let status: Vec<String> = management::dots_status_rows(view)
+                .into_iter()
+                .filter(|(label, _)| {
+                    matches!(
+                        *label,
+                        "Configuration" | "Dots connection" | "Computer readiness"
+                    )
+                })
+                .map(|(label, value)| format!("{label}: {}", view::safe_text(&value)))
+                .collect();
+            section = section.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(palette.secondary_ink))
+                    .child(status.join(" · ")),
+            );
             let mut actions = div().flex().flex_wrap().gap_2();
             for control in body.controls {
+                if matches!(
+                    control.change,
+                    ui::SystemChange::DotsAccess(ui::DotsAccess::Revoke { .. })
+                        | ui::SystemChange::DotsAccess(ui::DotsAccess::Allow {
+                            already_enabled: false,
+                            ..
+                        })
+                ) {
+                    continue;
+                }
                 if control.enabled {
                     let source = view.source.clone();
                     let label = control.label.clone();
@@ -2542,11 +2734,6 @@ impl Desktop {
             if state.system_busy {
                 section = section.child(note_box("Applying Dots change…", palette));
             }
-            let mut facts = card(palette).child(panels::caps("Dots connection details", palette));
-            for (label, value) in management::dots_status_rows(view) {
-                facts = facts.child(fact_row(label, view::safe_text(&value), palette));
-            }
-            section = section.child(facts);
         } else {
             section = section.child(note_box(view::unavailable(&state.system, "Dots"), palette));
         }
@@ -2593,7 +2780,20 @@ impl Desktop {
                 ));
             }
         }
-        section.child(threads)
+        let tx = self.sender.clone();
+        section.child(threads).child(
+            action_btn(
+                "management-dots-integrations",
+                "Integration settings",
+                None,
+                false,
+                palette,
+                move || {
+                    let _ = tx.try_send(HostAction::Management(Action::OpenIntegrations));
+                },
+            )
+            .w_full(),
+        )
     }
 
     fn render_browser_targets(
@@ -2610,7 +2810,7 @@ impl Desktop {
         let rows = browser_rows(system, state.interaction.as_ref());
         if rows.is_empty() {
             facts = facts.child(note_box(
-                view::unavailable(&state.system, "Browser targets"),
+                browser_empty_note(system.is_some(), &state.system),
                 palette,
             ));
         } else {
@@ -2628,6 +2828,19 @@ impl Desktop {
                 state.system_busy,
                 state.remote_pending,
             );
+            if let Some(reason) = management::browser_blocked_reason(
+                &body.controls,
+                state.chat.session.is_some(),
+                state.system_busy || state.remote_pending.is_some(),
+            ) {
+                section = section.child(
+                    div()
+                        .id("management-browser-blocked")
+                        .role(gpui::Role::Group)
+                        .aria_label(reason)
+                        .child(note_box(reason, palette)),
+                );
+            }
             let mut actions = div().flex().flex_wrap().gap_2();
             for control in body.controls {
                 if control.enabled
@@ -2890,21 +3103,21 @@ impl Desktop {
         backend_settings: Option<&ui::BackendSettings>,
         palette: ShellPalette,
     ) -> Div {
-        let summary = overview_summary(state);
+        let (connection_label, _, _) = connection_summary(&state.connection.phase);
+        let running = view::visible(&state.sessions, state.connection.revision())
+            .map_or(0, |page| {
+                page.items.iter().filter(|row| row.running).count()
+            });
         let stats = div()
             .flex()
             .flex_wrap()
             .gap(px(12.))
             .child(stat_card(
                 "Connection",
-                summary.connection_label.to_owned(),
+                connection_label.to_owned(),
                 palette,
             ))
-            .child(stat_card(
-                "Running",
-                summary.sessions_running.to_string(),
-                palette,
-            ))
+            .child(stat_card("Running", running.to_string(), palette))
             .child(stat_card(
                 "Latency samples",
                 backend_settings
@@ -2926,8 +3139,38 @@ impl Desktop {
                 palette,
             ));
 
-        let mut section = column().gap(px(14.)).child(stats);
+        let mut section = column().gap(px(14.)).child(
+            card(palette)
+                .child(
+                    div()
+                        .text_size(px(34.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.ink))
+                        .child(round_trip_label(
+                            backend_settings.and_then(|settings| settings.round_trip_ms),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(palette.secondary_ink))
+                        .child("Round trip to the backend"),
+                ),
+        );
+        section = section.child(stats);
         if let Some(settings) = backend_settings {
+            let not_reported = || "The backend sends no value".to_owned();
+            section = section.child(
+                card(palette)
+                    .child(panels::caps("Connection to the backend", palette))
+                    .child(fact_row(
+                        "Transport",
+                        transport_label(state.connection.mode),
+                        palette,
+                    ))
+                    .child(fact_row("Projection delay", not_reported(), palette))
+                    .child(fact_row("Active streams", not_reported(), palette))
+                    .child(fact_row("Last interruption", not_reported(), palette)),
+            );
             let mut latency_card = card(palette).child(panels::caps("Latency samples", palette));
             match &settings.samples {
                 Read::Ready(samples) if samples.is_empty() => {
@@ -2996,7 +3239,35 @@ impl Desktop {
                 palette,
             ));
         }
-        section
+        let reconnect = self.sender.clone();
+        let preferences = self.sender.clone();
+        section.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(action_btn(
+                    "management-diagnostics-reconnect",
+                    "Reconnect",
+                    None,
+                    false,
+                    palette,
+                    move || {
+                        let _ = reconnect.try_send(HostAction::Intent(Intent::RetryConnection));
+                    },
+                ))
+                .child(action_btn(
+                    "management-diagnostics-preferences",
+                    "Diagnostic preferences",
+                    None,
+                    false,
+                    palette,
+                    move || {
+                        let _ = preferences
+                            .try_send(HostAction::Management(Action::DiagnosticPreferences));
+                    },
+                )),
+        )
     }
 
     fn render_updates(&self, state: &ui::State, palette: ShellPalette) -> Div {
@@ -3113,12 +3384,34 @@ impl Desktop {
     }
 }
 
+fn browser_empty_note<T>(loaded: bool, read: &Read<ui::AtRevision<T>>) -> String {
+    if loaded {
+        "No browser is paired or running.".into()
+    } else {
+        view::unavailable(read, "Browser targets")
+    }
+}
+
+#[cfg(test)]
+mod browser_note_tests {
+    use super::*;
+
+    #[test]
+    fn a_loaded_browser_page_with_nothing_paired_does_not_claim_to_be_unavailable() {
+        let idle: Read<ui::AtRevision<()>> = Read::Unavailable;
+        assert_eq!(
+            browser_empty_note(true, &idle),
+            "No browser is paired or running."
+        );
+        assert!(browser_empty_note(false, &idle).contains("unavailable"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::{
-        AtRevision, DisplayValue, ModelCatalog, ModelIdentity, ModelItem, ModelSource, SessionPage,
-        SessionRow, SystemView,
+        DisplayValue, ModelCatalog, ModelIdentity, ModelItem, ModelSource, SessionRow, SystemView,
     };
 
     fn fields(pairs: Vec<(&str, DisplayValue)>) -> DisplayValue {
@@ -3127,6 +3420,90 @@ mod tests {
 
     fn text(value: &str) -> DisplayValue {
         DisplayValue::Text(value.to_owned())
+    }
+
+    #[test]
+    fn a_provider_account_row_names_its_state_and_provider_and_connecting_closes_with_the_page() {
+        let account = fields(vec![
+            ("type", text("credential")),
+            ("id", text("work")),
+            ("status", text("connected")),
+        ]);
+        let mut system = sample_system();
+        system.sections.insert(
+            "Providers".to_owned(),
+            DisplayValue::List(vec![fields(vec![
+                ("id", text("openai")),
+                ("connections", DisplayValue::List(vec![account])),
+            ])]),
+        );
+        let accounts = account_items(Some(&system), "");
+        assert!(accounts[0].credential);
+        assert!(account_line(&accounts[0]).starts_with("connected · "));
+
+        let mut state = State {
+            connecting: true,
+            ..State::default()
+        };
+        state.select(Page::ProviderAccounts);
+        assert!(!state.connecting);
+    }
+
+    #[test]
+    fn same_named_accounts_and_mcp_resources_keep_their_own_row_ids() {
+        let provider = |id: &str, accounts: &[&str]| {
+            let connections = accounts
+                .iter()
+                .map(|account| fields(vec![("type", text("credential")), ("id", text(account))]))
+                .collect();
+            fields(vec![
+                ("id", text(id)),
+                ("connections", DisplayValue::List(connections)),
+            ])
+        };
+        let resource = || {
+            fields(vec![
+                ("name", text("readme")),
+                ("uri", text("file:///README.md")),
+            ])
+        };
+        let mut system = sample_system();
+        system.sections.insert(
+            "Providers".to_owned(),
+            DisplayValue::List(vec![
+                provider("anthropic", &["shared", "solo"]),
+                provider("openai", &["shared"]),
+            ]),
+        );
+        system.sections.remove("MCP servers");
+        system.sections.insert(
+            "MCP resources".to_owned(),
+            DisplayValue::List(vec![resource(), resource()]),
+        );
+        let accounts = account_items(Some(&system), "");
+        let rows: Vec<_> = accounts.iter().map(|row| row.row_id.as_str()).collect();
+        assert_eq!(rows, ["anthropic:shared", "solo", "openai:shared"]);
+        let resources = mcp_items(Some(&system), "");
+        let keys: Vec<_> = resources.iter().map(|item| item.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "Resource:readme:file:///README.md",
+                "Resource:readme:file:///README.md#2"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_mcp_inventory_is_not_reported_as_a_failed_search() {
+        assert_eq!(
+            mcp_empty_note(""),
+            "No MCP servers, resources, or templates are reported for this folder."
+        );
+        assert_eq!(
+            mcp_empty_note("docs"),
+            "No MCP servers, resources, or templates match."
+        );
     }
 
     fn sample_system() -> SystemView {
@@ -3424,19 +3801,110 @@ mod tests {
         assert!(filter_plugins(&entries, "missing-tool").is_empty());
     }
 
-    #[test]
-    fn overview_and_dots_filters_do_not_fabricate_counts() {
+    fn ready_state(mode: Mode, endpoint: Option<&str>) -> ui::State {
         let mut state = ui::State::default();
-        let offline = overview_summary(&state);
-        assert_eq!(offline.connection_label, "Not connected");
-        assert_eq!(offline.models_total, None);
-
+        state.settings.mode = mode;
+        state.settings.shared_endpoint = endpoint.map(str::to_owned);
         state.connection.phase = ui::ConnectionPhase::Ready {
             revision: 7,
             version: "0.4.0".to_owned(),
             pid: 42,
         };
-        let row = |id: &str, origin: Option<&str>, running: bool| SessionRow {
+        state
+    }
+
+    fn timed_system(round_trip: &str) -> SystemView {
+        let mut system = sample_system();
+        system
+            .sections
+            .insert(management::SERVER_ROUND_TRIP.to_owned(), text(round_trip));
+        system
+    }
+
+    #[test]
+    fn overview_banner_names_this_machine_and_its_measured_round_trip() {
+        let system = timed_system("44 ms");
+        let local = overview_summary(
+            &ready_state(Mode::Shared, None),
+            Some(&system),
+            "Studio-Mac",
+        );
+        assert_eq!(local.status, "Connected · Local");
+        assert_eq!(local.machine, "Studio-Mac");
+        assert_eq!(local.runtime, "Shared runtime · 44 ms");
+
+        let loopback = overview_summary(
+            &ready_state(Mode::Shared, Some("http://127.0.0.1:4096")),
+            Some(&system),
+            "Studio-Mac",
+        );
+        assert_eq!(loopback.status, "Connected · Local");
+        assert_eq!(loopback.machine, "Studio-Mac");
+
+        let remote = overview_summary(
+            &ready_state(Mode::Shared, Some("https://build.example.invalid:7443")),
+            Some(&system),
+            "Studio-Mac",
+        );
+        assert_eq!(remote.status, "Connected · Remote");
+        assert_eq!(remote.machine, "build.example.invalid");
+    }
+
+    #[test]
+    fn overview_banner_never_reports_a_round_trip_it_did_not_measure() {
+        let own = overview_summary(&ready_state(Mode::Own, None), None, "Studio-Mac");
+        assert_eq!(own.runtime, "Managed local runtime · latency not measured");
+
+        let system = timed_system("44 ms");
+        let offline = overview_summary(&ui::State::default(), Some(&system), "Studio-Mac");
+        assert_eq!(offline.status, "Not connected · Local");
+        assert_eq!(offline.runtime, "Shared runtime");
+    }
+
+    #[test]
+    fn overview_manage_list_offers_the_v3_destinations_in_order() {
+        assert_eq!(
+            MANAGE.map(Page::label),
+            [
+                "Provider registry",
+                "MCP servers",
+                "Skills",
+                "Plugins",
+                "Dots",
+                "Browser targets",
+                "Machine manager",
+                "Runtime diagnostics",
+                "Updates",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_diagnostics_headline_never_reports_an_unmeasured_round_trip() {
+        assert_eq!(round_trip_label(Some(44)), "44 ms");
+        assert_eq!(round_trip_label(None), "Not measured");
+    }
+
+    #[test]
+    fn the_dots_switch_is_on_only_while_access_can_be_revoked() {
+        let control = |enabled| management::Control {
+            label: "Revoke access".into(),
+            change: ui::SystemChange::DotsAccess(ui::DotsAccess::Revoke {
+                expected_revision: 3,
+            }),
+            enabled,
+        };
+        let (on, change) = dots_switch(&[control(true)]);
+        assert!(on && change.is_some());
+        let (on, change) = dots_switch(&[control(false)]);
+        assert!(on && change.is_none());
+        let (on, change) = dots_switch(&[]);
+        assert!(!on && change.is_none());
+    }
+
+    #[test]
+    fn dots_origin_filter_keeps_only_dots_sessions() {
+        let row = |id: &str, origin: Option<&str>| SessionRow {
             id: id.to_owned(),
             title: id.to_owned(),
             directory: None,
@@ -3448,28 +3916,15 @@ mod tests {
             pinned: false,
             ordinary: true,
             status_known: true,
-            running,
+            running: false,
             waiting: false,
         };
-        state.sessions = Read::Ready(AtRevision {
-            revision: 7,
-            value: SessionPage {
-                items: vec![
-                    row("a", Some("dots"), true),
-                    row("b", Some("dots-executor"), false),
-                    row("c", None, false),
-                ],
-                next: None,
-            },
-        });
-        let online = overview_summary(&state);
-        assert_eq!(online.sessions_total, 3);
-        assert_eq!(online.sessions_running, 1);
-        let items = view::visible(&state.sessions, Some(7))
-            .unwrap()
-            .items
-            .as_slice();
-        assert_eq!(dots_origin_sessions(items).len(), 2);
+        let items = [
+            row("a", Some("dots")),
+            row("b", Some("dots-executor")),
+            row("c", None),
+        ];
+        assert_eq!(dots_origin_sessions(&items).len(), 2);
     }
 
     #[test]

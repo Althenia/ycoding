@@ -144,7 +144,7 @@ const store: RemoteStore = {
   requestPromptGenerate: async (input) => { requests.push({ operation: "session.promptGenerate", input }); return true },
   createSession: async (input: unknown) => { requests.push({ operation: "session.create", input }); return "ses_created" },
   retrySessionCreation: async () => "ses_created", dismissSessionCreation: () => {},
-  signInURL: () => "", logout: async () => {}, createEnrollment: async () => ({ ok: false, status: 503, kind: "http", message: "Unavailable" }), revokeDevice: async () => ({ ok: false, status: 503, kind: "http", message: "Unavailable" }),
+  signInURL: () => "", logout: async () => {}, createEnrollment: async () => ({ ok: false, status: 503, kind: "http", message: "Unavailable" }), revokeEnrollment: async () => ({ ok: false, status: 503, kind: "http", message: "Unavailable" }), enrollments: async () => ({ ok: true, value: [] }), revokeDevice: async () => ({ ok: false, status: 503, kind: "http", message: "Unavailable" }),
   setDeviceAlias: async () => ({ ok: false, status: 503, kind: "http", message: "Unavailable" }),
   connect: () => {}, disconnect: () => {}, selectSession: async () => {}, loadOlderMessages: async () => {}, loadOversizedMessage: async () => {}, watchTeam: () => {}, watchFamilyActivity: () => {}, loadMoreTeam: async () => {}, loadTeamControls: async () => {}, loadSelectedSubagentEconomics: async () => {}, loadMoreSideChats: async () => {},
   cancelSubagent: async () => ({ status: "failed", message: "Team is not available in this fixture." }), answerSubagent: async () => ({ status: "failed", message: "Team is not available in this fixture." }), killTeamShell: async () => ({ status: "failed", message: "Team is not available in this fixture." }),

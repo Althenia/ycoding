@@ -33,6 +33,103 @@ struct Selection {
     navigation: Rc<std::cell::RefCell<rows::Navigation>>,
 }
 
+const FOLDER_PREFIX: &str = "dir:";
+
+#[derive(Default)]
+struct Folders {
+    lead: Option<String>,
+    children: Vec<(String, String)>,
+    shells: Vec<(String, String)>,
+}
+
+impl Folders {
+    fn of(state: &crate::ui::State, team: &Team) -> Self {
+        let Some(lead) = state
+            .chat
+            .session
+            .as_ref()
+            .and_then(|session| session.directory.clone())
+        else {
+            return Self::default();
+        };
+        let rows = state
+            .connection
+            .revision()
+            .and_then(|revision| crate::view::visible(&state.sessions, Some(revision)));
+        let children: Vec<(String, String)> = team
+            .children
+            .iter()
+            .map(|child| {
+                let directory = rows
+                    .and_then(|page| page.items.iter().find(|row| row.id == child.session_id))
+                    .and_then(|row| row.directory.clone())
+                    .unwrap_or_else(|| lead.clone());
+                (child.session_id.clone(), directory)
+            })
+            .collect();
+        let shells = team
+            .shells
+            .iter()
+            .map(|shell| {
+                let root = children
+                    .iter()
+                    .map(|(_, directory)| directory)
+                    .chain(std::iter::once(&lead))
+                    .filter(|root| std::path::Path::new(&shell.directory).starts_with(root))
+                    .max_by_key(|root| root.len())
+                    .unwrap_or(&shell.directory);
+                (shell.id.clone(), root.clone())
+            })
+            .collect();
+        Self {
+            lead: Some(lead),
+            children,
+            shells,
+        }
+    }
+
+    fn scope(&self, path: &str) -> team::FolderScope {
+        let ids = |items: &[(String, String)]| {
+            items
+                .iter()
+                .filter(|(_, directory)| directory == path)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        team::FolderScope {
+            children: ids(&self.children),
+            shells: ids(&self.shells),
+        }
+    }
+
+    fn choices(&self) -> Vec<(String, String)> {
+        let paths: BTreeSet<&str> = self
+            .children
+            .iter()
+            .chain(&self.shells)
+            .map(|(_, directory)| directory.as_str())
+            .collect();
+        let name = |path: &str| {
+            std::path::Path::new(path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(path)
+                .to_owned()
+        };
+        paths
+            .iter()
+            .map(|path| {
+                let short = name(path);
+                let shared = paths.iter().filter(|other| name(other) == short).count() > 1;
+                (
+                    format!("{FOLDER_PREFIX}{path}"),
+                    safe_text(if shared { path } else { &short }),
+                )
+            })
+            .collect()
+    }
+}
+
 impl Selection {
     fn observe_agents(&mut self, team: &Team) {
         let runs: BTreeMap<_, _> = team
@@ -322,7 +419,21 @@ impl RenderOnce for Page {
                 })
                 .unwrap_or_default();
         let empty_project = BTreeSet::new();
-        let project_sessions = ops_snapshot.filters.project_id.as_deref().map(|pid| {
+        let folders = Folders::of(&self.state, &data);
+        let selected_folder = ops_snapshot
+            .filters
+            .project_id
+            .as_deref()
+            .and_then(|id| id.strip_prefix(FOLDER_PREFIX))
+            .map(str::to_owned);
+        ops_snapshot.filters.folder = selected_folder.as_deref().map(|path| folders.scope(path));
+        let folder = ops_snapshot.filters.folder.clone();
+        let group_id = ops_snapshot
+            .filters
+            .project_id
+            .as_deref()
+            .filter(|_| selected_folder.is_none());
+        let project_sessions = group_id.map(|pid| {
             projects
                 .iter()
                 .find(|(id, _, _)| id == pid)
@@ -332,6 +443,10 @@ impl RenderOnce for Page {
         let in_project = |owner: &str| {
             project_sessions
                 .is_none_or(|members| members.contains(owner) || members.contains(&data.session_id))
+                && folder.as_ref().is_none_or(|folder| {
+                    folder.children.contains(owner)
+                        || (owner == data.session_id && selected_folder == folders.lead)
+                })
         };
         let visible_children = team::filter_children(&data, &ops_snapshot, project_sessions, None);
         let visible_shells = team::filter_shells(&data, &ops_snapshot, project_sessions, None);
@@ -387,7 +502,10 @@ impl RenderOnce for Page {
                         .shells
                         .iter()
                         .find(|shell| &shell.id == id)
-                        .is_some_and(|shell| !in_project(&shell.owner_session_id)),
+                        .is_some_and(|shell| match &folder {
+                            Some(folder) => !folder.shells.contains(&shell.id),
+                            None => !in_project(&shell.owner_session_id),
+                        }),
                 };
                 if outside_project {
                     state.ops.detail = None;
@@ -519,7 +637,79 @@ impl RenderOnce for Page {
                 }))
         });
 
-        let project_chips = (!projects.is_empty()).then(|| {
+        let choices: Vec<(String, String)> = projects
+            .iter()
+            .map(|(id, name, _)| (id.clone(), name.clone()))
+            .chain(folders.choices())
+            .collect();
+        let empty_notice = ops_snapshot.filters.is_active().then(|| {
+            let count = |ops: &team::OpsState, members: Option<&BTreeSet<String>>| {
+                let (children, shells) = match ops.view {
+                    team::OpsView::Running => team::running_for_scope(&data, ops, members, None),
+                    _ => (
+                        team::filter_children(&data, ops, members, None),
+                        team::filter_shells(&data, ops, members, None),
+                    ),
+                };
+                match ops.view {
+                    team::OpsView::Subagents => children.len(),
+                    team::OpsView::Shells => shells.len(),
+                    team::OpsView::Tree | team::OpsView::Running => children.len() + shells.len(),
+                }
+            };
+            let mut unfiltered = ops_snapshot.clone();
+            unfiltered.filters.clear();
+            if count(&ops_snapshot, project_sessions) > 0 || count(&unfiltered, None) == 0 {
+                return None;
+            }
+            let mut without_project = ops_snapshot.clone();
+            without_project.filters.project_id = None;
+            without_project.filters.folder = None;
+            let mut without_state = ops_snapshot.clone();
+            without_state.filters.state = team::StateFilter::All;
+            let (selector, message) = if count(&without_project, None) > 0 {
+                ("team-empty-project", "Nothing matches the Project filter.")
+            } else if count(&without_state, project_sessions) > 0 {
+                ("team-empty-state", "Nothing matches the State filter.")
+            } else {
+                (
+                    "team-empty-filters",
+                    "Nothing matches these filters together.",
+                )
+            };
+            let select = selection.clone();
+            Some(
+                div()
+                    .id("team-empty-filtered")
+                    .debug_selector(move || selector.into())
+                    .role(Role::Status)
+                    .aria_label(message)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(line(message, false, palette))
+                    .child(
+                        desk::pill_with_context(
+                            "team-empty-clear".into(),
+                            "Clear",
+                            Tone::Quiet,
+                            28.,
+                            palette,
+                            Rc::new(move |cx| {
+                                select.update(cx, |state, cx| {
+                                    state.ops.filters.clear();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .debug_selector(|| "team-empty-clear".into()),
+                    ),
+            )
+        });
+        let empty_notice = empty_notice.flatten();
+
+        let project_chips = (!choices.is_empty()).then(|| {
             let all_select = selection.clone();
             let all_active = ops_snapshot.filters.project_id.is_none();
             div()
@@ -549,7 +739,7 @@ impl RenderOnce for Page {
                         });
                     }),
                 ))
-                .children(projects.iter().map(|(id, name, _)| {
+                .children(choices.iter().map(|(id, name)| {
                     let select = selection.clone();
                     let pid = id.clone();
                     let active = ops_snapshot.filters.project_id.as_deref() == Some(id.as_str());
@@ -667,6 +857,7 @@ impl RenderOnce for Page {
             .children(machine_menu)
             .children(state_chips)
             .children(project_chips)
+            .children(empty_notice)
             .children(undo_bar)
             .children(
                 archives
@@ -2146,7 +2337,7 @@ fn fact(label: &str, value: &str, palette: ShellPalette) -> Div {
                 .text_size(px(tokens::BODY.size))
                 .line_height(px(tokens::BODY.line))
                 .text_color(rgb(palette.ink))
-                .child(safe_text(value)),
+                .child(spoken(Role::Label, safe_text(value), safe_text(value))),
         )
 }
 

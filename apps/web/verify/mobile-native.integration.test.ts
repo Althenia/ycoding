@@ -363,6 +363,13 @@ test("Usage and Settings keep stacked figures, detail sheets, full machine rows 
       await settled(page)
     }
     await goTo(page, "settings")
+    await until(page, `!!document.querySelector('.route-panel:not([inert]) .preferences__back')`)
+    await page.evaluate(`document.querySelector('.route-panel:not([inert]) .preferences__back').click()`)
+    const machineNav = `[...document.querySelectorAll('.route-panel:not([inert]) .preferences__rail nav button')].find(button => button.textContent.trim() === 'Machine & pairing' && button.getClientRects().length)`
+    await until(page, `!!${machineNav}`)
+    await page.evaluate(`${machineNav}.click()`)
+    await until(page, `!!document.querySelector('.route-panel:not([inert]) select[aria-label="Active machine"]')`)
+    await page.evaluate(`[...document.querySelectorAll('.preferences__more summary')].find(node => node.textContent.trim() === 'Machine names, safety details and monitoring').click()`)
     await until(page, `!!document.querySelector('.machine-row')`)
     expect(await page.evaluate(`(() => {
       const list = document.querySelector('.machine-row');
@@ -379,6 +386,8 @@ test("Usage and Settings keep stacked figures, detail sheets, full machine rows 
       { name: "Studio Mac", action: "Connected", stacked: true, visible: true },
       { name: "Laptop", action: "Connect", stacked: true, visible: true },
     ] })
+    await page.evaluate(`document.querySelector('.preferences__more summary')?.click()`)
+    await Bun.sleep(100)
     const matrix = await page.evaluate(`(()=>{const table=document.querySelector('.notification-table');return {headers:[...table.querySelectorAll('thead th')].slice(1).map(el=>{const range=document.createRange();range.selectNodeContents(el);return range.getClientRects().length}),targets:[...table.querySelectorAll('label.switch')].map(el=>el.getBoundingClientRect().height)}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, headers: (decodeArray(decodeNumber))(record["headers"]), targets: (decodeArray(decodeNumber))(record["targets"]) } })
     expect(Math.min(...matrix.targets)).toBeGreaterThanOrEqual(44)
     expect(matrix.headers.every(lines => lines === 1)).toBe(true)

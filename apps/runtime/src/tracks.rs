@@ -1098,6 +1098,7 @@ pub(crate) struct DynamicTracks {
     pool: Arc<CreditPool>,
     legacy_names: HashSet<String>,
     next: u64,
+    pub(crate) older_peer: bool,
 }
 
 impl Default for DynamicTracks {
@@ -1116,6 +1117,7 @@ impl DynamicTracks {
             }),
             legacy_names: HashSet::new(),
             next: 0,
+            older_peer: false,
         }
     }
     pub(crate) fn bind(&self, machine: &mut ycoding_protocol::connection::Connection) {
@@ -1200,6 +1202,7 @@ impl DynamicTracks {
             aggregate,
             timeout: Duration::from_millis(timeout),
             next: 1,
+            older_peer: self.older_peer,
         }
     }
 
@@ -1248,6 +1251,7 @@ pub(crate) struct Delivery {
     aggregate: u64,
     timeout: Duration,
     next: u64,
+    older_peer: bool,
 }
 
 impl Drop for Delivery {
@@ -1918,6 +1922,11 @@ pub(crate) async fn run_session_live_track(
                         publisher.end(PublishDoneCode::Unauthorized, "unauthorized");
                         return;
                     }
+                    let item = if delivery.older_peer {
+                        crate::older_peer::readable(item)
+                    } else {
+                        item
+                    };
                     let Some(lane) = classify_live(&item) else {
                         continue;
                     };

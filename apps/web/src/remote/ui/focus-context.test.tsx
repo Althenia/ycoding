@@ -62,11 +62,11 @@ test("Context history plots measured steps, keeps gaps and marks compaction", ()
 test("the snapshot records bounded context history from completed steps and compactions", () => {
   const assistant = (id: string, completed: number, input: number) => ({ type: "assistant", id, model: { providerID: "openai", id: "gpt-synthetic" }, time: { created: completed - 1, completed },
     tokens: { input, output: 10, reasoning: 0, cache: { read: 0, write: 0 } }, diagnostics: { contextLimit: 500_000 } })
-  const snapshot = readSnapshot({ messages: [assistant("a1", 1_000, 100_000), { type: "assistant", id: "a2", time: { created: 1_500, completed: 2_000 } }, { type: "compaction", id: "c1", status: "completed", time: { created: 2_500, completed: 3_000 } }, assistant("a3", 4_000, 50_000)] })
+  const snapshot = readSnapshot({ messages: [assistant("a1", 1_000, 100_000), { type: "assistant", id: "a2", time: { created: 1_500, completed: 2_000 } }, { type: "compaction", id: "c1", status: "completed", time: { created: 2_500 } }, assistant("a3", 4_000, 50_000)] })
   expect(snapshot?.contextHistory).toEqual([
     { at: 1_000, used: 100_010, limit: 500_000, model: "openai/gpt-synthetic" },
     { at: 2_000, model: undefined },
-    { at: 3_000, compaction: true },
+    { at: 2_500, compaction: true },
     { at: 4_000, used: 50_010, limit: 500_000, model: "openai/gpt-synthetic" },
   ])
 })

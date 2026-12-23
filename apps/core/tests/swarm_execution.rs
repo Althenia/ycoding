@@ -5,7 +5,8 @@ async fn outside_project_effective_prompt_reserves_delegation_for_independent_wo
     let world = prompt_support::world().await;
     let text = prompt_support::effective_prompt(&world, "ses_other", "god").await;
     prompt_support::assert_swarm(&text);
-    assert!(text.contains("Outside a Project, work directly unless native subagents can save time on independent assignments."));
+    assert!(text.contains("Do simple work yourself."));
+    assert!(text.contains("Delegate only useful independent work."));
     assert!(!text.contains("Project role:"));
     println!("<<<standalone>>>\n{text}\n<<<end:standalone>>>");
 }

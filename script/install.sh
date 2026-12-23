@@ -196,6 +196,9 @@ cleanup() {
         restore_status=1
       fi
     fi
+    if [ "$restore_status" -eq 0 ] && [ "${YCODING_PROGRESS:-}" = 1 ]; then
+      printf 'YCODING_ROLLED_BACK\n'
+    fi
     if [ "$restore_status" -ne 0 ]; then
       printf 'ycoding installer: Failed to restore the previously installed release\n' >&2
       status=1

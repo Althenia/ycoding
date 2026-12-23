@@ -86,6 +86,7 @@ impl<'a> PluginInventory<'a> {
 }
 
 pub(crate) const DOTS_COMPUTER_ATTACHMENT: &str = "Computer attachment";
+pub(crate) const SERVER_ROUND_TRIP: &str = "Server round trip";
 pub const DOTS_NOTE: &str =
     "Dots access and computer attachment are separate from the remote Session relay.";
 pub const NO_PAIRING: &str = "No pairing secret has been issued in this dialog.";
@@ -321,6 +322,24 @@ pub fn body_with_remote(
             busy,
             pending,
         ),
+    }
+}
+
+pub fn browser_blocked_reason(
+    controls: &[Control],
+    has_session: bool,
+    busy: bool,
+) -> Option<&'static str> {
+    if controls.iter().all(|control| control.enabled) {
+        None
+    } else if !has_session {
+        Some("Open a Session first: pairing and isolated browsers belong to a Session.")
+    } else if busy {
+        Some("Wait for the current change to finish, then try again.")
+    } else {
+        Some(
+            "Pause and Resume need an isolated browser started by this Session. Start one, or refresh if it is already running.",
+        )
     }
 }
 
@@ -1606,5 +1625,33 @@ mod tests {
         assert!(!pairing.active_at(500));
         assert!(!pairing.active_at(501));
         assert!(!format!("{pairing:?}").contains(sample));
+    }
+}
+
+#[cfg(test)]
+mod browser_reason_tests {
+    use super::*;
+
+    fn control(enabled: bool) -> Control {
+        Control {
+            label: "Pause isolated browser".into(),
+            change: SystemChange::IsolatedBrowserStop,
+            enabled,
+        }
+    }
+
+    #[test]
+    fn a_disabled_browser_control_says_why_and_what_to_do() {
+        assert_eq!(browser_blocked_reason(&[control(true)], true, false), None);
+        for (session, busy, start) in [
+            (false, false, "Open a Session first"),
+            (true, true, "Wait for the current change"),
+            (true, false, "Pause and Resume need"),
+        ] {
+            assert!(
+                browser_blocked_reason(&[control(false)], session, busy)
+                    .is_some_and(|reason| reason.starts_with(start))
+            );
+        }
     }
 }

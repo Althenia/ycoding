@@ -268,6 +268,8 @@ impl Chain {
             source: None,
             escalation: None,
             coordination_escalation: None,
+            root_session_id: None,
+            created: None,
         };
         let id = request.id.clone();
         let waiting = ycoding_core::exec::spawn({
@@ -603,6 +605,8 @@ async fn coordinators_cannot_edit_or_run_mutating_shell_commands() {
             source: None,
             escalation: None,
             coordination_escalation: None,
+            root_session_id: None,
+            created: None,
         };
         async move { permissions.assert(request, None).await }
     };
@@ -635,6 +639,8 @@ async fn coordinators_cannot_edit_or_run_mutating_shell_commands() {
                     source: None,
                     escalation: None,
                     coordination_escalation: None,
+                    root_session_id: None,
+                    created: None,
                 },
                 None,
             )

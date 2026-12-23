@@ -1016,7 +1016,10 @@ async fn run(
                         };
                         peer.reply(&request, operation, Ok(json!({"data":data})));
                     } else if fixture.live_session_form && name == "session.permission.list" {
-                        assert_eq!(value, json!({"params":{"sessionID":ROOT}}));
+                        assert_eq!(
+                            value,
+                            json!({"params":{"sessionID":ROOT},"query":{"family":true}})
+                        );
                     } else if fixture.saved_session && name == "session.active" {
                         assert_eq!(value, json!({}));
                         activity += 1;

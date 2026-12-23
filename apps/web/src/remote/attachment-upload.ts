@@ -9,15 +9,18 @@ export function assertRemoteRequestSize(operation: "session.prompt" | "session.c
     throw new Error("The message and attachments exceed the 32,768-character remote request limit. Shorten the message or remove an attachment.")
 }
 
+export class AttachmentRefused extends Error {}
+
 export async function uploadAttachments(input: {
   readonly sessionID: string
   readonly files: readonly FileAttachmentInput[]
   readonly request: RemoteTransport["request"]
   readonly signal?: AbortSignal
+  readonly transient?: ReadonlySet<string>
   readonly onProgress?: (name: string, percent: number) => void
 }): Promise<FileAttachmentInput[]> {
   const totalBytes = input.files.reduce((total, file) => total + (file.uri.startsWith("data:") ? encodedBytes(file.uri) : 0), 0)
-  if (totalBytes > RemoteLimits.maxConnectionAttachmentBytes) throw new Error("Attachments in one message must total 40 MiB or less.")
+  if (totalBytes > RemoteLimits.maxConnectionAttachmentBytes) throw new AttachmentRefused("Attachments in one message must total 40 MiB or less.")
   const uploaded: FileAttachmentInput[] = []
   for (const file of input.files) {
     if (!file.uri.startsWith("data:")) { uploaded.push(file); continue }
@@ -33,7 +36,8 @@ export async function uploadAttachments(input: {
       const outcome = await input.request("session.attachment.upload", { sessionID: input.sessionID, input: chunk, ...(index === 0 ? { timeoutMs: 10_000 } : {}) })
       if (input.signal?.aborted) throw new Error("Attachment upload cancelled.")
       if ((outcome.status === "unknown" && index === 0) || (outcome.status === "failed" && outcome.error.code === "unknown_operation"))
-        throw new Error("This machine may need a newer YCoding. Update YCoding on that machine and retry the attachment.")
+        throw new (outcome.status === "failed" ? AttachmentRefused : Error)("This machine may need a newer YCoding. Update YCoding on that machine and retry the attachment.")
+      if (outcome.status === "failed" && !input.transient?.has(outcome.error.code)) throw new AttachmentRefused(outcome.error.message)
       if (outcome.status !== "ok") throw new Error(outcome.status === "unavailable" ? "Attachment upload lost its machine connection." : outcome.error.message)
       if (last && (typeof outcome.value !== "object" || outcome.value === null || Reflect.get(outcome.value, "uri") !== `ycoding-upload://${uploadID}`))
         throw new Error("The machine did not confirm the attachment upload.")
@@ -52,8 +56,8 @@ function encodedBytes(uri: string) {
   const encoded = comma < 0 ? "" : uri.slice(comma + 1)
   if (comma < 0 || !/^data:[^,;]+(?:;[^,;]+)*;base64,/i.test(uri.slice(0, comma + 1)) ||
     !isWellFormedBase64(encoded) || !encoded.length)
-    throw new Error("Attachment data is not canonical base64.")
+    throw new AttachmentRefused("Attachment data is not canonical base64.")
   const bytes = encoded.length / 4 * 3 - (encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0)
-  if (bytes > RemoteLimits.maxAttachmentBytes) throw new Error("Each attachment must be 20 MiB or smaller.")
+  if (bytes > RemoteLimits.maxAttachmentBytes) throw new AttachmentRefused("Each attachment must be 20 MiB or smaller.")
   return bytes
 }

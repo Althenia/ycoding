@@ -1,4 +1,4 @@
-import { parseDeviceAliasRequest, type DeviceAliasResponse, type CreateEnrollmentResponse, type MeResponse, type RemoteDeviceInfo, type PushKeyResponse, type PushRegistration } from "@ycoding-ai/remote"
+import { parseDeviceAliasRequest, type DeviceAliasResponse, type CreateEnrollmentResponse, type MeResponse, type PendingEnrollment, type RemoteDeviceInfo, type PushKeyResponse, type PushRegistration } from "@ycoding-ai/remote"
 
 type RemoteHttpFailureReason = "http" | "unexpected-body" | "network"
 
@@ -15,7 +15,9 @@ export type RemoteHttp = {
   readonly me: () => Promise<RemoteHttpResult<MeResponse>>
   readonly devices: () => Promise<RemoteHttpResult<readonly RemoteDeviceInfo[]>>
   readonly setDeviceAlias: (deviceID: string, alias: string | null) => Promise<RemoteHttpResult<DeviceAliasResponse>>
-  readonly createEnrollment: () => Promise<RemoteHttpResult<CreateEnrollmentResponse>>
+  readonly enrollments: () => Promise<RemoteHttpResult<readonly PendingEnrollment[]>>
+  readonly createEnrollment: (replaces?: string) => Promise<RemoteHttpResult<CreateEnrollmentResponse>>
+  readonly revokeEnrollment: (enrollmentID: string) => Promise<RemoteHttpResult<void>>
   readonly revokeDevice: (deviceID: string) => Promise<RemoteHttpResult<void>>
   readonly removeRevokedDevices: (deviceID?: string) => Promise<RemoteHttpResult<void>>
   readonly logout: () => Promise<RemoteHttpResult<void>>
@@ -100,8 +102,12 @@ export function createRemoteHttp(options: RemoteHttpOptions = {}): RemoteHttp {
       const parsed = parseDeviceAliasRequest({ alias: payload.alias })
       return parsed.ok && parsed.value.alias === payload.alias ? { deviceID, alias: parsed.value.alias } : undefined
     }),
-    createEnrollment: () =>
-      json<CreateEnrollmentResponse>("/api/devices/enrollments", { method: "POST" }, readEnrollment),
+    enrollments: () => json<readonly PendingEnrollment[]>("/api/devices/enrollments", undefined, readPendingEnrollments),
+    createEnrollment: (replaces) =>
+      json<CreateEnrollmentResponse>(replaces === undefined ? "/api/devices/enrollments" : `/api/devices/enrollments/${encodeURIComponent(replaces)}/replace`,
+        { method: "POST" }, readEnrollment),
+    revokeEnrollment: (enrollmentID) =>
+      json<void>(`/api/devices/enrollments/${encodeURIComponent(enrollmentID)}/revoke`, { method: "POST" }),
     revokeDevice: (deviceID) =>
       json<void>(`/api/devices/${encodeURIComponent(deviceID)}/revoke`, { method: "POST" }),
     removeRevokedDevices: (deviceID) =>
@@ -217,6 +223,16 @@ function readDevices(payload: unknown): readonly RemoteDeviceInfo[] | undefined 
   return payload.devices.flatMap((device) => {
     const info = readDeviceInfo(device)
     return info ? [info] : []
+  })
+}
+
+function readPendingEnrollments(payload: unknown): readonly PendingEnrollment[] | undefined {
+  if (!isRecord(payload) || !Array.isArray(payload.enrollments)) return undefined
+  return payload.enrollments.flatMap((entry) => {
+    if (!isRecord(entry)) return []
+    const { enrollmentID, createdAt, expiresAt } = entry
+    if (typeof enrollmentID !== "string" || enrollmentID.length === 0) return []
+    return typeof createdAt === "number" && typeof expiresAt === "number" ? [{ enrollmentID, createdAt, expiresAt }] : []
   })
 }
 

@@ -246,3 +246,7 @@
 @keyframes transcript-typing { 0%,100% { opacity:.35; transform:translateY(0); } 30% { opacity:1; transform:translateY(-2px); } }
 :root[data-motion="off"] .transcript-activity__typing span { animation:none; }
 :root[data-animations="off"] .transcript-activity__typing span { animation:none; }
+
+.transcript-md ul { list-style: disc; }
+.transcript-md ol { list-style: decimal; }
+.transcript-md li:has(> input[type="checkbox"]) { list-style: none; }

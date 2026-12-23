@@ -1025,6 +1025,8 @@ message PublicEvent_permission_asked_data {
   optional Permission_Source source = 7;
   optional Guardrail_Escalation escalation = 8;
   optional Coordination_Escalation coordinationEscalation = 9;
+  optional LosslessString rootSessionID = 10;
+  optional uint64 created = 11 [(ycoding.v5.constraints) = { integer_min: "0" integer_max: "9007199254740991" }];
 }
 
 message PublicEvent_permission_asked_data_resources {
@@ -1067,6 +1069,7 @@ message PublicEvent_permission_replied_data {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/event-manifest.ts#ServerDefinitions" }];
   required LosslessString requestID = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/event-manifest.ts#ServerDefinitions" }];
   required Permission_Reply reply = 3;
+  optional LosslessString rootSessionID = 4;
 }
 
 message PublicEvent_permission_deferred {
@@ -1092,6 +1095,7 @@ message PublicEvent_permission_deferred_data {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/event-manifest.ts#ServerDefinitions" }];
   required LosslessString requestID = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/event-manifest.ts#ServerDefinitions" }];
   required LosslessString itemID = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/event-manifest.ts#ServerDefinitions" }];
+  optional LosslessString rootSessionID = 4;
 }
 
 message PublicEvent_permission_cancelled {
@@ -1116,6 +1120,7 @@ message PublicEvent_permission_cancelled_metadataEntry {
 message PublicEvent_permission_cancelled_data {
   required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/event-manifest.ts#ServerDefinitions" }];
   required LosslessString requestID = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/event-manifest.ts#ServerDefinitions" }];
+  optional LosslessString rootSessionID = 3;
 }
 
 message PublicEvent_guardrail_asked {

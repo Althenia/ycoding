@@ -1205,6 +1205,8 @@ async fn workspace_sidecar_attaches_read_only_git_status_and_breaker_caps_escala
             source: None,
             escalation: None,
             coordination_escalation: None,
+            root_session_id: None,
+            created: None,
         };
         let handle = ycoding_core::exec::spawn(async move { permissions.assert(req, None).await });
         ycoding_core::exec::timeout(BOUND, async {

@@ -270,6 +270,8 @@ impl Family {
             source: None,
             escalation: None,
             coordination_escalation: None,
+            root_session_id: None,
+            created: None,
         };
         let key = request.id.clone();
         let waiting = ycoding_core::exec::spawn({

@@ -25,6 +25,13 @@ use super::{
     desk::{self, MONO, Tone},
 };
 
+fn rail_label(view: View) -> &'static str {
+    match view {
+        View::Usage => view.title(),
+        _ => view.label(),
+    }
+}
+
 fn read_failure_label(error: &str) -> String {
     let cause = safe_text(error);
     let cause = cause.trim_end_matches('.');
@@ -172,11 +179,21 @@ pub(super) fn field(
             .insert(label, input.downgrade());
     }
     let input = match input.read(cx) {
-        Ok(input) => div()
-            .w_full()
-            .h(px(29.))
-            .child(input.view())
-            .into_any_element(),
+        Ok(input) => {
+            let palette = crate::gpui_view::frame_palette();
+            div()
+                .w_full()
+                .h(px(32.))
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(palette.field_edge))
+                .bg(rgb(palette.recess))
+                .child(div().flex_1().min_w_0().h(px(29.)).child(input.view()))
+                .into_any_element()
+        }
         Err(error) => div()
             .id(format!("usage-input-error-{label}"))
             .role(Role::Alert)
@@ -2112,7 +2129,7 @@ fn render(
         .children(View::ALL.map(|view| {
             button(
                 view.label(),
-                view.label(),
+                rail_label(view),
                 Some(query.view == view),
                 Control::Select(view),
                 &submit,
@@ -2344,12 +2361,15 @@ fn render(
         }
     }
     let mut incident_fields = None;
+    let mut incident_forms = None;
     if query.view == View::Incidents {
         let report_fields = incident_report_fields(state, &submit, window, cx);
         let (detail_fields, fields) = incident_detail_fields(state, &submit, window, cx);
         incident_fields = Some(fields);
-        filters = filters.child(
+        incident_forms = Some(
             div()
+                .id("usage-incident-filters")
+                .debug_selector(|| "usage-incident-filters".into())
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -2983,6 +3003,9 @@ fn render(
             )
         });
     let mut navigation = Some(navigation);
+    if let Some(forms) = incident_forms {
+        body = body.child(forms);
+    }
     let page = div()
         .id("usage-page")
         .role(Role::Group)
@@ -3320,6 +3343,77 @@ mod tests {
             *actions.borrow(),
             vec![Intent::Usage(Control::ShiftPeriod(-1))]
         );
+    }
+
+    #[test]
+    fn the_usage_rail_names_the_limits_report_provider_limits() {
+        assert_eq!(rail_label(View::Usage), "Provider limits");
+        assert_eq!(rail_label(View::Incidents), "Incidents");
+    }
+
+    #[gpui::test]
+    fn model_incidents_lists_the_incidents_before_its_filter_forms(cx: &mut gpui::TestAppContext) {
+        use crate::usage::{Report, Row};
+
+        struct IncidentsPage(State);
+
+        impl Render for IncidentsPage {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .w(px(1000.))
+                    .h(px(760.))
+                    .flex()
+                    .flex_col()
+                    .child(render(
+                        &self.0,
+                        Rc::new(|_| {}),
+                        crate::presentation::shell_palette("dark", false),
+                        px(960.),
+                        false,
+                        window,
+                        cx,
+                    ))
+            }
+        }
+
+        let (_, cx) = cx.add_window_view(move |_, _| {
+            let mut state = State {
+                page: crate::ui::Page::Usage,
+                ..Default::default()
+            };
+            state.usage_query.view = View::Incidents;
+            state.connection.phase = crate::ui::ConnectionPhase::Ready {
+                revision: 3,
+                version: "synthetic".into(),
+                pid: 1,
+            };
+            state.usage = Read::Ready(crate::ui::AtRevision {
+                revision: 3,
+                value: Report {
+                    rows: vec![Row {
+                        label: "OpenAI/synthetic".into(),
+                        lines: vec!["1 rejected".into()],
+                        incident: None,
+                        accounting: None,
+                        detail: None,
+                        quota: None,
+                    }],
+                    ..Default::default()
+                },
+            });
+            IncidentsPage(state)
+        });
+        let list = cx
+            .debug_bounds("usage-breakdown-head")
+            .expect("incident list heading");
+        let forms = cx
+            .debug_bounds("usage-incident-filters")
+            .expect("incident filter forms");
+        assert!(forms.origin.y > list.origin.y);
     }
 
     #[gpui::test]

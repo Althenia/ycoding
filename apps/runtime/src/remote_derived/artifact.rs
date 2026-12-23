@@ -954,7 +954,11 @@ fn resolve_by_id(context: &ArtifactContext, artifact_id: &str) -> Result<Resolve
             .split_once(':')
             .ok_or_else(|| target::error(1, "Invalid artifactID"))?;
         validate_single_segment(owner)?;
-        let relative = parse_safe_relative(rel)?;
+        let relative = if rel.is_empty() {
+            PathBuf::new()
+        } else {
+            parse_safe_relative(rel)?
+        };
         return resolve_task_path(context, owner, &relative);
     }
     if let Some(rest) = artifact_id.strip_prefix("session:") {
@@ -1263,12 +1267,18 @@ fn resolve_task_path(
         .as_ref()
         .ok_or_else(|| target::error(12, "Task artifacts are unavailable"))?;
     validate_single_segment(task_dir_name)?;
-    reject_private_task_path(relative_in_task)?;
+    let own = task_dir_name == context.session_id;
+    let root = relative_in_task.as_os_str().is_empty();
+    if !root {
+        reject_private_task_path(relative_in_task)?;
+    } else if !own {
+        return Err(target::error(12, "Artifact path is not allowed"));
+    }
 
     let manifest = match read_task_manifest(tasks_root, task_dir_name)? {
         TaskManifestLookup::Present(manifest) => manifest,
         TaskManifestLookup::Absent => {
-            if task_dir_name != context.session_id {
+            if !own {
                 return Err(target::error(12, "Artifact path is not allowed"));
             }
             return resolve_legacy_task_path(context, tasks_root, task_dir_name, relative_in_task);
@@ -1276,8 +1286,28 @@ fn resolve_task_path(
     };
     verify_manifest_owner(context, task_dir_name, &manifest.owner_session_id)?;
     let owner = manifest.owner_session_id.as_str();
-    let (entry, matched_subpath) = match_manifest_entry(&manifest, relative_in_task)
-        .ok_or_else(|| target::error(12, "Artifact path is not allowed"))?;
+    let matched = if root {
+        None
+    } else {
+        match_manifest_entry(&manifest, relative_in_task)
+    };
+    let Some((entry, matched_subpath)) = matched else {
+        if !own {
+            return Err(target::error(12, "Artifact path is not allowed"));
+        }
+        let now = now_ms();
+        let published: HashSet<PathBuf> = manifest
+            .artifacts
+            .iter()
+            .filter(|entry| {
+                entry.expires_at.is_none_or(|ts| now < ts)
+                    && entry.status.as_deref() != Some("expired")
+            })
+            .filter_map(|entry| parse_safe_relative(&entry.path).ok())
+            .collect();
+        let scope = filtered_task_scope(relative_in_task, &HashSet::new(), &published)?;
+        return task_directory_target(tasks_root, owner, relative_in_task, scope);
+    };
     authorize_manifest_entry(context, owner, &manifest.shared_with, entry)?;
     let expired = entry.expires_at.is_some_and(|ts| now_ms() >= ts)
         || entry.status.as_deref() == Some("expired");
@@ -1364,33 +1394,50 @@ fn resolve_legacy_task_path(
     } else if recorded_files.contains(relative_in_task) {
         LegacyScope::ExactFile
     } else {
-        let allowed_files: HashSet<PathBuf> = recorded_files
-            .iter()
-            .filter_map(|file| file.strip_prefix(relative_in_task).ok())
-            .filter(|rest| !rest.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .collect();
-        let allowed_dirs: HashSet<PathBuf> = recorded_dirs
-            .iter()
-            .filter_map(|dir| dir.strip_prefix(relative_in_task).ok())
-            .filter(|rest| !rest.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .collect();
-        if allowed_files.is_empty() && allowed_dirs.is_empty() {
-            return Err(target::error(12, "Artifact path is not allowed"));
-        }
-        LegacyScope::FilteredTree {
-            allowed_files,
-            allowed_dirs,
-        }
+        filtered_task_scope(relative_in_task, &recorded_files, &recorded_dirs)?
     };
 
+    task_directory_target(tasks_root, owner, relative_in_task, legacy_scope)
+}
+
+fn filtered_task_scope(
+    relative_in_task: &Path,
+    files: &HashSet<PathBuf>,
+    dirs: &HashSet<PathBuf>,
+) -> Result<LegacyScope, Failure> {
+    let below = |paths: &HashSet<PathBuf>| -> HashSet<PathBuf> {
+        paths
+            .iter()
+            .filter_map(|path| path.strip_prefix(relative_in_task).ok())
+            .filter(|rest| !rest.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .collect()
+    };
+    let (allowed_files, allowed_dirs) = (below(files), below(dirs));
+    if !relative_in_task.as_os_str().is_empty()
+        && allowed_files.is_empty()
+        && allowed_dirs.is_empty()
+    {
+        return Err(target::error(12, "Artifact path is not allowed"));
+    }
+    Ok(LegacyScope::FilteredTree {
+        allowed_files,
+        allowed_dirs,
+    })
+}
+
+fn task_directory_target(
+    tasks_root: &Path,
+    owner: &str,
+    relative_in_task: &Path,
+    legacy_scope: LegacyScope,
+) -> Result<ResolvedTarget, Failure> {
     let task_rel = PathBuf::from(owner).join(relative_in_task);
     let rel_posix = path_to_posix(relative_in_task)?;
     let display_name = relative_in_task
         .file_name()
         .and_then(|name| name.to_str())
-        .unwrap_or(&rel_posix)
+        .unwrap_or(owner)
         .to_owned();
     let resolved_path = tasks_root.join(&task_rel).to_string_lossy().into_owned();
     Ok(ResolvedTarget {
@@ -1600,10 +1647,11 @@ fn extract_owner_and_relative(rest_str: &str) -> Option<(String, PathBuf)> {
     };
     let owner = owner_os.to_str()?.to_owned();
     let remainder: PathBuf = components.collect();
-    if remainder.as_os_str().is_empty() {
-        return None;
-    }
-    let safe_relative = parse_safe_relative(&remainder.to_string_lossy()).ok()?;
+    let safe_relative = if remainder.as_os_str().is_empty() {
+        remainder
+    } else {
+        parse_safe_relative(&remainder.to_string_lossy()).ok()?
+    };
     Some((owner, safe_relative))
 }
 
@@ -3024,6 +3072,157 @@ mod tests {
                 limit,
             },
         )
+    }
+
+    fn root_names(context: &ArtifactContext, path: &str) -> Vec<String> {
+        let resolved = resolve_blocking(context, Some(path), None, None).unwrap();
+        assert_eq!(lossless_utf8(&resolved.kind).unwrap(), "directory");
+        let id = lossless_utf8(&resolved.artifact_id).unwrap();
+        list_for_test(context, Some(path), Some(&id), None, None, 100)
+            .unwrap()
+            .items
+            .iter()
+            .map(|item| lossless_utf8(&item.path).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_own_task_folder_root_lists_only_what_its_subfolders_allow() {
+        let root = temp_root("task-root-recorded");
+        let tasks = root.join("tasks");
+        let owner = tasks.join("ses_owner");
+        std::fs::create_dir_all(owner.join("evidence")).unwrap();
+        std::fs::write(owner.join("evidence").join("log.txt"), b"log").unwrap();
+        std::fs::write(owner.join("notes.md"), b"notes").unwrap();
+        std::fs::write(owner.join("unrecorded.txt"), b"no").unwrap();
+        std::fs::write(owner.join("ledger.md"), b"no").unwrap();
+        std::fs::write(root.join("outside.txt"), b"no").unwrap();
+        std::os::unix::fs::symlink(root.join("outside.txt"), owner.join("linked.txt")).unwrap();
+        std::os::unix::fs::symlink(&root, owner.join("linked-dir")).unwrap();
+        let mut ctx = make_context("ses_owner", root.join("workspace"), tasks, &[], &[]);
+        ctx.legacy_recorded_outputs = [
+            "evidence/log.txt",
+            "notes.md",
+            "ledger.md",
+            "linked.txt",
+            "linked-dir/outside.txt",
+        ]
+        .into_iter()
+        .map(|path| LegacyRecordedOutput::File(format!("~/.ycoding/data/tasks/ses_owner/{path}")))
+        .collect();
+        let path = "~/.ycoding/data/tasks/ses_owner/";
+
+        assert_eq!(root_names(&ctx, path), ["evidence", "notes.md"]);
+        let id = "task-path:ses_owner:";
+        let read = read_blocking(&ctx, path, Some("notes.md"), Some(id), None, 0, 5).unwrap();
+        assert_eq!(read.data, b"notes");
+        for member in [
+            "unrecorded.txt",
+            "ledger.md",
+            "linked.txt",
+            "linked-dir/outside.txt",
+            "../outside.txt",
+        ] {
+            assert!(
+                read_blocking(&ctx, path, Some(member), Some(id), None, 0, 4).is_err(),
+                "{member}"
+            );
+        }
+        for escape in [
+            "~/.ycoding/data/tasks/ses_owner/..",
+            "~/.ycoding/data/tasks/ses_owner/evidence/..",
+            "~/.ycoding/data/tasks/..",
+            "~/.ycoding/data/tasks/",
+        ] {
+            assert!(
+                resolve_blocking(&ctx, Some(escape), None, None).is_err(),
+                "{escape}"
+            );
+        }
+        assert!(list_for_test(&ctx, Some(path), None, Some(".."), None, 100).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_task_folder_root_is_refused_to_every_other_session_and_through_a_link() {
+        let root = temp_root("task-root-other");
+        let tasks = root.join("tasks");
+        std::fs::create_dir_all(tasks.join("ses_child")).unwrap();
+        std::fs::create_dir_all(tasks.join("ses_real")).unwrap();
+        std::fs::write(tasks.join("ses_child").join("out.txt"), b"child").unwrap();
+        std::fs::write(
+            tasks.join("ses_child").join("artifacts.json"),
+            r#"{"version":1,"ownerSessionID":"ses_child","sharedWith":["ses_owner"],"artifacts":[{"id":"out","path":"out.txt"}]}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(tasks.join("ses_real"), tasks.join("ses_linked")).unwrap();
+        let owner = make_context(
+            "ses_owner",
+            root.join("workspace"),
+            tasks.clone(),
+            &["ses_child"],
+            &[],
+        );
+        let linked = make_context("ses_linked", root.join("workspace"), tasks, &[], &[]);
+        for (context, path) in [
+            (&owner, "~/.ycoding/data/tasks/ses_child/"),
+            (&owner, "~/.ycoding/data/tasks/ses_real"),
+            (&linked, "~/.ycoding/data/tasks/ses_linked/"),
+        ] {
+            assert_eq!(
+                failure_code(resolve_blocking(context, Some(path), None, None)),
+                Some(12),
+                "{path}"
+            );
+            assert!(list_for_test(context, Some(path), None, None, None, 100).is_err());
+        }
+        assert!(resolve_blocking(&owner, None, Some("task-path:ses_child:"), None).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_empty_own_task_folder_lists_nothing() {
+        let root = temp_root("task-root-empty");
+        let tasks = root.join("tasks");
+        std::fs::create_dir_all(tasks.join("ses_owner")).unwrap();
+        let ctx = make_context("ses_owner", root.join("workspace"), tasks, &[], &[]);
+        assert!(root_names(&ctx, "~/.ycoding/data/tasks/ses_owner").is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_published_task_folder_root_lists_unexpired_entries_and_their_parents() {
+        let root = temp_root("task-root-manifest");
+        let tasks = root.join("tasks");
+        let owner = tasks.join("ses_owner");
+        std::fs::create_dir_all(owner.join("evidence").join("run1")).unwrap();
+        std::fs::create_dir_all(owner.join("evidence").join("private")).unwrap();
+        std::fs::write(owner.join("evidence").join("run1").join("a.txt"), b"a").unwrap();
+        std::fs::write(owner.join("old.txt"), b"old").unwrap();
+        std::fs::write(owner.join("unpublished.txt"), b"no").unwrap();
+        std::fs::write(
+            owner.join("artifacts.json"),
+            r#"{"version":1,"ownerSessionID":"ses_owner","artifacts":[{"id":"run","path":"evidence/run1"},{"id":"old","path":"old.txt","expiresAt":1}]}"#,
+        )
+        .unwrap();
+        let ctx = make_context("ses_owner", root.join("workspace"), tasks, &[], &[]);
+
+        assert_eq!(
+            root_names(&ctx, "~/.ycoding/data/tasks/ses_owner"),
+            ["evidence"]
+        );
+        assert_eq!(
+            root_names(&ctx, "~/.ycoding/data/tasks/ses_owner/evidence"),
+            ["run1"]
+        );
+        for hidden in ["unpublished.txt", "evidence/private"] {
+            let path = format!("~/.ycoding/data/tasks/ses_owner/{hidden}");
+            assert!(
+                resolve_blocking(&ctx, Some(&path), None, None).is_err(),
+                "{hidden}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

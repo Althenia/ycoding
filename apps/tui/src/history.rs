@@ -23,6 +23,7 @@ pub(crate) struct State {
     dialog: Option<Dialog>,
     pub diff: Option<crate::diff::Diff>,
     diff_request: u64,
+    diff_marks: std::collections::BTreeMap<String, crate::diff::Marks>,
     pub preview: Option<String>,
 }
 
@@ -80,6 +81,7 @@ pub(crate) enum Next {
     Op(Op),
     Clip(Clip),
     Act(actions::Next),
+    Files(crate::files::Op),
 }
 
 pub(crate) struct Done {
@@ -196,11 +198,51 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
         Command::Daybreak => daybreak(app, None),
         Command::Diff => {
             let (tree, single, view) = app.settings.diff_viewer();
-            app.history.diff = Some(crate::diff::Diff::configured(tree, single, view));
+            let mut diff = crate::diff::Diff::configured(tree, single, view);
+            diff.marks = app
+                .history
+                .diff_marks
+                .get(&app.location.directory)
+                .cloned()
+                .unwrap_or_default();
+            (diff.turns, diff.turn) = turns(app);
+            app.history.diff = Some(diff);
             app.history.load_diff("working")
         }
         _ => Next::None,
     }
+}
+
+fn turns(app: &App) -> (Vec<crate::diff::Turn>, usize) {
+    let mut turns = Vec::<crate::diff::Turn>::new();
+    for message in &app.transcript.messages {
+        let Some(id) = wire::field(message, "id") else {
+            continue;
+        };
+        if turns.is_empty() || wire::field(message, "type") == Some("user") {
+            turns.push(crate::diff::Turn {
+                id: id.to_owned(),
+                label: wire::field(message, "text")
+                    .and_then(|text| text.lines().next())
+                    .unwrap_or_default()
+                    .to_owned(),
+                messages: std::collections::BTreeSet::new(),
+            });
+        }
+        if let Some(turn) = turns.last_mut() {
+            turn.messages.insert(id.to_owned());
+        }
+    }
+    let viewed = app.navigation.aligned.as_deref().or_else(|| {
+        app.transcript
+            .anchor
+            .as_ref()
+            .map(|anchor| anchor.id.as_str())
+    });
+    let turn = viewed
+        .and_then(|id| turns.iter().position(|turn| turn.messages.contains(id)))
+        .unwrap_or_else(|| turns.len().saturating_sub(1));
+    (turns, turn)
 }
 
 impl State {
@@ -485,14 +527,68 @@ fn result_options(path: &str) -> Vec<SelectOption> {
         .collect()
 }
 
+fn close_diff(app: &mut App) {
+    if let Some(diff) = app.history.diff.take() {
+        app.history
+            .diff_marks
+            .insert(app.location.directory.clone(), diff.marks);
+    }
+}
+
+fn diff_notice(app: &mut App, message: &str) -> Next {
+    toast(app, Variant::Info, None, message, 3000);
+    Next::None
+}
+
+fn open_conversation(app: &mut App, path: &str, origin: Option<String>) -> Next {
+    let origin = origin.or_else(|| {
+        app.changes
+            .iter()
+            .rev()
+            .find(|group| wire::field(group, "path") == Some(path))
+            .and_then(|group| wire::field(group, "placementMessageID"))
+            .map(str::to_owned)
+    });
+    let Some(origin) = origin else {
+        return diff_notice(app, "No captured turn in this Session changed this file");
+    };
+    if !app
+        .transcript
+        .messages
+        .iter()
+        .any(|message| wire::field(message, "id") == Some(origin.as_str()))
+    {
+        return diff_notice(app, "That change is older than the loaded history");
+    }
+    close_diff(app);
+    app.open_change_origin(&origin);
+    Next::None
+}
+
 pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
     if let Some(diff) = app.history.diff.as_mut() {
         return match diff.bound_key(&key, size, &app.keymap) {
             crate::diff::Outcome::None => Next::None,
             crate::diff::Outcome::Close => {
-                app.history.diff = None;
+                close_diff(app);
                 Next::None
             }
+            crate::diff::Outcome::Copy(text) => Next::Clip(Clip {
+                text,
+                success: Some("Patch copied"),
+                failure: "Could not copy the patch",
+            }),
+            crate::diff::Outcome::Open(path) => {
+                if app.id.is_none() {
+                    return diff_notice(app, "Open a Session to view files");
+                }
+                close_diff(app);
+                crate::files::open_path(app, &path).map_or(Next::None, Next::Files)
+            }
+            crate::diff::Outcome::Conversation(path, origin) => {
+                open_conversation(app, &path, origin)
+            }
+            crate::diff::Outcome::Notice(message) => diff_notice(app, message),
             crate::diff::Outcome::Reload => {
                 let mode = diff.mode;
                 app.history.load_diff(mode)
@@ -537,6 +633,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                     let view = View::new(&options, &select.filter.text());
                     let target = view.order.get(select.selected).map(|at| &targets[*at]);
                     if let Some(Some((id, _))) = target {
+                        crate::navigate::jumped(app);
                         app.transcript.anchor = Some(crate::transcript::Anchor {
                             id: id.clone(),
                             line: 0,
@@ -565,7 +662,7 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
                         app.actions.fork = Some(crate::fork::Picker::Forking);
                         Next::Act(actions::Next::Act(actions::Op::Fork(Some(id), Some(text))))
                     }
-                    "Revert to here" => Next::Act(actions::Next::Act(actions::Op::Undo(id, text))),
+                    "Revert to here" => Next::Act(crate::undo::open(app, id, text)),
                     _ => Next::None,
                 },
                 Outcome::None => {
@@ -754,6 +851,23 @@ pub(crate) async fn perform(
     op: Op,
 ) -> Done {
     let result = match (&op, session.as_deref()) {
+        (
+            Op::Diff {
+                mode: "turn" | "captured",
+                ..
+            },
+            Some(id),
+        ) => crate::session::captured_changes(client, id)
+            .await
+            .map(|groups| json!({"data": groups}))
+            .map_err(|error| error.to_string()),
+        (
+            Op::Diff {
+                mode: "turn" | "captured",
+                ..
+            },
+            None,
+        ) => Ok(json!({"data": []})),
         (Op::Diff { mode, .. }, _) => {
             call(
                 client,
@@ -1933,6 +2047,45 @@ mod tests {
             app.actions.fork,
             Some(crate::fork::Picker::Forking)
         ));
+    }
+
+    #[test]
+    fn a_review_mark_survives_reopening_the_diff_until_its_revision_changes() {
+        let size = (110, 50);
+        let mut app = plain();
+        let open = |app: &mut App, patch: &str| {
+            for ch in "/diff".chars() {
+                app.press(Key::Char(ch), size);
+            }
+            let Some(Op::Diff { mode, request }) = app.edit_history(Key::Enter, size) else {
+                panic!("the diff viewer loads");
+            };
+            settle(
+                app,
+                Done {
+                    op: Op::Diff { mode, request },
+                    session: None,
+                    result: Ok(
+                        json!({"data": [{"file": "a.txt", "patch": patch, "additions": 1, "deletions": 0, "status": "modified"}]}),
+                    ),
+                },
+            );
+            view::frame(app, size)
+                .lines
+                .iter()
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let patch = "@@ -0,0 +1 @@\n+one\n";
+        assert!(!open(&mut app, patch).contains("Needs work"));
+        app.press(Key::Char('w'), size);
+        app.press(Key::Escape, size);
+        assert!(app.history.diff.is_none());
+        assert!(open(&mut app, patch).contains("Needs work"));
+        app.press(Key::Escape, size);
+        let changed = open(&mut app, "@@ -0,0 +1 @@\n+two\n");
+        assert!(changed.contains("File changed since review"), "{changed}");
     }
 
     #[test]

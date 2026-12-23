@@ -911,7 +911,7 @@ fn workspaces_list_selects_a_directory_and_shows_its_project_working_copies(
 }
 
 #[gpui::test]
-fn workspaces_actions_invoke_add_folder_new_chat_new_project_and_refresh(cx: &mut TestAppContext) {
+fn workspaces_actions_lead_with_a_filled_new_chat_and_each_invokes(cx: &mut TestAppContext) {
     struct CatalogView {
         state: ui::State,
         intents: Rc<RefCell<Vec<Intent>>>,
@@ -932,6 +932,7 @@ fn workspaces_actions_invoke_add_folder_new_chat_new_project_and_refresh(cx: &mu
             div().size_full().child(gpui_view::workspace_catalog(
                 &self.state,
                 Rc::new(move |intent| intents.borrow_mut().push(intent)),
+                None,
                 gpui_view::WorkspaceActions {
                     add_folder: Some(Rc::new(move || *add_folders.borrow_mut() += 1)),
                     new_chat: Some(Rc::new(move |dir| new_chats.borrow_mut().push(dir))),
@@ -993,6 +994,42 @@ fn workspaces_actions_invoke_add_folder_new_chat_new_project_and_refresh(cx: &mu
         screens: view_screens,
     });
     cx.simulate_resize(gpui::size(px(1280.), px(840.)));
+    let palette = ycoding_desktop::presentation::shell_palette("dark", true);
+    let buttons = [
+        "workspace-new-chat",
+        "workspace-add-folder",
+        "workspace-new-project",
+        "workspace-refresh",
+    ]
+    .map(|id| cx.debug_bounds(id).unwrap());
+    let filled_and_bordered = cx.update(|window, _| {
+        let scale = window.scale_factor();
+        let quads = window.painted_quads();
+        buttons.map(|button| {
+            quads
+                .iter()
+                .filter(|quad| {
+                    [
+                        (quad.bounds.origin.x.0, button.origin.x),
+                        (quad.bounds.origin.y.0, button.origin.y),
+                        (quad.bounds.size.width.0, button.size.width),
+                    ]
+                    .into_iter()
+                    .all(|(painted, laid_out)| (painted / scale - f32::from(laid_out)).abs() < 1.)
+                })
+                .fold((false, false), |(filled, bordered), quad| {
+                    (
+                        filled || quad.background == gpui::rgb(palette.accent_solid).into(),
+                        bordered || quad.border_widths.top.0 > 0.,
+                    )
+                })
+        })
+    });
+    assert_eq!(
+        filled_and_bordered,
+        [(true, false), (false, true), (false, true), (false, true)],
+        "New chat alone is filled; Add folder, New project and Refresh are bordered"
+    );
     let row_1 = cx.debug_bounds("workspace-row-1").unwrap();
     cx.simulate_click(row_1.center(), Default::default());
 
@@ -1014,6 +1051,75 @@ fn workspaces_actions_invoke_add_folder_new_chat_new_project_and_refresh(cx: &mu
     );
     assert_eq!(screens.borrow().as_slice(), &[82, 84]);
     assert_eq!(intents.borrow().as_slice(), &[Intent::Refresh]);
+}
+
+#[gpui::test]
+fn workspace_rows_are_flat_and_mark_the_current_and_the_unavailable_folder(
+    cx: &mut TestAppContext,
+) {
+    struct Rows(ui::State);
+    impl gpui::Render for Rows {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            div().size_full().child(gpui_view::workspace_catalog(
+                &self.0,
+                Rc::new(|_| {}),
+                None,
+                gpui_view::WorkspaceActions::default(),
+                ycoding_desktop::presentation::shell_palette("dark", true),
+            ))
+        }
+    }
+    let row = |name: &str, available: bool| ui::DisplayRow {
+        title: name.into(),
+        details: ui::DisplayValue::Fields(
+            [
+                (
+                    "directory",
+                    ui::DisplayValue::Text(format!("/synthetic/{name}")),
+                ),
+                ("available", ui::DisplayValue::Flag(available)),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+        ),
+        session_id: None,
+    };
+    let mut state = ui::State {
+        page: ui::Page::Workspaces,
+        ..Default::default()
+    };
+    state.connection.mode = Some(ui::Mode::Own);
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 7,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.workspace = ui::Read::Ready(ui::AtRevision {
+        revision: 7,
+        value: vec![row("atlas", true), row("offline", false)],
+    });
+    let (_, cx) = cx.add_window_view(move |_, _| Rows(state));
+    cx.simulate_resize(gpui::size(px(950.), px(816.)));
+
+    let register = cx.debug_bounds("workspace-register").unwrap();
+    let first = cx.debug_bounds("workspace-row-0").unwrap();
+    assert_eq!(register.top(), first.top(), "no header sits above the rows");
+    assert!(cx.debug_bounds("workspace-row-chevron-0").is_some());
+    assert!(cx.debug_bounds("workspace-row-chevron-1").is_some());
+    assert!(cx.debug_bounds("workspace-row-check-0").is_some());
+    assert!(cx.debug_bounds("workspace-row-check-1").is_none());
+    assert!(cx.debug_bounds("workspace-row-unavailable-0").is_none());
+    assert!(cx.debug_bounds("workspace-row-unavailable-1").is_some());
+
+    let second = cx.debug_bounds("workspace-row-1").unwrap();
+    cx.simulate_click(second.center(), Default::default());
+    assert!(cx.debug_bounds("workspace-row-check-1").is_some());
+    assert!(cx.debug_bounds("workspace-row-check-0").is_none());
 }
 
 #[cfg(feature = "visual-fixture")]

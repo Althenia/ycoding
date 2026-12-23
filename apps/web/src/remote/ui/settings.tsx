@@ -1,7 +1,7 @@
 import { createMutation } from "@tanstack/solid-query"
 import { useStore } from "@tanstack/solid-store"
-import { For, Show, Suspense, createEffect, createMemo, createSignal, lazy, onCleanup, onMount, type JSX } from "solid-js"
-import { deviceAliasLimit, type RemoteLatencySample } from "@ycoding-ai/remote"
+import { For, Index, Show, Suspense, createEffect, createMemo, createSignal, lazy, onCleanup, onMount, untrack, type JSX } from "solid-js"
+import { deviceAliasLimit, type PendingEnrollment, type RemoteLatencySample } from "@ycoding-ai/remote"
 import { Icon, type IconName } from "../../ui/icon"
 import { CustomSelect } from "../../ui/custom-select"
 import { Collapsible } from "../../ui/collapsible"
@@ -41,6 +41,7 @@ import {
   createNotificationPreferences,
   readNotificationPreferences,
   NOTIFICATION_STORAGE_KEY,
+  DEFAULT_NOTIFICATION_PREFERENCES,
   pushCategoriesFor,
   type NotificationCategory,
   type NotificationChannel,
@@ -48,6 +49,8 @@ import {
 import darkPreview from "../../../../../assets/appearance/dark.svg?url"
 import lightPreview from "../../../../../assets/appearance/light.svg?url"
 import systemPreview from "../../../../../assets/appearance/system.svg?url"
+import { SettingsGroup, SettingsLink, SettingsMore, SettingsRow, SettingsValue } from "./settings-rows"
+import { SwitchControl } from "./switch-control"
 import "./settings.css"
 import "./device-alias.css"
 
@@ -479,14 +482,14 @@ export function PermissionSettings(props: {
   }
   return <>
     <Section id="privacy-mac-grants" category="On this Mac" title="On this Mac" hint={machineName() ? `Actual device grants reported by ${machineName()}.` : "Actual device grants reported by the connected machine."}>
-      <div class="defs">
+      <div>
         <For each={grantRows()}>{(row) => (
-          <div class="defs__row" data-status={row.status}>
-            <span class="defs__key">
+          <div class="preferences__row" data-status={row.status}>
+            <span class="preferences__copy">
               <strong>{row.label}</strong>
-              <span class="field__hint">{row.detail}</span>
+              <small>{row.detail}</small>
             </span>
-            <span class="defs__value">
+            <span class="preferences__value">
               <span role="status">{row.statusLabel}</span>
               <Show when={row.status === "missing" && props.onOpenSettingsUrl && isAllowedSettingsUrl(row.settingsUrl)}>
                 <button
@@ -511,47 +514,32 @@ export function PermissionSettings(props: {
       </div>
     </Section>
     <Section id="privacy-data-settings" category="Data" title="Data" hint="Local measurement preferences and diagnostics for this machine.">
-      <div class="defs">
-        <div class="defs__row" aria-busy={consent().status === "loading"}>
-          <span class="defs__key" id="privacy-local-measurements-label">Save local measurements</span>
-          <span class="defs__value">
-            <label class="switch">
-              <input
-                type="checkbox"
-                aria-labelledby="privacy-local-measurements-label"
-                aria-describedby="privacy-local-measurements-help privacy-local-measurements-status"
-                checked={consentChecked()}
-                disabled={remote.state().transport.kind !== "open" || ["loading", "unsupported", "failed"].includes(consent().status)}
-                onChange={(event) => {
-                  void remote.store.setTelemetryConsent(event.currentTarget.checked)
-                }}
-              />
-              <span>{consentStatusLabel()}</span>
-            </label>
-            <span class="field__hint" id="privacy-local-measurements-help">Store timing data without prompts or replies on this machine only.</span>
-            <span class="field__hint" id="privacy-local-measurements-status" role="status" aria-live="polite">{consentStatusDetail()}</span>
+      <div>
+        <div class="preferences__row" aria-busy={consent().status === "loading"}>
+          <span class="preferences__copy">
+            <strong>Save local measurements</strong>
+            <small id="privacy-local-measurements-help">Store timing data without prompts or replies on this machine only.</small>
+            <small id="privacy-local-measurements-status" role="status" aria-live="polite">{consentStatusDetail()}</small>
           </span>
+          <span class={consentStatusLabel() === "On" || consentStatusLabel() === "Off" ? "preferences__sr-only" : "preferences__value"}>{consentStatusLabel()}</span>
+          <SwitchControl
+            label="Save local measurements"
+            describedBy="privacy-local-measurements-help privacy-local-measurements-status"
+            checked={consentChecked()}
+            disabled={remote.state().transport.kind !== "open" || ["loading", "unsupported", "failed"].includes(consent().status)}
+            onToggle={() => void remote.store.setTelemetryConsent(!consentChecked())}
+          />
+        </div>
+        <SettingsRow label="Saved permissions" hint="Rules you saved with Always allow.">
+          <button type="button" class="button preferences__select-action" aria-expanded={open()} aria-controls="permission-settings-rules" onClick={() => setOpen(!open())}>Review saved rules</button>
+        </SettingsRow>
+        <div id="permission-settings-rules" class="settings__disclosure" hidden={!open()}>
+          <p>Saved permissions are managed in YCoding on the enrolled machine.</p>
+          <p class="field__hint">Session requests are answered in the conversation.</p>
         </div>
         <Show when={props.onOpenDiagnostics}>
-          <div class="defs__row">
-            <span class="defs__key">Diagnostics</span>
-            <span class="defs__value">
-              <span class="field__hint">Connection and latency details.</span>
-              <button type="button" class="button button--secondary button--small" onClick={(event) => props.onOpenDiagnostics?.(event.currentTarget)}>
-                Open diagnostics
-              </button>
-            </span>
-          </div>
+          <SettingsLink label="Diagnostics" hint="Connection and latency details." onOpen={(source) => props.onOpenDiagnostics?.(source)} />
         </Show>
-      </div>
-    </Section>
-    <Section id="permission-settings" category="Permissions" title="Permissions" hint="Rules you saved with Always allow.">
-      <div class="settings__actions settings__actions--compact">
-        <button type="button" class="settings__action" aria-expanded={open()} aria-controls="permission-settings-rules" onClick={() => setOpen(!open())}>Review saved rules</button>
-      </div>
-      <div id="permission-settings-rules" class="settings__disclosure" hidden={!open()}>
-        <p>Saved permissions are managed in YCoding on the enrolled machine.</p>
-        <p class="field__hint">Session requests are answered in the conversation.</p>
       </div>
     </Section>
   </>
@@ -788,6 +776,10 @@ export function AccountSettings(): JSX.Element {
   )
 }
 
+const enrollmentExpired = "Enrollment code expired. Create a new code to pair a device."
+const enrollmentUsed = "Enrollment code was already used. Revoke the paired device under Devices to remove its access."
+const enrollmentGone = "This enrollment code is no longer pending. It was used, revoked or replaced."
+
 /**
  * One-use enrollment. The code is shown once beside its own copy control and never placed
  * on a command line: the enroll command carries only the enrollment identifier and the
@@ -801,9 +793,13 @@ export function DeviceSettings(props: {
   const remote = useRemote()
   const http = createRemoteHttp()
   const [enrollment, setEnrollment] = createSignal<EnrollmentInstructions | undefined>(undefined)
+  const [pending, setPending] = createSignal<readonly PendingEnrollment[]>([])
+  const [unread, setUnread] = createSignal<string>()
+  const [now, setNow] = createSignal(Date.now())
   const [issuing, setIssuing] = createSignal(false)
+  const [revoking, setRevoking] = createSignal<string>()
   const [refreshing, setRefreshing] = createSignal(false)
-  const [error, setError] = createSignal<string | undefined>(undefined)
+  const [notice, setNotice] = createSignal<string | undefined>(undefined)
   const [removal, setRemoval] = createSignal<{ readonly id?: string; readonly name: string; readonly trigger: HTMLButtonElement }>()
   const [removing, setRemoving] = createSignal(false)
   const [removalError, setRemovalError] = createSignal<string>()
@@ -813,7 +809,7 @@ export function DeviceSettings(props: {
   const refreshDevices = async () => {
     if (refreshing()) return
     setRefreshing(true)
-    await remote.store.load().finally(() => setRefreshing(false))
+    await Promise.all([remote.store.load(), check()]).finally(() => setRefreshing(false))
   }
   const devices = () => deviceAvailabilityView(accountReadState({ connection: state().connection, owner: state().owner }), state().devices.length)
   const owner = createMemo(() => state().owner?.id)
@@ -823,54 +819,130 @@ export function DeviceSettings(props: {
     props.pairingCard
     revision++
     setEnrollment(undefined)
+    setPending([])
+    setUnread(undefined)
     setIssuing(false)
-    setError(undefined)
+    setRevoking(undefined)
+    setNotice(undefined)
     setRemoval(undefined)
     setRemoving(false)
     setRemovalError(undefined)
+    void untrack(check)
     onCleanup(() => { revision++ })
   })
-  const current = (issued: EnrollmentInstructions) => {
-    if (issued !== enrollment()) return false
-    if (issued.expiresAt > Date.now()) return true
-    const restore = document.activeElement?.closest("[data-enrollment-expires]")
+  let reads = 0
+  const check = async () => {
+    if (!owner()) return
+    const request = revision
+    const read = ++reads
+    const result = await remote.store.enrollments()
+    if (revision !== request || read !== reads) return
+    if (!result.ok) {
+      setUnread(result.message)
+      return
+    }
+    const entries = result.value.filter((entry) => entry.expiresAt > Date.now())
+    const shown = enrollment()
+    setUnread(undefined)
+    setNow(Date.now())
+    setPending(entries)
+    if (!shown || entries.some((entry) => entry.enrollmentID === shown.enrollmentID)) return
     setEnrollment(undefined)
-    setError("Enrollment code expired. Create a new code to pair a device.")
-    if (restore) queueMicrotask(() => enrollmentTrigger?.focus({ preventScroll: true }))
-    return false
+    setNotice(shown.expiresAt > Date.now() ? enrollmentGone : enrollmentExpired)
+  }
+  const settle = (ended: string | undefined, next?: PendingEnrollment) => {
+    reads++
+    setNow(Date.now())
+    setPending((held) => [...(next ? [next] : []), ...held.filter((entry) => entry.enrollmentID !== ended)])
+    if (enrollment()?.enrollmentID === ended) setEnrollment(undefined)
+  }
+  const focusTrigger = () => queueMicrotask(() => enrollmentTrigger?.focus({ preventScroll: true }))
+  const expire = () => {
+    const time = Date.now()
+    setNow(time)
+    const live = pending().filter((entry) => entry.expiresAt > time)
+    if (live.length === pending().length) return
+    const restore = document.activeElement?.closest("[data-enrollment-expires], [data-enrollment-controls]")
+    setPending(live)
+    if ((enrollment()?.expiresAt ?? Infinity) <= time) setEnrollment(undefined)
+    setNotice(enrollmentExpired)
+    if (restore) focusTrigger()
   }
   createEffect(() => {
-    const issued = enrollment()
-    if (!issued) return
-    const expire = () => { current(issued) }
-    const timer = window.setTimeout(expire, Math.max(0, issued.expiresAt - Date.now()))
-    document.addEventListener("visibilitychange", expire)
-    window.addEventListener("pageshow", expire)
+    if (pending().length === 0) return
+    const timer = window.setInterval(expire, 1_000)
+    onCleanup(() => window.clearInterval(timer))
+  })
+  onMount(() => {
+    const resume = () => {
+      expire()
+      if (document.visibilityState === "visible") void check()
+    }
+    const restored = (event: PageTransitionEvent) => { if (event.persisted) resume() }
+    document.addEventListener("visibilitychange", resume)
+    window.addEventListener("pageshow", restored)
     onCleanup(() => {
-      window.clearTimeout(timer)
-      document.removeEventListener("visibilitychange", expire)
-      window.removeEventListener("pageshow", expire)
+      document.removeEventListener("visibilitychange", resume)
+      window.removeEventListener("pageshow", restored)
     })
   })
+  const timeLeft = (entry: PendingEnrollment) => {
+    const seconds = Math.max(0, Math.ceil((entry.expiresAt - now()) / 1_000))
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`
+  }
+  const usable = () => {
+    expire()
+    return enrollment() !== undefined
+  }
+  const busy = () => issuing() || revoking() !== undefined
   const issue = async () => {
-    if (!owner() || issuing()) return
+    if (!owner() || busy()) return
     const request = revision
+    const replaces = enrollment()?.enrollmentID ?? pending()[0]?.enrollmentID
     setIssuing(true)
-    setError(undefined)
+    setNotice(undefined)
     setEnrollment(undefined)
-    const result = await remote.store.createEnrollment()
+    const result = await remote.store.createEnrollment(replaces)
     if (revision !== request) return
     setIssuing(false)
     if (!result.ok) {
-      setError(result.message)
+      if (result.status === 409) settle(replaces)
+      setNotice(result.status === 409 ? enrollmentUsed : result.message)
+      void check()
       return
     }
     const issued = enrollmentInstructions(result.value, window.location.origin)
     if (!(issued.expiresAt > Date.now())) {
-      setError("Enrollment code expired. Create a new code to pair a device.")
+      settle(replaces)
+      setNotice(enrollmentExpired)
       return
     }
+    settle(replaces, { enrollmentID: issued.enrollmentID, createdAt: Date.now(), expiresAt: issued.expiresAt })
+    setNotice(undefined)
     setEnrollment(issued)
+    void check()
+  }
+  const revokeCode = async (enrollmentID: string) => {
+    if (busy()) return
+    const request = revision
+    setRevoking(enrollmentID)
+    setNotice(undefined)
+    const result = await remote.store.revokeEnrollment(enrollmentID)
+    if (revision !== request) return
+    setRevoking(undefined)
+    if (!result.ok && result.status !== 409) {
+      setNotice(result.message)
+      void check()
+      return
+    }
+    settle(enrollmentID)
+    setNotice(result.ok ? "Enrollment code revoked. It no longer works." : enrollmentUsed)
+    focusTrigger()
+    void check()
+  }
+  const issueLabel = () => {
+    if (issuing()) return pending().length ? "Replacing enrollment code…" : "Creating enrollment code…"
+    return pending().length ? "Replace enrollment code" : "Create enrollment code"
   }
   const remove = async (dismiss: () => void) => {
     const selected = removal()
@@ -894,10 +966,44 @@ export function DeviceSettings(props: {
   }
   const enrollmentHandoff = () => (
     <>
-      <Show when={error()}>
+      <Show when={notice()}>
         <p class="settings__hint" role="status">
-          {error()}
+          {notice()}
         </p>
+      </Show>
+      <Show when={unread()}>
+        {(message) => (
+          <>
+            <p class="settings__hint" role="alert">
+              Could not check for pending enrollment codes, so one may still be active. {message()}
+            </p>
+            <button type="button" class="button button--secondary button--small" onClick={() => void check()}>
+              Check again
+            </button>
+          </>
+        )}
+      </Show>
+      <Show when={pending().length > 0}>
+        <div class="defs" data-enrollment-controls>
+          <Index each={pending()}>
+            {(entry) => (
+              <div class="defs__row">
+                <span class="defs__key">Time left</span>
+                <span class="defs__value">
+                  <span role="timer">{timeLeft(entry())}</span>
+                  <span class="settings__hint">created {new Date(entry().createdAt).toLocaleTimeString()}</span>
+                  <button type="button" class="button button--danger button--small" disabled={busy()} aria-busy={revoking() === entry().enrollmentID}
+                    onClick={() => void revokeCode(entry().enrollmentID)}>
+                    {revoking() === entry().enrollmentID ? "Revoking…" : "Revoke code"}
+                  </button>
+                </span>
+              </div>
+            )}
+          </Index>
+        </div>
+      </Show>
+      <Show when={pending().some((entry) => entry.enrollmentID !== enrollment()?.enrollmentID)}>
+        <p class="settings__hint">A pending code cannot be shown again. Replace it to get a new one, or revoke it.</p>
       </Show>
       <Show when={enrollment()}>
         {(handoff) => (
@@ -908,7 +1014,7 @@ export function DeviceSettings(props: {
                 <button
                   type="button"
                   class="button button--ghost button--small code-block__copy"
-                  onClick={() => { if (current(handoff())) void navigator.clipboard?.writeText(handoff().command) }}
+                  onClick={() => { if (usable()) void navigator.clipboard?.writeText(handoff().command) }}
                 >
                   <Icon name="copy" size={16} />
                   Copy command
@@ -930,7 +1036,7 @@ export function DeviceSettings(props: {
                   <button
                     type="button"
                     class="button button--ghost button--small"
-                    onClick={() => { if (current(handoff())) void navigator.clipboard?.writeText(handoff().code) }}
+                    onClick={() => { if (usable()) void navigator.clipboard?.writeText(handoff().code) }}
                   >
                     <Icon name="copy" size={16} />
                     Copy code
@@ -948,8 +1054,8 @@ export function DeviceSettings(props: {
             </div>
             <p class="settings__hint">
               Enter this code at the command's hidden prompt before {new Date(handoff().expiresAt).toLocaleTimeString()}. The
-              command never carries it, and the code cannot be displayed again. Hiding or leaving this screen does not revoke an
-              active code; it expires automatically.
+              command never carries it, and the code cannot be displayed again. Hiding it or leaving this screen keeps it
+              active until it expires; Revoke code stops it at once.
             </p>
           </div>
         )}
@@ -959,8 +1065,9 @@ export function DeviceSettings(props: {
   const cancelPairing = () => {
     revision++
     setIssuing(false)
+    setRevoking(undefined)
     setEnrollment(undefined)
-    setError(undefined)
+    setNotice(undefined)
     props.onCancelPairing?.()
   }
   return (
@@ -1063,12 +1170,12 @@ export function DeviceSettings(props: {
                   ref={enrollmentTrigger}
                   type="button"
                   class="button button--secondary button--small"
-                  disabled={issuing() || !owner()}
+                  disabled={busy() || !owner()}
                   aria-busy={issuing()}
                   onClick={() => void issue()}
                 >
                   <Icon name="key" size={16} />
-                  {issuing() ? "Creating enrollment code…" : "Create enrollment code"}
+                  {issueLabel()}
                 </button>
                 <Show when={showRefresh()}>
                   <button
@@ -1093,6 +1200,7 @@ export function DeviceSettings(props: {
       <div class="device-pairing-stage" data-pairing-stage>
         <section class="device-pairing-card" data-pairing-card aria-labelledby="device-pairing-title">
           <div class="device-pairing-card__head">
+            <img src="/brand/ycoding-mark.svg" alt="" width="40" height="40" />
             <h2 id="device-pairing-title" class="device-pairing-card__title">Pair this device</h2>
             <p class="settings__hint">Create a one-use enrollment code and enter it at the CLI prompt. Codes expire automatically and never appear in URLs.</p>
           </div>
@@ -1100,24 +1208,27 @@ export function DeviceSettings(props: {
             <Icon name="shield" size={16} />
             All existing and future Sessions are accessible while this device is connected.
           </p>
+          <Show when={enrollment()}>
+            {(handoff) => <p class="access-code" data-enrollment-code>{handoff().code}</p>}
+          </Show>
           <div class="device-pairing-card__actions">
             <button
               ref={enrollmentTrigger}
               type="button"
               class="button button--primary device-pairing-card__primary"
-              disabled={issuing() || !owner()}
+              disabled={busy() || !owner()}
               aria-busy={issuing()}
               onClick={() => void issue()}
             >
               <Icon name="key" size={16} />
-              {issuing() ? "Creating enrollment code…" : enrollment() ? "Replace enrollment code" : "Create enrollment code"}
+              {enrollment() && !issuing() ? "New code" : issueLabel()}
             </button>
             <button
               type="button"
               class="button button--ghost device-pairing-card__cancel"
               onClick={cancelPairing}
             >
-              {enrollment() ? "Back to devices" : "Cancel"}
+              {pending().length > 0 ? "Back to devices" : "Cancel"}
             </button>
             <Show when={showRefresh()}>
               <button
@@ -1383,7 +1494,11 @@ function ChoiceRow<Value extends string | boolean>(props: {
  * while it still raises a desktop alert. Notification permission is requested only from
  * the explicit button below.
  */
-export function NotificationSettings(): JSX.Element {
+export function NotificationSettings(props: {
+  readonly registerReset?: (handler: (() => void) | undefined) => void
+  readonly onOpenVoice?: (source: HTMLElement) => void
+  readonly children?: JSX.Element
+} = {}): JSX.Element {
   const notificationPreferences = createNotificationPreferences()
   const preferences = useStore(notificationPreferences.store)
   const [permission, setPermission] = createSignal(typeof Notification === "undefined" ? undefined : Notification.permission)
@@ -1404,6 +1519,7 @@ export function NotificationSettings(): JSX.Element {
   onMount(() => {
     pushPlatform = browserPushPlatform()
     window.addEventListener("storage", refresh)
+    onCleanup(() => window.removeEventListener("storage", refresh))
     void syncPushState(pushPlatform, pushHttp, storedCategories, storedFilter).then((status) => {
       if (!active) return
       setPushStatus(status)
@@ -1412,7 +1528,6 @@ export function NotificationSettings(): JSX.Element {
   })
   onCleanup(() => {
     active = false
-    window.removeEventListener("storage", refresh)
   })
 
   const togglePush = async () => {
@@ -1425,17 +1540,57 @@ export function NotificationSettings(): JSX.Element {
     setPushBusy(false)
   }
 
-  const update = async (category: NotificationCategory, channel: NotificationChannel) => {
-    notificationPreferences.toggle(category, channel)
+  const saveCategories = async () => {
     const platform = pushPlatform
-    if (channel !== "desktop" || !platform || (pushStatus() !== "on" && !pushBusy())) return
+    if (!platform || (pushStatus() !== "on" && !pushBusy())) return
     const result = await savePushCategories(platform, pushHttp, storedCategories, storedFilter)
     if (!active || result.status === "off") return
     setPushStatus(result.status)
     setPushError(result.message ?? "")
   }
 
-  return (
+  const update = async (category: NotificationCategory, channel: NotificationChannel) => {
+    notificationPreferences.toggle(category, channel)
+    if (channel === "desktop") await saveCategories()
+  }
+  const reset = () => {
+    notificationPreferences.store.setState(() => DEFAULT_NOTIFICATION_PREFERENCES)
+    void saveCategories()
+  }
+  props.registerReset?.(reset)
+  onCleanup(() => props.registerReset?.(undefined))
+  const systemAlerts = () => permission() === "granted" && NOTIFICATION_CATEGORIES.some((category) => preferences()[category.id].desktop)
+  const toggleSystemAlerts = async () => {
+    const enable = !systemAlerts()
+    if (permission() === "default") setPermission(await Notification.requestPermission())
+    if (permission() !== "granted") return
+    NOTIFICATION_CATEGORIES.filter((category) => preferences()[category.id].desktop !== enable)
+      .forEach((category) => notificationPreferences.toggle(category.id, "desktop"))
+    await saveCategories()
+  }
+  const alertRow = (category: NotificationCategory, label: string, hint: string) => (
+    <SettingsRow label={label} hint={hint}>
+      <SwitchControl label={label} checked={preferences()[category]["in-app"]} onToggle={() => void update(category, "in-app")} />
+    </SettingsRow>
+  )
+
+  return <>
+    <SettingsGroup id="notification-attention-heading" title="Attention">
+      {alertRow("approval-requested", "Needs your input", "Questions, decisions, blocked actions and failed runs.")}
+      {alertRow("agent-completed", "Task complete", "A Session and everything it started has finished.")}
+      <SettingsRow label="Task failed" hint="Failed runs alert through Needs your input."><SettingsValue>With input</SettingsValue></SettingsRow>
+      {alertRow("machine-offline", "Machine offline", "A paired machine stops reporting.")}
+      {alertRow("quota-pace", "Quota pace", "A provider quota is almost out or on pace to run out.")}
+    </SettingsGroup>
+    <SettingsGroup id="notification-delivery-heading" title="Delivery">
+      <SettingsRow label="Attention sound" hint="Alerts play no sound of their own in this browser."><SettingsValue>None</SettingsValue></SettingsRow>
+      <SettingsRow label="System alerts" hint={describeNotificationPermission(permission())} hintID="system-alerts-status">
+        <SwitchControl label="System alerts" describedBy="system-alerts-status" checked={systemAlerts()} disabled={permission() === undefined || permission() === "denied"} onToggle={() => void toggleSystemAlerts()} />
+      </SettingsRow>
+      <SettingsRow label="Notification content" hint="Content visible on your lock screen."><SettingsValue>Session title and status</SettingsValue></SettingsRow>
+      <SettingsLink label="Voice & audio" hint="Preview or change Live Control sounds." onOpen={(source) => props.onOpenVoice?.(source)} />
+    </SettingsGroup>
+    <SettingsMore summary="Alerts per event, push and external notifications">
     <Section
       id="notification-settings"
       category="Notifications"
@@ -1491,20 +1646,9 @@ export function NotificationSettings(): JSX.Element {
             <span id="push-device-status" class="field__hint" role="status" aria-live="polite">{pushError() || pushView().detail}</span>
           </span>
         </div>
-        <div class="defs__row">
-          <span class="defs__key">System alerts</span>
-          <span class="defs__value">
-            <Show when={permission() === "default"}>
-              <button type="button" class="button button--secondary button--small"
-                onClick={() => void Notification.requestPermission().then(setPermission)}>
-                <Icon name="bell" size={16} />
-                Request browser permission
-              </button>
-            </Show>
-            <span class="field__hint" role="status" aria-live="polite">{describeNotificationPermission(permission())}</span>
-          </span>
-        </div>
       </div>
     </Section>
-  )
+    {props.children}
+    </SettingsMore>
+  </>
 }

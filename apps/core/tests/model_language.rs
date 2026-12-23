@@ -453,7 +453,12 @@ async fn unbound_context_and_unclaimed_native_models_remain_native() {
         .await
         .err()
         .unwrap();
-    assert_eq!(failure.reason, Reason::InvalidProviderOutput);
+    assert_eq!(failure.reason, Reason::InvalidRequest);
+    assert!(
+        failure
+            .to_string()
+            .contains("No native or process-extension language route is available")
+    );
     activation.close().await;
     fixture.cleanup();
 }

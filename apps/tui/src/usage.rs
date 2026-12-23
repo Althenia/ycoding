@@ -10,6 +10,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     io,
     time::{Duration, Instant},
@@ -19,6 +20,9 @@ use unicode_width::UnicodeWidthStr as _;
 use ycoding_client::usage::{Coverage, coverage};
 use ycoding_client::wording::{self, PriceCoverage};
 use ycoding_client::{Client, Location, Scope};
+
+mod controls;
+pub(crate) use controls::Jump;
 
 /// The leading rows the Usage page hides under the top bar: the blank row and the title row.
 pub(crate) const PAGE_SKIP: usize = 2;
@@ -55,6 +59,7 @@ const RANGES: [&str; 6] = [
 ];
 const RANGE_ERROR: &str = "Enter valid From..To UTC dates (YYYY-MM-DD..YYYY-MM-DD).";
 const PAGE_SIZE: usize = 100;
+const REPORT_ATTEMPTS: u8 = 30;
 const STATS_PAGE_SIZE: usize = 200;
 const RECENT_LIMIT: usize = 20;
 const VIEWS: [&str; 13] = [
@@ -167,6 +172,7 @@ pub(crate) enum Request {
     Report {
         token: u64,
         query: Value,
+        attempt: u8,
     },
     Stats {
         token: u64,
@@ -185,6 +191,18 @@ pub(crate) enum Request {
         token: u64,
         query: Value,
         clear: bool,
+    },
+    Chart {
+        token: u64,
+        surface: usize,
+        first: i64,
+        days: usize,
+        attempt: u8,
+        query: Value,
+    },
+    Source {
+        token: u64,
+        target: controls::Target,
     },
 }
 
@@ -231,6 +249,8 @@ impl Request {
             Self::Incidents { query, .. }
             | Self::Recent { query, .. }
             | Self::Guidance { query, .. } => query.clone(),
+            Self::Chart { query, .. } => json!({"breakdown": query}),
+            Self::Source { .. } => json!({}),
         }
     }
 }
@@ -261,6 +281,13 @@ fn operation_scope(request: &Request, location: &Location) -> (&'static str, Sco
 }
 
 pub(crate) async fn read(client: &Client, location: &Location, request: Request) -> Response {
+    if let Request::Source { target, .. } = &request {
+        let result = controls::resolve(client, target).await;
+        return Response { request, result };
+    }
+    if let Request::Chart { attempt, .. } | Request::Report { attempt, .. } = &request {
+        controls::delay(*attempt).await;
+    }
     let (operation, scope) = operation_scope(&request, location);
     let body = if operation == "usage.dashboard" {
         json!({ "payload": request.payload() })
@@ -415,23 +442,25 @@ impl Range {
         }
     }
 
-    fn bounds(&self, now: f64) -> Option<(f64, f64)> {
-        self.bounds_shifted(now, 0)
-    }
-
-    fn bounds_shifted(&self, now: f64, period_offset: usize) -> Option<(f64, f64)> {
-        let shift = period_offset as f64;
+    fn bounds_shifted(
+        &self,
+        now: f64,
+        period_offset: usize,
+        zone: &controls::Zone,
+    ) -> Option<(f64, f64)> {
+        let shift = period_offset as i64;
         match self {
             Self::All => None,
             Self::Last(days) => {
-                let span = *days as f64 * DAY;
-                let tomorrow = (now / DAY).floor() * DAY + DAY;
-                let to = tomorrow - shift * span;
-                Some((to - span, to))
+                let days = *days as i64;
+                let end = zone.day(now) + 1 - shift * days;
+                Some((zone.start(end - days), zone.start(end)))
             }
             Self::Custom { from, to, .. } => {
-                let span = (to - from).max(DAY);
-                Some((from - shift * span, to - shift * span))
+                let first = (from / DAY).floor() as i64;
+                let length = (((to - from) / DAY) as i64).max(1);
+                let start = first - shift * length;
+                Some((zone.start(start), zone.start(start + length)))
             }
         }
     }
@@ -496,6 +525,7 @@ pub(crate) struct Usage {
     summary_loading: bool,
     preparing: bool,
     backfilling: bool,
+    as_of: Option<f64>,
     quota_preparing: bool,
     quota_error: Option<String>,
     failed: bool,
@@ -524,6 +554,7 @@ pub(crate) struct Usage {
     hits: RefCell<Vec<(usize, usize, usize, Click)>>,
     size: Cell<(usize, usize)>,
     now: Cell<f64>,
+    controls: controls::Controls,
 }
 
 fn default_sort(view: usize) -> (Sort, bool) {
@@ -568,6 +599,7 @@ impl Usage {
             summary_loading: true,
             preparing: false,
             backfilling: false,
+            as_of: None,
             quota_preparing: false,
             quota_error: None,
             failed: false,
@@ -596,6 +628,7 @@ impl Usage {
             hits: RefCell::new(Vec::new()),
             size: Cell::new((0, 0)),
             now: Cell::new(0.0),
+            controls: Default::default(),
         };
         let request = usage.refresh(false, false);
         (usage, request.into_iter().collect())
@@ -627,6 +660,7 @@ impl Usage {
 
     pub(crate) fn reconnect(&mut self) -> Vec<Request> {
         self.queued = false;
+        self.release_charts();
         let mut requests = Vec::new();
         requests.extend(self.refresh(false, false));
         requests.extend(self.load_report());
@@ -687,12 +721,20 @@ impl Usage {
                 query[*key] = json!(value);
             }
         }
+        let zone = &self.controls.zone;
         let bounds = if stats {
-            let (from, today) = stats_start(self.now());
-            Some((from, today + DAY))
+            let (from, today) = stats_start(zone.wall(self.now()));
+            Some((
+                zone.start((from / DAY) as i64),
+                zone.start((today / DAY) as i64 + 1),
+            ))
         } else {
-            self.range.bounds_shifted(self.now(), self.period_offset)
+            self.range
+                .bounds_shifted(self.now(), self.period_offset, zone)
         };
+        if let Some(name) = zone.wire(self.now()) {
+            query["timeZone"] = json!(name);
+        }
         if let Some((from, to)) = bounds {
             query["from"] = json!(from as i64);
             query["to"] = json!(to as i64);
@@ -711,9 +753,17 @@ impl Usage {
             self.report.stale = true;
             self.report.preparing = false;
         } else {
+            let prefix = format!("[\"{}\",", VIEWS[view]);
+            let held = self
+                .report
+                .report
+                .take()
+                .filter(|_| self.report.key.starts_with(&prefix));
             self.report = Report {
                 key,
                 loading: true,
+                stale: held.is_some(),
+                report: held,
                 ..Report::default()
             };
             self.selected = None;
@@ -729,6 +779,7 @@ impl Usage {
         Some(Request::Report {
             token: self.report_token,
             query,
+            attempt: 0,
         })
     }
 
@@ -740,14 +791,35 @@ impl Usage {
                 }
                 self.settle_dashboard(token % 2 == 1, response.result);
                 self.loading = false;
+                let mut follow = self.chart_refresh().into_iter().collect::<Vec<_>>();
                 if std::mem::take(&mut self.queued) {
-                    return self.refresh(false, true).into_iter().collect();
+                    follow.extend(self.refresh(false, true));
                 }
-                Vec::new()
+                follow
             }
-            Request::Report { token, .. } => {
-                if token == self.report_token {
-                    self.settle_report(response.result);
+            Request::Chart {
+                token,
+                surface,
+                first,
+                days,
+                attempt,
+                ..
+            } => self.settle_chart(token, surface, first, days, attempt, response.result),
+            Request::Source { token, target } => self.settle_source(token, target, response.result),
+            Request::Report {
+                token,
+                query,
+                attempt,
+            } => {
+                if token == self.report_token && self.settle_report(response.result) {
+                    if attempt < REPORT_ATTEMPTS {
+                        return vec![Request::Report {
+                            token,
+                            query,
+                            attempt: attempt + 1,
+                        }];
+                    }
+                    self.report_failed();
                 }
                 Vec::new()
             }
@@ -945,6 +1017,7 @@ impl Usage {
             self.summary = Some(info["summary"].take());
         }
         self.backfilling = info["backfilling"] == true;
+        self.as_of = info["asOf"].as_f64();
         self.quota_error = None;
         let as_of = info["live"]["asOf"].as_f64().unwrap_or(0.0);
         if info["live"].is_object() && as_of >= self.live_as_of {
@@ -966,13 +1039,14 @@ impl Usage {
         }
     }
 
-    fn settle_report(&mut self, result: io::Result<Value>) {
+    fn settle_report(&mut self, result: io::Result<Value>) -> bool {
         let report = match result {
             Ok(info) if info["status"] == "preparing" => {
                 self.report_preparing();
-                return;
+                return true;
             }
             Ok(mut info) if info["status"] == "ready" && info["breakdown"]["rows"].is_array() => {
+                self.as_of = info["asOf"].as_f64();
                 let mut report = info["breakdown"].take();
                 if let Some(rows) = report["rows"].as_array_mut()
                     && rows.len() > PAGE_SIZE
@@ -983,12 +1057,17 @@ impl Usage {
                 }
                 report
             }
+            Ok(info) if info["status"] == "ready" && info["breakdown"].is_null() => {
+                self.report_preparing();
+                return true;
+            }
             _ => {
                 self.report_failed();
-                return;
+                return false;
             }
         };
         self.publish_report(report);
+        false
     }
 
     fn publish_report(&mut self, report: Value) {
@@ -1059,6 +1138,9 @@ impl Usage {
         }
         if self.dialog.is_some() {
             return Some(self.dialog_key(key, keymap, false));
+        }
+        if let Some(requests) = self.control_key(&key) {
+            return Some(requests);
         }
         let mut requests = Vec::new();
         match key {
@@ -1181,6 +1263,8 @@ impl Usage {
             self.paging = None;
         }
         requests.extend(self.load_report());
+        self.leave_controls();
+        requests.extend(self.chart_request(view, 0));
         requests
     }
 
@@ -1377,6 +1461,9 @@ impl Usage {
                     Key::Escape => return Vec::new(),
                     Key::PageUp => scroll.saturating_sub(page),
                     Key::PageDown => (scroll + page).min(limit),
+                    Key::Char(bind @ ('j' | 'u')) if self.controls.on => {
+                        return self.follow(&row, group, bind == 'u');
+                    }
                     _ => scroll,
                 };
                 self.dialog = Some(Dialog::Details { row, group, scroll });
@@ -1509,11 +1596,12 @@ impl Usage {
     fn load_incidents(&mut self, force: bool) -> Vec<Request> {
         let now = self.now();
         let token = Self::next_serial();
+        let zone = &self.controls.zone;
         let Some(state) = &mut self.incidents else {
             return Vec::new();
         };
         let mut query = json!({"group": state.group, "offset": state.offset, "limit": PAGE_SIZE});
-        if let Some((from, to)) = state.range.bounds(now) {
+        if let Some((from, to)) = state.range.bounds_shifted(now, 0, zone) {
             query["from"] = json!(from as i64);
             query["to"] = json!(to as i64);
         }
@@ -1672,6 +1760,7 @@ impl Usage {
             Key::Char('b') => self.open_group(),
             Key::Char('f') => self.dialog = Some(Dialog::Range(range)),
             Key::Ctrl('r') => return self.reload_incidents(),
+            Key::Char('t') => return self.retry_incident(),
             Key::Ctrl('d') => return self.request_clear(),
             _ => {}
         }
@@ -1761,7 +1850,8 @@ impl Usage {
             }
             Dialog::Range(_) => "Usage range",
             Dialog::Filter(field, _) => FILTERS[*field].2,
-            Dialog::Custom(_) => "Date range (UTC)",
+            Dialog::Custom(_) if self.controls.zone.utc => "Date range (UTC)",
+            Dialog::Custom(_) => "Date range (local time)",
         };
         rows.push(vec![
             (3, bold(title, TEXT), None),
@@ -1794,7 +1884,11 @@ impl Usage {
                 for (index, label) in RANGES.iter().enumerate().skip(first).take(visible) {
                     option(
                         &mut rows,
-                        label,
+                        if index == RANGES.len() - 1 && !self.controls.zone.utc {
+                            "Custom local range"
+                        } else {
+                            label
+                        },
                         index == *selected,
                         index == self.range.index(),
                     );
@@ -1973,25 +2067,38 @@ impl Usage {
     }
 
     /// One `▌` notice per loading, refresh or failure state of the active view, in priority order.
-    fn notices(&self) -> Vec<(&str, Color)> {
-        let mut notices = Vec::new();
+    fn notices(&self) -> Vec<(Cow<'_, str>, Color)> {
+        let mut notices: Vec<(Cow<'_, str>, Color)> = Vec::new();
+        let shown = self.as_of.map_or_else(
+            || "stale data".to_owned(),
+            |as_of| {
+                let minutes = ((self.now() - as_of).max(0.0) / 60_000.0).floor();
+                format!("data from {minutes}m ago")
+            },
+        );
         let view = VIEWS[self.view];
+        if let Some((text, ink)) = &self.controls.notice {
+            notices.push((text.as_str().into(), *ink));
+        }
+        if let Some(hint) = self.control_hint() {
+            notices.push((hint.into(), SUBDUED));
+        }
         if self.backfilling && view != "incidents" {
-            notices.push(("Loading older usage. Totals are partial.", WARNING));
+            notices.push(("Loading older usage. Totals are partial.".into(), WARNING));
         }
         match view {
             "overview" if self.summary.is_some() => {
                 if self.preparing {
-                    notices.push(("Preparing usage...", WARNING));
+                    notices.push(("Preparing usage...".into(), WARNING));
                 } else if self.summary_loading {
                     notices.push((
-                        "Refreshing YCoding backend usage · showing previous data",
+                        "Refreshing YCoding backend usage · showing previous data".into(),
                         WARNING,
                     ));
                 }
                 if self.failed {
                     notices.push((
-                        "YCoding backend usage refresh failed · showing stale data",
+                        format!("YCoding backend usage refresh failed · showing {shown}").into(),
                         ERROR,
                     ));
                 }
@@ -1999,10 +2106,13 @@ impl Usage {
             "overview" => {}
             "usage" => {
                 if self.preparing {
-                    notices.push(("Preparing usage...", WARNING));
+                    notices.push(("Preparing usage...".into(), WARNING));
                 }
                 if self.failed {
-                    notices.push(("Some provider usage could not be refreshed.", WARNING));
+                    notices.push((
+                        "Some provider usage could not be refreshed.".into(),
+                        WARNING,
+                    ));
                 }
             }
             "incidents" => {
@@ -2010,17 +2120,17 @@ impl Usage {
                     return notices;
                 };
                 if let Some(error) = &state.range_error {
-                    notices.push((error, ERROR));
+                    notices.push((error.into(), ERROR));
                 }
                 if state.report.loading && state.report.report.is_some() {
-                    notices.push(("Refreshing · showing previous data", WARNING));
+                    notices.push(("Refreshing · showing previous data".into(), WARNING));
                 }
                 if state.report.failed {
                     notices.push((
                         if state.report.stale {
-                            "Refresh failed · showing stale data · ctrl+r retry"
+                            "Refresh failed · showing stale data · ctrl+r retry".into()
                         } else {
-                            "Incident report could not be loaded. ctrl+r retry"
+                            "Incident report could not be loaded. ctrl+r retry".into()
                         },
                         ERROR,
                     ));
@@ -2030,20 +2140,19 @@ impl Usage {
                 if let Some(error) = &self.range_error
                     && self.table_view().is_some()
                 {
-                    notices.push((error, ERROR));
+                    notices.push((error.into(), ERROR));
                 }
-                if self.report.preparing {
-                    notices.push(("Preparing usage...", WARNING));
-                }
-                if self.report.loading && self.report.report.is_some() {
-                    notices.push(("Refreshing · showing previous data", WARNING));
+                if self.report.report.is_some() && (self.report.loading || self.report.preparing) {
+                    notices.push(("Updating · showing the last totals".into(), WARNING));
+                } else if self.report.preparing {
+                    notices.push(("Preparing usage...".into(), WARNING));
                 }
                 if self.report.failed {
                     notices.push((
                         match (self.report.stale, self.table_view().is_some()) {
-                            (true, _) => "Refresh failed · showing stale data",
-                            (false, true) => "Usage report could not be loaded.",
-                            (false, false) => "Activity graph could not be loaded.",
+                            (true, _) => format!("Refresh failed · showing {shown}").into(),
+                            (false, true) => "Usage report could not be loaded.".into(),
+                            (false, false) => "Activity graph could not be loaded.".into(),
                         },
                         ERROR,
                     ));
@@ -2057,7 +2166,7 @@ impl Usage {
         let inner = width.saturating_sub(6).max(1);
         self.notices()
             .into_iter()
-            .flat_map(|(text, ink)| wrap(&glyphs(&[span("▌ ", ink), span(text, ink)]), inner))
+            .flat_map(|(text, ink)| wrap(&glyphs(&[span("▌ ", ink), span(&text, ink)]), inner))
             .collect()
     }
 
@@ -2222,6 +2331,9 @@ impl Usage {
     fn simple_layout(&self, measure: usize, draw: usize) -> (Vec<Vec<Glyph>>, Vec<(usize, Tag)>) {
         let mut blocks = Vec::new();
         let width = self.size.get().0;
+        if self.view <= 1 {
+            self.chart_blocks(self.view, measure, &mut blocks);
+        }
         if self.view == 0 {
             match &self.summary {
                 Some(summary) => {
@@ -3197,7 +3309,7 @@ impl Usage {
             .filter_map(|row| Some((wire::field(row, "key")?.get(..10)?, row)))
             .collect::<std::collections::BTreeMap<_, _>>();
         let by_day = |day: &str| days_by_key.get(day).copied();
-        let (start, today) = stats_start(self.now());
+        let (start, today) = stats_start(self.controls.zone.wall(self.now()));
         let days = ((today - start) / DAY).floor() as usize + 1;
         let active = (0..days)
             .map(|index| {
@@ -3256,7 +3368,7 @@ impl Usage {
                     format_number(days as f64)
                 ),
                 ink: TEXT,
-                note: "UTC days with tokens".into(),
+                note: format!("{} days with tokens", self.controls.zone.word()),
             },
             Figure {
                 caption: "CURRENT STREAK",
@@ -3330,7 +3442,13 @@ impl Usage {
         }
         let mut legend = vec![span("Less ", SUBDUED), span("· ", SEPARATOR)];
         legend.push(span(&LEVELS[1..].join(" "), SUCCESS));
-        legend.push(span(" More · height = tokens per UTC day", SUBDUED));
+        legend.push(span(
+            &format!(
+                " More · height = tokens per {} day",
+                self.controls.zone.word()
+            ),
+            SUBDUED,
+        ));
         line(canvas, &mut y, glyphs(&legend));
         y += 1;
         line(
@@ -3557,7 +3675,7 @@ impl Usage {
                             tally(&row["rejected"], ERROR),
                         ),
                         span(" ", TEXT),
-                        span(&pad_start(&utc(number(&row["last"])), 16), SUBDUED),
+                        span(&pad_start(&self.stamp(number(&row["last"])), 16), SUBDUED),
                     ]]
                 } else {
                     vec![
@@ -3575,7 +3693,7 @@ impl Usage {
                                 count(&row["fallbacks"]),
                                 count(&row["escalated"]),
                                 count(&row["rejected"]),
-                                utc(number(&row["last"]))
+                                self.stamp(number(&row["last"]))
                             ),
                             SUBDUED,
                         )],
@@ -3628,7 +3746,10 @@ impl Usage {
             &mut y,
             glyphs(&[span(
                 &truncate(
-                    "Counts are exact retained incidents · LAST and recent times are UTC · FALLBACKS model fallbacks · ESCALATED/REJECTED guardrail reviews",
+                    &format!(
+                        "Counts are exact retained incidents · LAST and recent times are {} · FALLBACKS model fallbacks · ESCALATED/REJECTED guardrail reviews",
+                        self.controls.zone.word()
+                    ),
                     inner,
                 ),
                 SUBDUED,
@@ -3672,7 +3793,14 @@ impl Usage {
                     None => push(&[span("No guidance for this model", SUBDUED)]),
                 }
                 if let Some(cleared) = guidance["clearedAt"].as_f64() {
-                    push(&[span(&format!("Cleared {} UTC", utc(cleared)), SUBDUED)]);
+                    push(&[span(
+                        &format!(
+                            "Cleared {} {}",
+                            self.stamp(cleared),
+                            self.controls.zone.word()
+                        ),
+                        SUBDUED,
+                    )]);
                 }
                 if guidance["enabled"] == false {
                     push(&[span(
@@ -3700,6 +3828,12 @@ impl Usage {
                 "Guidance could not be cleared · press ctrl+d twice to retry",
                 ERROR,
             )]);
+        }
+        if self.controls.on {
+            push(&[span("RETRY", LABEL)]);
+            for (text, ink) in self.retry_lines(state, row) {
+                push(&[span(text, ink)]);
+            }
         }
         let items = match &state.recent {
             Load::Ready(items) => items.as_array().map(Vec::as_slice),
@@ -3730,7 +3864,13 @@ impl Usage {
         }
         for item in items.unwrap_or_default() {
             lines.extend(wrap(
-                &glyphs(&[span(&truncate(&incident_line(item), inner), TEXT)]),
+                &glyphs(&[span(
+                    &truncate(
+                        &incident_line(item, self.stamp(number(&item["time"]))),
+                        inner,
+                    ),
+                    TEXT,
+                )]),
                 inner,
             ));
         }
@@ -3784,7 +3924,14 @@ impl Usage {
             0,
             viewport + 2,
             panel,
-            &[span("Page Up/Page Down scroll · Escape close", SUBDUED)],
+            &[span(
+                if self.controls.on && matches!(group, "session" | "project" | "task" | "prompt") {
+                    "Page Up/Page Down scroll · j open · Escape close"
+                } else {
+                    "Page Up/Page Down scroll · Escape close"
+                },
+                SUBDUED,
+            )],
         );
         Panel {
             x,
@@ -3845,7 +3992,7 @@ fn incident_label(row: &Value, group: &str) -> String {
     )
 }
 
-fn incident_line(item: &Value) -> String {
+fn incident_line(item: &Value, time: String) -> String {
     let kind = match wire::field(item, "kind") {
         Some("fallback") => "fallback",
         Some("guardrail-escalated") => "escalated",
@@ -3853,7 +4000,7 @@ fn incident_line(item: &Value) -> String {
         _ => "",
     };
     let mut parts = vec![
-        utc(number(&item["time"])),
+        time,
         kind.to_owned(),
         item["category"].as_str().unwrap_or("").to_owned(),
     ];
@@ -4798,7 +4945,8 @@ struct OverviewItem {
 }
 
 impl OverviewItem {
-    fn build(model: String, steps: f64, tokens: &Value, reported: bool, cost: &Value) -> Self {
+    fn build(model: String, steps: f64, source: &Value, cost: &Value) -> Self {
+        let tokens = &source["tokens"];
         let input = number(&tokens["input"]);
         let output = number(&tokens["output"]);
         let reasoning = number(&tokens["reasoning"]);
@@ -4810,11 +4958,7 @@ impl OverviewItem {
             input: format_number(input),
             output: format_number(output),
             reasoning: format_number(reasoning),
-            cache_read: if reported {
-                format_number(read)
-            } else {
-                String::new()
-            },
+            cache_read: cache_read(source, format_number),
             cache_write: format_number(write),
             spent: cost
                 .as_f64()
@@ -4837,8 +4981,7 @@ impl OverviewItem {
         Self::build(
             "Total".into(),
             number(&summary["logical"]),
-            &summary["tokens"],
-            summary["cacheReadReported"] == true,
+            summary,
             &summary["cost"],
         )
     }
@@ -4847,8 +4990,7 @@ impl OverviewItem {
         Self::build(
             model_identity(&spend["model"]),
             number(&spend["requests"]),
-            &spend["tokens"],
-            spend["cacheReadReported"] == true,
+            spend,
             &spend["cost"],
         )
     }
@@ -5657,6 +5799,9 @@ mod tests {
         mut pending: Vec<Request>,
     ) {
         while let Some(request) = pending.pop() {
+            if matches!(request, Request::Chart { .. }) {
+                continue;
+            }
             let payload = recorded(&request);
             let incident = payload["path"].is_string();
             let Some(index) = (0..exchanges.len())
@@ -6000,12 +6145,26 @@ mod tests {
         assert_eq!(usage.selected, selected);
         let frame = usage.frame((160, 40), usage.now(), &Keymap::default());
         let rows = crate::testing::grid(&frame).rows();
-        row_of(&rows, "Preparing usage...");
+        row_of(&rows, "Updating · showing the last totals");
         row_of(&rows, "anthropic/claude-opus-4-1");
         usage.filters[0] = Some("other".into());
-        usage.load_report().unwrap();
-        assert!(usage.report.report.is_none());
+        let request = usage.load_report().unwrap();
+        assert!(usage.report.report.is_some());
         assert!(usage.selected.is_none());
+        let follow = usage.apply(Response {
+            request,
+            result: Ok(json!({"status":"ready"})),
+        });
+        assert!(matches!(
+            follow.as_slice(),
+            [Request::Report { attempt: 1, .. }]
+        ));
+        assert!(!usage.report.failed);
+        let frame = usage.frame((160, 40), usage.now(), &Keymap::default());
+        row_of(
+            &crate::testing::grid(&frame).rows(),
+            "Updating · showing the last totals",
+        );
     }
 
     #[test]
@@ -6044,7 +6203,7 @@ mod tests {
         let grid = crate::testing::grid(&usage.frame((110, 40), 0.0, &keymap));
         let rows = grid.rows();
         for (text, ink) in [
-            ("Refreshing · showing previous data", WARNING),
+            ("Updating · showing the last totals", WARNING),
             ("Refresh failed · showing stale data", ERROR),
         ] {
             let (y, row) = row_of(&rows, text);
@@ -6055,6 +6214,21 @@ mod tests {
             );
             assert!((6..8).contains(&y), "{y}");
         }
+    }
+
+    #[test]
+    fn a_failed_refresh_shows_how_old_the_last_good_usage_is() {
+        let keymap = Keymap::default();
+        let (mut usage, _) = Usage::open();
+        usage.view = 2;
+        usage.settle_report(Ok(json!({
+            "status": "ready", "asOf": 1_000.0, "breakdown": {"rows": [], "total": {}}
+        })));
+        usage.report.loading = true;
+        usage.report.stale = true;
+        usage.report_failed();
+        let rows = crate::testing::grid(&usage.frame((110, 40), 181_000.0, &keymap)).rows();
+        row_of(&rows, "Refresh failed · showing data from 3m ago");
     }
 
     #[test]
@@ -6205,6 +6379,7 @@ mod tests {
             Request::Report {
                 token: 1,
                 query: json!({}),
+                attempt: 0,
             },
             Request::Stats {
                 token: 1,
@@ -6738,5 +6913,23 @@ mod tests {
         assert_eq!(usage.range.label(), "All retained history");
         assert_eq!(usage.period_offset, 0);
         assert!(usage.report_key(Key::Char('<')).is_none());
+    }
+
+    #[test]
+    fn a_partly_reported_cache_read_keeps_its_lower_bound_in_the_total_row() {
+        let name = "usage-overview-160x40";
+        let mut script: Value = serde_json::from_str(&fixture(&format!("{name}.json"))).unwrap();
+        let summary = &mut script["exchanges"][0]["response"]["data"]["summary"];
+        summary["cacheReadReported"] = json!(false);
+        summary["tokens"]["cache"]["write"] = json!(0);
+        let now = number(&script["now"]);
+        let exchanges = script["exchanges"].as_array().unwrap();
+        let mut used = vec![false; exchanges.len()];
+        let (mut usage, requests) = Usage::open();
+        serve(name, exchanges, &mut used, &mut usage, requests);
+        let frame = usage.frame((160, 40), now, &Keymap::default());
+        let rows = crate::testing::grid(&frame).rows();
+        let (_, total) = row_of(&rows, "Total");
+        assert!(total.contains("\u{2265}987,654/0"), "{total}");
     }
 }

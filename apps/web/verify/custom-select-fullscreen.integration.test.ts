@@ -143,6 +143,8 @@ async function openSchemePicker(width: number, height: number) {
   if (width < 768) await page.setMobileViewport(width, height)
   else await page.setViewport(width, height)
   await page.navigate(`${url()}/verify/remote.html?scenario=conversation-workspace-390`)
+  await waitFor(page, `document.querySelector(".top-bar__switcher") !== null`)
+  await page.evaluate(`document.querySelector(".top-bar__switcher").click()`)
   await waitFor(page, `document.querySelector('a[href="/remote/settings"]') !== null`)
   await page.evaluate(`document.querySelector('a[href="/remote/settings"]')?.click()`)
   await waitFor(page, `document.querySelector('[aria-label="Color scheme"]') !== null`)

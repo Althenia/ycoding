@@ -11,7 +11,7 @@ use crate::{
 pub(super) fn items(state: &State) -> Vec<Item> {
     use Item::*;
     if state.room["meeting_id"].is_null() {
-        return vec![Start, Refresh];
+        return vec![Start, Refresh, Join];
     }
     let mut rows = vec![Chat, Transcript, Notes];
     if state.phase() == "ready" {
@@ -22,6 +22,9 @@ pub(super) fn items(state: &State) -> Vec<Item> {
         rows.push(Start);
     }
     rows.extend([Activity, Refresh]);
+    if !state.active() {
+        rows.push(Join);
+    }
     rows
 }
 
@@ -124,6 +127,7 @@ fn entry(app: &App, item: Item, width: usize) -> CompactOption {
         ),
         Item::Leave => ("Leave meeting", "Keep chat".into(), ERROR, None),
         Item::Refresh => ("Refresh", String::new(), SUBDUED, None),
+        Item::Join => ("Join a Meet link", String::new(), INFO, None),
     };
     let value = trim_cells(&safe(&value), width.saturating_sub(11 + cell_width(title)));
     CompactOption {
@@ -146,6 +150,7 @@ fn notice(app: &App, item: Item) -> String {
     if let Some(op) = state.pending.filter(|op| op.writes()) {
         return match op {
             Op::Start => "Starting meeting capture…",
+            Op::Join => "Joining the Meet…",
             Op::Speak => "Submitting reviewed speech…",
             Op::Leave => "Leaving meeting…",
             _ => "Updating voice controls…",
@@ -207,7 +212,7 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
     if state.reading()
         || matches!(
             state.screen,
-            Screen::Speech | Screen::Review | Screen::Activity
+            Screen::Speech | Screen::Review | Screen::Activity | Screen::Link
         )
     {
         return document(app, size);
@@ -245,6 +250,7 @@ pub(super) fn layout(app: &App, size: (usize, usize)) -> CompactPanel {
         Item::Chat => "Private engineering Session · work continues after leaving".to_owned(),
         Item::Notes => "Summary, decisions and proposed actions · read only".to_owned(),
         Item::Speak => "Review public text · never include secrets".to_owned(),
+        Item::Join => "Uses your saved audio source and microphone".to_owned(),
         _ => "Private work stays in the Session".to_owned(),
     };
     let arrows = format!(
@@ -302,11 +308,12 @@ fn capture_label(room: &serde_json::Value) -> String {
     format!("{source} · {mic}")
 }
 
-fn segment_channels(
-    segment: &serde_json::Value,
+fn segment_channels<'a>(
+    segment: &'a serde_json::Value,
     live_translate: bool,
     view: TranscriptView,
-) -> (Option<&str>, Option<&str>) {
+    language: Option<&str>,
+) -> (Option<&'a str>, Option<&'a str>) {
     let speech = matches!(
         field(segment, "source"),
         Some("remote" | "microphone" | "system")
@@ -330,9 +337,16 @@ fn segment_channels(
             (field(segment, "text"), None)
         }
     };
+    let other_language = language.is_some_and(|wanted| {
+        field(segment, "target_language").and_then(|tag| tag.split('-').next()) != Some(wanted)
+    });
+    let translated = translated.filter(|_| !other_language || original.is_none());
     match view {
         TranscriptView::Both => (original, translated),
         TranscriptView::Original => (original, None),
+        TranscriptView::Translated if language.is_some() && translated.is_none() => {
+            (original, None)
+        }
         TranscriptView::Translated => (None, translated),
     }
 }
@@ -395,8 +409,9 @@ pub(super) fn segment_lines(
     width: usize,
     live_translate: bool,
     view: TranscriptView,
+    language: Option<&str>,
 ) -> usize {
-    let (original, translated) = segment_channels(segment, live_translate, view);
+    let (original, translated) = segment_channels(segment, live_translate, view, language);
     if original.is_none() && translated.is_none() {
         return 0;
     }
@@ -526,8 +541,12 @@ fn body(app: &App, width: usize) -> Vec<(String, Color, bool)> {
     } else if state.screen == Screen::Transcript {
         let live_translate = state.live_translate_active();
         for segment in state.notes["segments"].as_array().into_iter().flatten() {
-            let (original, translated) =
-                segment_channels(segment, live_translate, state.transcript_view);
+            let (original, translated) = segment_channels(
+                segment,
+                live_translate,
+                state.transcript_view,
+                state.language,
+            );
             if original.is_some() || translated.is_some() {
                 for meta in segment_meta_lines(segment, width.saturating_sub(6)) {
                     add(&meta, SUBDUED, false);
@@ -612,6 +631,7 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
         Screen::Transcript => format!("Meet transcript · {}", state.transcript_view.label()),
         Screen::Notes => "Summary & actions".to_owned(),
         Screen::Speech => "Public speech · type a draft".to_owned(),
+        Screen::Link => "Meet link or code".to_owned(),
         _ => "Speak to everyone?".to_owned(),
     };
     let line = |text: &str, ink, bold| {
@@ -645,11 +665,17 @@ fn document(app: &App, size: (usize, usize)) -> CompactPanel {
     let mut cursor = None;
     let mut options = Vec::new();
     let submit = hint(app, "dialog.select.submit");
-    let help = if state.screen == Screen::Speech {
-        let (visible, (col, y)) = state.speech.view(width.saturating_sub(6), page);
+    let help = if matches!(state.screen, Screen::Speech | Screen::Link) {
+        let linking = state.screen == Screen::Link;
+        let input = if linking { &state.link } else { &state.speech };
+        let (visible, (col, y)) = input.view(width.saturating_sub(6), page);
         cursor = Some((3 + col, 2 + y));
         lines.extend(visible.iter().map(|text| line(text, TEXT, false)));
-        format!("{submit} review · esc cancel")
+        if linking {
+            format!("{submit} join · esc cancel")
+        } else {
+            format!("{submit} review · esc cancel")
+        }
     } else {
         let body = body(app, width);
         let max = body.len().saturating_sub(page);

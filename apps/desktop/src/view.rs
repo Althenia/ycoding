@@ -1444,6 +1444,23 @@ pub fn switch_model(
     })
 }
 
+pub fn auto_model(state: &State, revision: u64, session_id: &str) -> Option<Intent> {
+    let current = state.connection.revision();
+    let catalog = visible(&state.models, current)?;
+    let session = state.chat.session.as_ref()?;
+    if current != Some(revision)
+        || session.id != session_id
+        || catalog.source != ModelSource::Session(session_id.into())
+        || catalog.current.is_none()
+    {
+        return None;
+    }
+    Some(Intent::AutoModel {
+        revision,
+        session_id: session_id.into(),
+    })
+}
+
 pub fn listed_choice(catalog: &crate::ui::ModelCatalog, choice: &ModelChoice) -> bool {
     catalog
         .items

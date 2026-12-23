@@ -15,6 +15,7 @@ async-channel.workspace = true
 arboard = { version = "=3.6.1", default-features = false, features = ["image-data", "wayland-data-control"] }
 clap = { version = "=4.6.7", features = ["derive"] }
 compio.workspace = true
+futures-channel.workspace = true
 futures-util.workspace = true
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 iocraft = { version = "=0.9.7", default-features = false }
@@ -48,7 +49,6 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Securit
 symphonia.workspace = true
 
 [dev-dependencies]
-futures-channel.workspace = true
 insta = "=1.46.1"
 maitake-sync.workspace = true
 prost.workspace = true

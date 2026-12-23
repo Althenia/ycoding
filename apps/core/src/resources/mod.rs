@@ -25,4 +25,5 @@ pub mod recall;
 pub mod reference;
 pub mod skill;
 pub mod staging;
+pub mod switches;
 pub mod tool_output_store;

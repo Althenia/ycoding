@@ -69,8 +69,8 @@ pub(crate) struct Toast {
 pub(crate) enum Op {
     Rename(String),
     Compact,
-    Undo(String, String),
-    Redo,
+    Undo(String, String, String),
+    Redo(String),
     Mode(Value),
     Goal(String),
     GoalCommand(Value, &'static str, String),
@@ -84,6 +84,7 @@ pub(crate) enum Next {
     Autonomy,
     Older,
     Create,
+    Review(crate::undo::Op),
 }
 
 impl Variant {
@@ -183,6 +184,23 @@ pub(crate) fn reverted(app: &App) -> bool {
 
 fn goal_active(autonomy: &Value) -> bool {
     autonomy["goal"]["status"] == "active"
+}
+
+fn editable_goal(autonomy: &Value) -> Option<String> {
+    let request = &autonomy["goalRequest"];
+    let pending = matches!(request["status"].as_str(), Some("accepted" | "generating"));
+    let goal = if pending {
+        request
+    } else if goal_active(autonomy) {
+        &autonomy["goal"]
+    } else {
+        return None;
+    };
+    Some(goal["text"].as_str().unwrap_or_default().to_owned())
+}
+
+pub(crate) fn stoppable_goal(app: &App) -> bool {
+    app.actions.landing_goal.is_some() || editable_goal(&app.autonomy).is_some()
 }
 
 pub(crate) fn title(app: &App, command: Command) -> Option<String> {
@@ -318,6 +336,14 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
             }
         }
         Command::GoalSet => goal_command(app, None),
+        Command::GoalStop if app.id.is_none() => {
+            if app.actions.landing_goal.take().is_some() {
+                app.actions.goal_after = None;
+                toast(app, Variant::Success, None, "Goal stopped", 2000);
+            }
+            Next::None
+        }
+        Command::GoalStop => Next::Act(Op::Mode(Value::Null)),
         Command::Compact => Next::Act(Op::Compact),
         Command::ModelCycle | Command::ModelCycleReverse => {
             crate::cycle::cycle(app, command == Command::ModelCycle);
@@ -339,7 +365,7 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
             Next::None
         }
         Command::Undo => match previous_user(app) {
-            Some((id, text)) => Next::Act(Op::Undo(id, text)),
+            Some((id, text)) => crate::undo::open(app, id, text),
             None if app.transcript.before.is_some() => {
                 app.actions.undo_paging = true;
                 Next::Older
@@ -349,7 +375,11 @@ pub(crate) fn run(app: &mut App, command: Command) -> Next {
                 Next::None
             }
         },
-        Command::Redo => Next::Act(Op::Redo),
+        Command::Redo => Next::Act(Op::Redo(
+            wire::field(&app.transcript.info["revert"], "messageID")
+                .unwrap_or_default()
+                .to_owned(),
+        )),
         Command::Defer => {
             if app.id.is_none() {
                 toast(
@@ -486,13 +516,12 @@ fn goal_command(app: &mut App, candidate: Option<String>) -> Next {
         }
         return Next::Act(Op::GoalCommand(json!(text), "Goal accepted", draft));
     }
-    if goal_active(&app.autonomy)
-        || matches!(
-            app.autonomy["goalRequest"]["status"].as_str(),
-            Some("accepted" | "generating")
-        )
-    {
-        return Next::Act(Op::GoalCommand(Value::Null, "Goal deactivated", draft));
+    if let Some(current) = editable_goal(&app.autonomy) {
+        if draft.trim_start().starts_with("/goal") {
+            app.draft.clear();
+        }
+        open(app, Form::Goal, &current);
+        return Next::None;
     }
     if app.autonomy["goal"]["text"]
         .as_str()
@@ -555,6 +584,12 @@ pub(crate) fn key(app: &mut App, key: Key, size: (usize, usize)) -> Next {
         {
             let value = prompt.input.text().trim().to_owned();
             if value.is_empty() {
+                return Next::None;
+            }
+            if matches!(prompt.form, Form::Goal)
+                && editable_goal(&app.autonomy).is_some_and(|current| current.trim() == value)
+            {
+                app.actions.prompt = None;
                 return Next::None;
             }
             return Next::Act(match prompt.form {
@@ -696,8 +731,11 @@ pub(crate) fn request(id: &str, op: &Op, version: GoalVersion) -> Call {
     let (operation, payload) = match op {
         Op::Rename(title) => ("session.rename", Some(json!({"title":title}))),
         Op::Compact => ("session.compact", Some(json!({}))),
-        Op::Undo(message, _) => ("session.revert.stage", Some(json!({"messageID":message}))),
-        Op::Redo => ("session.revert.clear", None),
+        Op::Undo(message, _, staged) => (
+            "session.revert.stage",
+            Some(json!({"messageID":message,"staged":staged})),
+        ),
+        Op::Redo(staged) => ("session.revert.clear", Some(json!({"staged":staged}))),
         Op::Mode(_) | Op::GoalCommand(..) | Op::Goal(_) => {
             let goal = match op {
                 Op::Mode(value) | Op::GoalCommand(value, ..) => value.clone(),
@@ -757,16 +795,16 @@ pub(crate) fn settle(app: &mut App, id: &str, op: Op, result: Result<Value, Stri
                 5000,
             );
         }
-        (Op::Undo(_, text), Ok(_)) => {
+        (Op::Undo(_, text, _), Ok(_)) => {
             if current {
                 app.draft.clear();
                 app.draft.insert(&text);
             }
         }
-        (Op::Compact | Op::Undo(..) | Op::Redo, Err(error)) => {
+        (Op::Compact | Op::Undo(..) | Op::Redo(_), Err(error)) => {
             toast(app, Variant::Error, None, error, 5000);
         }
-        (Op::Compact | Op::Redo, Ok(_)) => {}
+        (Op::Compact | Op::Redo(_), Ok(_)) => {}
         (Op::Mode(_), Ok(mut state)) => {
             if current {
                 app.apply_autonomy(state["data"].take());
@@ -905,10 +943,7 @@ fn prompt_panel(prompt: &Prompt, submit: String, size: (usize, usize)) -> Panel 
         ),
         blank(),
         blank(),
-        dialog::row(
-            panel,
-            vec![(6, "Search".into(), style(SUBDUED, PANEL, false))],
-        ),
+        blank(),
         blank(),
         dialog::row(panel, vec![input]),
         blank(),
@@ -1317,7 +1352,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_panel_does_not_overlap_search_label() {
+    fn a_rename_prompt_shows_its_title_and_value_without_a_search_label() {
         let mut app = self::app(manual(false));
         open(&mut app, Form::Rename, "FixtureRenameCheck");
         let panel = prompt_panel(
@@ -1331,8 +1366,8 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(!rendered.contains("SSearch"));
-        assert!(rendered.contains("Search"));
+        assert!(!rendered.contains("Search"), "{rendered}");
+        assert!(rendered.contains("Rename session"), "{rendered}");
     }
 
     #[test]
@@ -1434,14 +1469,9 @@ mod tests {
             app.actions.toast.as_ref().unwrap().message,
             "permissions auto (inherited) · goal mode activated"
         );
-        assert_eq!(
-            typed(&mut app, "/goal", size),
-            Some(Op::GoalCommand(
-                Value::Null,
-                "Goal deactivated",
-                String::new()
-            ))
-        );
+        assert_eq!(typed(&mut app, "/goal", size), None);
+        assert_eq!(app.actions.prompt.as_ref().unwrap().input.text(), "ship");
+        assert_eq!(app.press(Key::Escape, size), None);
         app.draft.clear();
         let op = typed(&mut app, "/goal  land the rail ", size).unwrap();
         assert_eq!(
@@ -1461,6 +1491,45 @@ mod tests {
     }
 
     #[test]
+    fn set_goal_on_an_active_goal_edits_it_and_stopping_is_a_separate_action() {
+        for size in [(80, 24), (140, 42)] {
+            let mut state = manual(false);
+            state["goal"] = json!({"text": "ship the notes", "status": "active"});
+            let mut app = self::app(state);
+            app.draft.insert("half-written prompt");
+            assert!(matches!(run(&mut app, Command::GoalSet), Next::None));
+            let shown = encode(&view::frame(&app, size), (0, 0, size.0, size.1));
+            assert!(shown.contains("ship the notes"), "{shown}");
+            assert_eq!(app.press(Key::Enter, size), None);
+            assert!(app.actions.prompt.is_none());
+            run(&mut app, Command::GoalSet);
+            assert_eq!(app.press(Key::Char('!'), size), None);
+            assert_eq!(
+                app.press(Key::Enter, size),
+                Some(Op::Goal("ship the notes!".into()))
+            );
+            assert_eq!(app.draft.text(), "half-written prompt");
+            assert!(
+                crate::palette::options(&app)
+                    .0
+                    .iter()
+                    .any(|option| option.title == "Stop autonomous goal")
+            );
+            assert!(matches!(
+                run(&mut app, Command::GoalStop),
+                Next::Act(Op::Mode(Value::Null))
+            ));
+        }
+        let app = self::app(manual(false));
+        assert!(
+            !crate::palette::options(&app)
+                .0
+                .iter()
+                .any(|option| option.title == "Stop autonomous goal")
+        );
+    }
+
+    #[test]
     fn undo_compact_and_redo_send_the_session_operations() {
         let size = (110, 50);
         let mut app = self::app(manual(false));
@@ -1471,8 +1540,10 @@ mod tests {
             json!({"id": "msg_4", "type": "user", "text": "second"}),
         ];
         app.press(Key::Ctrl('x'), size);
-        let op = app.press(Key::Char('u'), size).unwrap();
-        assert_eq!(op, Op::Undo("msg_4".into(), "second".into()));
+        assert_eq!(app.press(Key::Char('u'), size), None);
+        assert!(matches!(app.modal, crate::session::Modal::Undo(_)));
+        app.modal = crate::session::Modal::None;
+        let op = Op::Undo("msg_4".into(), "second".into(), String::new());
         settle(
             &mut app,
             "ses_palette_keyboard",
@@ -1483,12 +1554,14 @@ mod tests {
         app.draft.clear();
         app.transcript.info["revert"] = json!({"messageID": "msg_4"});
         app.press(Key::Ctrl('x'), size);
-        assert_eq!(
-            app.press(Key::Char('u'), size),
-            Some(Op::Undo("msg_1".into(), "first".into()))
-        );
+        assert_eq!(app.press(Key::Char('u'), size), None);
+        assert!(matches!(app.modal, crate::session::Modal::Undo(_)));
+        app.modal = crate::session::Modal::None;
         app.press(Key::Ctrl('x'), size);
-        assert_eq!(app.press(Key::Char('r'), size), Some(Op::Redo));
+        assert_eq!(
+            app.press(Key::Char('r'), size),
+            Some(Op::Redo("msg_4".into()))
+        );
         app.press(Key::Ctrl('x'), size);
         assert_eq!(app.press(Key::Char('c'), size), Some(Op::Compact));
         assert_eq!(typed(&mut app, "/summarize", size), Some(Op::Compact));
@@ -1814,10 +1887,9 @@ mod tests {
         assert!(matches!(paged(&mut app, true), Next::Older));
         assert!(app.actions.undo_paging);
         app.transcript.messages = vec![json!({"id": "msg_0", "type": "user", "text": "older"})];
-        let Next::Act(op) = paged(&mut app, true) else {
-            panic!()
-        };
-        assert_eq!(op, Op::Undo("msg_0".into(), "older".into()));
+        assert!(matches!(paged(&mut app, true), Next::Review(_)));
+        assert!(matches!(app.modal, crate::session::Modal::Undo(_)));
+        app.modal = crate::session::Modal::None;
         assert!(!app.actions.undo_paging);
         assert!(matches!(paged(&mut app, true), Next::None));
         app.transcript.messages.clear();

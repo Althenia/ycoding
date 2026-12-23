@@ -15,7 +15,7 @@ import {
   writePreferredModel,
   readRecentModels,
   rememberRecentModel,
-  defaultComposerModel,
+  preferredComposerModel,
 } from "./preferences"
 import type { CatalogView } from "./catalog"
 
@@ -52,14 +52,14 @@ describe("notification categories", () => {
   })
 })
 
-test("new sessions use a valid remembered model and variant, otherwise the catalog default", () => {
+test("new sessions use a valid remembered model and variant, otherwise Auto", () => {
   const catalog: CatalogView = { status: "ready", agents: [], commands: [], skills: [], references: [], resources: [], models: [{ providerID: "openai", id: "gpt", name: "GPT", variants: ["high", "medium"], profiles: [{ name: "work", active: true }] }], defaultModel: { providerID: "openai", id: "gpt", variant: "high", profile: "work" } }
   const target = storage()
-  expect(defaultComposerModel(catalog, readPreferredModel(target))).toEqual(catalog.defaultModel)
+  expect(preferredComposerModel(catalog, readPreferredModel(target))).toBeUndefined()
   expect(writePreferredModel(target, { providerID: "openai", id: "gpt", variant: "medium" })).toBe(true)
-  expect(defaultComposerModel(catalog, readPreferredModel(target))).toEqual({ providerID: "openai", id: "gpt", variant: "medium" })
-  expect(defaultComposerModel(catalog, { providerID: "other", id: "unknown" })).toEqual(catalog.defaultModel)
-  expect(defaultComposerModel(catalog, { providerID: "openai", id: "gpt", profile: "deleted" })).toEqual({ providerID: "openai", id: "gpt", profile: "deleted" })
+  expect(preferredComposerModel(catalog, readPreferredModel(target))).toEqual({ providerID: "openai", id: "gpt", variant: "medium" })
+  expect(preferredComposerModel(catalog, { providerID: "other", id: "unknown" })).toBeUndefined()
+  expect(preferredComposerModel(catalog, { providerID: "openai", id: "gpt", profile: "deleted" })).toEqual({ providerID: "openai", id: "gpt", profile: "deleted" })
   expect(writePreferredModel(target, { providerID: "openai", id: "gpt", profile: "work" })).toBe(true)
   expect(readPreferredModel(target)).toEqual({ providerID: "openai", id: "gpt", profile: "work" })
 })

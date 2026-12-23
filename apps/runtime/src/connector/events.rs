@@ -1,20 +1,30 @@
 use super::Driver;
-use crate::{Environment, Settled, connector::Error, convert, dispatch::Failure};
+use crate::{
+    Environment, Settled,
+    connector::{
+        Error,
+        feeds::{Backoff, local_fault},
+    },
+    convert,
+    dispatch::Failure,
+};
 use prost::{Message, Name};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::{Duration, Instant},
 };
 use ycoding_core::{
-    event_feed::{Item, Payload, SUBSCRIBER_CAPACITY, Scope, Subscriber},
+    event_feed::{Feed, Item, Payload, SUBSCRIBER_CAPACITY, Scope, Subscriber},
     exec::{TaskError, TaskHandle, spawn, spawn_read_blocking},
     ycoding_schema::session,
     ycoding_store::analytics::operations::{self, Metric, Outcome},
 };
+use ycoding_moq::PublishDoneCode;
 use ycoding_protocol::{
-    connection::{Direction, EventMetadata, ProtocolError},
+    connection::{Decision, Direction, EventMetadata, ProtocolError},
     decode_compatible, decode_strict, v5,
 };
 
@@ -27,6 +37,11 @@ pub(super) struct Interests {
     associations: BTreeMap<String, (String, v5::Scope)>,
     ready: BTreeSet<String>,
     observer: Option<Subscriber>,
+    pub(super) older_peer: bool,
+    source: Option<Feed>,
+    reopen_at: Option<Instant>,
+    backoff: Backoff,
+    lagged: Vec<Lagged>,
     wake: Arc<maitake_sync::WaitQueue>,
     pending: BTreeMap<String, VecDeque<(Arc<Item>, usize)>>,
     pending_bytes: usize,
@@ -68,6 +83,12 @@ struct LogBinding {
     session: session::Id,
     query: v5::SessionLogRequestQuery,
     owner: Read<Result<session::Info, Error>>,
+}
+
+struct Lagged {
+    session: String,
+    id: String,
+    due: Instant,
 }
 
 const LOG_PAGE: usize = 128;
@@ -126,6 +147,11 @@ impl Interests {
             associations: BTreeMap::new(),
             ready: BTreeSet::new(),
             observer: None,
+            older_peer: false,
+            source: None,
+            reopen_at: None,
+            backoff: Backoff::default(),
+            lagged: Vec::new(),
             wake,
             pending: BTreeMap::new(),
             pending_bytes: 0,
@@ -135,6 +161,37 @@ impl Interests {
             unavailable: BTreeSet::new(),
             next_start: 0,
         }
+    }
+
+    fn open_observer(&mut self) -> Result<(), Error> {
+        if self.observer.is_some() {
+            return Ok(());
+        }
+        if self.source.is_none() {
+            let core = self.environment.services.core.as_ref();
+            self.source = Some(core.ok_or(Error::Setup)?.events.clone());
+        }
+        let wake = self.wake.clone();
+        self.observer = self
+            .source
+            .as_ref()
+            .map(|feed| {
+                feed.subscribe_with_watermark(Scope::Global, None, move || wake.wake())
+                    .map(|(subscriber, _)| subscriber)
+                    .map_err(|_| local_fault("event_subscribe"))
+            })
+            .transpose()?;
+        Ok(())
+    }
+
+    pub(super) fn lag_deadline(&self) -> Option<Instant> {
+        let now = Instant::now();
+        self.lagged
+            .iter()
+            .map(|lagged| lagged.due)
+            .chain(self.reopen_at)
+            .filter(|due| *due > now)
+            .min()
     }
 
     pub(super) async fn read_ready(&mut self) {
@@ -348,21 +405,7 @@ impl Driver {
     }
 
     fn register_interest(&mut self, session: String, id: String) -> Result<(), Error> {
-        if self.events.observer.is_none() {
-            let wake = self.events.wake.clone();
-            self.events.observer = Some(
-                self.events
-                    .environment
-                    .services
-                    .core
-                    .as_ref()
-                    .ok_or(Error::Setup)?
-                    .events
-                    .subscribe_with_watermark(Scope::Global, None, move || wake.wake())
-                    .map(|(subscriber, _)| subscriber)
-                    .map_err(|_| Error::Transport)?,
-            );
-        }
+        self.events.open_observer()?;
         let epoch = self
             .events
             .environment
@@ -453,7 +496,7 @@ impl Driver {
                 let owner = Read::Pending(spawn(async move {
                     crate::remote_derived::target::verify_recorded_async(&core, &checked)
                         .await
-                        .map_err(|_| Error::Transport)
+                        .map_err(|_| local_fault("subscription_result_failed"))
                 }));
                 self.events.bindings.insert(
                     result.request_id.clone(),
@@ -546,22 +589,8 @@ impl Driver {
             let Read::Ready(owner) = binding.owner else {
                 unreachable!();
             };
-            let owner = owner.map_err(|_| Error::Transport)??;
-            if self.events.observer.is_none() {
-                let wake = self.events.wake.clone();
-                self.events.observer = Some(
-                    self.events
-                        .environment
-                        .services
-                        .core
-                        .as_ref()
-                        .ok_or(Error::Setup)?
-                        .events
-                        .subscribe_with_watermark(Scope::Global, None, move || wake.wake())
-                        .map(|(subscriber, _)| subscriber)
-                        .map_err(|_| Error::Transport)?,
-                );
-            }
+            let owner = owner.map_err(|_| local_fault("log_owner_read"))??;
+            self.events.open_observer()?;
             self.events
                 .environment
                 .subscriptions
@@ -589,6 +618,8 @@ impl Driver {
 
     pub(super) fn feed_events(&mut self) -> Result<(), Error> {
         self.finish_log_bindings()?;
+        self.end_lagged()?;
+        self.reopen_observer();
         self.feed_logs()?;
         if self.events.observer.is_none() {
             return Ok(());
@@ -621,16 +652,13 @@ impl Driver {
             }
         }
         loop {
-            let item = match self
-                .events
-                .observer
-                .as_ref()
-                .unwrap()
-                .next()
-                .map_err(|_| Error::Transport)?
-            {
-                Some(item) => item,
-                None => return self.feed_logs(),
+            let item = match self.events.observer.as_ref().map(Subscriber::next) {
+                Some(Ok(Some(item))) => item,
+                Some(Ok(None)) | None => return self.feed_logs(),
+                Some(Err(_)) => {
+                    self.observer_overflowed();
+                    return self.feed_logs();
+                }
             };
             let session = match &item.payload {
                 Payload::Durable(event) => event
@@ -653,6 +681,11 @@ impl Driver {
             if !self.events.identities.contains_key(&session) {
                 continue;
             }
+            let item = if self.events.older_peer {
+                crate::older_peer::readable(item)
+            } else {
+                item
+            };
             if self.events.pending.contains_key(&session)
                 || !self.enqueue_observed(&session, &item)?
             {
@@ -680,7 +713,7 @@ impl Driver {
                         crate::wire_trace::connection_key(&self.epoch),
                     );
                     if !self.retire_interest(&victim)? {
-                        return Err(Error::Transport);
+                        return Err(local_fault("interest_retire_refused"));
                     }
                     if victim == session {
                         break;
@@ -698,6 +731,99 @@ impl Driver {
                 self.events.pending_bytes += bytes;
             }
         }
+    }
+
+    fn observer_overflowed(&mut self) {
+        let now = Instant::now();
+        let wait = self.events.backoff.next(now);
+        self.events.observer = None;
+        let lagged = std::mem::take(&mut self.events.identities);
+        tracing::warn!(
+            cause = "event_feed_overflow",
+            interests = lagged.len(),
+            wait_ms = wait.as_millis() as u64,
+            "local event subscription overflowed; ending its tracks"
+        );
+        for (session, id) in lagged {
+            self.events.ready.remove(&id);
+            self.events.observed_reads.remove(&session);
+            self.events.discard_pending(&session);
+            self.events
+                .environment
+                .subscriptions
+                .remove(&self.epoch, &id);
+            self.events.lagged.push(Lagged {
+                session,
+                id,
+                due: now + wait,
+            });
+        }
+        self.events.reopen_at = Some(now);
+        self.reopen_observer();
+    }
+
+    fn reopen_observer(&mut self) {
+        let now = Instant::now();
+        if self.events.reopen_at.is_none_or(|due| due > now) {
+            return;
+        }
+        if self.events.open_observer().is_err() {
+            let wait = self
+                .events
+                .backoff
+                .next(now)
+                .max(Duration::from_millis(250));
+            self.events.reopen_at = Some(now + wait);
+            return;
+        }
+        self.events.reopen_at = None;
+        for log in self.events.logs.values_mut() {
+            log.dirty = true;
+        }
+    }
+
+    fn end_lagged(&mut self) -> Result<(), Error> {
+        let now = Instant::now();
+        let mut index = 0;
+        while index < self.events.lagged.len() {
+            let lagged = &self.events.lagged[index];
+            if lagged.due > now {
+                index += 1;
+                continue;
+            }
+            let track = format!("session/{}/live", lagged.session);
+            let id = lagged.id.clone();
+            let replaced = self.events.identities.contains_key(&lagged.session);
+            if let Some(publisher) = (!replaced)
+                .then(|| self.bound_tracks.remove(&track))
+                .flatten()
+            {
+                publisher.end(PublishDoneCode::TooFarBehind, "subscription overflowed");
+                for decision in self.machine.reset_track(&track, self.now()) {
+                    if let Decision::Closed(close) = decision {
+                        return Err(self.protocol_close(close.category));
+                    }
+                }
+            } else if !(replaced && self.bound_tracks.contains_key(&track)) {
+                let body = v5::frame::Body::StreamEnd(v5::StreamEnd {
+                    subscription_id: id,
+                });
+                match self.machine.enqueue(
+                    body.clone(),
+                    self.reserve(v5::LedgerClass::Event, body),
+                    self.now(),
+                ) {
+                    Ok(()) => {}
+                    Err(ProtocolError::Limit) => {
+                        index += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(super::protocol_error(error)),
+                }
+            }
+            self.events.lagged.remove(index);
+        }
+        Ok(())
     }
 
     fn enqueue_observed(&mut self, session: &str, item: &Arc<Item>) -> Result<bool, Error> {
@@ -837,7 +963,7 @@ impl Driver {
                 else {
                     unreachable!();
                 };
-                if let Some(page) = page.map_err(|_| Error::Transport)?? {
+                if let Some(page) = page.map_err(|_| local_fault("log_page_read"))?? {
                     log.replay = Replay::Page(page);
                 }
             }
@@ -903,18 +1029,18 @@ impl Driver {
                         let current =
                             crate::remote_derived::target::verify_recorded_async(&core, &owner.id)
                                 .await
-                                .map_err(|_| Error::Transport)?;
+                                .map_err(|_| local_fault("feed_logs_failed"))?;
                         if current.parent_id != owner.parent_id
                             || current.location != owner.location
                             || current.project_id != owner.project_id
                         {
-                            return Err(Error::Transport);
+                            return Err(local_fault("feed_logs_failed"));
                         }
                         spawn_read_blocking(move || {
                             read_log(&core, &owner.id, after, created, &epoch, &id)
                         })
                         .await
-                        .map_err(|_| Error::Transport)?
+                        .map_err(|_| local_fault("feed_logs_failed"))?
                     })));
                 }
                 Replay::Ending => ended.push(id.clone()),
@@ -1650,17 +1776,68 @@ mod tests {
     }
 
     #[test]
-    fn undrained_stream_overflow_returns_transport_error() {
-        if !isolated("undrained_stream_overflow_returns_transport_error") {
+    fn overflowed_feed_ends_its_tracks_and_a_new_interest_on_the_same_connection_delivers() {
+        if !isolated(
+            "overflowed_feed_ends_its_tracks_and_a_new_interest_on_the_same_connection_delivers",
+        ) {
             return;
         }
         let mut fixture = fixture(budgets(), true);
+        fixture.driver.events.source = Some(fixture.feed.clone());
         for index in 0..=SUBSCRIBER_CAPACITY {
             publish(&fixture.feed, "ses_a", &format!("overflow_{index}"), "x");
         }
+        fixture.driver.feed_events().unwrap();
+        fixture.driver.feed_events().unwrap();
+        let mut ended = [
+            next_body(&mut fixture.driver),
+            next_body(&mut fixture.driver),
+        ]
+        .map(|body| match body {
+            v5::frame::Body::StreamEnd(end) => end.subscription_id,
+            body => panic!("unexpected {body:?}"),
+        });
+        ended.sort();
+        assert_eq!(ended, ["sub_a", "sub_b"]);
+        assert!(fixture.driver.events.identities.is_empty());
+        assert!(fixture.driver.events.observer.is_some());
+        fixture
+            .driver
+            .register_interest("ses_b".into(), "sub_b2".into())
+            .unwrap();
         assert!(matches!(
-            fixture.driver.feed_events(),
-            Err(Error::Transport)
+            next_body(&mut fixture.driver),
+            v5::frame::Body::Control(v5::Control {
+                kind: Some(v5::control::Kind::ResyncRequired(_))
+            })
         ));
+        fixture.driver.events.ready.insert("sub_b2".into());
+        publish(&fixture.feed, "ses_b", "after_resubscribe", "ok");
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_b2".into(), vec!["after_resubscribe".into()])
+        );
+    }
+
+    #[test]
+    fn repeated_feed_overflow_delays_the_track_end_and_delivers_nothing_past_the_gap() {
+        if !isolated(
+            "repeated_feed_overflow_delays_the_track_end_and_delivers_nothing_past_the_gap",
+        ) {
+            return;
+        }
+        let mut fixture = fixture(budgets(), true);
+        fixture.driver.events.source = Some(fixture.feed.clone());
+        fixture.driver.events.backoff.next(Instant::now());
+        for index in 0..=SUBSCRIBER_CAPACITY {
+            publish(&fixture.feed, "ses_a", &format!("overflow_{index}"), "x");
+        }
+        fixture.driver.feed_events().unwrap();
+        publish(&fixture.feed, "ses_a", "after_gap", "x");
+        fixture.driver.feed_events().unwrap();
+        assert!(fixture.driver.events.lag_deadline().is_some());
+        assert_eq!(fixture.driver.events.lagged.len(), 2);
+        assert_eq!(fixture.driver.events.pending_count, 0);
     }
 }

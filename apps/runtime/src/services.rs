@@ -69,6 +69,7 @@ pub struct Core {
     pub platform_default_location: Option<location::Ref>,
     pub telemetry: ycoding_core::telemetry::Service,
     pub keep_awake: ycoding_core::platform::keep_awake::Service,
+    pub switches: Arc<ycoding_core::resources::switches::Switches>,
     pub provider_usage: Option<ProviderUsageResolver>,
     pub(crate) refresh_quota_schedule: Option<QuotaScheduleReload>,
     pub retention: Retention,
@@ -180,6 +181,7 @@ impl Core {
             execution,
             locations: locations.downgrade(),
             settings: crate::coordination::default_settings(),
+            configuration: None,
         });
         Self {
             generation,
@@ -204,6 +206,7 @@ impl Core {
             platform_default_location: None,
             telemetry: ycoding_core::telemetry::Service::new(client.clone(), retention.clone()),
             keep_awake: ycoding_core::platform::keep_awake::Service::new(),
+            switches: Default::default(),
             provider_usage: None,
             refresh_quota_schedule: None,
             retention,

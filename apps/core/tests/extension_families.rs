@@ -521,7 +521,7 @@ async fn callback_only_process_requires_caller_authority_without_domain_material
     );
     let diagnostics = extension.diagnostics();
     extension.shutdown().await;
-    assert!(diagnostics.is_empty());
+    assert_eq!(format!("{diagnostics:?}"), "[Started]");
     assert!(!ycoding_core::platform::process::is_alive(pid).unwrap());
     let mut missing_grant = configuration(&fixture, "family_callbacks_only", 1, &[]);
     for grant in &mut missing_grant.families {

@@ -67,7 +67,7 @@ afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
-})
+}, 30_000)
 
 const until = async (page: Page, expression: string, label: string, attempts = 320) => {
   for (let attempt = 0; attempt < attempts; attempt++) {
@@ -1383,3 +1383,55 @@ test("cold deep-link activation preserves the audio overlay while disconnect cle
     await page.close()
   }
 }, 45_000)
+
+const pointerClick = async (page: Page, selector: string) => {
+  const box = await page.evaluate(`(() => { const element = document.querySelector(${JSON.stringify(selector)}); element.scrollIntoView({ block: "center" }); const rect = element.getBoundingClientRect(); return [rect.left + rect.width / 2, rect.top + rect.height / 2] })()`, decodeArray(decodeNumber))
+  await page.mouse("mouseMoved", box[0]!, box[1]!)
+  await page.mouse("mousePressed", box[0]!, box[1]!)
+  await page.mouse("mouseReleased", box[0]!, box[1]!)
+}
+
+for (const [width, height] of [[1363, 936], [375, 812]] as const) {
+  test(`screen #133 Sessions sheet closes on Escape once no tooltip is open and returns focus to its opener at ${width}px`, async () => {
+    const page = await open(width, height, "#screen/133")
+    try {
+      await until(page, `document.querySelector('[data-component-state="133"]') !== null`, "screen #133")
+      await page.evaluate(`[...document.querySelectorAll('[data-component-state="133"] button')].find(button => button.textContent.trim() === 'Sessions sheet').dataset.opener = 'sessions'`)
+      await pointerClick(page, '[data-opener="sessions"]')
+      await until(page, `document.querySelector('dialog.overlay--sessions-sheet[open]') !== null`, "Sessions sheet")
+      await page.mouse("mouseMoved", 1, 1)
+      await until(page, `document.querySelector('[role="tooltip"]') === null`, "no open tooltip")
+      await page.pressEscape()
+      await until(page, `document.querySelector('dialog.overlay--sessions-sheet[open]') === null && document.activeElement?.getAttribute('data-opener') === 'sessions'`, "sheet closed with focus on its opener")
+    } finally {
+      await page.close()
+    }
+  }, 60_000)
+}
+
+test("screen #70 keeps an opened alert read and grouped by Session after the page loads again", async () => {
+  const page = await browser.openPage()
+  const address = () => `http://127.0.0.1:${port}/verify/remote.html?view=chat&acceptedPreview=1&review=1&sessionView=focus&details=folded#screen/70`
+  const rows = `[...document.querySelectorAll('[data-suite-surface="notifications-inbox"] li.yc-notification')]`
+  const inbox = `JSON.stringify([...document.querySelectorAll('[data-suite-surface="notifications-inbox"] [data-session-group]')].map(group => [group.dataset.sessionGroup, group.dataset.pendingCount]).sort())`
+  try {
+    await page.setViewport(1363, 936)
+    await page.navigate(address())
+    await page.evaluate(`localStorage.clear()`)
+    await page.navigate("about:blank")
+    await page.navigate(address())
+    await until(page, `${rows}.length === 8 && ${rows}.every(row => row.dataset.read === 'false')`, "unread alerts", 1200)
+    const groups = await page.evaluate(inbox, decodeString)
+    const opened = `[data-suite-surface="notifications-inbox"] li[data-request-id="rvw_question"]`
+    await pointerClick(page, `${opened} .yc-notification__open`)
+    await until(page, `document.querySelector('[data-suite-surface="notifications-inbox"]') === null`, "alert opens its Session")
+    await page.navigate("about:blank")
+    await page.navigate(address())
+    await until(page, `${rows}.length === 8`, "alerts after loading again", 1200)
+    await until(page, `document.querySelector('${opened}')?.dataset.read === 'true'`, "opened alert stays read")
+    expect(await page.evaluate(`${rows}.filter(row => row.dataset.read === 'true').length`, decodeNumber)).toBe(1)
+    expect(await page.evaluate(inbox, decodeString)).toBe(groups)
+  } finally {
+    await page.close()
+  }
+}, 90_000)

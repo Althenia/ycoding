@@ -222,6 +222,36 @@ impl Application for DesktopApplication {
                 }
                 let _ = commands.try_send(intent);
             }
+            Intent::AutoModel {
+                revision,
+                session_id,
+            } => {
+                let mut state = lock(&self.snapshot);
+                if state.connection.revision() != Some(*revision)
+                    || state.chat.selected_session.as_ref() != Some(session_id)
+                    || state
+                        .model_changes
+                        .get(session_id)
+                        .is_some_and(|change| change.failure.is_none())
+                {
+                    return Err(
+                        "Check the selected Session and wait for the current model change.",
+                    );
+                }
+                let entry = (
+                    session_id.clone(),
+                    ui::ModelChange {
+                        revision: *revision,
+                        choice: None,
+                        failure: None,
+                    },
+                );
+                commands.try_send(intent).map_err(|_| rejected)?;
+                self.snapshot
+                    .edit(&mut state)
+                    .model_changes
+                    .insert(entry.0, entry.1);
+            }
             Intent::SwitchModel {
                 revision,
                 session_id,
@@ -243,7 +273,7 @@ impl Application for DesktopApplication {
                     session_id.clone(),
                     ui::ModelChange {
                         revision: *revision,
-                        choice: choice.clone(),
+                        choice: Some(choice.clone()),
                         failure: None,
                     },
                 );
@@ -268,8 +298,12 @@ impl Application for DesktopApplication {
                     ids: draft.ids.clone(),
                     outcome: ui::SendOutcome::Pending,
                 };
+                let session = draft.ids.session_id.clone();
+                let new_chat = matches!(draft.target, ui::DraftTarget::New { .. });
                 commands.try_send(intent).map_err(|_| rejected)?;
-                self.snapshot.edit(&mut state).send = Some(result);
+                let state = self.snapshot.edit(&mut state);
+                state.send = Some(result);
+                state.note_sent(&session, new_chat);
             }
             _ => commands.try_send(intent).map_err(|_| rejected)?,
         }
@@ -642,10 +676,14 @@ fn begin_update_install(
     let lifecycle = lifecycle.clone();
     jobs.spawn(async move {
         let result = match lifecycle.disconnect().await {
-            Ok(()) => crate::updates::install(&installed, APP_VERSION, &release, restart_service)
-                .await
-                .map(|()| installed)
-                .map_err(|error| error.to_string()),
+            Ok(()) => crate::updates::recorded_install(
+                crate::updates::record_directory(),
+                &release.version,
+                crate::updates::install(&installed, APP_VERSION, &release, restart_service),
+            )
+            .await
+            .map(|()| installed)
+            .map_err(|error| error.to_string()),
             Err(_) => {
                 Err("The backend could not be disconnected. The update was not installed.".into())
             }
@@ -797,6 +835,28 @@ impl View {
             true
         } else {
             false
+        }
+    }
+
+    fn start_held_stop(
+        &mut self,
+        workspace: &Workspace,
+        jobs: &mut JoinSet<Job>,
+        session_id: String,
+    ) {
+        let Some(revision) = workspace.revision() else {
+            return;
+        };
+        if self.pending_stops.insert((revision, session_id.clone())) {
+            let workspace = workspace.clone();
+            jobs.spawn(async move {
+                let outcome = workspace.stop_at_revision(revision, &session_id).await;
+                Job::Stop {
+                    revision,
+                    session_id,
+                    outcome,
+                }
+            });
         }
     }
 
@@ -1363,10 +1423,19 @@ async fn window_loop(
     // development and unsupported builds check only when asked.
     let automatic_updates =
         app_root.is_some() && crate::updates::supported() && !workspace.meeting_window;
+    let automatic_off = !preferences::App::load(&preferences_path.with_file_name("app.json"))
+        .unwrap_or_default()
+        .automatic_updates;
+    update(&snapshot, |state| {
+        state.desktop_update.automatic_off = automatic_off
+    });
+    let mut recheck_scheduled = false;
     if automatic_updates {
         watch_bundle(&mut jobs, app_root.clone(), Duration::ZERO);
         let mut started = false;
-        update(&snapshot, |state| started = state.desktop_update.start());
+        update(&snapshot, |state| {
+            started = !state.desktop_update.automatic_off && state.desktop_update.start()
+        });
         if started {
             jobs.spawn(async { Job::UpdateChecked(crate::updates::check(APP_VERSION).await) });
         }
@@ -2271,24 +2340,31 @@ async fn window_loop(
                         child_id,
                         created,
                     } => {
-                        if !crate::team::current(&lock(&snapshot)).is_some_and(|(team, current)| {
-                            current == revision
-                                && team.session_id == master_id
-                                && team.children.iter().any(|child| {
-                                    child.session_id == child_id
-                                        && child.created == created
-                                        && matches!(
-                                            child.status.as_str(),
-                                            "completed" | "cancelled" | "failed" | "lost"
-                                        )
-                                })
-                        }) {
+                        let stopped = {
+                            let state = lock(&snapshot);
+                            crate::team::current(&state).and_then(|(team, current)| {
+                                (current == revision && team.session_id == master_id)
+                                    .then(|| {
+                                        team.children.iter().find(|child| {
+                                            child.session_id == child_id
+                                                && child.created == created
+                                                && matches!(
+                                                    child.status.as_str(),
+                                                    "completed" | "cancelled" | "failed" | "lost"
+                                                )
+                                        })
+                                    })
+                                    .flatten()
+                                    .map(|child| child.updated)
+                            })
+                        };
+                        let Some(stopped_at) = stopped else {
                             continue;
-                        }
+                        };
                         let workspace = workspace.clone();
                         jobs.spawn(async move {
                             let outcome = workspace
-                                .subagent_resume(revision, &master_id, &child_id)
+                                .subagent_resume(revision, &master_id, &child_id, stopped_at)
                                 .await;
                             Job::SubagentDispatched { revision, outcome }
                         });
@@ -2393,6 +2469,18 @@ async fn window_loop(
                             });
                         }
                     }
+                    Intent::AutomaticUpdates(enabled) => {
+                        let mut started = false;
+                        update(&snapshot, |state| {
+                            state.desktop_update.automatic_off = !enabled;
+                            started = enabled && automatic_updates && state.desktop_update.start();
+                        });
+                        if started {
+                            jobs.spawn(async {
+                                Job::UpdateChecked(crate::updates::check(APP_VERSION).await)
+                            });
+                        }
+                    }
                     Intent::InstallDesktopUpdate(version) => {
                         let state = lock(&snapshot);
                         let updates = &state.desktop_update;
@@ -2422,11 +2510,9 @@ async fn window_loop(
                         if workspace.revision() != Some(revision) {
                             continue;
                         }
-                        let state = lock(&snapshot);
-                        if state.page != ui::Page::Settings || state.backend_settings_busy {
+                        if lock(&snapshot).backend_settings_busy {
                             continue;
                         }
-                        drop(state);
                         view.backend_settings_request =
                             view.backend_settings_request.wrapping_add(1);
                         let token = view.backend_settings_request;
@@ -3351,7 +3437,14 @@ async fn window_loop(
                         revision,
                         session_id,
                     } => {
-                        if view.start_stop(&workspace, &mut jobs, revision, session_id) {
+                        let mut held = false;
+                        update(&snapshot, |state| {
+                            held = state.hold_stop(&session_id);
+                            if held {
+                                state.notice = Some("Stopping the prompt you just sent…".into());
+                            }
+                        });
+                        if !held && view.start_stop(&workspace, &mut jobs, revision, session_id) {
                             update(&snapshot, |state| {
                                 state.session_action.note = None;
                                 state.notice = Some("Interrupting Session…".into());
@@ -3978,6 +4071,20 @@ async fn window_loop(
                         jobs.spawn(async move {
                             let outcome =
                                 workspace.switch_model(revision, &session_id, choice).await;
+                            Job::Switched {
+                                revision,
+                                session_id,
+                                outcome,
+                            }
+                        });
+                    }
+                    Intent::AutoModel {
+                        revision,
+                        session_id,
+                    } => {
+                        let workspace = workspace.clone();
+                        jobs.spawn(async move {
+                            let outcome = workspace.auto_model(revision, &session_id).await;
                             Job::Switched {
                                 revision,
                                 session_id,
@@ -4858,7 +4965,7 @@ async fn window_loop(
                                     && models.value.source
                                         == ui::ModelSource::Session(session_id.clone())
                                 {
-                                    models.value.current = Some(change.choice.clone());
+                                    models.value.current = change.choice.clone();
                                 }
                                 state.model_changes.remove(&session_id);
                             }
@@ -4963,7 +5070,8 @@ async fn window_loop(
                             .desktop_update
                             .finish(outcome.map_err(|error| error.to_string()));
                     });
-                    if automatic_updates {
+                    if automatic_updates && !recheck_scheduled {
+                        recheck_scheduled = true;
                         jobs.spawn(async {
                             crate::runtime::sleep(UPDATE_RECHECK).await;
                             Job::UpdateDue
@@ -4977,8 +5085,12 @@ async fn window_loop(
                     (_, app) => watch_bundle(&mut jobs, app, BUNDLE_RECHECK),
                 },
                 Some(Ok(Job::UpdateDue)) => {
+                    recheck_scheduled = false;
                     let mut started = false;
-                    update(&snapshot, |state| started = state.desktop_update.start());
+                    update(&snapshot, |state| {
+                        started =
+                            !state.desktop_update.automatic_off && state.desktop_update.start()
+                    });
                     if started {
                         jobs.spawn(async {
                             Job::UpdateChecked(crate::updates::check(APP_VERSION).await)
@@ -5336,7 +5448,7 @@ async fn window_loop(
                                 (
                                     ui::SessionManage::SetGoal { .. }
                                         | ui::SessionManage::ForkAt { .. },
-                                    Err(WorkspaceError::NotSent(_))
+                                    Err(WorkspaceError::NotSent(_) | WorkspaceError::Refused(_))
                                 )
                             ) {
                                 state.session_action.uncertain = Some(session_id.clone());
@@ -5956,6 +6068,7 @@ async fn window_loop(
                                 entry.admitted = true;
                                 entry.retry_at = None;
                                 set_send(&snapshot, &draft, ui::SendOutcome::Confirmed);
+                                update(&snapshot, |state| state.sent_woken(&draft.ids.session_id));
                                 if view.selected.is_none()
                                     && matches!(draft.target, ui::DraftTarget::New { .. })
                                 {
@@ -5977,10 +6090,13 @@ async fn window_loop(
                                     ..Reads::default()
                                 });
                             }
-                            Err(error @ WorkspaceError::NotSent(_))
-                                if !workspace.meeting_window =>
-                            {
+                            Err(
+                                error @ (WorkspaceError::NotSent(_)
+                                | WorkspaceError::CommandNotFound(_)
+                                | WorkspaceError::Refused(_)),
+                            ) if !workspace.meeting_window => {
                                 entry.held = true;
+                                update(&snapshot, |state| state.forget_sent(&draft.ids.session_id));
                                 set_send(
                                     &snapshot,
                                     &draft,
@@ -6025,6 +6141,13 @@ async fn window_loop(
             frame.set(futures_util::future::Fuse::terminated());
         }
         pump_outbox(&workspace, &snapshot, &mut view, &mut jobs);
+        if lock(&snapshot).stops_settled() {
+            let mut due = Vec::new();
+            update(&snapshot, |state| due = state.due_stops());
+            for session_id in due {
+                view.start_held_stop(&workspace, &mut jobs, session_id);
+            }
+        }
         pump_dot_outbox(&workspace, &snapshot, &mut view, &mut jobs);
         if view
             .inspector
@@ -8260,7 +8383,11 @@ fn remote_data(value: Value) -> Result<Value, WorkspaceError> {
     ) {
         return Err(INVALID_DATA);
     }
-    Ok(pick(data, &["state", "message"]))
+    let mut status = pick(data, &["state", "message"]);
+    if data["device"].is_object() {
+        status["device"] = pick(&data["device"], &["deviceID", "name", "relayOrigin"]);
+    }
+    Ok(status)
 }
 
 enum ServiceResult {
@@ -9496,7 +9623,7 @@ async fn refresh_with_overlay(
                 .is_some_and(|change| {
                     matches!(change.failure, Some(WorkspaceError::NotConfirmed(_)))
                         && session.model_choice.as_ref()
-                            == Some(&native_model(change.choice.clone()))
+                            == change.choice.clone().map(native_model).as_ref()
                 })
             {
                 state.model_changes.remove(&session.item.id);
@@ -10734,6 +10861,13 @@ fn update_receipt(
     pending: &HashSet<String>,
 ) {
     let mut state = lock(snapshot);
+    if state.just_sent.get(session).is_some_and(|sent| !sent.stop)
+        && state.send.as_ref().is_some_and(|send| {
+            send.ids.session_id == session && transcript.contains(&send.ids.message_id)
+        })
+    {
+        snapshot.edit(&mut state).forget_sent(session);
+    }
     if state.send.as_ref().is_some_and(|send| {
         send.ids.session_id == session
             && send.outcome != ui::SendOutcome::Confirmed
@@ -12620,19 +12754,22 @@ impl Workspace {
                 session_id,
                 ..
             } => {
-                let op = match action {
+                let params = json!({"parentID": root_id, "childID": session_id});
+                let (op, input) = match action {
                     ProjectTaskAction::Stop | ProjectTaskAction::Remove => {
-                        "session.subagent.cancel"
+                        ("session.subagent.cancel", json!({"params": params}))
                     }
-                    ProjectTaskAction::Restart => "session.subagent.resume",
+                    ProjectTaskAction::Restart => (
+                        "session.subagent.message",
+                        json!({"params": params, "payload": {
+                            "messageID": new_id("msg_").map_err(|error| format!("{session_id}: {error}"))?,
+                            "text": crate::workspace::RESTART_TEXT,
+                            "delivery": "steer",
+                        }}),
+                    ),
                 };
                 let response = self
-                    .mutate(
-                        lease,
-                        op,
-                        session_scope(root_id),
-                        json!({"params": {"parentID": root_id, "childID": session_id}}),
-                    )
+                    .mutate(lease, op, session_scope(root_id), input)
                     .await
                     .map_err(|error| format!("{session_id}: {error}"))?;
                 let data = response.get("data");
@@ -12749,7 +12886,7 @@ impl Workspace {
         source: Source,
     ) -> Result<AtRevision<IntegrationsSnapshot>, WorkspaceError> {
         let lease = self.lease(None, false)?;
-        let (directory, workspace) = self.source_at(&lease, &source).await?;
+        let (directory, workspace) = self.read_source_at(&lease, &source).await?;
         let (scope, query) = location_request(&directory, workspace.as_deref());
         let response = self
             .read(&lease, "integration.list", scope, json!({"query":query}))
@@ -12939,7 +13076,7 @@ impl Workspace {
         source: Source,
     ) -> Result<AtRevision<McpSnapshot>, WorkspaceError> {
         let lease = self.lease(None, false)?;
-        let (directory, workspace) = self.source_at(&lease, &source).await?;
+        let (directory, workspace) = self.read_source_at(&lease, &source).await?;
         let (scope, query) = location_request(&directory, workspace.as_deref());
         let (servers, resources) = futures_util::join!(
             self.read(&lease, "mcp.list", scope.clone(), json!({"query":query})),
@@ -13049,7 +13186,7 @@ impl Workspace {
         mode: VcsMode,
     ) -> Result<AtRevision<VcsDiffSnapshot>, WorkspaceError> {
         let lease = self.lease(None, false)?;
-        let (directory, workspace) = self.source_at(&lease, &source).await?;
+        let (directory, workspace) = self.read_source_at(&lease, &source).await?;
         let (scope, query) = location_request(&directory, workspace.as_deref());
         let mut diff = query.clone();
         diff["mode"] = json!(match mode {
@@ -13233,7 +13370,7 @@ impl Workspace {
             dots_attachment: None,
             dots_consent_binding: None,
         };
-        let (remote, dots, server) = futures_util::join!(
+        let (remote, dots, (server, round_trip)) = futures_util::join!(
             self.read(lease, "remote.get", machine(), json!({})),
             async {
                 if let Some(status) = changed_dots {
@@ -13243,8 +13380,18 @@ impl Workspace {
                     Ok(field(&response, "data")?.clone())
                 }
             },
-            self.read(lease, "server.get", machine(), json!({}))
+            async {
+                let started = Instant::now();
+                let server = self.read(lease, "server.get", machine(), json!({})).await;
+                (server, started.elapsed())
+            }
         );
+        if server.is_ok() {
+            snapshot.sections.insert(
+                crate::management::SERVER_ROUND_TRIP,
+                json!(format!("{} ms", round_trip.as_millis().max(1))),
+            );
+        }
         snapshot.section("Remote", remote.and_then(remote_data));
         let dots = dots.and_then(|data| {
             let configuration = field(&data, "configuration")?;
@@ -13284,7 +13431,7 @@ impl Workspace {
                 ))
             }),
         );
-        match self.source_at(lease, source).await {
+        match self.read_source_at(lease, source).await {
             Ok((directory, workspace)) => {
                 let (scope, query) = location_request(&directory, workspace.as_deref());
                 let (agents, skills, plugins) = futures_util::join!(
@@ -15635,6 +15782,98 @@ mod workspace_page_tests {
     }
 
     #[compio::test]
+    async fn new_chat_auto_names_the_default_agents_model_and_else_the_backend_default() {
+        use workspace_support::{operation, success};
+        for (agent_model, expected) in [(Some("agent-code"), "agent-code"), (None, "code")] {
+            let mut client = workspace_support::Script::new(move |request| {
+                Box::pin(async move {
+                    let location = json!({"directory":"/server/default","project":{"id":"prj_default","directory":"/server/default"}});
+                    let backend = json!({"id":"code","modelID":"api-code","providerID":"fixture","name":"Code","capabilities":{"tools":true,"input":["text"],"output":["text"]},"variants":[],"time":{"released":1},"cost":[],"status":"active","enabled":true,"limit":{"context":4096,"output":96},"selection":{"id":"code","providerID":"fixture"}});
+                    let reply = match operation(&request).diagnostic_name.as_str() {
+                        "location.get" => json!({"data":location}),
+                        "model.list" => json!({"location":location,"data":[]}),
+                        "model.default" => json!({"location":location,"data":backend}),
+                        "agent.list" => {
+                            let mut agent = json!({"id":"build","name":"Build","mode":"primary","hidden":false,"permissions":[],"request":{"settings":{},"headers":{},"body":{}}});
+                            if let Some(id) = agent_model {
+                                agent["model"] = json!({"id":id,"providerID":"fixture"});
+                            }
+                            json!({"location":location,"data":[agent]})
+                        }
+                        _ => return Err(crate::client::ClientError::Unavailable),
+                    };
+                    Ok(success(request, reply))
+                })
+            });
+            Arc::get_mut(&mut client).unwrap().matching_contract = true;
+            let workspace = Workspace::default();
+            workspace.connect(1, client.clone()).unwrap();
+            let models = workspace.models(Source::Directory(None)).await.unwrap();
+            assert_eq!(models.value.default.unwrap().identity.id, expected);
+        }
+    }
+
+    #[compio::test]
+    async fn reads_without_a_chosen_folder_use_the_location_the_runtime_resolves() {
+        use workspace_support::{operation, success};
+        let script = || {
+            workspace_support::Script::new(|request| {
+                Box::pin(async move {
+                    let location = json!({"directory":"/server/default","project":{"id":"prj_default","directory":"/server/default"}});
+                    let reply = match operation(&request).diagnostic_name.as_str() {
+                        "location.get" => {
+                            assert_eq!(request.scope.target, Some(machine()));
+                            workspace_support::assert_request_data(&request, json!({"query":{}}));
+                            json!({"data":location})
+                        }
+                        "plugin.list" => json!({"location":location,
+                            "data":[{"id":"fixture-plugin","kind":"builtin","tools":["read"]}]}),
+                        _ => return Err(crate::client::ClientError::Unavailable),
+                    };
+                    Ok(success(request, reply))
+                })
+            })
+        };
+
+        let mut current = script();
+        Arc::get_mut(&mut current).unwrap().matching_contract = true;
+        let workspace = Workspace::default();
+        workspace.connect(1, current.clone()).unwrap();
+        let snapshot = workspace
+            .system_snapshot(Source::Directory(None))
+            .await
+            .unwrap();
+        assert!(snapshot.value.sections.contains_key("Plugins"));
+        assert!(!snapshot.value.notices.contains(&"Plugins"));
+        let refused = workspace
+            .manage_mcp(
+                1,
+                Source::Directory(None),
+                McpChange::Connect("fixture".into()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("Choose a working folder, then try again.")
+        );
+        assert!(current.calls().iter().all(|request| {
+            !matches!(operation(request).diagnostic_name.as_str(), "mcp.connect")
+        }));
+
+        let older = script();
+        let workspace = Workspace::default();
+        workspace.connect(1, older.clone()).unwrap();
+        let error = workspace
+            .mcp_servers(Source::Directory(None))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("update the backend"));
+        assert!(older.calls().is_empty());
+    }
+
+    #[compio::test]
     async fn backend_settings_keep_awake_accepts_canonical_confirmation_states() {
         for (enabled, state, manual, defer_hold, confirmed) in [
             (true, "on", None, false, true),
@@ -15700,6 +15939,7 @@ mod workspace_page_tests {
                         json!({"refresh_interval_seconds":300,"configured":false})
                     }
                     "keepAwake.get" => json!({"state":"on","manual":true}),
+                    "integration.switches.get" => json!({"plugins":true,"mcpServers":true}),
                     "telemetry.consent.get" => json!({"noticeVersion":1,
                         "consent":{"enabled":true,"noticeVersion":1,"decidedAt":1}}),
                     "permission.saved.list" => json!([]),
@@ -15733,6 +15973,7 @@ mod workspace_page_tests {
         .unwrap()
         .value;
         assert_eq!(settings.telemetry, ui::Read::Ready(Some(true)));
+        assert!(settings.round_trip_ms.is_some());
         assert_eq!(settings.saved_permissions, ui::Read::Ready(Vec::new()));
         assert!(
             matches!(settings.keep_awake, ui::Read::Ready(ref status) if status.manual == Some(true))
@@ -15746,7 +15987,7 @@ mod workspace_page_tests {
         assert!(
             matches!(settings.quota_refresh, ui::Read::Ready(interval) if !interval.configured && interval.refresh_interval_seconds == 300)
         );
-        assert_eq!(client.calls().len(), 6);
+        assert_eq!(client.calls().len(), 7);
     }
 
     #[compio::test]
@@ -15821,7 +16062,10 @@ mod workspace_page_tests {
                         removed.store(true, Ordering::Relaxed);
                         (json!({"params":{"id":"per_saved"}}), json!({}))
                     }
-                    _ => panic!("unexpected Settings operation"),
+                    "integration.switches.get" => {
+                        (json!({}), json!({"plugins":true,"mcpServers":true}))
+                    }
+                    _ => panic!("unexpected Settings operation: {name}"),
                 };
                 let expected = ycoding_protocol::domain_json::encode(
                     &descriptor.request_type,
@@ -15842,7 +16086,7 @@ mod workspace_page_tests {
             .value;
         assert!(matches!(initial.samples, ui::Read::Unavailable));
         assert!(matches!(initial.monitoring, ui::Read::Ready(_)));
-        assert_eq!(client.calls().len(), 5);
+        assert_eq!(client.calls().len(), 6);
         assert!(
             matches!(initial.quota_refresh, ui::Read::Ready(interval) if interval.configured && interval.refresh_interval_seconds == 600)
         );
@@ -15873,7 +16117,7 @@ mod workspace_page_tests {
         assert_eq!(updated.telemetry, ui::Read::Ready(Some(true)));
         assert_eq!(updated.samples, ui::Read::Ready(Vec::new()));
         assert_eq!(updated.saved_permissions, ui::Read::Ready(Vec::new()));
-        assert_eq!(client.calls().len(), 15);
+        assert_eq!(client.calls().len(), 17);
     }
 
     #[compio::test]
@@ -17918,6 +18162,63 @@ mod workspace_page_tests {
             .await
             .unwrap();
         assert_eq!(client.calls().len(), 1);
+    }
+
+    #[compio::test]
+    async fn stopping_a_missing_shell_confirms_and_a_refused_stop_names_the_reason() {
+        use workspace_support::{json_domain, operation};
+        use ycoding_protocol::{domain_json, v5};
+        for (type_name, payload, expected) in [
+            (
+                "ycoding.v5.ShellNotFoundError",
+                json!({"_tag":"ShellNotFoundError","id":"sh_fixture","message":"Shell not found"}),
+                None,
+            ),
+            (
+                "ycoding.v5.InvalidRequestError",
+                json!({"_tag":"InvalidRequestError","message":"The shell is in another folder."}),
+                Some(
+                    "Not confirmed: The shell is in another folder. Refresh before deciding what to do next.",
+                ),
+            ),
+        ] {
+            let client = workspace_support::Script::new(move |request| {
+                let payload = payload.clone();
+                Box::pin(async move {
+                    let op = operation(&request);
+                    assert_eq!(op.diagnostic_name, "shell.remove");
+                    let payload =
+                        domain_json::encode(type_name, &json_domain(payload), 1024).unwrap();
+                    Ok(v5::Result {
+                        request_id: request.request_id,
+                        operation_id: op.operation_id,
+                        settlement: op.settlement,
+                        outcome: Some(v5::result::Outcome::Error(v5::TypedPayload {
+                            type_name: type_name.to_string(),
+                            payload,
+                        })),
+                    })
+                })
+            });
+            let workspace = Workspace::default();
+            workspace.connect(2, client.clone()).unwrap();
+            let outcome = workspace
+                .manage_session(
+                    2,
+                    "ses_fixture",
+                    SessionChange::KillShell {
+                        shell: "sh_fixture".into(),
+                        directory: "/work/project".into(),
+                        workspace: None,
+                    },
+                )
+                .await;
+            assert_eq!(
+                outcome.err().map(|error| error.to_string()).as_deref(),
+                expected
+            );
+            assert_eq!(client.calls().len(), 1);
+        }
     }
 
     #[compio::test]
@@ -21048,15 +21349,15 @@ mod workspace_page_tests {
                                         "instructions": ["/Users/secret/AGENTS.md"]
                                     },
                                     "location": "/Users/secret/.agents/skills/rust-dev/SKILL.md",
-                                    "content": "PRIVATE SKILL BODY",
-                                    "apiKey": "sk-secret"
+                                    "content": "PRIVATE SKILL BODY"
                                 },
                                 {
                                     "id": "builtin-review",
                                     "name": "Code reviewer",
                                     "source": "builtin",
-                                    "scope": "invalid-scope",
-                                    "autoinvoke": false
+                                    "autoinvoke": false,
+                                    "location": "/Users/secret/builtin/SKILL.md",
+                                    "content": "PRIVATE BUILTIN BODY"
                                 }
                             ]
                         }),
@@ -21069,9 +21370,7 @@ mod workspace_page_tests {
                                 {
                                     "id": "builtin-core",
                                     "kind": "builtin",
-                                    "tools": ["read_file", "grep", "/Users/secret/bin", "../escape", "https://secret.example/tool"],
-                                    "path": "/Users/secret/plugin.so",
-                                    "secret": "top-secret"
+                                    "tools": ["read_file", "grep", "/Users/secret/bin", "../escape", "https://secret.example/tool"]
                                 },
                                 { "id": "/Users/secret/bad-plugin.so", "kind": "extension" },
                                 { "id": ".hidden-plugin", "kind": "extension" },
@@ -21122,6 +21421,8 @@ mod workspace_page_tests {
                                     "state": "inactive",
                                     "activatedBy": "tool",
                                     "inactiveReason": "conflict_resolved",
+                                    "activationMessageID": "msg_3",
+                                    "declarations": { "skills": [], "instructions": [] },
                                     "content": "DO NOT CLONE",
                                     "conflicts": []
                                 }
@@ -23492,7 +23793,10 @@ mod workspace_page_tests {
             choice: choice.clone(),
         })
         .unwrap();
-        assert_eq!(app.snapshot().model_changes["ses_example"].choice, choice);
+        assert_eq!(
+            app.snapshot().model_changes["ses_example"].choice,
+            Some(choice)
+        );
         let model_feedback = start.elapsed();
         let send = Instant::now();
         app.submit(Intent::Send(make_draft(MSG_COMMAND, "/dev:check one two")))

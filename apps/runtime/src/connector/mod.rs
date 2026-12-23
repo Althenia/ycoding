@@ -1,4 +1,5 @@
 mod credentials;
+mod feeds;
 mod lifecycle;
 mod lock;
 pub mod mcp;

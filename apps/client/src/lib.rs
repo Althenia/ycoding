@@ -1,3 +1,4 @@
+pub mod account;
 pub mod atelier;
 pub mod draft_editor;
 mod driver;
@@ -270,6 +271,12 @@ impl Client {
     ) -> Result<Domain, Error> {
         if operation == "session.pending.edit" && !self.has_matching_contract() {
             return Err(Error::UnknownOperation(operation.into()));
+        }
+        if operation == "session.permission.list"
+            && !self.has_matching_contract()
+            && let Domain::Object(fields) = &mut request
+        {
+            fields.retain(|(name, _)| !name.iter().copied().eq("query".encode_utf16()));
         }
         if operation == "session.pending.list"
             && let Domain::Object(fields) = &mut request

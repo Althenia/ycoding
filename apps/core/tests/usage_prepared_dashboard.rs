@@ -65,18 +65,9 @@ fn canonical_capacity_failure_is_actionable_and_ready_data_survives() {
     ));
 }
 
-#[test]
-fn first_dashboard_read_returns_at_once_and_requested_groups_become_ready_from_staged_history() {
+fn staged_history(client: &ycoding_store::Client) {
     use ycoding_store::{resources::UsageAnalyticsRequestTable, session::Document};
 
-    let store = Store::disposable(
-        Options::core(),
-        native::catalog(native::DatabaseKind::Core),
-        Metadata::new([48; 16], 1),
-    )
-    .unwrap();
-    let client = store.client();
-    let _reports = report_support::start(client.clone());
     client
         .submit(|tx| {
             for id in 0..12 {
@@ -119,12 +110,93 @@ fn first_dashboard_read_returns_at_once_and_requested_groups_become_ready_from_s
         .unwrap()
         .wait()
         .unwrap();
-    while ycoding_store::usage_cells::consume(&client)
+    while ycoding_store::usage_cells::consume(client)
         .unwrap()
         .position
         .behind()
         > 0
     {}
+}
+
+#[test]
+fn a_new_range_is_queued_once_within_the_limit_and_keeps_the_last_totals() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use ycoding_store::analytics::{CUSTOM_PRESENTATION_LIMIT, PresentationChange};
+
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([50; 16], 1),
+    )
+    .unwrap();
+    let client = store.client();
+    let _reports = report_support::start(client.clone());
+    staged_history(&client);
+    let views = usage_view::Service::new(store::Service::new(client.clone()), None);
+    prepared_support::publish(&client, &views);
+    let pricing_calls = Arc::new(AtomicUsize::new(0));
+    let calls = pricing_calls.clone();
+    let service = usage_dashboard::Service::new(
+        usage_view::Service::new(
+            store::Service::new(client.clone()),
+            Some(Arc::new(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            })),
+        ),
+        generation_activity::Service::new(0, 0),
+        Arc::new(|| (1_800_000_000_010, 0)),
+    );
+    let queued = Arc::new(AtomicUsize::new(0));
+    let observed = queued.clone();
+    let _observation = client
+        .analytics()
+        .unwrap()
+        .observe_presentations(move |change| {
+            if matches!(change, PresentationChange::Queued) {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    let range = |from: u64| {
+        input(&format!(
+            r#"{{"breakdown":{{"group":"day","from":{from},"to":1800000000000}}}}"#
+        ))
+    };
+    let read = |from: u64| {
+        let domain::Info::Ready(ready) = service.read(domain::Quota::Preparing, &range(from))
+        else {
+            panic!("the last totals must stay readable")
+        };
+        assert_eq!(ready.summary.logical.get(), 12);
+        ready.breakdown.is_some()
+    };
+
+    for _ in 0..5 {
+        assert!(!read(1_799_999_999_000));
+    }
+    assert_eq!(queued.load(Ordering::SeqCst), 1);
+
+    for offset in 1..(CUSTOM_PRESENTATION_LIMIT as u64 + 8) {
+        assert!(!read(1_799_999_999_000 + offset));
+    }
+    assert_eq!(queued.load(Ordering::SeqCst), CUSTOM_PRESENTATION_LIMIT);
+    assert_eq!(pricing_calls.load(Ordering::SeqCst), 0);
+
+    client.analytics().unwrap().prepare_presentations().unwrap();
+    assert!(read(1_799_999_999_000));
+}
+
+#[test]
+fn first_dashboard_read_returns_at_once_and_requested_groups_become_ready_from_staged_history() {
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([48; 16], 1),
+    )
+    .unwrap();
+    let client = store.client();
+    let _reports = report_support::start(client.clone());
+    staged_history(&client);
     let views = usage_view::Service::new(store::Service::new(client.clone()), None);
     prepared_support::publish(&client, &views);
     let service = usage_dashboard::Service::new(
@@ -487,4 +559,100 @@ async fn provider_limits_accompany_preparing_and_failed_accounting() {
     assert_eq!(status(&failed), "error");
     assert_eq!(quota_of(&failed), Some(carried.encode()));
     service.shutdown().await.unwrap();
+}
+
+#[test]
+fn publication_racing_commits_retries_later_instead_of_failing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ycoding_store::{
+        resources::{Kv, KvTable, UsageAnalyticsRequest, UsageAnalyticsRequestTable},
+        session::Document,
+    };
+
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([50; 16], 1),
+    )
+    .unwrap();
+    let client = store.client();
+    let _reports = report_support::start(client.clone());
+    let views = usage_view::Service::new(store::Service::new(client.clone()), None);
+    prepared_support::publish(&client, &views);
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = std::thread::spawn({
+        let client = client.clone();
+        let stop = stop.clone();
+        move || {
+            for id in 0_i64.. {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                client
+                    .submit(move |tx| {
+                        KvTable::put(
+                            tx,
+                            &Kv {
+                                key: "synthetic-unrelated-commit".into(),
+                                value: Document::new(parse_json(&id.to_string()).unwrap())?,
+                                time_created: id,
+                                time_updated: id,
+                            },
+                        )
+                    })
+                    .unwrap()
+                    .wait()
+                    .unwrap();
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut failure = None;
+    let mut id = 0;
+    while failure.is_none() && Instant::now() < deadline {
+        id += 1;
+        client
+            .submit(move |tx| {
+                tx.put::<UsageAnalyticsRequestTable>(&UsageAnalyticsRequest {
+                    id: format!("prq_racing_{}", id % 4).into(),
+                    session_id: "ses_staged".into(),
+                    project_id: "prj_staged".into(),
+                    directory: "/synthetic/staged".into(),
+                    workspace_id: None,
+                    session_updated: 1_800_000_000_000,
+                    agent: "build".into(),
+                    source: "step".into(),
+                    model: Document::new(
+                        parse_json(r#"{"providerID":"fixture","id":"staged"}"#).unwrap(),
+                    )?,
+                    usage_anchor: None,
+                    task_path: Document::new(parse_json("[]").unwrap())?,
+                    request: 1,
+                    attempts: 2,
+                    continuation: "full".into(),
+                    invalidation: "first-request".into(),
+                    prompt_cache_key: "stagekey".into(),
+                    usage_reported: Some(1),
+                    cache_read_reported: Some(1),
+                    tokens: Document::new(
+                        parse_json(
+                            r#"{"input":5,"output":2,"reasoning":0,"cache":{"read":3,"write":0}}"#,
+                        )
+                        .unwrap(),
+                    )?,
+                    cost: Some(0.25),
+                    timing: None,
+                    time_created: 1_799_999_999_000 + id,
+                    outcome: Some("completed".into()),
+                })
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        failure = views.publish().err();
+    }
+    stop.store(true, Ordering::Release);
+    writer.join().unwrap();
+    assert!(failure.is_none(), "{failure:?}");
+    prepared_support::publish(&client, &views);
 }

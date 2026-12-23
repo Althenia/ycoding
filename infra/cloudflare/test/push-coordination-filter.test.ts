@@ -66,7 +66,7 @@ async function vapidKeys() {
 
 function memoryStore(rows: readonly PushSubscription[]): PushStore {
   return { list: async () => rows, upsert: async () => true, renew: async () => "missing", remove: async () => undefined,
-    claimTest: async () => ({ status: "missing" }), recordFailure: async () => undefined, recordSuccess: async () => undefined }
+    claimTest: async () => ({ status: "missing" }), recordFailure: async () => undefined, describe: async () => [], recordSuccess: async () => undefined }
 }
 
 test("push delivery interprets persisted coordinator filters as verified Master Session attribution only", async () => {

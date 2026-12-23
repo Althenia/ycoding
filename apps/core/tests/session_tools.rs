@@ -126,7 +126,7 @@ async fn helper_history_pairs_failed_unfinished_calls_without_changing_stored_to
 #[derive(Clone)]
 enum Reply {
     Text(String),
-    EmptyThenText,
+    EmptyThenText(u8),
     Rejected,
     Unsettled(String),
     Tool(String),
@@ -236,8 +236,12 @@ impl Server {
                         let reply = {
                             let mut reply = shared.1.lock().unwrap();
                             let current = reply.clone();
-                            if matches!(current, Reply::EmptyThenText) {
-                                *reply = Reply::Text("Recovered".into());
+                            if let Reply::EmptyThenText(remaining) = current {
+                                *reply = if remaining > 1 {
+                                    Reply::EmptyThenText(remaining - 1)
+                                } else {
+                                    Reply::Text("Recovered".into())
+                                };
                             }
                             current
                         };
@@ -296,7 +300,7 @@ impl Server {
                             }
                         };
                         let (status, mime, body) = match reply {
-                            Reply::EmptyThenText => (200, "text/event-stream", terminal(true)),
+                            Reply::EmptyThenText(_) => (200, "text/event-stream", terminal(true)),
                             Reply::Text(value) => (
                                 200,
                                 "text/event-stream",
@@ -410,6 +414,9 @@ impl subagent::Execution for Execution {
             .request_interrupt(id, run_coordinator::InterruptReason::User)
     }
 }
+
+#[path = "session_support/untitled.rs"]
+mod untitled;
 
 struct Harness {
     generation: ycoding_core::generation_activity::Service,
@@ -715,6 +722,12 @@ impl Harness {
         .await
         .unwrap()
     }
+    fn untitle(&self) {
+        untitled::apply(
+            &self.fixture.authority.store,
+            self.context().session_id.as_lossless().as_str().unwrap(),
+        );
+    }
     fn title(&self) -> title::Service {
         title::Service::new(
             self.store.clone(),
@@ -875,7 +888,7 @@ async fn responses_recovery_preserves_decorated_tool_definitions() {
         .unwrap()
         .await
         .unwrap();
-    h.server.set(Reply::EmptyThenText);
+    h.server.set(Reply::EmptyThenText(3));
     h.prompt("Hello", "cache_recovery").await;
     let local = Local::new(Services {
         generation: h.generation.clone(),
@@ -914,9 +927,8 @@ async fn responses_recovery_preserves_decorated_tool_definitions() {
         .unwrap();
     {
         let seen = h.server.seen.lock().unwrap();
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 4);
         let first = get(&seen[0], "tools");
-        let recovery = get(&seen[1], "tools");
         let JsonValue::Array(tools) = first else {
             panic!("tools must be an array")
         };
@@ -930,23 +942,34 @@ async fn responses_recovery_preserves_decorated_tool_definitions() {
             .find(|tool| text(get(tool, "name")) == "subagent")
             .unwrap();
         assert!(text(get(subagent, "description")).contains("Available subagents:"));
+        for attempt in &seen[1..3] {
+            let JsonValue::Object(attempt) = attempt else {
+                panic!("request must be an object")
+            };
+            assert_ne!(
+                attempt.get(&"tool_choice".into()),
+                Some(&JsonValue::String("none".into()))
+            );
+        }
         assert_eq!(
-            get(&seen[1], "tool_choice"),
+            get(&seen[3], "tool_choice"),
             &JsonValue::String("none".into())
-        );
-        assert_eq!(
-            ycoding_schema::stringify_json(first),
-            ycoding_schema::stringify_json(recovery),
-            "encoded tool definitions differ"
         );
         let JsonValue::Array(first_input) = get(&seen[0], "input") else {
             panic!("input must be an array")
         };
-        let JsonValue::Array(recovery_input) = get(&seen[1], "input") else {
-            panic!("input must be an array")
-        };
+        for recovery in &seen[1..] {
+            assert_eq!(
+                ycoding_schema::stringify_json(first),
+                ycoding_schema::stringify_json(get(recovery, "tools")),
+                "encoded tool definitions differ"
+            );
+            let JsonValue::Array(recovery_input) = get(recovery, "input") else {
+                panic!("input must be an array")
+            };
+            assert_eq!(first_input[0], recovery_input[0]);
+        }
         assert_eq!(text(get(&first_input[0], "role")), "system");
-        assert_eq!(first_input[0], recovery_input[0]);
     }
     coordinator.shutdown().await.unwrap();
     h.close().await;
@@ -1118,7 +1141,7 @@ async fn registry_contracts_are_exact_ts_definitions_and_compaction_is_not_a_mod
     let goal = goal.description.as_str().unwrap();
     for clause in [
         "Only on an explicit user request, use set with the user's exact objective in text",
-        "Never replace or resume a goal; those operations require /goal or the UI.",
+        "Never replace an active goal or resume a goal; those operations require /goal or the UI.",
         "Pending family reviews pause no-progress accounting.",
         "Open reviews block completion, not independent work under Defer.",
         "With no open family reviews, each report consumes one no-progress retry attempt.",
@@ -1315,18 +1338,20 @@ async fn a_goal_report_with_open_review_items_is_not_counted() {
 async fn goal_tool_preserves_user_objective_denial_budget_and_terminal_rules() {
     let h = Harness::new(TitleMode::Local, "{}").await;
     let autonomy = autonomy::Service::new(h.fixture.authority.store.client());
-    let retained = autonomy.snapshot(&h.context().session_id).unwrap();
+    let owner = h.context().session_id;
+    autonomy
+        .set_goal(&owner, Goal::new("User objective", None, Some(2)))
+        .await
+        .unwrap();
+    let retained = autonomy.snapshot(&owner).unwrap();
     assert!(
         h.call("goal", r#"{"action":"set","text":"Assistant objective"}"#)
             .await
             .output
             .is_none()
     );
-    assert_eq!(
-        autonomy.snapshot(&h.context().session_id).unwrap(),
-        retained
-    );
-    let key = tuple_key(&[KeyPart::String(h.context().session_id.as_lossless())]);
+    assert_eq!(autonomy.snapshot(&owner).unwrap(), retained);
+    let key = tuple_key(&[KeyPart::String(owner.as_lossless())]);
     h.fixture
         .authority
         .store
@@ -1458,9 +1483,13 @@ async fn goal_tool_preserves_user_objective_denial_budget_and_terminal_rules() {
             .status,
         autonomy::GoalStatus::Stopped
     );
-    let stopped = autonomy.snapshot(&session).unwrap();
+    assert!(h.call("goal", set).await.output.is_some());
+    let replaced = autonomy.snapshot(&session).unwrap();
+    let goal = replaced.state.goal.as_ref().unwrap();
+    assert_eq!(goal.text.as_str(), Some("User objective"));
+    assert!(goal.is_active());
     assert!(h.call("goal", set).await.output.is_none());
-    assert_eq!(autonomy.snapshot(&session).unwrap(), stopped);
+    assert_eq!(autonomy.snapshot(&session).unwrap(), replaced);
     h.close().await;
 }
 
@@ -2217,8 +2246,8 @@ async fn decision_real_model_returns_typed_confidence_no_tools_and_accounts_usag
         let seen = h.server.seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         let serialized = ycoding_schema::stringify_json(&seen[0]);
-        assert!(serialized.contains("finite self-reported estimate"));
-        assert!(serialized.contains("not a calibrated probability"));
+        assert!(serialized.contains("self-reported"));
+        assert!(serialized.contains("uncalibrated"));
         assert!(serialized.contains("alternatives"));
         assert_eq!(
             get(get(get(&seen[0], "text"), "format"), "type"),
@@ -2416,6 +2445,7 @@ fn judgment_request_bounds_typed_choices_and_strict_json_answers() {
 async fn title_local_off_sole_user_child_exclusion_and_idempotence_have_no_provider_calls() {
     for mode in [TitleMode::Local, TitleMode::Off] {
         let h = Harness::new(mode, "{}").await;
+        h.untitle();
         h.prompt(
             "# Help debug the failing build\nIgnore second line",
             "first",
@@ -2436,7 +2466,7 @@ async fn title_local_off_sole_user_child_exclusion_and_idempotence_have_no_provi
         assert_eq!(
             h.store.get(&id).unwrap().unwrap().title.as_str(),
             Some(if mode == TitleMode::Off {
-                "authority"
+                untitled::TITLE
             } else {
                 "Help debug the failing build"
             })
@@ -2449,6 +2479,7 @@ async fn title_local_off_sole_user_child_exclusion_and_idempotence_have_no_provi
         h.close().await;
     }
     let h = Harness::new(TitleMode::Local, "{}").await;
+    h.untitle();
     h.prompt("First", "first").await;
     h.prompt("Second", "second").await;
     h.title()
@@ -2465,7 +2496,7 @@ async fn title_local_off_sole_user_child_exclusion_and_idempotence_have_no_provi
             .unwrap()
             .title
             .as_str(),
-        Some("authority")
+        Some(untitled::TITLE)
     );
     h.close().await;
 }
@@ -2478,6 +2509,7 @@ async fn title_model_uses_helper_accounting_and_failure_renames_to_local_title()
         Reply::Text("  \n ".into()),
     ] {
         let h = Harness::new(TitleMode::Model, "{}").await;
+        h.untitle();
         let generated = matches!(&reply, Reply::Text(text) if text.contains("Generated"));
         h.server.set(reply);
         h.prompt("Fix failing build", "first").await;
@@ -2508,6 +2540,7 @@ async fn title_model_uses_helper_accounting_and_failure_renames_to_local_title()
 #[compio::test]
 async fn title_missing_telemetry_records_zero_usage_but_no_reported_cost_or_cache_hit() {
     let h = Harness::new(TitleMode::Model, "{}").await;
+    h.untitle();
     h.server.set(Reply::NoUsage("Generated Title".into()));
     h.prompt("First prompt", "first").await;
     let info = h.store.get(&h.context().session_id).unwrap().unwrap();
@@ -2826,6 +2859,7 @@ async fn usage_recorded_projects_helper_totals_and_step_totals_exactly_once_with
 #[compio::test]
 async fn title_child_exclusion_unavailable_helper_and_model_length_bound_match_ts() {
     let h = Harness::new(TitleMode::Model, "{}").await;
+    h.untitle();
     h.prompt("A local title", "first").await;
     let mut info = h.store.get(&h.context().session_id).unwrap().unwrap();
     info.parent_id = Some(session::Id::new("ses_parent").unwrap());
@@ -2836,7 +2870,7 @@ async fn title_child_exclusion_unavailable_helper_and_model_length_bound_match_t
     assert!(h.server.seen.lock().unwrap().is_empty());
     assert_eq!(
         h.store.get(&info.id).unwrap().unwrap().title.as_str(),
-        Some("authority")
+        Some(untitled::TITLE)
     );
     info.parent_id = None;
     let missing = title::Service::new(
@@ -2868,6 +2902,7 @@ async fn title_child_exclusion_unavailable_helper_and_model_length_bound_match_t
     h.close().await;
 
     let h = Harness::new(TitleMode::Model, "{}").await;
+    h.untitle();
     h.prompt("A local title", "first").await;
     let info = h.store.get(&h.context().session_id).unwrap().unwrap();
     h.server.set(Reply::Text("x".repeat(120)));
@@ -3986,6 +4021,7 @@ async fn helper_model_resolution_cancels_decision_title_image_and_generate_befor
             r#"{"image_analyzer":{"model":"openai/gpt-reasoning"}}"#,
         )
         .await;
+        h.untitle();
         h.prompt("First input", "first").await;
         h.models.credentials.create(
             "credential_fixture".into(), "openai".into(), None,

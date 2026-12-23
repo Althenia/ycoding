@@ -365,9 +365,14 @@ fn observer_overload_signals_a_gap_and_the_log_recovers_the_acknowledged_suffix(
         .wait()
         .unwrap();
     waiting.recv_timeout(Duration::from_secs(2)).unwrap();
-    for index in 1..=260 {
+    for batch in 0..42 {
         store
-            .submit(move |tx| session::append(tx, &event(&format!("evt_{index}")), None))
+            .submit(move |tx| {
+                for index in batch * 100 + 1..=batch * 100 + 100 {
+                    session::append(tx, &event(&format!("evt_{index}")), None)?;
+                }
+                Ok(())
+            })
             .unwrap()
             .wait()
             .unwrap();
@@ -378,9 +383,9 @@ fn observer_overload_signals_a_gap_and_the_log_recovers_the_acknowledged_suffix(
     let snapshot = store.snapshot().unwrap();
     assert_eq!(
         session::latest_sequence(&snapshot, &"session".into()).unwrap(),
-        260
+        4200
     );
-    for index in 1..=260 {
+    for index in 1..=4200 {
         let key = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(
             &format!("evt_{index}").into(),
         )]);
@@ -394,6 +399,53 @@ fn observer_overload_signals_a_gap_and_the_log_recovers_the_acknowledged_suffix(
         );
     }
     drop(snapshot);
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn a_burst_of_small_commits_behind_a_busy_observer_is_delivered_without_a_gap() {
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        ycoding_store::Metadata::new([6; 16], 1),
+    )
+    .unwrap();
+    let (entered, waiting) = mpsc::sync_channel(1);
+    let (release, held) = mpsc::sync_channel::<()>(1);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let delivered = seen.clone();
+    let _observation = store
+        .observe_event_batches(
+            move |batch| {
+                if batch[0].seq == 0 {
+                    entered.send(()).unwrap();
+                    held.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                delivered
+                    .lock()
+                    .unwrap()
+                    .extend(batch.iter().map(|event| event.seq));
+                true
+            },
+            || panic!("unexpected gap"),
+        )
+        .unwrap();
+    store
+        .submit(|tx| session::append(tx, &event("zero"), None))
+        .unwrap()
+        .wait()
+        .unwrap();
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    for index in 1..=600 {
+        store
+            .submit(move |tx| session::append(tx, &event(&format!("evt_{index}")), None))
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    release.send(()).unwrap();
+    assert!(store.drain_observers(Duration::from_secs(5)));
+    assert_eq!(*seen.lock().unwrap(), (0..=600).collect::<Vec<_>>());
     store.shutdown().unwrap();
 }
 

@@ -1511,6 +1511,15 @@ form .request__actions .button--secondary {
   text-align: start;
 }
 
+.sessions-table__identity {
+  display: block;
+  overflow: hidden;
+  color: var(--yc-ink-secondary);
+  font-size: var(--yc-size-2xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .sessions-table__name {
   overflow: hidden;
   min-inline-size: 0;

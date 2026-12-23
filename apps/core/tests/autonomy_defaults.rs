@@ -10,7 +10,9 @@ use std::{
 use ycoding_core::resources::config::{
     Configuration, LoadOptions, Mutation, MutationPolicy, Roots, Scope,
 };
-use ycoding_core::session::autonomy::{DecisionMode, Defaults, DefaultsChange, Refusal};
+use ycoding_core::session::autonomy::{
+    DecisionMode, Defaults, DefaultsChange, ExecutionMode, Refusal,
+};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -85,6 +87,7 @@ fn change(
         permissions,
         guardrails,
         answers,
+        execution: None,
     }
 }
 
@@ -199,4 +202,27 @@ fn approve_for_me_defaults_round_trip_and_produce_initial_decisions() {
     let text = fixture.read(GLOBAL);
     assert!(text.contains("\"approve_for_me\""), "{text}");
     assert!(saved.initial_decisions().is_some());
+}
+
+#[test]
+fn a_full_access_default_is_saved_read_back_and_removed_when_sandboxed_again() {
+    let fixture = Fixture::new();
+    let config = fixture.config(None);
+    let execution = |mode| DefaultsChange {
+        execution: Some(mode),
+        ..DefaultsChange::default()
+    };
+    let saved = config
+        .write_autonomy_defaults(execution(ExecutionMode::FullAccess))
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.execution, ExecutionMode::FullAccess);
+    assert_eq!(fixture.config(None).autonomy_defaults().unwrap(), saved);
+    assert!(fixture.read(GLOBAL).contains("\"full_access\""));
+    let reset = config
+        .write_autonomy_defaults(execution(ExecutionMode::Sandboxed))
+        .unwrap()
+        .unwrap();
+    assert_eq!(reset, Defaults::default());
+    assert!(!fixture.read(GLOBAL).contains("execution"));
 }

@@ -421,9 +421,71 @@ impl Attention {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct App {
+    pub automatic_updates: bool,
+    pub connection_details: bool,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            automatic_updates: true,
+            connection_details: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("The app setting could not be saved, so it was not changed.")]
+pub struct AppSaveError;
+
+impl App {
+    pub fn load(path: &Path) -> Result<Self, &'static str> {
+        const UNREADABLE: &str = "Saved app settings could not be read. The defaults are shown.";
+        match read_bounded(path).map_err(|()| UNREADABLE)? {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| UNREADABLE),
+            None => Ok(Self::default()),
+        }
+    }
+
+    pub fn save(self, path: &Path) -> Result<(), AppSaveError> {
+        Self::load(path).map_err(|_| AppSaveError)?;
+        let mut bytes = serde_json::to_vec(&self).map_err(|_| AppSaveError)?;
+        bytes.push(b'\n');
+        write_atomic(path, &bytes, "app-preferences").map_err(|()| AppSaveError)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_settings_default_survive_a_reload_and_never_overwrite_a_damaged_file() {
+        let mut nonce = [0u8; 16];
+        SystemRandom::new().fill(&mut nonce).unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "ycoding-app-settings-test-{:032x}",
+            u128::from_ne_bytes(nonce)
+        ));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("app.json");
+        let defaults = App::load(&path).unwrap();
+        assert!(defaults.automatic_updates && !defaults.connection_details);
+        let changed = App {
+            automatic_updates: false,
+            connection_details: true,
+        };
+        changed.save(&path).unwrap();
+        assert_eq!(App::load(&path), Ok(changed));
+        fs::write(&path, b"{").unwrap();
+        assert!(App::load(&path).is_err());
+        assert_eq!(defaults.save(&path), Err(AppSaveError));
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        fs::remove_dir_all(&directory).unwrap();
+    }
 
     #[test]
     fn recent_model_preferences_restore_usage_and_isolate_backends() {

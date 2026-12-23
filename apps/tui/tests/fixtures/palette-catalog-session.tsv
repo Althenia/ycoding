@@ -34,6 +34,8 @@ Session	Open editor		⌃x e	/editor
 Session	Open BTW side chat			/btw
 Session	Suggest next message			/suggest
 Session	Generate prompt	Draft a prompt from a rough intent		/prompt
+Session	Running tasks			/running
+Session	Team and processes			/processes
 Session	Shell output			/shells
 Session	Captured changes			
 Session	Retry captured changes			
@@ -94,3 +96,7 @@ Services	Dots connection			/dots
 Dots	Dot threads		⌃x k	/dot-threads /dots-threads /dot
 Machine	Keep machine awake		● off · lid not provided	/keep-awake
 Remote	Remote connection		● off	
+Setup	Meeting defaults			
+Setup	Machine & pairing			
+Setup	Privacy & permissions			
+Setup	Start YCoding			

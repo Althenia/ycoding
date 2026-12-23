@@ -62,7 +62,7 @@ test("Compare revisions (#97) switches Captured/Working/Branch with keyboard, to
 
       await page.evaluate(`(() => { const tab = document.querySelector('.diff-compare [role="tab"][data-revision="working"]'); tab.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })); })()`)
       await waitFor(page, `document.querySelector('.diff-compare [role="tab"][data-revision="branch"][aria-selected="true"]') !== null`)
-      expect(await page.evaluate(`document.querySelector('.diff-compare').textContent.includes('local client')`)).toBe(true)
+      expect(await page.evaluate(`document.querySelector('.diff-compare').textContent.includes('Branch diff not read.')`)).toBe(true)
       expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
     } finally {
       await page.close()
@@ -70,13 +70,13 @@ test("Compare revisions (#97) switches Captured/Working/Branch with keyboard, to
   }
 }, 60_000)
 
-test("Restore changes (#98) enforces unavailable safety, stages boundary, clears on Escape/Cancel, commits once, handles unknown without replay, and Redo", async () => {
+test("Restore changes (#98) refuses while unavailable, confirms before Undo, sends it once, offers Redo, and does not replay an unknown outcome", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/changes-diff-fixture.html?restore=unavailable`)
     await waitFor(page, `document.querySelector('.changes-restore') !== null`)
     expect(await page.evaluate(`document.querySelector('[data-action="review-restore"]').disabled`)).toBe(true)
-    expect(await page.evaluate(`document.querySelector('.changes-restore').textContent.includes('local client')`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.changes-restore').textContent.includes('Reconnect to the device')`)).toBe(true)
 
     await page.evaluate(`window.__setRestoreMode('ok')`)
     await waitFor(page, `!document.querySelector('[data-action="review-restore"]').disabled`)
@@ -85,16 +85,17 @@ test("Restore changes (#98) enforces unavailable safety, stages boundary, clears
     expect(await page.evaluate(`document.querySelector('dialog[open]').textContent.includes('VoicePreview.tsx') && document.querySelector('dialog[open]').textContent.includes('meeting.css')`)).toBe(true)
     await page.evaluate(`document.querySelector('dialog[open] [data-action="cancel-restore"]').click()`)
     await waitFor(page, `document.querySelector('dialog[open]') === null`)
-    expect(await page.evaluate(`window.__diffLog.some(e => e.event === 'clear')`)).toBe(true)
+    expect(await page.evaluate(`window.__diffLog.filter(e => e.event === 'undo' || e.event === 'redo').length`)).toBe(0)
 
     await page.evaluate(`document.querySelector('[data-action="review-restore"]').click()`)
     await waitFor(page, `document.querySelector('dialog[open] [data-action="confirm-restore"]') !== null`)
     await page.evaluate(`(() => { const btn = document.querySelector('dialog[open] [data-action="confirm-restore"]'); btn.click(); btn.click(); })()`)
-    await waitFor(page, `document.querySelector('[data-action="redo-restore"]') !== null`)
-    expect(await page.evaluate(`window.__diffLog.filter(e => e.event === 'commit').length`)).toBe(1)
+    await waitFor(page, `document.querySelector('[data-action="redo-restore"]') !== null && !document.querySelector('[data-action="redo-restore"]').disabled`)
+    expect(await page.evaluate(`window.__diffLog.filter(e => e.event === 'undo').length`)).toBe(1)
 
     await page.evaluate(`document.querySelector('[data-action="redo-restore"]').click()`)
-    await waitFor(page, `window.__diffLog.some(e => e.event === 'redo')`)
+    await waitFor(page, `document.querySelector('[data-action="review-restore"]') !== null && !document.querySelector('[data-action="review-restore"]').disabled`)
+    expect(await page.evaluate(`window.__diffLog.filter(e => e.event === 'redo').length`)).toBe(1)
 
     await page.evaluate(`window.__setRestoreMode('unknown')`)
     await page.evaluate(`document.querySelector('[data-action="review-restore"]').click()`)
@@ -102,7 +103,7 @@ test("Restore changes (#98) enforces unavailable safety, stages boundary, clears
     await page.evaluate(`document.querySelector('dialog[open] [data-action="confirm-restore"]').click()`)
     await waitFor(page, `document.querySelector('.changes-restore [role="alert"]')?.textContent.includes('Outcome unknown') === true`)
     await Bun.sleep(150)
-    expect(await page.evaluate(`window.__diffLog.filter(e => e.event === 'commit').length`)).toBe(2)
+    expect(await page.evaluate(`window.__diffLog.filter(e => e.event === 'undo').length`)).toBe(2)
   } finally {
     await page.close()
   }
@@ -142,12 +143,12 @@ test("revoking restore availability before confirmation or during commit never d
     await page.evaluate(`document.querySelector('[data-action="review-restore"]').click()`)
     await waitFor(page, `document.querySelector('dialog[open]') !== null`)
     await page.evaluate(`window.__setRestoreMode('unavailable'); document.querySelector('[data-action="confirm-restore"]')?.click()`)
-    expect(await page.evaluate(`window.__diffLog.filter(e => e.event === 'commit').length`)).toBe(0)
+    expect(await page.evaluate(`window.__diffLog.filter(e => e.event === 'undo').length`)).toBe(0)
     await page.evaluate(`window.__setRestoreMode('ok'); document.querySelector('[data-action="review-restore"]').click()`)
     await waitFor(page, `document.querySelector('dialog[open]') !== null`)
     await page.evaluate(`document.querySelector('[data-action="confirm-restore"]').click(); document.querySelector('[data-action="cancel-restore"]')?.click()`)
     await waitFor(page, `document.querySelector('[data-action="redo-restore"]') !== null`)
-    expect(await page.evaluate(`window.__diffLog.filter(e => e.event === 'commit' || e.event === 'clear').map(e => e.event)`)).toEqual(["commit"])
+    expect(await page.evaluate(`window.__diffLog.filter(e => e.event === 'undo').map(e => e.event)`)).toEqual(["undo"])
     await page.evaluate(`window.__setRestoreMode('unavailable'); document.querySelector('[data-action="redo-restore"]')?.click()`)
     expect(await page.evaluate(`window.__diffLog.filter(e => e.event === 'redo').length`)).toBe(0)
   } finally {

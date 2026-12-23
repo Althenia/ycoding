@@ -733,3 +733,97 @@ fn anchor_store_reset_clears_display_even_when_sibling_display_is_saved() {
         "a newly seen display still inherits a saved anchor until reset"
     );
 }
+
+#[test]
+fn the_pill_position_survives_a_restart_until_recentered() {
+    let directory = std::env::temp_dir().join(format!("ycoding-pill-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("live-control.json");
+    assert_eq!(AnchorStore::load(&path).position_label(), "Top center");
+
+    let mut anchors = AnchorStore::default();
+    anchors.set("display-1", PillAnchor { x: 0.25, y: 0.5 });
+    anchors.save(&path).unwrap();
+    let mut restored = AnchorStore::load(&path);
+    assert_eq!(restored.position_label(), "Custom position");
+    assert_eq!(
+        restored.get("display-gone"),
+        Some(PillAnchor { x: 0.25, y: 0.5 })
+    );
+
+    restored.recenter();
+    restored.save(&path).unwrap();
+    assert_eq!(AnchorStore::load(&path).position_label(), "Top center");
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn screen_highlights_default_on_and_stay_off_across_a_restart() {
+    let directory = std::env::temp_dir().join(format!("ycoding-marks-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join("live-control.json");
+    let mut stored = AnchorStore::load(&path);
+    assert!(stored.highlights());
+    stored.set_highlights(false);
+    stored.recenter();
+    stored.save(&path).unwrap();
+    assert!(!AnchorStore::load(&path).highlights());
+    stored.set_highlights(true);
+    stored.save(&path).unwrap();
+    assert!(AnchorStore::load(&path).highlights());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn an_older_helper_is_reported_and_a_current_one_receives_on_and_off() {
+    let directory = std::env::temp_dir().join(format!("ycoding-helper-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let domain = directory
+        .join("helper.plist")
+        .to_string_lossy()
+        .into_owned();
+    let helper = HighlightHelper(domain.clone());
+    let read = |domain: &str| {
+        std::process::Command::new("/usr/bin/defaults")
+            .args(["read", domain, "ScreenHighlights"])
+            .output()
+            .unwrap()
+            .stdout
+    };
+    assert!(!helper.supports());
+    assert!(helper.apply(false));
+    assert!(read(&domain).starts_with(b"0"));
+    assert!(helper.apply(true));
+    assert!(read(&domain).starts_with(b"1"));
+    assert!(
+        std::process::Command::new("/usr/bin/defaults")
+            .args([
+                "write",
+                &domain,
+                "ScreenHighlightsSupported",
+                "-bool",
+                "true"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(helper.supports());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn a_pill_left_on_a_disappeared_display_lands_inside_a_remaining_one() {
+    let mut anchors = AnchorStore::default();
+    anchors.set("display-gone", PillAnchor { x: 1.0, y: 1.0 });
+    let anchor = anchors.get("display-remaining");
+    assert_eq!(anchor, Some(PillAnchor { x: 1.0, y: 1.0 }));
+    for viewport in [(1280.0, 720.0), (800.0, 600.0)] {
+        for open in [false, true] {
+            let (width, height) = PillGeometry::size_v3(open, viewport.0);
+            let (left, top) = PillGeometry::top_left_v3(anchor, viewport, open, false);
+            assert!(left >= 0.0 && left + width <= viewport.0, "{left} {width}");
+            assert!(top >= 0.0 && top + height <= viewport.1, "{top} {height}");
+        }
+    }
+}

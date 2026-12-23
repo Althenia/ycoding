@@ -41,7 +41,7 @@ describe("remote Office presentation", () => {
     const page = await openRemote("view=chat&promptOutcome=unknown&inspectOffice=1")
     try {
       await page.evaluate(`document.querySelector('.fixture__banner').style.display='none';document.querySelector('.fixture__controls').style.display='none'`)
-      expect(await until(page, `document.querySelector('.composer__input')!==null && document.querySelector('button[aria-label="Send prompt"]')!==null`)).toBe(true)
+      expect(await until(page, `document.querySelector('.composer__input')!==null`)).toBe(true)
       await page.evaluate(`(() => {const field=document.querySelector('.composer__input');field.value='Check Office navigation';field.dispatchEvent(new InputEvent('input',{bubbles:true}));document.querySelector('button[aria-label="Send prompt"]').click()})()`)
       expect(await until(page, `document.querySelector('.workspace__scroll > .notice-strip--warning')!==null`)).toBe(true)
       await choosePresentation(page, "Office")

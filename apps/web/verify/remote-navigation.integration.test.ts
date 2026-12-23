@@ -27,13 +27,13 @@ beforeAll(async () => {
   for (let attempt = 0; attempt < 80 && !(await ready()); attempt += 1) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start the remote fixture server")
   browser = await launchBrowser(browserPath, 1440, 900)
-})
+}, 60_000)
 
 afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
-})
+}, 30_000)
 
 describe("remote navigation", () => {
   test("keeps repository filtering in Sessions content beside the shared Sessions sheet", async () => {
@@ -255,26 +255,30 @@ describe("remote navigation", () => {
     try {
       for (const [width, height] of [[1440, 900], [390, 844]] as const) {
         await page.setViewport(width, height)
+        if (width === 390) await page.evaluate(`localStorage.clear()`)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?theme=dark`)
         await until(page, `typeof window.remoteStatus === "function" && document.querySelector(".composer") !== null && document.querySelector(".top-bar__switcher") !== null`)
-        expect(await page.evaluate(`document.querySelector(".yc-notification-center__badge") === null`)).toBe(true)
+        await until(page, `document.querySelector(".yc-notification-center__trigger").getAttribute("aria-label") === "Notifications, 3 unread"`)
         await page.evaluate(`window.remoteStatus([], ["ses_archived"])`)
-        await until(page, `document.querySelector(".yc-notification-center__badge") !== null`)
+        await until(page, `document.querySelector(".yc-notification-center__trigger").getAttribute("aria-label") === "Notifications, 5 unread"`)
         await page.evaluate(`document.querySelector(".yc-notification-center__trigger").click()`)
         await until(page, `document.querySelector(".yc-notification-panel") !== null`)
         const report = await page.evaluate(`(() => {
           const panel = document.querySelector(".yc-notification-panel").getBoundingClientRect()
           return {
-            titles: [...document.querySelectorAll(".yc-notification__open strong")].map((title) => title.textContent.trim()),
-            details: [...document.querySelectorAll(".yc-notification__open span")].map((detail) => detail.textContent.trim()),
+            rows: [...document.querySelectorAll(".yc-notification")].map((row) => [row.dataset.alertSource, row.querySelector(".yc-notification__open strong").textContent.trim(), row.querySelector(".yc-notification__open > span").textContent.trim()].join(" | ")).sort(),
             badge: document.querySelector(".yc-notification-center__badge") !== null,
             expanded: document.querySelector(".yc-notification-center__trigger").getAttribute("aria-expanded"),
             inViewport: panel.left >= 0 && panel.right <= innerWidth && panel.top >= 0,
           }
-        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, titles: (decodeArray(decodeString))(record["titles"]), details: (decodeArray(decodeString))(record["details"]), badge: (decodeBoolean)(record["badge"]), expanded: (decodeNullable(decodeString))(record["expanded"]), inViewport: (decodeBoolean)(record["inViewport"]) } })
-        expect(report.titles).toEqual(["Work finished", "Needs your attention"])
-        expect(report.details).toContain("Stream remote output safely")
-        expect(report.details).toContain("Archived: release notes")
+        })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, rows: (decodeArray(decodeString))(record["rows"]), badge: (decodeBoolean)(record["badge"]), expanded: (decodeNullable(decodeString))(record["expanded"]), inViewport: (decodeBoolean)(record["inViewport"]) } })
+        expect(report.rows).toEqual([
+          "notice | Needs your attention | Archived: release notes",
+          "notice | Work finished | Stream remote output safely",
+          "request | Needs your attention | Questions",
+          "request | Needs your attention | rm -rf build · build",
+          "request | Needs your attention | shell · bun test *",
+        ])
         expect(report.badge).toBe(true)
         expect(report.expanded).toBe("true")
         expect(report.inViewport).toBe(true)
@@ -319,7 +323,7 @@ describe("remote navigation", () => {
               provenanceText: [...document.querySelectorAll(".usage-provider")].some((card) => /source:|stability:/i.test(card.innerText)),
             }
           })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, heading: (decodeString)(record["heading"]), providers: (decodeArray(decodeString))(record["providers"]), openRouter: (decodeString)(record["openRouter"]), claude: (decodeString)(record["claude"]), activeNav: (decodeArray(decodeString))(record["activeNav"]), placeholders: (decodeArray(decodeString))(record["placeholders"]), overflow: (decodeBoolean)(record["overflow"]), operations: (decodeDictionary(decodeNumber))(record["operations"]), distribution: (decodeArray(decodeString))(record["distribution"]), provenanceText: (decodeBoolean)(record["provenanceText"]) } })
-          expect(report.heading).toBe("Usage")
+          expect(report.heading).toBe("Usage overview")
           expect(report.providers).toEqual(["Codex", "OpenRouter", "Claude"])
           expect(report.openRouter).toContain("Balance")
           expect(report.openRouter).toContain("$38.42")

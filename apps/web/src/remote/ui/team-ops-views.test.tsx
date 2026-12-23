@@ -746,3 +746,14 @@ test("TeamOpsWorkspace subagents mode does not show loading/error and empty stat
     expect(html).not.toContain("No tasks match these filters.")
   }
 })
+
+test("Agent detail says Starting and holds Restart while the restart is in flight", () => {
+  const html = renderToString(() => (
+    <AgentDetailView task={{ ...tasks[0]!, state: "cancelled" }} rootID="ses_root" linkedShells={[]} projects={projects} machines={machines} now={() => 10_000}
+      canMessage={false} canResume restarting onBack={() => {}} onOpenSession={() => {}} onSelectShell={() => {}} onStop={async () => ({ status: "ok" })}
+      onRestart={async () => ({ status: "ok" })} onRemove={() => {}} />
+  ))
+  const button = html.match(/<button[^>]*aria-busy="true"[^>]*>.*?<\/button>/)?.[0] ?? ""
+  expect(button).toContain("Starting…")
+  expect(button).toContain("disabled")
+})

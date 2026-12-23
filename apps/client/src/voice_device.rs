@@ -13,6 +13,8 @@ use ycoding_schema::voice::{FRAME_BYTES, FRAME_SAMPLES, VoiceCommand, VoiceEvent
 pub use ycoding_schema::voice::VoiceProvider as Provider;
 pub use ycoding_schema::voice::{VoiceOptions, VoicePersona};
 
+mod output;
+pub use output::{OutputDevice, output_devices, parse_outputs, prefer_output, preferred_output};
 mod cue;
 #[cfg(any(target_os = "macos", test))]
 mod envelope;
@@ -177,6 +179,13 @@ pub struct LiveCloud {
     pub session_id: String,
     pub provider: Provider,
     pub options: VoiceOptions,
+}
+
+pub fn output_device_name() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    return macos::output_device_name();
+    #[cfg(not(target_os = "macos"))]
+    None
 }
 
 pub struct LiveVoice {

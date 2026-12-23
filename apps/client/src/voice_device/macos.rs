@@ -5,7 +5,7 @@ use crate::Client;
 use async_channel::Receiver;
 use futures_util::{FutureExt, select_biased};
 use std::{
-    ffi::c_void,
+    ffi::{CStr, c_char, c_void},
     ptr::NonNull,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -31,6 +31,7 @@ impl Drop for Lease {
 unsafe extern "C" {
     fn arc4random_buf(buffer: *mut c_void, size: usize);
     fn yc_voice_permission() -> i32;
+    fn yc_voice_output_name(buffer: *mut c_char, size: u32) -> bool;
     fn yc_voice_request_permission();
     fn yc_voice_open() -> *mut c_void;
     fn yc_voice_open_live() -> *mut c_void;
@@ -286,4 +287,13 @@ async fn play(
             }
         }
     }
+}
+
+pub(super) fn output_device_name() -> Option<String> {
+    let mut buffer = [0 as c_char; 256];
+    if !unsafe { yc_voice_output_name(buffer.as_mut_ptr(), buffer.len() as u32) } {
+        return None;
+    }
+    let name = unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_string_lossy();
+    (!name.trim().is_empty()).then(|| name.into_owned())
 }

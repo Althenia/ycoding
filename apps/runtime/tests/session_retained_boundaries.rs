@@ -106,6 +106,7 @@ async fn v5_fork_and_revert_roundtrip_history_pruned_error() {
                 payload: v5::SessionRevertStageRequestPayload {
                     message_id: text(message),
                     files: Some(true),
+                    staged: None,
                 },
             },
         )
@@ -158,6 +159,7 @@ async fn v5_fork_and_revert_roundtrip_history_pruned_error() {
             payload: v5::SessionRevertStageRequestPayload {
                 message_id: message.clone(),
                 files: Some(true),
+                staged: None,
             },
         },
     )

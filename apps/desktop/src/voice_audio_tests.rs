@@ -1186,3 +1186,55 @@ fn runtime_route_does_not_reuse_a_legacy_global_cloud_opt_in() {
     assert!(restored.live_selection().is_none());
     assert_eq!(restored.persona, Persona::Coach);
 }
+
+#[test]
+fn a_chosen_output_survives_a_restart_and_a_gone_device_is_named() {
+    let fixture = Fixture::new();
+    let path = fixture.file();
+    let chosen = OutputChoice {
+        uid: "usb-1".into(),
+        name: "Desk speaker".into(),
+    };
+    Prefs {
+        output: Some(chosen.clone()),
+        ..Prefs::default()
+    }
+    .save(&path)
+    .unwrap();
+    assert_eq!(Prefs::load(&path).unwrap().output, Some(chosen.clone()));
+    let saved: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let released = [
+        "version",
+        "source",
+        "chat",
+        "locale",
+        "deviceVoice",
+        "geminiVoice",
+        "openaiVoice",
+        "persona",
+        "speed",
+        "cue",
+        "liveCloud",
+        "geminiProfile",
+        "openaiProfile",
+        "routeToken",
+    ];
+    assert!(
+        saved.keys().all(|key| released.contains(&key.as_str())),
+        "0.4.2 refuses the whole file on an unknown key: {:?}",
+        saved.keys().collect::<Vec<_>>()
+    );
+    Prefs::default().save(&path).unwrap();
+    assert_eq!(Prefs::load(&path).unwrap().output, None);
+    let present = [ycoding_client::voice_device::OutputDevice {
+        uid: "usb-1".into(),
+        name: "Desk speaker".into(),
+    }];
+    assert_eq!(missing_output_note(Some(&chosen), &present), None);
+    assert_eq!(missing_output_note(None, &[]), None);
+    assert_eq!(
+        missing_output_note(Some(&chosen), &[]).as_deref(),
+        Some("Desk speaker is not connected. Using System default.")
+    );
+}

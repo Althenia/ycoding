@@ -124,7 +124,7 @@ test("new chat retains its draft across navigation and preserves it when choosin
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&noSelection=1`)
     await wait(page, `document.querySelector('.new-session-composer textarea') !== null`)
-    expect(await page.evaluate(`document.querySelectorAll('.new-session-composer > p').length`)).toBe(1)
+    expect(await page.evaluate(`document.querySelectorAll('.new-session-composer .landing__dock > p').length`)).toBe(1)
     expect(await page.evaluate(`document.querySelector('.new-session-composer__helper').textContent`)).toContain("requires selecting a repository")
     expect(await page.evaluate(`document.querySelector('.new-session-composer__repository').classList.contains('new-session-composer__repository--required')`)).toBe(true)
     expect(await page.evaluate(`(() => {

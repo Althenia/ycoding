@@ -34,6 +34,7 @@ use serde::Deserialize;
 use std::{cmp::Ordering, process::Stdio, time::Duration};
 
 use crate::ui::DesktopUpdate;
+use ycoding_schema::update_record::{Outcome, Record};
 
 const ENDPOINT: &str = "https://api.github.com/repos/Althenia/ycoding/releases?per_page=20";
 const RELEASE_PAGE: &str = "https://github.com/Althenia/ycoding/releases/tag";
@@ -274,7 +275,51 @@ pub(crate) async fn replaced_bundle(app: &std::path::Path) -> Option<String> {
 }
 
 pub(crate) async fn check(current: &str) -> Result<DesktopUpdate, Error> {
-    metadata(&fetch_metadata().await?, current)
+    let update = metadata(&fetch_metadata().await?, current)?;
+    let available = update.available.then(|| update.version.clone());
+    record(record_directory(), move |directory| {
+        Record::checked(directory, available.as_deref())
+    })
+    .await;
+    Ok(update)
+}
+
+pub(crate) fn record_directory() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .map(|home| ycoding_schema::update_record::directory(std::path::Path::new(&home)))
+}
+
+async fn record(
+    directory: Option<std::path::PathBuf>,
+    change: impl FnOnce(&std::path::Path) + Send + 'static,
+) {
+    let Some(directory) = directory else {
+        return;
+    };
+    let _ = compio::runtime::spawn_blocking(move || change(&directory)).await;
+}
+
+pub(crate) async fn recorded_install(
+    directory: Option<std::path::PathBuf>,
+    version: &str,
+    install: impl std::future::Future<Output = Result<(), install::Error>>,
+) -> Result<(), install::Error> {
+    record(directory.clone(), |directory| {
+        Record::advanced(directory, "Installing", None)
+    })
+    .await;
+    let result = install.await;
+    let outcome = match &result {
+        Ok(()) => Outcome::Installed,
+        Err(error) if error.restored_previous() => Outcome::RolledBack,
+        Err(_) => Outcome::Failed,
+    };
+    let version = version.to_owned();
+    record(directory, move |directory| {
+        Record::finished(directory, outcome, &version)
+    })
+    .await;
+    result
 }
 
 #[cfg(test)]
@@ -450,5 +495,29 @@ mod tests {
         let result = check(crate::application::APP_VERSION).await.unwrap();
         assert!(crate::resources::valid_version(&result.version));
         assert!(result.release_url.starts_with(RELEASE_PAGE));
+    }
+
+    #[test]
+    fn a_desktop_install_records_success_failure_and_rollback() {
+        let directory =
+            std::env::temp_dir().join(format!("ycoding-desktop-record-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        let run = |result: Result<(), install::Error>| {
+            let succeeded = result.is_ok();
+            let answer = runtime.block_on(recorded_install(
+                Some(directory.clone()),
+                "0.4.3",
+                async move { result },
+            ));
+            assert_eq!(answer.is_ok(), succeeded);
+            Record::read(&directory).unwrap()
+        };
+        assert_eq!(run(Ok(())).result, Some(Outcome::Installed));
+        let failed = run(Err(install::Error::Archive));
+        assert_eq!(failed.result, Some(Outcome::Failed));
+        assert_eq!(failed.rolled_back(), None);
+        assert_eq!(run(Err(install::Error::Cli)).rolled_back(), Some("0.4.3"));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

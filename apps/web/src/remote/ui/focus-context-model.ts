@@ -450,6 +450,12 @@ export function buildContextTurns(
   return { turns, compactionIndexes, ceiling }
 }
 
+export function childContextNotice(input: { readonly connected: boolean; readonly fetching: boolean; readonly error: Error | null }): string {
+  if (!input.connected) return "Reconnecting. This agent's context loads when the machine is connected."
+  if (input.fetching || input.error === null) return "Reading agent context snapshot…"
+  return `Could not load this agent's context snapshot. ${input.error.message}`
+}
+
 export function resolveContextSource(
   selectedID: string | undefined,
   parentID: string,

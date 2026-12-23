@@ -1943,6 +1943,7 @@ async fn session_pending_list_handlers_do_not_boot_cold_location() {
                     params: v5::SessionPermissionListRequestParams {
                         session_id: text("ses_cold_lists"),
                     },
+                    query: None,
                 }
                 .encode_to_vec(),
             )

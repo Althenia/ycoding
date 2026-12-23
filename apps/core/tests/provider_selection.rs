@@ -3140,3 +3140,56 @@ async fn test_039_040_hosted_tool_runner_replays_natively_without_local_dispatch
     credentials.shutdown().await.unwrap();
     store.shutdown().unwrap();
 }
+
+#[compio::test]
+async fn auto_stores_the_resolved_default_and_else_the_model_the_session_was_using() {
+    for unresolved in [false, true] {
+        let root = Root::new("auto-selection");
+        let store = support::store();
+        let service = Service::new(store.client());
+        let replay = Replay::start(Vec::new()).await;
+        let mut catalog = support::catalog(&replay.base, "model");
+        if unresolved {
+            catalog.set_disabled(&ycoding_schema::provider::Id("openai".into()), true);
+        }
+        assert_eq!(catalog.default_selection(&[]).is_none(), unresolved);
+        let resolved = catalog.default_selection(&[]);
+        let local = Arc::new(support::local(
+            &store,
+            Arc::new(model::Resolver::new(catalog)),
+            "/project",
+            &root,
+            Arc::new(Executor::new(replay.client())),
+            Arc::new(ClockControl::default()),
+        ));
+        let coordinator = Coordinator::new(local.clone());
+        let id = session::Id::new("ses_one").unwrap();
+        support::select(&service, "ses_one", None, Some("high"), 1).await;
+        let used = service
+            .get(&id)
+            .unwrap()
+            .unwrap()
+            .model
+            .expect("the Session has a selected model");
+
+        local.clear_model(&coordinator, &id).await.unwrap();
+
+        assert!(service.get(&id).unwrap().unwrap().model.is_none());
+        let events = service.log(&id, None, 512).unwrap().events;
+        let JsonValue::Object(data) = events.last().unwrap().event.0.data.encode() else {
+            panic!("model selection data is not an object")
+        };
+        assert!(data.get(&"automatic".into()).is_some());
+        assert_eq!(
+            model_schema::Ref::decode(
+                data.get(&"model".into())
+                    .expect("0.4.2 requires a model on every selection")
+            )
+            .unwrap(),
+            resolved.unwrap_or(used)
+        );
+        assert!(replay.finish().await.is_empty());
+        coordinator.shutdown().await.unwrap();
+        store.shutdown().unwrap();
+    }
+}

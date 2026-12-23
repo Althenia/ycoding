@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 pub(crate) const BOARD_MIN_WIDTH: usize = 120;
 pub(crate) const GUTTER: usize = 4;
 pub(crate) const LANES: usize = 4;
+pub(crate) const COLUMNS: usize = LANES + 1;
 pub(crate) const LANE_MIN: usize = 24;
+pub(crate) const SAVED_LANE_MIN: usize = 20;
 pub(crate) const LANE_MAX: usize = 52;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -25,12 +27,23 @@ pub(crate) enum Key {
     Diff(String),
     Shell(String),
     Gate(crate::decision::Identity),
+    Saved(usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Saved {
+    Scenario(crate::answer::SavedScenario),
+    File {
+        path: String,
+        additions: u64,
+        deletions: u64,
+    },
 }
 
 impl Key {
     pub(crate) fn unit(&self) -> Option<&str> {
         match self {
-            Self::Folio | Self::Gate(_) => None,
+            Self::Folio | Self::Gate(_) | Self::Saved(_) => None,
             Self::Prompt(unit)
             | Self::Agent(unit)
             | Self::Child(unit, _)
@@ -233,6 +246,7 @@ pub(crate) enum Outcome {
     Failed,
     Interrupted,
     NoReply,
+    Unsent,
 }
 
 impl Outcome {
@@ -244,6 +258,7 @@ impl Outcome {
             Self::Failed => "failed",
             Self::Interrupted => "interrupted",
             Self::NoReply => "no reply",
+            Self::Unsent => "waiting to send",
         }
     }
 
@@ -254,7 +269,7 @@ impl Outcome {
             Self::Done => "✓",
             Self::Failed => "✗",
             Self::Interrupted => "◌",
-            Self::NoReply => "○",
+            Self::NoReply | Self::Unsent => "○",
         }
     }
 }
@@ -487,7 +502,10 @@ fn task_active(state: &str) -> bool {
 pub(crate) fn units(input: &Input) -> Vec<Unit> {
     let messages = input.messages.iter().collect::<Vec<_>>();
     let spans = spans(&messages);
-    let count = spans.len();
+    let sent = spans
+        .iter()
+        .filter(|span| messages[span.start]["unsent"] != true)
+        .count();
     let named_anywhere = spans
         .iter()
         .flat_map(|span| &messages[span.start..span.end])
@@ -524,7 +542,7 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
                 })
                 .collect::<Vec<_>>();
             let error = last.map(|message| &message["error"]);
-            let active = input.running && position + 1 == count;
+            let active = input.running && position + 1 == sent;
             let reason = error
                 .filter(|error| !error.is_null())
                 .and_then(|error| field(error, "message"))
@@ -706,7 +724,11 @@ pub(crate) fn units(input: &Input) -> Vec<Unit> {
                 gate.session == input.session
                     || children.iter().any(|child| child.session == gate.session)
             });
-            let outcome = settle(error, active, waiting);
+            let outcome = if range[0]["unsent"] == true {
+                Outcome::Unsent
+            } else {
+                settle(error, active, waiting)
+            };
             Unit {
                 id: span.id.clone(),
                 number: position + 1,
@@ -802,6 +824,7 @@ pub(crate) struct Board {
     pub columns: Vec<Column>,
     pub wires: Vec<Wire>,
     pub older: bool,
+    pub saved: Vec<Saved>,
 }
 
 pub(crate) const GATE_BINDINGS: [(&str, &str); 3] = [
@@ -843,6 +866,7 @@ pub(crate) fn timeline(input: Input) -> Board {
         columns: Vec::new(),
         wires: Vec::new(),
         older: input.older,
+        saved: Vec::new(),
     }
 }
 
@@ -871,7 +895,10 @@ pub(crate) fn board(input: Input) -> Board {
     #[cfg(test)]
     probe::built("board");
     let units = units(&input);
-    let latest = units.last().map(|unit| unit.id.clone());
+    let latest = units
+        .iter()
+        .rfind(|unit| unit.outcome != Outcome::Unsent)
+        .map(|unit| unit.id.clone());
     let gates = input
         .gates
         .iter()
@@ -970,6 +997,7 @@ pub(crate) fn board(input: Input) -> Board {
         columns,
         wires,
         older: input.older,
+        saved: Vec::new(),
     }
 }
 
@@ -1023,6 +1051,7 @@ impl Board {
     pub(crate) fn resolve(&self, focus: Option<&Key>) -> Option<Key> {
         if let Some(key) = focus
             && (*key == Key::Folio
+                || matches!(key, Key::Saved(index) if *index < self.saved.len())
                 || self
                     .columns
                     .iter()
@@ -1046,17 +1075,18 @@ impl Board {
         focus
             .and_then(|key| self.column_of(key))
             .or_else(|| {
-                (focus == Some(&Key::Folio))
+                matches!(focus, Some(Key::Folio | Key::Saved(_)))
                     .then(|| remembered.and_then(|id| self.unit_index(id)))
                     .flatten()
             })
             .or(Some(last))
     }
 
-    /// The viewed unit's sheets by role: the folio and prompt, the agents, the artifacts and
-    /// the gates.
-    pub(crate) fn lanes(&self, unit: usize) -> [Vec<Key>; LANES] {
-        let mut lanes: [Vec<Key>; LANES] = Default::default();
+    /// The viewed unit's sheets by role: the folio and prompt, the agents, the artifacts, the
+    /// gates and the Session's saved items.
+    pub(crate) fn lanes(&self, unit: usize) -> [Vec<Key>; COLUMNS] {
+        let mut lanes: [Vec<Key>; COLUMNS] = Default::default();
+        lanes[LANES] = (0..self.saved.len()).map(Key::Saved).collect();
         if unit > 0 || self.older {
             lanes[0].push(Key::Folio);
         }
@@ -1079,7 +1109,7 @@ impl Board {
     ) -> Option<Key> {
         let mut lanes = self.lanes(viewed);
         for (index, keys) in lanes.iter_mut().enumerate() {
-            if collapsed[index] {
+            if collapsed.get(index).copied().unwrap_or(false) {
                 keys.clear();
             }
         }
@@ -1105,7 +1135,7 @@ impl Board {
                 Some(lane) => enter(lane),
                 None => viewed.checked_sub(1).map(|unit| prompt(&self.units[unit])),
             },
-            Direction::Right => match (at + 1..LANES).find(|lane| !lanes[*lane].is_empty()) {
+            Direction::Right => match (at + 1..COLUMNS).find(|lane| !lanes[*lane].is_empty()) {
                 Some(lane) => enter(lane),
                 None => self.units.get(viewed + 1).map(prompt),
             },
@@ -1123,9 +1153,9 @@ impl Board {
                         .checked_sub(1)
                         .map(|index| order[index].clone())
                         .or_else(|| {
-                            viewed
-                                .checked_sub(1)
-                                .and_then(|unit| self.lanes(unit).into_iter().flatten().last())
+                            viewed.checked_sub(1).and_then(|unit| {
+                                self.lanes(unit).into_iter().take(LANES).flatten().last()
+                            })
                         })
                         .or_else(|| order.last().map(|key| (*key).clone()))
                 }
@@ -1140,6 +1170,7 @@ pub(crate) fn lane(key: &Key) -> usize {
         Key::Agent(_) | Key::Child(..) => 1,
         Key::Diff(_) | Key::Shell(_) => 2,
         Key::Gate(_) => 3,
+        Key::Saved(_) => LANES,
     }
 }
 

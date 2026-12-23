@@ -17,6 +17,7 @@ pub use types::{
 };
 
 use super::{Admission, Error, Group, OwnerInput, Role, Scope, Service, authority::key, can_act};
+use crate::session::autonomy::ExecutionMode;
 use crate::{
     event_feed::{self, Payload},
     job,
@@ -1379,6 +1380,7 @@ impl Runtime {
             (None, Some(project)) => project.id.clone(),
             (None, None) => master.project_id.as_lossless().clone(),
         };
+        let fresh = recorded.is_none();
         let member = match recorded {
             Some(member) => member,
             None => match self
@@ -1436,6 +1438,20 @@ impl Runtime {
             ));
         }
         let member_id = member.id.clone();
+        if fresh
+            && let Some(creator) = &self.0.creator
+            && creator.default_execution().await? == ExecutionMode::FullAccess
+        {
+            autonomy::Service::new(self.0.sessions.client.clone())
+                .set_execution(&member_id, ExecutionMode::FullAccess)
+                .await
+                .map_err(|error| {
+                    partial(
+                        format!("applying the execution default failed: {error}"),
+                        Some(&member_id),
+                    )
+                })?;
+        }
         let enrollment = self
             .0
             .coordination
@@ -2843,6 +2859,12 @@ impl Runtime {
             return Ok(id);
         }
         let escalated = escalation_reason.is_some();
+        if !escalated
+            && receiver == &scope.master_session_id
+            && !self.0.coordination.recipients(&scope.group_id).master
+        {
+            return Ok(id);
+        }
         let word = if escalated {
             "escalation"
         } else {

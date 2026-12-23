@@ -7,6 +7,7 @@
  * a client for proxying.
  */
 
+import { pushSubscriptionID } from "../../../apps/shared/src/remote/index"
 import {
   RemoteWebSocketPath,
   isSessionID,
@@ -24,9 +25,11 @@ import {
   type DevicesResponse,
   type EnrollResponse,
   type MeResponse,
+  type PendingEnrollmentsResponse,
   type PushKeyResponse,
   type PushTestResponse,
 } from "../../../apps/shared/src/remote/index"
+import { nativeAuthorize, nativeToken } from "./auth/native"
 import { sendTestPush } from "./push/send"
 import type { PushStore } from "./push/store"
 import type { AuthRejection, AuthService } from "./auth/service"
@@ -155,6 +158,25 @@ export function createRouter(deps: RouterDeps) {
       if (!rateLimit(`oauth-callback:${clientAddress(request)}`)) return apiError(429, "rate_limited", "Too many requests")
       return completeGoogleSignIn(deps, request, url, keysFor(deps.endpoints))
     }
+    if (url.pathname === "/api/auth/native/authorize") {
+      if (request.method !== "GET" && request.method !== "POST") return methodNotAllowed()
+      if (!rateLimit(`native-authorize:${clientAddress(request)}`)) return apiError(429, "rate_limited", "Too many requests")
+      if (request.method === "POST") {
+        const guarded = requireMutationGuard(request)
+        if (guarded) return guarded
+      }
+      const token = readCookie(request.headers.get("cookie"), sessionCookieName)
+      const session = token === undefined ? undefined : await deps.service.resolveBrowserSession(token)
+      return nativeAuthorize(deps.service, request, url, session?.ok ? session.value.userID : undefined)
+    }
+    if (url.pathname === "/api/auth/native/token") {
+      if (request.method !== "POST") return methodNotAllowed()
+      if (!rateLimit(`native-token:${clientAddress(request)}`)) return apiError(429, "rate_limited", "Too many requests")
+      const guarded = requireMutationGuard(request)
+      if (guarded) return guarded
+      return nativeToken(deps.service, request, (token) =>
+        setCookie(sessionCookieName, token, { maxAgeSeconds: browserSessionTtlMs / 1000, path: "/" }))
+    }
     if (url.pathname === "/api/auth/session/refresh") {
       if (request.method !== "POST") return methodNotAllowed()
       return refreshBrowserSession(deps, request)
@@ -180,13 +202,20 @@ export function createRouter(deps: RouterDeps) {
       return pushKey(deps, request)
     }
     if (url.pathname === "/api/push/subscriptions") {
+      if (request.method === "GET") return listPush(deps, request)
       if (request.method === "POST") return subscribePush(deps, request)
       if (request.method === "DELETE") return unsubscribePush(deps, request)
       return methodNotAllowed()
     }
     if (url.pathname === "/api/devices/enrollments") {
+      if (request.method === "GET") return listEnrollments(deps, request)
       if (request.method !== "POST") return methodNotAllowed()
       return createEnrollment(deps, request)
+    }
+    const enrollment = /^\/api\/devices\/enrollments\/([A-Za-z0-9_-]{1,64})\/(revoke|replace)$/.exec(url.pathname)
+    if (enrollment) {
+      if (request.method !== "POST") return methodNotAllowed()
+      return endEnrollment(deps, request, enrollment[1] ?? "", enrollment[2] === "replace")
     }
     if (url.pathname === "/api/devices/enroll") {
       if (request.method !== "POST") return methodNotAllowed()
@@ -535,7 +564,7 @@ async function subscribePush(deps: RouterDeps, request: Request): Promise<Respon
     return apiError(400, "invalid_message", "Push subscription key is invalid")
   }
   if ("categories" in parsed.value) {
-    if (!await deps.push.store.upsert(authenticated.session.userID, authenticated.session.sessionID, parsed.value, (deps.now ?? Date.now)()))
+    if (!await deps.push.store.upsert(authenticated.session.userID, authenticated.session.sessionID, parsed.value, (deps.now ?? Date.now)(), browserName(request.headers.get("user-agent"))))
       return apiError(401, "unauthorized", "Browser session is not authenticated")
     return jsonResponse({ subscribed: true })
   }
@@ -544,6 +573,30 @@ async function subscribePush(deps: RouterDeps, request: Request): Promise<Respon
   if (renewed === "missing")
     return apiError(404, "not_found", "The replaced push subscription is not registered")
   return jsonResponse({ subscribed: true })
+}
+
+async function listPush(deps: RouterDeps, request: Request): Promise<Response> {
+  const authenticated = await requireSession(deps, request)
+  if (!authenticated.ok) return authenticated.response
+  if (!pushAvailable(deps.push)) return apiError(503, "internal_error", "Web Push is unavailable")
+  const rows = await deps.push.store.describe(authenticated.session.userID)
+  return jsonResponse({
+    subscriptions: await Promise.all(rows.map(async (row) => ({
+      id: await pushSubscriptionID(row.endpoint),
+      name: row.label ?? "Browser",
+      lastUsedAt: row.lastUsedAt,
+      current: row.browserSessionID === authenticated.session.sessionID,
+    }))),
+  })
+}
+
+function browserName(agent: string | null): string | undefined {
+  if (!agent) return undefined
+  const browser = [["Edg/", "Edge"], ["OPR/", "Opera"], ["SamsungBrowser/", "Samsung Internet"], ["Firefox/", "Firefox"], ["FxiOS/", "Firefox"], ["CriOS/", "Chrome"], ["Chrome/", "Chrome"], ["Safari/", "Safari"]]
+    .find(([mark]) => agent.includes(mark!))?.[1]
+  const system = [["iPhone", "iPhone"], ["iPad", "iPad"], ["Android", "Android"], ["Mac OS X", "Mac"], ["Windows", "Windows"], ["CrOS", "ChromeOS"], ["Linux", "Linux"]]
+    .find(([mark]) => agent.includes(mark!))?.[1]
+  return browser && system ? `${browser} on ${system}` : browser ?? system
 }
 
 async function testPush(deps: RouterDeps, request: Request, now: number): Promise<Response> {
@@ -574,11 +627,31 @@ async function unsubscribePush(deps: RouterDeps, request: Request): Promise<Resp
   return jsonResponse({ removed: true })
 }
 
+async function listEnrollments(deps: RouterDeps, request: Request): Promise<Response> {
+  const authenticated = await requireSession(deps, request)
+  if (!authenticated.ok) return authenticated.response
+  const body: PendingEnrollmentsResponse = { enrollments: await deps.service.pendingEnrollments(authenticated.session.userID) }
+  return jsonResponse(body)
+}
+
 async function createEnrollment(deps: RouterDeps, request: Request): Promise<Response> {
   const guarded = requireMutationGuard(request)
   if (guarded) return guarded
   const authenticated = await requireSession(deps, request)
   if (!authenticated.ok) return authenticated.response
+  const created: CreateEnrollmentResponse = await deps.service.createEnrollment(authenticated.session.userID)
+  return jsonResponse(created)
+}
+
+async function endEnrollment(deps: RouterDeps, request: Request, enrollmentID: string, replace: boolean): Promise<Response> {
+  const guarded = requireMutationGuard(request)
+  if (guarded) return guarded
+  const authenticated = await requireSession(deps, request)
+  if (!authenticated.ok) return authenticated.response
+  const outcome = await deps.service.revokeEnrollment(authenticated.session.userID, enrollmentID)
+  if (outcome === "unknown") return apiError(404, "not_found", "Enrollment code not found")
+  if (outcome === "used") return apiError(409, "invalid_message", "Enrollment code was already used")
+  if (!replace) return withSecurityHeaders(new Response(null, { status: 204, headers: { "cache-control": "no-store" } }))
   const created: CreateEnrollmentResponse = await deps.service.createEnrollment(authenticated.session.userID)
   return jsonResponse(created)
 }

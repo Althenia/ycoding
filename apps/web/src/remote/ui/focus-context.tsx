@@ -7,7 +7,7 @@ import { useRemote } from "../context"
 import { createRemoteQuery } from "../query"
 import { contextBreakdownCategories, contextWindowDisplay, createSessionView, modelLabel, type ContextPoint } from "../projection"
 import { GuardrailDecisionRows } from "./decision-grades"
-import { arcDashLength, buildContextCategories, buildContextTurns, buildEmptyContextCategories, buildMeasuredSegments, buildRingArcs, compactTokens, formatDeltaTokens, parseScreenNumber, resolveContextSource } from "./focus-context-model"
+import { arcDashLength, buildContextCategories, buildContextTurns, buildEmptyContextCategories, buildMeasuredSegments, buildRingArcs, compactTokens, formatDeltaTokens, parseScreenNumber, resolveContextSource, childContextNotice } from "./focus-context-model"
 import { transcriptContextMessages } from "./shell-model"
 import { sessionCostText } from "./status-footer-model"
 import { costCoverage, inclusiveCostText } from "./usage-accounting"
@@ -380,7 +380,7 @@ export function FocusContext(props: { readonly initialScreen?: number; readonly 
     <section class="focus-row" aria-labelledby="focus-context-current">
       <div class="focus-heading"><h3 id="focus-context-current">Current context</h3><button type="button" disabled={busy() || state().connection.kind !== "connected"} onClick={() => void refresh()}>{busy() ? "Refreshing context" : "Refresh context"}</button></div>
       <Show when={childUnavailable()}>
-        <p class="focus-meta" role="status">{childQuery().isError ? "Could not load this agent's context snapshot." : "Reading agent context snapshot…"}</p>
+        <p class="focus-meta" role="status">{childContextNotice({ connected: state().connection.kind === "connected", fetching: childQuery().isFetching, error: childQuery().error })}</p>
       </Show>
       <Show when={!childUnavailable() && display()} fallback={!childUnavailable() ? <>
         <div class="focus-context__ring-row">

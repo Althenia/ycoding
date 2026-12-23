@@ -75,6 +75,7 @@ pub(super) const TYPES: &[&str] = &[
 pub(super) const COORDINATION_TYPES: &[&str] = &["coordination.updated"];
 
 pub(super) struct Notifications {
+    pub(super) older_peer: bool,
     last_status: Option<v5::Status>,
     activity_changed: bool,
     due: Option<Instant>,
@@ -108,6 +109,7 @@ pub(super) enum Finished {
 impl Notifications {
     pub(super) fn new() -> Self {
         Self {
+            older_peer: false,
             last_status: None,
             activity_changed: false,
             due: Some(Instant::now()),
@@ -148,9 +150,32 @@ impl Notifications {
         if self.status_read.is_none() && self.due.is_some_and(|due| due <= now) {
             self.due = None;
             let sessions = core.sessions.clone();
+            let coordination = core.coordination.clone();
             self.status_read = Some(ycoding_core::exec::spawn_read_blocking(move || {
                 let index = sessions.index_snapshot().map_err(|_| Error::Transport)?;
-                compute_status(&index)
+                let mut status = compute_status(&index)?;
+                if let Some(list) = &mut status.details {
+                    for detail in &mut list.items {
+                        let category = match detail
+                            .need
+                            .and_then(|need| v5::AttentionNeed::try_from(need).ok())
+                        {
+                            Some(v5::AttentionNeed::Permission) => "permission",
+                            Some(v5::AttentionNeed::Question | v5::AttentionNeed::Review) => {
+                                "question"
+                            }
+                            _ => "failure",
+                        };
+                        detail.audience = coordination
+                            .audience(&detail.session_id, category)
+                            .and_then(audience);
+                    }
+                    list.items.retain(|detail| {
+                        detail.title.is_some() || detail.need.is_some() || detail.audience.is_some()
+                    });
+                }
+                status.details = status.details.filter(|list| !list.items.is_empty());
+                Ok(status)
             }));
         }
         if self.initial_status || self.completion_read.is_some() || self.completion_due > now {
@@ -160,7 +185,10 @@ impl Notifications {
             let core = core.clone();
             let after = self.after.clone();
             self.completion_read = Some(ycoding_core::exec::spawn_read_blocking(move || {
-                completion_page(&core, after)
+                completion_page(&core, after).map(|mut page| {
+                    address(&core, &mut page.items);
+                    page
+                })
             }));
         } else if !self.live.is_empty() {
             let count = self
@@ -219,11 +247,12 @@ fn compute_status(
             } else {
                 None
             };
-            (title.is_some() || need.is_some()).then(|| v5::AttentionDetail {
+            Some(v5::AttentionDetail {
                 session_id: entry.id_text.clone(),
                 title: title.map(|title| convert::text(&title)),
                 need: need.map(|value| value as i32),
                 coordinator_session_ids: Vec::new(),
+                audience: None,
             })
         })
         .collect::<Vec<_>>();
@@ -284,6 +313,12 @@ impl Driver {
         }
     }
 
+    pub(super) fn notification_gap(&mut self) {
+        self.notifications.activity_changed = true;
+        self.notifications.due = Some(Instant::now());
+        self.notifications.replay();
+    }
+
     pub(super) fn notification_finished(&mut self, finished: Finished) {
         match finished {
             Finished::Status(result) => match result {
@@ -327,7 +362,7 @@ impl Driver {
                             });
                         }
                         self.notification(v5::control::Kind::Completions(v5::Completions {
-                            items: page.items,
+                            items: audible(page.items, self.notifications.older_peer),
                             more: page.next.is_some(),
                         }))?;
                     }
@@ -399,6 +434,7 @@ fn live_completions(core: &Core, keys: Vec<CompletionKey>) -> Result<CompletionR
             items.push(receipt(&key.event, key.seq, key.created, &info)?);
         }
     }
+    address(core, &mut items);
     Ok(CompletionRead { items, next: None })
 }
 
@@ -424,7 +460,36 @@ fn receipt(
             .map_err(|_| Error::Transport)?,
         title: alert_title(&convert::readable(&info.title)).map(|title| convert::text(&title)),
         coordinator_session_ids: Vec::new(),
+        audience: None,
     })
+}
+
+fn audible(mut items: Vec<v5::Completion>, older_peer: bool) -> Vec<v5::Completion> {
+    if older_peer {
+        items.retain(|item| {
+            !item
+                .audience
+                .as_ref()
+                .is_some_and(|audience| audience.muted)
+        });
+    }
+    items
+}
+
+fn audience(value: ycoding_core::coordination::recipients::Audience) -> Option<v5::NoticeAudience> {
+    (value.muted || !value.excluded.is_empty()).then_some(v5::NoticeAudience {
+        muted: value.muted,
+        excluded_subscription_ids: value.excluded,
+    })
+}
+
+fn address(core: &Core, items: &mut [v5::Completion]) {
+    for item in items {
+        item.audience = core
+            .coordination
+            .audience(&item.session_id, "completion")
+            .and_then(audience);
+    }
 }
 
 fn alert_title(value: &str) -> Option<String> {
@@ -458,7 +523,25 @@ fn alert_title(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, alert_title, compute_status};
+    use super::{Error, alert_title, audible, compute_status, v5};
+
+    #[test]
+    fn an_older_relay_is_not_sent_completion_notices_the_project_muted() {
+        let notices = || {
+            vec![
+                v5::Completion {
+                    audience: Some(v5::NoticeAudience {
+                        muted: true,
+                        excluded_subscription_ids: Vec::new(),
+                    }),
+                    ..Default::default()
+                },
+                v5::Completion::default(),
+            ]
+        };
+        assert_eq!(audible(notices(), true), vec![v5::Completion::default()]);
+        assert_eq!(audible(notices(), false).len(), 2);
+    }
 
     #[compio::test]
     async fn status_bounds_reject_overflow_instead_of_truncating() {

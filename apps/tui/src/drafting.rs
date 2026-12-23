@@ -269,6 +269,8 @@ pub(crate) enum Next {
     Editor,
     Models,
     Home(String),
+    Folders,
+    Folder(String),
 }
 
 pub(crate) fn side_chat(app: &App) -> bool {
@@ -447,7 +449,10 @@ fn generate(app: &mut App, text: Option<String>) -> Next {
 
 fn cd(app: &mut App, input: &str) -> Next {
     let Some(session) = app.id.clone() else {
-        return Next::None;
+        return match input.trim() {
+            "" => Next::Folders,
+            folder => Next::Folder(folder.to_owned()),
+        };
     };
     if input.trim().is_empty() {
         actions::toast(app, Variant::Error, None, "Directory is required", 5000);
@@ -1889,14 +1894,27 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
                 crate::shell::verify(client, &view, &shell)
                     .await
                     .map_err(|error| error.to_string())?;
-                read(
+                let owner = read(
                     client,
-                    "shell.remove",
-                    Scope::Location(shell.location.clone()),
-                    json!({"query":{},"params":{"id":shell.id}}),
+                    "session.get",
+                    Scope::Session(shell.owner.clone()),
+                    json!({"params":{"sessionID":shell.owner}}),
                 )
-                .await
-                .map(drop)
+                .await?;
+                let (operation, scope, request) = if owner["data"]["scope"] == "standalone" {
+                    (
+                        "shell.remove",
+                        Scope::Location(shell.location.clone()),
+                        json!({"query":{},"params":{"id":shell.id}}),
+                    )
+                } else {
+                    (
+                        "session.team.shell.control",
+                        Scope::Session(shell.owner.clone()),
+                        json!({"payload":{"shellID":shell.id,"action":"stop"}}),
+                    )
+                };
+                read(client, operation, scope, request).await.map(drop)
             }
             .await;
             Outcome::Killed(result)
@@ -2621,13 +2639,7 @@ fn export_panel(
         heading(width, &format!("Send to {parent}")),
         blank(),
         blank(),
-        dialog::row(
-            width,
-            vec![
-                (3, "▌".into(), style(dialog::INFO, PANEL, false)),
-                (6, "Search".into(), style(SUBDUED, PANEL, false)),
-            ],
-        ),
+        blank(),
         blank(),
     ];
     for text in [
@@ -2656,7 +2668,10 @@ fn export_panel(
             style(FORMFIELD, PANEL, false),
         )
     };
-    lines.push(dialog::row(width, vec![value]));
+    lines.push(dialog::row(
+        width,
+        vec![(3, "▌".into(), style(dialog::INFO, PANEL, false)), value],
+    ));
     lines.push(blank());
     lines.push(if busy {
         dialog::row(
@@ -4102,6 +4117,28 @@ mod tests {
         );
         let slash = crate::palette::slash_entries(&home);
         assert!(slash.iter().any(|(_, _, names)| names[0] == "btw"));
-        assert!(!slash.iter().any(|(_, _, names)| names[0] == "cd"));
+        assert!(slash.iter().any(|(_, _, names)| names[0] == "cd"));
+    }
+
+    #[test]
+    fn the_send_to_parent_review_has_no_search_label() {
+        let panel = export_panel(
+            "Parent chat",
+            "Side chat",
+            &Default::default(),
+            false,
+            "Enter".into(),
+            (140, 42),
+        );
+        let text = panel
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("Send to Parent chat") && !text.contains("Search"),
+            "{text}"
+        );
     }
 }

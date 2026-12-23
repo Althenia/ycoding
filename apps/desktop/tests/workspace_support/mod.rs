@@ -14,6 +14,7 @@ pub struct Script {
     handle: Box<dyn Fn(v5::Request) -> Reply + Send + Sync>,
     pub snapshot_source: Option<(url::Url, String)>,
     pub conditional: bool,
+    pub matching_contract: bool,
 }
 
 impl Script {
@@ -23,6 +24,7 @@ impl Script {
             handle: Box::new(handle),
             snapshot_source: None,
             conditional: true,
+            matching_contract: false,
         })
     }
 
@@ -32,6 +34,10 @@ impl Script {
 }
 
 impl Client for Script {
+    fn has_matching_contract(&self) -> bool {
+        self.matching_contract
+    }
+
     fn snapshot_head_source(&self) -> Option<(&url::Url, &str)> {
         self.snapshot_source().filter(|_| self.conditional)
     }

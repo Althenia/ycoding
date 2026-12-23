@@ -153,11 +153,13 @@ fn body(draft: &DecisionDraft, width: usize, full_header: Option<&str>) -> Vec<C
     };
     let plain = |ink: Color| style(ink, PANEL, false);
     let escalation = || {
-        detail("Project escalation").map(|value| Pair {
-            key_ink: chrome::WARNING,
-            value_ink: SUBDUED,
-            ..Pair::new("Escalation", value)
-        })
+        detail("Escalation")
+            .chain(detail("Project escalation"))
+            .map(|value| Pair {
+                key_ink: chrome::WARNING,
+                value_ink: SUBDUED,
+                ..Pair::new("Escalation", value)
+            })
     };
     let mut items = Vec::new();
     match request.category() {

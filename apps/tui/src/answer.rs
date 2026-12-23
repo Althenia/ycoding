@@ -8,8 +8,11 @@ use crate::{
     wire::field,
 };
 use serde_json::{Value as Json, json};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use ycoding_schema::atelier::{
     self as ui, Block, BlockState, Compiled, Compiler,
     eval::{self, Evaluation, State},
@@ -1396,10 +1399,53 @@ impl CameraState {
         }
         Self::default()
     }
+
+    fn retain_parts(&mut self, spec: &Spec) {
+        let has_part = |id: &String| {
+            spec.scene
+                .as_ref()
+                .is_some_and(|scene| scene.parts.iter().any(|part| &part.id == id))
+        };
+        self.hidden.retain(has_part);
+        self.selected = self.selected.take().filter(has_part);
+        self.isolated = self.isolated.take().filter(has_part);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SaveState {
+    Saved,
+    Saving,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ScenarioSave {
+    pub session: String,
+    pub message: String,
+    pub part: usize,
+    pub block: String,
+    pub id: String,
+    pub label: String,
+    pub revision: u32,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SavedScenario {
+    pub message: String,
+    pub part: usize,
+    pub block: String,
+    pub id: String,
+    pub label: String,
+    pub revision: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SavedEntry {
+    pub id: String,
+    pub state: SaveState,
+    pub remote: bool,
     pub label: String,
     pub revision: u32,
     pub values: Vec<(String, Value)>,
@@ -1424,9 +1470,31 @@ struct SavedBucket {
 pub(crate) struct SavedAnswers {
     order: Vec<SavedKey>,
     buckets: BTreeMap<SavedKey, SavedBucket>,
+    views: Vec<(SavedKey, CameraState)>,
 }
 
 impl SavedAnswers {
+    fn view(&self, key: &SavedKey) -> Option<&CameraState> {
+        self.views
+            .iter()
+            .find(|(kept, _)| kept == key)
+            .map(|(_, camera)| camera)
+    }
+
+    fn keep_view(&mut self, key: SavedKey, camera: CameraState) {
+        self.views.retain(|(kept, _)| kept != &key);
+        self.views.push((key, camera));
+        if self.views.len() > MAX_SAVED_BLOCKS {
+            self.views.remove(0);
+        }
+    }
+
+    fn forget(&mut self, session: &str) {
+        self.views.retain(|(key, _)| key.session != session);
+        self.order.retain(|key| key.session != session);
+        self.buckets.retain(|key, _| key.session != session);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn save(
         &mut self,
@@ -1438,6 +1506,7 @@ impl SavedAnswers {
         values: Vec<(String, Value)>,
         camera: CameraState,
     ) -> SavedEntry {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let key = SavedKey {
             session: session.to_owned(),
             message: message.to_owned(),
@@ -1452,8 +1521,24 @@ impl SavedAnswers {
         }
         let bucket = self.buckets.entry(key).or_default();
         bucket.entries.retain(|entry| entry.revision == revision);
+        if let Some(entry) = bucket
+            .entries
+            .iter()
+            .find(|entry| entry.values == values && entry.camera == camera)
+        {
+            return entry.clone();
+        }
         bucket.next_number += 1;
         let entry = SavedEntry {
+            id: format!(
+                "tui-{:x}-{:x}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_nanos()),
+                SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ),
+            state: SaveState::Saving,
+            remote: false,
             label: format!("Scenario {}", bucket.next_number),
             revision,
             values,
@@ -1464,6 +1549,110 @@ impl SavedAnswers {
             bucket.entries.remove(0);
         }
         entry
+    }
+
+    fn entry_mut(&mut self, key: &SavedKey, id: &str) -> Option<&mut SavedEntry> {
+        self.buckets
+            .get_mut(key)?
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == id)
+    }
+
+    fn replace_saved(&mut self, session: &str, blocks: &[Json]) {
+        let kept = blocks
+            .iter()
+            .filter_map(|block| {
+                let key = SavedKey {
+                    session: session.to_owned(),
+                    message: field(block, "messageID")?.to_owned(),
+                    part: usize::try_from(block["part"].as_u64()?).ok()?,
+                    block: field(block, "blockID")?.to_owned(),
+                };
+                let entries = block["entries"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|entry| {
+                        let content: Json = serde_json::from_str(field(entry, "content")?).ok()?;
+                        let id = field(entry, "id")?;
+                        let local = self
+                            .buckets
+                            .get(&key)
+                            .and_then(|bucket| bucket.entries.iter().find(|kept| kept.id == id));
+                        Some(SavedEntry {
+                            id: id.to_owned(),
+                            state: SaveState::Saved,
+                            remote: local.is_none_or(|kept| kept.remote),
+                            label: field(entry, "label")?.to_owned(),
+                            revision: u32::try_from(entry["revision"].as_u64()?).ok()?,
+                            values: content["values"]
+                                .as_object()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|(id, value)| {
+                                    let value = value
+                                        .as_bool()
+                                        .map(Value::Bool)
+                                        .or_else(|| value.as_f64().map(Value::Number))?;
+                                    Some((id.clone(), value))
+                                })
+                                .collect(),
+                            camera: local.map_or_else(
+                                || CameraState {
+                                    selected: field(&content, "selected").map(str::to_owned),
+                                    ..CameraState::default()
+                                },
+                                |kept| kept.camera.clone(),
+                            ),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Some((key, entries))
+            })
+            .collect::<Vec<_>>();
+        for (key, bucket) in &mut self.buckets {
+            if key.session == session {
+                bucket
+                    .entries
+                    .retain(|entry| entry.state != SaveState::Saved);
+            }
+        }
+        for (key, entries) in kept {
+            if !self.order.contains(&key) {
+                self.order.push(key.clone());
+            }
+            let bucket = self.buckets.entry(key).or_default();
+            bucket
+                .entries
+                .retain(|local| !entries.iter().any(|entry| entry.id == local.id));
+            bucket.next_number = bucket.next_number.max(entries.len());
+            bucket.entries.splice(0..0, entries);
+        }
+        self.buckets.retain(|_, bucket| !bucket.entries.is_empty());
+        let buckets = &self.buckets;
+        self.order.retain(|key| buckets.contains_key(key));
+    }
+
+    pub(crate) fn scenarios(&self, session: &str) -> Vec<SavedScenario> {
+        self.order
+            .iter()
+            .filter(|key| key.session == session)
+            .flat_map(|key| {
+                self.buckets
+                    .get(key)
+                    .into_iter()
+                    .flat_map(|bucket| &bucket.entries)
+                    .filter(|entry| entry.state == SaveState::Saved)
+                    .map(|entry| SavedScenario {
+                        message: key.message.clone(),
+                        part: key.part,
+                        block: key.block.clone(),
+                        id: entry.id.clone(),
+                        label: entry.label.clone(),
+                        revision: entry.revision,
+                    })
+            })
+            .collect()
     }
 
     pub(crate) fn list(
@@ -1717,6 +1906,8 @@ pub(crate) struct Explore {
     baseline: Option<(String, Vec<(String, Value)>)>,
     saved: Vec<SavedEntry>,
     cursor: usize,
+    below: Cell<usize>,
+    page: Cell<usize>,
     entry: Option<String>,
     selected: Option<String>,
     isolated: Option<String>,
@@ -1734,6 +1925,7 @@ pub(crate) struct Explore {
 pub(crate) enum Outcome {
     Stay,
     Close,
+    Save(Box<ScenarioSave>),
     Companion(Link),
 }
 
@@ -1833,11 +2025,29 @@ fn open_resolved(app: &mut App, message: String, part: usize, block: String) {
             found_block.revision,
         );
         explore.apply_camera(&CameraState::for_spec(&found_block.spec));
-        if !matches!(found_block.state, BlockState::Invalid(_)) {
+        let valid = !matches!(found_block.state, BlockState::Invalid(_));
+        if let Some(mut camera) = app.saved_answers.view(&explore.saved_key(session)).cloned() {
+            if valid {
+                camera.retain_parts(&found_block.spec);
+            }
+            explore.apply_camera(&camera);
+        }
+        if valid {
             explore.last_valid = Some(found_block);
         }
     }
     app.modal = Modal::Answer(Box::new(explore));
+}
+
+pub(crate) fn observe(app: &mut App, event: &Json) {
+    if field(event, "type") == Some("session.scenario.saved") {
+        app.scenarios_read = None;
+    }
+    if field(event, "type") == Some("session.deleted")
+        && let Some(session) = field(&event["data"], "sessionID")
+    {
+        app.saved_answers.forget(session);
+    }
 }
 
 pub(crate) fn key(app: &mut App, key: &Key) -> Outcome {
@@ -1853,7 +2063,7 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Outcome {
     let commands = app.keymap.commands(false, key);
     let session = app.id.clone().unwrap_or_default();
     let mut ask_prompt: Option<String> = None;
-    type SaveRequest = (u32, Vec<(String, Value)>, CameraState);
+    type SaveRequest = (u32, Vec<(String, Value)>, CameraState, String);
     let mut save_request: Option<SaveRequest> = None;
     let outcome = {
         let Modal::Answer(explore) = &mut app.modal else {
@@ -1882,10 +2092,24 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Outcome {
                         && explore.entry.is_none()
                         && !matches!(block.state, BlockState::Invalid(_))
                     {
+                        let state = applied(&block.spec, &explore.values);
+                        let values = block
+                            .spec
+                            .inputs
+                            .iter()
+                            .filter_map(|input| {
+                                let value = match state.get(&input.id)? {
+                                    Value::Number(number) => json!(number),
+                                    Value::Bool(flag) => json!(flag),
+                                };
+                                Some((input.id.clone(), value))
+                            })
+                            .collect::<serde_json::Map<_, _>>();
                         save_request = Some((
                             block.revision,
                             explore.values.clone(),
                             explore.camera_state(),
+                            json!({"values": values, "selected": explore.selected}).to_string(),
                         ));
                     }
                     out
@@ -1895,7 +2119,8 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Outcome {
             None => Outcome::Stay,
         }
     };
-    if let Some((revision, values, camera)) = save_request
+    let mut scenario = None;
+    if let Some((revision, values, camera, content)) = save_request
         && let Modal::Answer(explore) = &mut app.modal
     {
         let entry = app.saved_answers.save(
@@ -1907,10 +2132,26 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Outcome {
             values,
             camera,
         );
-        explore.notice = Some(format!(
-            "Saved {} · revision {}",
-            entry.label, entry.revision
-        ));
+        explore.notice = Some(match &entry.state {
+            SaveState::Saved => format!("Already saved as {}", entry.label),
+            SaveState::Saving | SaveState::Failed(_) => format!("Saving {}…", entry.label),
+        });
+        if entry.state != SaveState::Saved {
+            let key = explore.saved_key(&session);
+            if let Some(kept) = app.saved_answers.entry_mut(&key, &entry.id) {
+                kept.state = SaveState::Saving;
+            }
+            scenario = Some(Box::new(ScenarioSave {
+                session: key.session,
+                message: key.message,
+                part: key.part,
+                block: key.block,
+                id: entry.id,
+                label: entry.label,
+                revision: entry.revision,
+                content,
+            }));
+        }
         explore.saved = app.saved_answers.list(
             &session,
             &explore.message,
@@ -1919,6 +2160,12 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Outcome {
             revision,
         );
     }
+    if let Modal::Answer(explore) = &app.modal
+        && explore.last_valid.is_some()
+    {
+        app.saved_answers
+            .keep_view(explore.saved_key(&session), explore.camera_state());
+    }
     if let Some(prompt) = ask_prompt {
         app.draft.insert(&prompt);
     }
@@ -1926,7 +2173,129 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Outcome {
         crate::graphics::retire();
         app.modal = Modal::None;
     }
-    outcome
+    scenario.map_or(outcome, Outcome::Save)
+}
+
+pub(crate) async fn save_scenario(
+    client: &ycoding_client::Client,
+    save: &ScenarioSave,
+) -> Result<(), String> {
+    crate::wire::read(
+        client,
+        "session.scenario.save",
+        ycoding_client::Scope::Session(save.session.clone()),
+        json!({"params": {"sessionID": save.session}, "payload": {
+            "messageID": save.message,
+            "part": save.part,
+            "blockID": save.block,
+            "scenarioID": save.id,
+            "action": "save",
+            "label": save.label,
+            "revision": save.revision,
+            "content": save.content,
+        }}),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn read_scenarios(
+    client: &ycoding_client::Client,
+    session: &str,
+) -> Result<Json, String> {
+    crate::wire::read(
+        client,
+        "session.scenario.list",
+        ycoding_client::Scope::Session(session.into()),
+        json!({"params": {"sessionID": session}, "query": {}}),
+    )
+    .await
+    .map(|mut result| result["data"].take())
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn saved(app: &mut App, save: &ScenarioSave, result: Result<(), String>) {
+    let key = SavedKey {
+        session: save.session.clone(),
+        message: save.message.clone(),
+        part: save.part,
+        block: save.block.clone(),
+    };
+    let Some(entry) = app.saved_answers.entry_mut(&key, &save.id) else {
+        return;
+    };
+    let notice = match &result {
+        Ok(()) => format!(
+            "Saved {} · revision {} to Timeline",
+            save.label, save.revision
+        ),
+        Err(error) => format!(
+            "{} not saved: {} · s retries",
+            save.label,
+            crate::terminal::safe(error)
+        ),
+    };
+    entry.state = result.map_or_else(SaveState::Failed, |()| SaveState::Saved);
+    let open = app.id.as_deref() == Some(save.session.as_str());
+    if let Modal::Answer(explore) = &mut app.modal
+        && open
+        && explore.saved_key(&save.session) == key
+    {
+        explore.saved = app.saved_answers.list(
+            &key.session,
+            &key.message,
+            key.part,
+            &key.block,
+            save.revision,
+        );
+        explore.notice = Some(notice);
+    } else if open {
+        app.status(notice, false);
+    }
+}
+
+pub(crate) fn listed(app: &mut App, session: &str, result: Result<Json, String>) {
+    let Ok(data) = result else {
+        return;
+    };
+    let Some(blocks) = data["blocks"].as_array() else {
+        return;
+    };
+    app.saved_answers.replace_saved(session, blocks);
+    if let Modal::Answer(explore) = &mut app.modal
+        && app.id.as_deref() == Some(session)
+        && let Some(revision) = explore.last_valid.as_ref().map(|block| block.revision)
+    {
+        explore.saved = app.saved_answers.list(
+            session,
+            &explore.message,
+            explore.part,
+            &explore.block,
+            revision,
+        );
+    }
+}
+
+pub(crate) fn open_scenario(app: &mut App, row: &SavedScenario) {
+    let session = app.id.clone().unwrap_or_default();
+    open_resolved(app, row.message.clone(), row.part, row.block.clone());
+    let key = SavedKey {
+        session,
+        message: row.message.clone(),
+        part: row.part,
+        block: row.block.clone(),
+    };
+    let entry = app.saved_answers.entry_mut(&key, &row.id).cloned();
+    if let Some(entry) = entry
+        && let Modal::Answer(explore) = &mut app.modal
+    {
+        explore.restore(&entry);
+        explore.notice = Some(format!(
+            "Opened {} · revision {}",
+            entry.label, entry.revision
+        ));
+    }
 }
 
 fn applied(spec: &Spec, values: &[(String, Value)]) -> State {
@@ -1948,6 +2317,8 @@ impl Explore {
             baseline: None,
             saved: Vec::new(),
             cursor: 0,
+            below: Cell::new(0),
+            page: Cell::new(1),
             entry: None,
             selected: None,
             isolated: None,
@@ -1960,6 +2331,27 @@ impl Explore {
             last_valid: None,
             table: false,
             notice: None,
+        }
+    }
+
+    fn saved_key(&self, session: &str) -> SavedKey {
+        SavedKey {
+            session: session.to_owned(),
+            message: self.message.clone(),
+            part: self.part,
+            block: self.block.clone(),
+        }
+    }
+
+    fn restore(&mut self, entry: &SavedEntry) {
+        if self.values != entry.values {
+            self.undo.push(self.values.clone());
+            self.values = entry.values.clone();
+        }
+        if entry.remote {
+            self.selected = entry.camera.selected.clone();
+        } else {
+            self.apply_camera(&entry.camera);
         }
     }
 
@@ -2004,18 +2396,9 @@ impl Explore {
                 }
             }
             self.values = kept;
-            let has_part = |id: &String| {
-                spec.scene
-                    .as_ref()
-                    .is_some_and(|scene| scene.parts.iter().any(|part| &part.id == id))
-            };
-            self.hidden.retain(has_part);
-            if self.selected.as_ref().is_some_and(|id| !has_part(id)) {
-                self.selected = None;
-            }
-            if self.isolated.as_ref().is_some_and(|id| !has_part(id)) {
-                self.isolated = None;
-            }
+            let mut camera = self.camera_state();
+            camera.retain_parts(spec);
+            self.apply_camera(&camera);
         }
         self.last_valid = Some(block.clone());
     }
@@ -2128,10 +2511,32 @@ impl Explore {
         }
         self.notice = None;
         let section = |item: &Item| std::mem::discriminant(item);
+        let last = items.len().saturating_sub(1);
+        let (below, page) = (self.below.get(), self.page.get());
         match key {
             Key::Escape => return Outcome::Close,
+            Key::Up if below > 0 => self.below.set(below - 1),
             Key::Up => self.cursor = self.cursor.saturating_sub(1),
-            Key::Down => self.cursor = (self.cursor + 1).min(items.len().saturating_sub(1)),
+            Key::Down if self.cursor < last => {
+                self.cursor += 1;
+                self.below.set(0);
+            }
+            Key::Down => self.below.set(below.saturating_add(1)),
+            Key::PageUp if below > 0 => self.below.set(below.saturating_sub(page)),
+            Key::PageUp => self.cursor = self.cursor.saturating_sub(page),
+            Key::PageDown if self.cursor < last => {
+                self.cursor = self.cursor.saturating_add(page).min(last);
+                self.below.set(0);
+            }
+            Key::PageDown => self.below.set(below.saturating_add(page)),
+            Key::Home => {
+                self.cursor = 0;
+                self.below.set(0);
+            }
+            Key::End => {
+                self.cursor = last;
+                self.below.set(usize::MAX);
+            }
             Key::Tab => {
                 if let Some(current) = item
                     && let Some(next) = items
@@ -2240,11 +2645,7 @@ impl Explore {
                 }
                 Some(Item::Saved(index)) => {
                     let saved = self.saved[index].clone();
-                    if self.values != saved.values {
-                        self.undo.push(self.values.clone());
-                        self.values = saved.values.clone();
-                    }
-                    self.apply_camera(&saved.camera);
+                    self.restore(&saved);
                     self.notice = Some(format!(
                         "Restored {} · revision {}",
                         saved.label, saved.revision
@@ -2427,9 +2828,6 @@ impl Explore {
                 WARNING,
                 false,
             ));
-        }
-        if let Some(notice) = &self.notice {
-            rows.push(Row::text(notice, INFO, false));
         }
         let mut results = spec
             .views
@@ -2797,9 +3195,14 @@ impl Explore {
             rows.push(
                 Row::text(
                     &format!(
-                        "  {} · revision {}{}",
+                        "  {} · revision {}{}{}",
                         saved.label,
                         saved.revision,
+                        match saved.state {
+                            SaveState::Saved => "",
+                            SaveState::Saving => " · saving…",
+                            SaveState::Failed(_) => " · not saved",
+                        },
                         summary.unwrap_or_default()
                     ),
                     TEXT,
@@ -3070,7 +3473,10 @@ pub(crate) fn frame(app: &App, explore: &Explore, (width, height): (usize, usize
             )
         }
     };
-    header.push(line(&[], width, background, None));
+    header.push(match &explore.notice {
+        Some(notice) => line(&[(notice.clone(), INFO, false)], width, background, None),
+        None => line(&[], width, background, None),
+    });
     let mut footer = Vec::new();
     let mut current = String::new();
     for hint in keys.hints() {
@@ -3112,11 +3518,18 @@ pub(crate) fn frame(app: &App, explore: &Explore, (width, height): (usize, usize
         };
         body.extend(wrapped_lines(row, width, ground));
     }
-    let offset = if focus_line + 2 > room {
+    let follow = if focus_line + 2 > room {
         (focus_line + 2 - room).min(body.len().saturating_sub(room))
     } else {
         0
     };
+    let below = explore
+        .below
+        .get()
+        .min(body.len().saturating_sub(room).saturating_sub(follow));
+    explore.below.set(below);
+    explore.page.set(room.saturating_sub(1).max(1));
+    let offset = follow + below;
     let mut lines = header;
     lines.extend(body.into_iter().skip(offset).take(room));
     while lines.len() + footer.len() < height {
@@ -3265,6 +3678,225 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_answer_reopens_in_the_view_it_was_left_in_until_its_session_is_deleted() {
+        let mut app = test_app("ses_view", "m_drone", SECOND_ASSEMBLY, false);
+        let mut other = app.transcript.messages[0].clone();
+        other["id"] = json!("m_other");
+        app.transcript.messages.push(other);
+        let part = |shown: &str, label: &str, marks: &str| {
+            shown
+                .lines()
+                .any(|line| line.contains(label) && line.contains(marks))
+        };
+
+        open_at(&mut app, "m_drone", "text:0", "drone");
+        for pressed in [
+            Key::Char(']'),
+            Key::Char('}'),
+            Key::Char('z'),
+            Key::Char('+'),
+            Key::Down,
+            Key::Enter,
+            Key::Char('h'),
+            Key::Down,
+            Key::Char('h'),
+            Key::Escape,
+        ] {
+            key(&mut app, &pressed);
+        }
+        assert!(matches!(app.modal, Modal::None));
+
+        open_at(&mut app, "m_drone", "text:0", "drone");
+        let reopened = render_explore(&app);
+        assert!(
+            reopened.contains("Yaw 45° · Pitch 30° · Zoom 125% · Explode 10%")
+                && reopened.contains("Selected Front-left arm")
+                && part(&reopened, "Front-left arm", "selected · hidden")
+                && part(&reopened, "Front-left rotor", "hidden"),
+            "{reopened}"
+        );
+
+        key(&mut app, &Key::Escape);
+        open_at(&mut app, "m_other", "text:0", "drone");
+        let untouched = render_explore(&app);
+        assert!(
+            untouched.contains("Yaw 30° · Pitch 20° · Zoom 100% · Explode 0%")
+                && untouched.contains("Selected Carbon chassis")
+                && !part(&untouched, "Front-left rotor", "hidden"),
+            "{untouched}"
+        );
+
+        key(&mut app, &Key::Escape);
+        app.transcript.messages[0]["content"][0]["text"] =
+            json!(SECOND_ASSEMBLY.replace("arm-fl", "boom-fl"));
+        open_at(&mut app, "m_drone", "text:0", "drone");
+        let revised = render_explore(&app);
+        assert!(
+            revised.contains("Yaw 45° · Pitch 30° · Zoom 125% · Explode 10%")
+                && !revised.contains("Selected Front-left arm")
+                && !part(&revised, "Front-left arm", "hidden")
+                && part(&revised, "Front-left rotor", "hidden"),
+            "{revised}"
+        );
+
+        key(&mut app, &Key::Escape);
+        observe(
+            &mut app,
+            &json!({"type": "session.deleted", "data": {"sessionID": "ses_view"}}),
+        );
+        open_at(&mut app, "m_drone", "text:0", "drone");
+        let forgotten = render_explore(&app);
+        assert!(
+            forgotten.contains("Yaw 30° · Pitch 20° · Zoom 100% · Explode 0%"),
+            "{forgotten}"
+        );
+    }
+
+    #[test]
+    fn a_new_revision_without_a_part_drops_only_that_parts_choice() {
+        let mut app = test_app("ses_revision", "m_drone", SECOND_ASSEMBLY, false);
+        app.transcript.messages[0]["content"][0]["text"] = json!(SECOND_ASSEMBLY);
+        open_at(&mut app, "m_drone", "text:0", "drone");
+        for pressed in [
+            Key::Char(']'),
+            Key::Down,
+            Key::Enter,
+            Key::Char('h'),
+            Key::Down,
+            Key::Char('h'),
+            Key::Escape,
+        ] {
+            key(&mut app, &pressed);
+        }
+
+        let part = |id: &str, label: &str| {
+            json!({"id": id, "label": label, "shape": {"type": "box", "size": [2, 2, 2]},
+                "position": [0, 0, 0], "explode": [0, 0, 0], "connects": []})
+        };
+        let patch = json!({"v": 2, "op": "patch", "id": "drone", "base": 1,
+            "remove": ["arm-fl"],
+            "scene": {"parts": [part("chassis", "Carbon chassis"), part("rotor-fl", "Front-left rotor")]}});
+        app.transcript.messages[0]["content"][0]["text"] =
+            json!(format!("{SECOND_ASSEMBLY}\n```ycoding-ui\n{patch}\n```\n"));
+        open_at(&mut app, "m_drone", "text:0", "drone");
+        let revised = render_explore(&app);
+        assert!(revised.contains("revision 2"), "{revised}");
+        assert!(revised.contains("Yaw 45°"), "{revised}");
+        assert!(!revised.contains("Front-left arm"), "{revised}");
+        assert!(
+            revised
+                .lines()
+                .any(|line| line.contains("Front-left rotor") && line.contains("hidden")),
+            "{revised}"
+        );
+    }
+
+    #[test]
+    fn the_comparison_below_the_last_row_scrolls_into_view_and_back_without_a_jump() {
+        let size = (80, 24);
+        let mut app = test_app("ses_cmp", "m_drone", SECOND_ASSEMBLY, false);
+        assert!(open(&mut app));
+        let screen = |app: &App| {
+            let Modal::Answer(explore) = &app.modal else {
+                panic!("explore modal closed");
+            };
+            frame(app, explore, size)
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+        };
+        let press = |app: &mut App, pressed: Key| {
+            app.press(pressed, size);
+            screen(&*app)
+        };
+        let shows = |lines: &[String], text: &str| lines.iter().any(|line| line.contains(text));
+
+        for pressed in [Key::Char('s'), Key::Char(']'), Key::Char('s')] {
+            press(&mut app, pressed);
+        }
+        for _ in 0..4 {
+            press(&mut app, Key::Down);
+        }
+        let last_row = screen(&app);
+        assert!(!shows(&last_row, "Compare Scenario 1"), "{last_row:#?}");
+
+        let below = press(&mut app, Key::Down);
+        assert_eq!(below[2..14], last_row[3..15], "Down scrolls one line");
+
+        let end = press(&mut app, Key::End);
+        assert!(shows(&end, "Compare Scenario 1"), "{end:#?}");
+        assert_eq!(press(&mut app, Key::Down), end, "Down stops at the end");
+        assert_eq!(press(&mut app, Key::PageDown), end);
+
+        let up = press(&mut app, Key::Up);
+        assert_eq!(up[3..15], end[2..14], "Up returns one line");
+
+        assert_eq!(press(&mut app, Key::PageUp), last_row);
+        assert_eq!(press(&mut app, Key::PageDown), end);
+        press(&mut app, Key::Home);
+        assert_eq!(
+            press(&mut app, Key::End),
+            end,
+            "End works from the first row"
+        );
+    }
+
+    #[test]
+    fn a_scenario_is_saved_only_when_the_runtime_confirms_it_and_survives_a_restart() {
+        let mut app = test_app("ses_keep", "m1", ROLLOUT, false);
+        assert!(open(&mut app));
+        key(&mut app, &Key::Right);
+        let Outcome::Save(save) = key(&mut app, &Key::Char('s')) else {
+            panic!("a save is requested");
+        };
+        let pending = render_explore(&app);
+        assert!(
+            pending.contains("Saving Scenario 1…") && !pending.contains("Saved Scenario 1"),
+            "{pending}"
+        );
+        assert!(app.saved_answers.scenarios("ses_keep").is_empty());
+
+        saved(&mut app, &save, Err("offline".into()));
+        let failed = render_explore(&app);
+        assert!(
+            failed.contains("Scenario 1 not saved: offline · s retries")
+                && failed.contains("Scenario 1 · revision 1 · not saved"),
+            "{failed}"
+        );
+        let Outcome::Save(retry) = key(&mut app, &Key::Char('s')) else {
+            panic!("a retry is requested");
+        };
+        assert_eq!(retry.id, save.id);
+        saved(&mut app, &retry, Ok(()));
+        assert!(render_explore(&app).contains("Saved Scenario 1 · revision 1 to Timeline"));
+        assert!(!matches!(key(&mut app, &Key::Char('s')), Outcome::Save(_)));
+        assert!(render_explore(&app).contains("Already saved as Scenario 1"));
+        assert_eq!(app.saved_answers.scenarios("ses_keep").len(), 1);
+
+        let content: Json = serde_json::from_str(&save.content).unwrap();
+        assert_eq!(content["values"]["people"], 60.0);
+        let list = json!({"truncated": false, "blocks": [{
+            "messageID": save.message, "part": save.part, "blockID": save.block, "head": 1,
+            "entries": [{"id": save.id, "action": "save", "label": save.label,
+                "revision": save.revision, "content": save.content, "created": 1}],
+        }]});
+        let mut restarted = test_app("ses_keep", "m1", ROLLOUT, false);
+        listed(&mut restarted, "ses_keep", Ok(list.clone()));
+        listed(&mut restarted, "ses_keep", Ok(list));
+        let rows = restarted.saved_answers.scenarios("ses_keep");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "Scenario 1");
+        assert!(restarted.saved_answers.scenarios("ses_other").is_empty());
+        open_scenario(&mut restarted, &rows[0]);
+        let opened = render_explore(&restarted);
+        assert!(
+            opened.contains("Opened Scenario 1 · revision 1") && opened.contains("60 / 60"),
+            "{opened}"
+        );
+    }
+
+    #[test]
     fn rollout_sliders_distribute_remainder_to_earliest_days_and_never_send_invites() {
         let mut app = test_app("ses_roll", "m1", ROLLOUT, false);
         assert!(open(&mut app));
@@ -3286,6 +3918,33 @@ mod tests {
         assert!(updated.contains("60 / 60"), "{updated}");
         assert!(app.draft.text().is_empty());
         assert!(app.outbox.is_empty());
+    }
+
+    #[test]
+    fn saved_scenario_notice_stays_visible_while_a_later_part_is_selected() {
+        for size in [(80, 24), (140, 42)] {
+            let mut app = test_app("ses_save", "m1", SECOND_ASSEMBLY, false);
+            assert!(open(&mut app));
+            key(&mut app, &Key::Down);
+            key(&mut app, &Key::Down);
+            let Outcome::Save(save) = key(&mut app, &Key::Char('s')) else {
+                panic!("a save is requested");
+            };
+            saved(&mut app, &save, Ok(()));
+            let Modal::Answer(explore) = &app.modal else {
+                panic!("answer is open");
+            };
+            let page = frame(&app, explore, size)
+                .lines
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                page.contains("Saved Scenario 1 · revision 1"),
+                "{size:?}:\n{page}"
+            );
+        }
     }
 
     #[test]

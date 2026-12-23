@@ -48,6 +48,7 @@ pub(crate) struct State {
     pub expanded: Vec<Section>,
     pub open: bool,
     pub hidden: bool,
+    pub wide: bool,
     pub scroll: usize,
 }
 
@@ -62,6 +63,7 @@ impl Default for State {
             expanded: vec![Section::Session, Section::Context, Section::Todo],
             open: false,
             hidden: false,
+            wide: false,
             scroll: 0,
         }
     }
@@ -118,7 +120,9 @@ pub(crate) fn visible(app: &App) -> bool {
         return false;
     }
     app.rail.changes.unwrap_or(
-        app.rail.open && !app.rail.hidden && field(&app.transcript.info, "parentID").is_none(),
+        (app.rail.open || app.rail.wide)
+            && !app.rail.hidden
+            && field(&app.transcript.info, "parentID").is_none(),
     )
 }
 
@@ -134,8 +138,12 @@ pub(crate) fn toggle_panel(app: &mut App) {
     if app.sheets.view == crate::sheet::View::Timeline {
         app.rail.inspector = !app.rail.inspector;
     } else {
-        app.rail.changes = Some(!visible(app));
+        let shown = visible(app);
+        app.rail.changes = Some(!shown);
         app.rail.scroll = 0;
+        if app.rail.wide {
+            remember(app, shown);
+        }
     }
 }
 
@@ -150,8 +158,12 @@ pub(crate) fn toggle(app: &mut App) {
         visible(app)
     };
     app.rail.changes = None;
-    app.rail.hidden = shown;
     app.rail.open = !shown;
+    remember(app, shown);
+}
+
+fn remember(app: &mut App, shown: bool) {
+    app.rail.hidden = shown;
     let sidebar = if shown { "hide" } else { "auto" };
     if app
         .settings

@@ -471,35 +471,46 @@ async fn reference_materialization_advances_only_on_explicit_fetch() {
         "refs/heads/main",
     ]);
     let roots = Roots::development(&fixture.0).unwrap();
-    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!("http://{}/repo.git", listener.local_addr().unwrap());
     let bare = fixture.0.join("origin.git");
-    let app = Router::new().route(
-        "/repo.git/{*path}",
-        any(
-            move |axum::extract::Path(path): axum::extract::Path<String>| {
-                let bare = bare.clone();
-                async move {
-                    if path.split('/').any(|part| part == "..") {
-                        return Response::builder().status(400).body(Body::empty()).unwrap();
-                    }
-                    match ycoding_core::exec::fs::read(bare.join(path)).await {
-                        Ok(bytes) => Response::new(Body::from(bytes)),
-                        Err(_) => Response::builder().status(404).body(Body::empty()).unwrap(),
-                    }
-                }
-            },
-        ),
-    );
-    let (stop, stopped) = futures_channel::oneshot::channel();
-    let task = ycoding_core::exec::spawn_local(async move {
-        cyper_axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = stopped.await;
-            })
-            .await
-            .unwrap();
+    let (ready, started) = std::sync::mpsc::channel();
+    let (stop, stopped) = futures_channel::oneshot::channel::<()>();
+    let server = std::thread::spawn(move || {
+        compio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async move {
+                let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                ready.send(listener.local_addr().unwrap()).unwrap();
+                let app = Router::new().route(
+                    "/repo.git/{*path}",
+                    any(
+                        move |axum::extract::Path(path): axum::extract::Path<String>| {
+                            let bare = bare.clone();
+                            async move {
+                                if path.split('/').any(|part| part == "..") {
+                                    return Response::builder()
+                                        .status(400)
+                                        .body(Body::empty())
+                                        .unwrap();
+                                }
+                                match std::fs::read(bare.join(path)) {
+                                    Ok(bytes) => Response::new(Body::from(bytes)),
+                                    Err(_) => {
+                                        Response::builder().status(404).body(Body::empty()).unwrap()
+                                    }
+                                }
+                            }
+                        },
+                    ),
+                );
+                cyper_axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = stopped.await;
+                    })
+                    .await
+                    .unwrap();
+            });
     });
+    let origin = format!("http://{}/repo.git", started.recv().unwrap());
     let target = ycoding_core::platform::repository_cache::parse_remote(&origin, None)
         .unwrap()
         .cache_path(&roots.repos);
@@ -550,7 +561,7 @@ async fn reference_materialization_advances_only_on_explicit_fetch() {
         "two"
     );
     stop.send(()).unwrap();
-    task.await.unwrap();
+    server.join().unwrap();
 }
 
 #[derive(Clone, Default)]

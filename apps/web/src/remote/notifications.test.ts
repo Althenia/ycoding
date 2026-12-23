@@ -818,3 +818,15 @@ function fakeWorkerRegistration() {
   }
   return { registration, shown, open }
 }
+
+test("a notice raised after a reload is unread although an earlier one was marked read", async () => {
+  const { createNotificationDelivery } = await import("./notifications")
+  const { joinActionableNotifications, notificationReadKey } = await import("./ui/notifications")
+  const load = () => {
+    const delivery = createNotificationDelivery()
+    delivery.deliver("approval-requested", { sessionID: "ses_alpha" })
+    return delivery.entries()
+  }
+  const readKeys = new Set(load().map(notificationReadKey))
+  expect(joinActionableNotifications({ notices: load(), view: undefined, activeDeviceID: undefined, readKeys }).map((entry) => entry.read)).toEqual([false])
+})

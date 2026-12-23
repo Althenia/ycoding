@@ -591,17 +591,17 @@ async fn switch_model(
 ) -> Result<v5::SessionSwitchModelResult, Failure> {
     let id = invocation.session(&request.params.session_id)?;
     let (_location, _, services) = services(&invocation, &id).await?;
-    match services
-        .runner
-        .switch_model(
-            invocation.core()?.execution.coordinator(),
-            &id,
-            &model_ref(&request.payload.model)?,
-            None,
-        )
-        .await
-        .map_err(|error| switch_failure(&id, error))?
-    {
+    let coordinator = invocation.core()?.execution.coordinator();
+    let outcome = match &request.payload.model {
+        Some(model) => {
+            services
+                .runner
+                .switch_model(coordinator, &id, &model_ref(model)?, None)
+                .await
+        }
+        None => services.runner.clear_model(coordinator, &id).await,
+    };
+    match outcome.map_err(|error| switch_failure(&id, error))? {
         model_switch::Outcome::Switched => Ok(v5::SessionSwitchModelResult { data: v5::Empty {} }),
         model_switch::Outcome::Blocked(blocked) => Err(Failure::ModelSwitchBlocked(blocked)),
     }
@@ -911,9 +911,7 @@ async fn switch_child_model(
         .await
         .map_err(child_switch_failure)?;
     Ok(v5::SessionSubagentSwitchModelResult {
-        data: convert::task(&task).map_err(|_| {
-            Failure::Unavailable("stored task is not representable on the wire".into())
-        })?,
+        data: crate::session_subagent::numbered(&core.orchestration, &task)?,
     })
 }
 

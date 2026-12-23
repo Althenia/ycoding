@@ -139,6 +139,7 @@ fn canonical_control_collection_limits() {
             v5::AttentionDetail {
                 session_id: "s".into(),
                 coordinator_session_ids: coordinators.clone(),
+                audience: None,
                 ..Default::default()
             },
         );
@@ -149,6 +150,7 @@ fn canonical_control_collection_limits() {
                 id: "e".into(),
                 session_id: "s".into(),
                 coordinator_session_ids: coordinators.clone(),
+                audience: None,
                 ..Default::default()
             },
         );

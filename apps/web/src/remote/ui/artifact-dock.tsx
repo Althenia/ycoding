@@ -1,4 +1,4 @@
-import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount, untrack, type JSX } from "solid-js"
 import { Portal } from "solid-js/web"
 import { Icon, type IconName } from "../../ui/icon"
 import { formatArtifactSize, previewBlocked, tableRows } from "../artifact"
@@ -30,7 +30,28 @@ function iconForKind(kind: ArtifactDisplayKind): IconName {
   return "file"
 }
 
-export function ArtifactDock(): JSX.Element {
+const viewerTabs = ["Notes", "Image", "Audio", "Web", "Video", "PDF", "Files"] as const
+type ViewerTab = (typeof viewerTabs)[number]
+
+export function viewerTab(kind: ArtifactDisplayKind): ViewerTab {
+  if (kind === "markdown" || kind === "text" || kind === "code" || kind === "table") return "Notes"
+  if (kind === "image" || kind === "gif") return "Image"
+  if (kind === "audio") return "Audio"
+  if (kind === "html") return "Web"
+  if (kind === "video") return "Video"
+  if (kind === "pdf") return "PDF"
+  return "Files"
+}
+
+type ViewerItem = {
+  readonly id: string
+  readonly name: string
+  readonly tab: ViewerTab
+  readonly entry?: DockArtifactEntry
+  readonly local?: LocalFileItem
+}
+
+export function ArtifactDock(props: { readonly page?: { readonly title: string; readonly onOpenShelf: () => void } } = {}): JSX.Element {
   const remote = useRemote()
   const retention = retentionForOwner(remote.store)
   const [preview, setPreview] = createSignal<PreviewTarget>()
@@ -168,12 +189,63 @@ export function ArtifactDock(): JSX.Element {
     } else {
       setRetentionTick((value) => value + 1)
     }
+    if (added[0] && props.page) {
+      setChosenTab(viewerTab(added[0].displayKind))
+      setChosen(added[0].id)
+      return
+    }
     if (added[0]) {
       const first = added[0]
       const fallbackOpener = document.activeElement
       openLocalFile(first, () => findLocalRow(first.id) ?? fallbackOpener)
     }
   }
+
+  const [chosenTab, setChosenTab] = createSignal<ViewerTab>()
+  const [chosen, setChosen] = createSignal<string>()
+  const items = createMemo<readonly ViewerItem[]>(() => [
+    ...[...artifacts().session, ...artifacts().childTasks].map((entry) => ({ id: entry.key, name: entry.label, tab: viewerTab(entry.kind), entry })),
+    ...localFiles().map((local) => ({ id: local.id, name: local.file.name, tab: viewerTab(local.displayKind), local })),
+  ])
+  const tabs = createMemo(() => viewerTabs.filter((tab) => items().some((item) => item.tab === tab)))
+  const activeViewerTab = createMemo(() => tabs().find((tab) => tab === chosenTab()) ?? tabs()[0])
+  const tabItems = createMemo(() => items().filter((item) => item.tab === activeViewerTab()))
+  const current = createMemo(() => tabItems().find((item) => item.id === chosen()) ?? tabItems()[0])
+  const blocked = createMemo(() => previewBlocked(remote.state()))
+  const remoteKey = createMemo(() => {
+    const item = current()
+    if (!item?.entry || !deviceID() || !sessionID() || blocked()) return undefined
+    return `${scopeKey()}:${item.id}`
+  })
+  const remoteTarget = (): PreviewTarget => {
+    const entry = current()!.entry!
+    return { reference: entry.reference, deviceID: deviceID()!, sessionID: sessionID()!, generation: generation(), opener: null, changed: entry.changed }
+  }
+
+  const viewer = (page: { readonly title: string; readonly onOpenShelf: () => void }) => (
+    <div class="artifact-viewer">
+      <div class="artifact-viewer__folder">
+        <Icon name="folder" size={16} />
+        <div><strong>{page.title}</strong><small>Session artifacts · {items().length} {items().length === 1 ? "file" : "files"}</small></div>
+      </div>
+      <Show when={tabs().length > 0} fallback={<p class="artifact-dock__empty">No artifacts in this Session yet.</p>}>
+        <div class="artifact-viewer__tabs" role="group" aria-label="Artifact type">
+          <For each={tabs()}>{(tab) => <button type="button" aria-pressed={activeViewerTab() === tab} onClick={() => setChosenTab(tab)}>{tab}</button>}</For>
+        </div>
+        <Show when={tabItems().length > 1}>
+          <ul class="artifact-viewer__list" aria-label={`${activeViewerTab()} files`}>
+            <For each={tabItems()}>{(item) => <li><button type="button" title={item.entry?.path ?? item.name} aria-current={current()?.id === item.id ? "true" : undefined} onClick={() => setChosen(item.id)}>{item.name}</button></li>}</For>
+          </ul>
+        </Show>
+        <Show when={current()?.entry && blocked()}><p class="artifact-dock__notice" role="status">Cannot open {current()?.name}: the machine is offline or reconnecting.</p></Show>
+        <Show when={remoteKey()} keyed>{(_key) => <ArtifactPreview inline target={untrack(remoteTarget)} close={() => {}} />}</Show>
+        <Show when={current()?.local} keyed>{(item) => <LocalFilePreview inline item={item} opener={null} close={() => {}} />}</Show>
+      </Show>
+      <input ref={fileInput} type="file" multiple hidden aria-label="Choose local files to preview" onChange={handleSelectedFiles} />
+      <button type="button" class="button button--secondary artifact-viewer__action" onClick={() => fileInput?.click()}><Icon name="folder" size={15} />Open file</button>
+      <Show when={sessionID()}><button type="button" class="button button--secondary artifact-viewer__action" onClick={page.onOpenShelf}>Open artifact shelf</button></Show>
+    </div>
+  )
 
   const renderRow = (entry: DockArtifactEntry) => {
     const isActive = () => preview()?.reference.resolvedPath === entry.path
@@ -201,6 +273,8 @@ export function ArtifactDock(): JSX.Element {
       </li>
     )
   }
+
+  if (props.page) return viewer(props.page)
 
   return (
     <div ref={dockElement} class="artifact-dock" data-artifact-dock="true">
@@ -307,6 +381,7 @@ function LocalFilePreview(props: {
   readonly item: LocalFileItem
   readonly opener: Element | null | (() => Element | null)
   readonly close: () => void
+  readonly inline?: boolean
 }): JSX.Element {
   const [expanded, setExpanded] = createSignal(false)
   const [source, setSource] = createSignal(false)
@@ -374,6 +449,7 @@ function LocalFilePreview(props: {
   })
 
   onMount(() => {
+    if (props.inline) return
     closeButton?.focus({ preventScroll: true })
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return
@@ -394,10 +470,9 @@ function LocalFilePreview(props: {
   const metaText = () =>
     `${displayKindLabel(props.item.displayKind)} · ${formatArtifactSize(props.item.file.size)}${truncated() ? " · First 512 KB" : ""}`
 
-  return (
-    <Portal>
-      <section class="artifact-dock__viewer" data-expanded={expanded()} aria-label={`Preview ${props.item.file.name}`}>
-        <header class="artifact-dock__viewer-header">
+  const surface = () => (
+      <section class="artifact-dock__viewer" data-inline={props.inline ? "true" : undefined} data-expanded={expanded()} aria-label={`Preview ${props.item.file.name}`}>
+        <Show when={!props.inline}><header class="artifact-dock__viewer-header">
           <div class="artifact-dock__viewer-title">
             <strong title={props.item.file.name}>{props.item.file.name}</strong>
             <span class="artifact-dock__viewer-meta">{metaText()}</span>
@@ -433,7 +508,7 @@ function LocalFilePreview(props: {
           >
             <Icon name="close" />
           </button>
-        </header>
+        </header></Show>
 
         <Show when={error()}>{(message) => <p class="artifact-dock__viewer-alert" role="alert">{message()}</p>}</Show>
 
@@ -516,9 +591,10 @@ function LocalFilePreview(props: {
             </Show>
           </div>
         </Show>
+        <Show when={props.inline ? downloadUrl() : undefined}>{(url) => <a class="button button--secondary artifact-preview__download" href={url()} download={props.item.file.name}><Icon name="download" />Download {props.item.file.name}</a>}</Show>
       </section>
-    </Portal>
   )
+  return props.inline ? surface() : <Portal>{surface()}</Portal>
 }
 
 function LocalMediaPlayer(props: {

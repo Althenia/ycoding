@@ -183,9 +183,22 @@ test("Focus Context separates the measured window, estimates and recorded spend 
   expect(stale).not.toContain("100 estimated input tokens")
 })
 
+test("Review never says nothing is waiting while a child approval is pending or its read has not succeeded", () => {
+  const render = (view: Partial<ReturnType<typeof createSessionView>>) => withRemote(() => <FocusReview onOpenSession={() => {}} />, {
+    view: { ...createSessionView("ses_a"), review: { status: "ready", items: [] }, ...view },
+  })
+  const pending = render({ requestsStatus: "ready", requests: [{ kind: "guardrail", id: "grq_child", sessionID: "ses_child", rootSessionID: "ses_a", action: "shell", resources: ["rm -rf ../stale-team-output"], reason: "Recursive deletion", askedAt: 1 }] })
+  expect(pending).toContain("stale-team-output")
+  expect(pending).not.toContain("Nothing waiting on you")
+  expect(render({})).not.toContain("Nothing waiting on you")
+  const failed = render({ requestsStatus: "error" })
+  expect(failed).toContain("Pending approvals could not be loaded")
+  expect(failed).not.toContain("Nothing waiting on you")
+})
+
 test("Focus Review separates read failure from an empty queue and does not select a decision", () => {
   const render = (status: "ready" | "error") => withRemote(() => <FocusReview onOpenSession={() => {}} />, {
-    view: { ...createSessionView("ses_a"), review: { status, items: [] } },
+    view: { ...createSessionView("ses_a"), requestsStatus: "ready", review: { status, items: [] } },
   })
   expect(render("ready")).toContain("Nothing waiting on you")
   const failed = render("error")

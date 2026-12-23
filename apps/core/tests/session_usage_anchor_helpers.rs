@@ -36,6 +36,8 @@ use ycoding_store::{
 mod generation;
 #[path = "session_support/mod.rs"]
 mod support;
+#[path = "session_support/untitled.rs"]
+mod untitled;
 
 use generation::{Fixture, Options, Reply};
 
@@ -155,6 +157,7 @@ struct World {
 
 async fn world(first: First, decision_reply: bool) -> World {
     let store = support::store();
+    untitled::apply(&store, "ses_one");
     let sessions = Service::new(store.client());
     let (endpoint, requests, server) = scripted(reply(if decision_reply {
         r#"{"decisions":{"version":1,"answers":[{"name":"route","type":"choice","answer":null,"choice":"review","score":null,"confidence":0.9}]}}"#

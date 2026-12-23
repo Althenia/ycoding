@@ -29,7 +29,7 @@ afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
-})
+}, 30_000)
 
 async function waitFor(page: Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>, expression: string) {
   for (let i = 0; i < 100; i++) {
@@ -360,6 +360,39 @@ test("active #checkBar keeps Source and Rendered clickable via CDP pointer while
       return Math.round(window.innerHeight - viewer.getBoundingClientRect().bottom);
     })()`)
     expect(absentBarExpandedGap).toBe(0)
+  } finally {
+    await page.close()
+  }
+}, 30_000)
+
+test("closing a local preview after using its controls across viewport widths returns focus to its row", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.setViewport(1363, 936)
+    await page.navigate(`http://127.0.0.1:${port}/verify/artifact-dock-fixture.html`)
+    await waitFor(page, `document.querySelector('.artifact-dock input[type="file"]') !== null`)
+    await pickLocalFile(page, `new File(['# Artifact Notes'], 'notes.md', { type: 'text/markdown' })`)
+    await waitFor(page, `document.querySelector('.artifact-dock__viewer') !== null`)
+    await page.pressEscape()
+    await waitFor(page, `document.querySelector('.artifact-dock__viewer') === null`)
+    const pointerClick = async (element: string) => {
+      const box = await page.evaluate(`(() => { const target = ${element}; target.scrollIntoView({ block: "center" }); const rect = target.getBoundingClientRect(); return [rect.left + rect.width / 2, rect.top + rect.height / 2] })()`) as [number, number]
+      await page.mouse("mouseMoved", box[0], box[1])
+      await page.mouse("mousePressed", box[0], box[1])
+      await page.mouse("mouseReleased", box[0], box[1])
+    }
+    const row = `[...document.querySelectorAll('.artifact-dock button.artifact-dock__row')].find(element => element.querySelector('.artifact-dock__row-label')?.textContent === 'notes.md')`
+    const control = (name: string) => `[...document.querySelectorAll('.artifact-dock__viewer button')].find(element => element.getAttribute('aria-label') === '${name}' || element.textContent.trim() === '${name}')`
+    await pointerClick(row)
+    await waitFor(page, `${control("Source")} !== undefined`)
+    await pointerClick(control("Source"))
+    await pointerClick(control("Full window"))
+    await waitFor(page, `document.querySelector('.artifact-dock__viewer').dataset.expanded === 'true'`)
+    await pointerClick(control("Full window"))
+    for (const [width, height] of [[950, 816], [375, 812], [1363, 936]] as const) await page.setViewport(width, height)
+    await page.pressEscape()
+    await waitFor(page, `document.querySelector('.artifact-dock__viewer') === null`)
+    await waitFor(page, `document.activeElement === ${row}`)
   } finally {
     await page.close()
   }

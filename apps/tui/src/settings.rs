@@ -112,6 +112,14 @@ impl Settings {
         Ok(())
     }
 
+    pub(crate) fn directory(&self) -> Option<&std::path::Path> {
+        self.file.as_deref()?.parent()
+    }
+
+    pub(crate) fn compact(&self) -> bool {
+        self.value["appearance"]["density"] == "compact"
+    }
+
     pub(crate) fn keybinds(&self) -> &Value {
         &self.value["keybinds"]
     }
@@ -140,6 +148,11 @@ impl Settings {
             .as_object()
             .map(|_| self.value["attention"]["coordination"].clone())
             .unwrap_or_else(|| serde_json::json!({"scope":"all"}))
+    }
+    pub(crate) fn coordination_takeover(&self) -> Option<Value> {
+        self.value["attention"]["coordination"]
+            .as_object()
+            .map(|_| self.coordination_notifications())
     }
     pub(crate) fn attention(&self) -> &Value {
         &self.value["attention"]

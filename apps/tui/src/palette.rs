@@ -2,6 +2,9 @@ use crate::{dialog::SelectOption, session::App, wire};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Command {
+    Files,
+    Overview,
+    Machines,
     Sessions,
     New,
     Meetings,
@@ -16,6 +19,7 @@ pub(crate) enum Command {
     Undo,
     Redo,
     GoalSet,
+    GoalStop,
     Defer,
     Sandbox,
     Sidebar,
@@ -32,6 +36,8 @@ pub(crate) enum Command {
     Changes,
     RetryChanges,
     Shells,
+    Running,
+    Processes,
     Models,
     Agents,
     Mcp,
@@ -71,6 +77,10 @@ pub(crate) enum Command {
     DotThreads,
     KeepAwake,
     RemoteToggle,
+    MeetingDefaults,
+    MachinePairing,
+    Privacy,
+    StartSource,
     Docs,
     Timeline,
     Daybreak,
@@ -84,6 +94,7 @@ pub(crate) enum Command {
     FirstMessage,
     LastMessage,
     LastUser,
+    ReturnPosition,
     Scrollbar,
     Grouping,
     Background,
@@ -145,6 +156,7 @@ enum Scope {
     Reverted,
     SessionPalette,
     SessionSlash,
+    Slash,
     Voice,
     Interaction,
     SideChat,
@@ -162,6 +174,7 @@ enum Scope {
     ProjectComposer,
     Home,
     Gate,
+    Goal,
 }
 
 struct Entry {
@@ -199,6 +212,14 @@ const fn described(mut entry: Entry, description: &'static str) -> Entry {
 }
 
 const ENTRIES: &[Entry] = &[
+    entry(
+        Command::Files,
+        "Files and artifacts",
+        "Session",
+        &["files", "artifacts"],
+        "",
+        Scope::Session,
+    ),
     described(
         entry(
             Command::GateAllowOnce,
@@ -453,6 +474,28 @@ const ENTRIES: &[Entry] = &[
             Scope::Always,
         ),
         "Toggle telemetry on this machine",
+    ),
+    described(
+        entry(
+            Command::Overview,
+            "System overview",
+            "System",
+            &["system", "overview"],
+            "",
+            Scope::Slash,
+        ),
+        "Connection, host, round trip and every management page",
+    ),
+    described(
+        entry(
+            Command::Machines,
+            "Machine manager",
+            "System",
+            &["machines"],
+            "",
+            Scope::Slash,
+        ),
+        "This machine, sign in and pairing",
     ),
     entry(
         Command::Status,
@@ -830,6 +873,14 @@ const ENTRIES: &[Entry] = &[
         Scope::Session,
     ),
     entry(
+        Command::ReturnPosition,
+        "Return to reading position",
+        "Session",
+        &[],
+        "⌃x .",
+        Scope::Session,
+    ),
+    entry(
         Command::CopyLast,
         "Copy last assistant message",
         "Session",
@@ -985,6 +1036,22 @@ const ENTRIES: &[Entry] = &[
         Scope::SessionSlash,
     ),
     entry(
+        Command::Running,
+        "Running tasks",
+        "Session",
+        &["running"],
+        "",
+        Scope::Session,
+    ),
+    entry(
+        Command::Processes,
+        "Team and processes",
+        "Session",
+        &["processes"],
+        "",
+        Scope::Session,
+    ),
+    entry(
         Command::Shells,
         "Shell output",
         "Session",
@@ -1050,6 +1117,14 @@ const ENTRIES: &[Entry] = &[
         &["goal"],
         "",
         Scope::Always,
+    ),
+    entry(
+        Command::GoalStop,
+        "Stop autonomous goal",
+        "Autonomy",
+        &[],
+        "",
+        Scope::Goal,
     ),
     entry(
         Command::ApprovalManual,
@@ -1231,6 +1306,38 @@ const ENTRIES: &[Entry] = &[
         Scope::Always,
     ),
     entry(
+        Command::MeetingDefaults,
+        "Meeting defaults",
+        "Setup",
+        &[],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::MachinePairing,
+        "Machine & pairing",
+        "Setup",
+        &[],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::Privacy,
+        "Privacy & permissions",
+        "Setup",
+        &[],
+        "",
+        Scope::Always,
+    ),
+    entry(
+        Command::StartSource,
+        "Start YCoding",
+        "Setup",
+        &[],
+        "",
+        Scope::Always,
+    ),
+    entry(
         Command::Stash,
         "Stash prompt",
         "Prompt",
@@ -1320,7 +1427,9 @@ fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
     let retry = session && app.can_retry_send();
     let recover = session && app.has_send_recovery();
     let project = session && crate::browse::owned(app);
+    let returnable = crate::navigate::can_return(app);
     ENTRIES.iter().filter(move |entry| match entry.scope {
+        _ if entry.command == Command::ReturnPosition => returnable,
         Scope::Always | Scope::Interaction => route_enabled(app, entry.command),
         Scope::Voice => app.dot_thread.is_none(),
         Scope::Older => older,
@@ -1331,7 +1440,7 @@ fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
         Scope::ProjectComposer => project && !side,
         Scope::Session | Scope::SessionPalette => session,
         Scope::Reverted => reverted,
-        Scope::SessionSlash => false,
+        Scope::SessionSlash | Scope::Slash => false,
         Scope::SideChat => side,
         Scope::Running => running,
         Scope::Interruptible => interruptible,
@@ -1339,6 +1448,7 @@ fn available(app: &App) -> impl Iterator<Item = &'static Entry> {
         Scope::Drafted => drafted,
         Scope::EditorSelection => app.can_clear_editor_selection(),
         Scope::Stashed => stashed,
+        Scope::Goal => crate::actions::stoppable_goal(app),
         Scope::Gate => gate_label(entry.command).is_some_and(|label| {
             pending_gate(app).is_some_and(|(_, actions)| actions.contains(&label))
         }),
@@ -1352,7 +1462,9 @@ fn slashable(app: &App) -> impl Iterator<Item = &'static Entry> {
     let side = session && crate::drafting::side_chat(app);
     let project = session && crate::browse::owned(app);
     ENTRIES.iter().filter(move |entry| match entry.scope {
+        _ if entry.command == Command::Cd => true,
         Scope::Always | Scope::SessionPalette => route_enabled(app, entry.command),
+        Scope::Slash => true,
         Scope::Voice => app.dot_thread.is_none(),
         Scope::Interaction => {
             entry.command == Command::Interaction && route_enabled(app, entry.command)
@@ -1368,6 +1480,7 @@ fn slashable(app: &App) -> impl Iterator<Item = &'static Entry> {
         | Scope::Drafted
         | Scope::EditorSelection
         | Scope::Stashed
+        | Scope::Goal
         | Scope::Older
         | Scope::HistoryError
         | Scope::SendRetry
@@ -1548,6 +1661,13 @@ mod tests {
         assert!(matches!(slash(&app, "focus"), Some(Command::FocusSheet)));
         assert!(slash(&app, "details").is_none());
         assert!(shown(&app).iter().all(|row| row[1] != "Toggle details"));
+    }
+
+    #[test]
+    fn management_pages_open_by_slash_command_without_a_session() {
+        let app = home();
+        assert_eq!(slash(&app, "system"), Some(Command::Overview));
+        assert_eq!(slash(&app, "machines"), Some(Command::Machines));
     }
 
     #[test]

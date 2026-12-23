@@ -6,8 +6,9 @@ use ycoding_schema::{
 };
 use ycoding_store::{
     Error as StoreError, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
+    resources::{Kv, KvTable},
     session::{
-        EventTable, InstructionStateTable, MessageTable, NewEvent, PendingTable, Session,
+        Document, EventTable, InstructionStateTable, MessageTable, NewEvent, PendingTable, Session,
         SessionTable,
     },
     tuple_key,
@@ -37,6 +38,9 @@ pub enum Error {
     Busy {
         session_id: session::Id,
     },
+    Changed {
+        files: Vec<String>,
+    },
     Wake(String),
     Snapshot(SnapshotFailure),
     Store(StoreError),
@@ -64,6 +68,17 @@ impl fmt::Display for Error {
             Self::SessionNotFound { .. } => formatter.write_str("Session not found"),
             Self::Busy { session_id } => {
                 write!(formatter, "Session {session_id:?} is busy")
+            }
+            Self::Changed { files } => {
+                let named = files.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+                write!(
+                    formatter,
+                    "Redo would overwrite later edits, so nothing was restored. Changed since Undo: {named}"
+                )?;
+                match files.len().saturating_sub(5) {
+                    0 => Ok(()),
+                    more => write!(formatter, " and {more} more"),
+                }
             }
             Self::Wake(message) => write!(formatter, "Session wake failed: {message}"),
             Self::Snapshot(failure) => {
@@ -370,9 +385,11 @@ pub async fn stage(
         Vec::new()
     };
     let result = async {
+        let mut after = None;
         let diffs = match &original {
             Some(original) => {
-                let current = snapshots.capture().unwrap_or_else(|| original.clone());
+                after = snapshots.capture();
+                let current = after.clone().unwrap_or_else(|| original.clone());
                 snapshots.diff(original, &current, &paths)?
             }
             None => Vec::new(),
@@ -394,10 +411,28 @@ pub async fn stage(
                 .field("revert", &revert)
                 .finish(),
         };
+        let name = after_name(&id);
+        let after = after
+            .map(|tree| Document::new(JsonValue::String(tree.as_lossless().clone())))
+            .transpose()?;
         service
             .client
             .submit(move |tx| {
                 target_in(tx, &id, &target)?;
+                match after {
+                    Some(value) => KvTable::put(
+                        tx,
+                        &Kv {
+                            key: name,
+                            value,
+                            time_created: now,
+                            time_updated: now,
+                        },
+                    )?,
+                    None => {
+                        tx.delete::<KvTable>(&after_key(&name))?;
+                    }
+                }
                 projector::append(tx, &event).map(drop)
             })?
             .await
@@ -427,6 +462,11 @@ pub async fn clear(
             .flatten()
             .map(|file| Ok((relative(&file.file)?, original.clone())))
             .collect::<Result<Plan, StoreError>>()?;
+        let changed =
+            changed_since_undo(service, snapshots, &session.id, revert, original, &files)?;
+        if !changed.is_empty() {
+            return Err(Error::Changed { files: changed });
+        }
         snapshots.restore(&files)?;
     }
     publish(
@@ -440,6 +480,64 @@ pub async fn clear(
     )
     .await?;
     Ok(())
+}
+
+fn changed_since_undo(
+    service: &Service,
+    snapshots: &dyn Snapshots,
+    session_id: &session::Id,
+    revert: &session_revert::Revert,
+    original: &snapshot::Id,
+    files: &Plan,
+) -> Result<Vec<String>, Error> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths = files
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect::<Vec<_>>();
+    let current = snapshots.capture().ok_or_else(|| SnapshotFailure {
+        operation: "capture",
+        message: "Could not check the working files before Redo".into(),
+    })?;
+    let after = service
+        .client
+        .snapshot()?
+        .get::<KvTable>(&after_key(&after_name(session_id)))?
+        .and_then(|row| match row.value.value() {
+            JsonValue::String(tree) => snapshot::Id::new(tree.clone()).ok(),
+            _ => None,
+        });
+    let changed = match after {
+        Some(after) => snapshots
+            .files(&after, &current)?
+            .into_iter()
+            .filter(|path| paths.contains(path))
+            .collect::<Vec<_>>(),
+        None => snapshots
+            .diff(original, &current, &paths)?
+            .into_iter()
+            .filter(|diff| !revert.files.iter().flatten().any(|staged| staged == diff))
+            .map(|diff| relative(&diff.file))
+            .collect::<Result<Vec<_>, StoreError>>()?,
+    };
+    Ok(changed
+        .iter()
+        .map(|path| String::from_utf16_lossy(&path.as_lossless().code_units().collect::<Vec<_>>()))
+        .collect())
+}
+
+fn after_name(session_id: &session::Id) -> LosslessString {
+    format!(
+        "session_revert_after/{}",
+        session_id.as_lossless().to_utf8().unwrap_or_default()
+    )
+    .into()
+}
+
+fn after_key(name: &LosslessString) -> Vec<u8> {
+    tuple_key(&[KeyPart::String(name)])
 }
 
 pub async fn commit(

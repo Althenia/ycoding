@@ -122,6 +122,8 @@ export function responseReason(unit: PromptUnit) {
 }
 
 function liveActivity(assistants: readonly Assistant[]): string | undefined {
+  const step = assistants.at(-1)
+  if (step?.completed === undefined && step?.retry?.message) return `${step.retry.message} · retry ${step.retry.attempt}`
   const parts = assistants.flatMap((message) => message.parts)
   const tool = parts.findLast((part): part is ToolPart => part.kind === "tool" && (part.status === "running" || part.status === "streaming"))
   if (tool) return activityLabel(tool)

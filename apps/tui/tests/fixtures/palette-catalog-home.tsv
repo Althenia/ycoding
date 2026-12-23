@@ -57,3 +57,7 @@ Services	Dots connection			/dots
 Dots	Dot threads		⌃x k	/dot-threads /dots-threads /dot
 Machine	Keep machine awake		● off · lid not provided	/keep-awake
 Remote	Remote connection		● off	
+Setup	Meeting defaults			
+Setup	Machine & pairing			
+Setup	Privacy & permissions			
+Setup	Start YCoding			

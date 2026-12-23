@@ -81,7 +81,7 @@ async fn successful_results_retain_visible_unhandled_rejections() {
         .unwrap();
     assert_metadata(
         output.output.unwrap().structured,
-        parse_json(r#"{"toolCalls":[{"tool":"fail","name":"fail","id":"[\"ses_execute\",\"msg_execute\",\"call_execute\",0]","index":0,"input":{},"status":"error"}]}"#).unwrap()
+        parse_json(r#"{"toolCalls":[{"tool":"fail","name":"fail","id":"[\"ses_execute\",{\"type\":\"tool\",\"messageID\":\"msg_execute\",\"callID\":\"call_execute\"},\"call_execute\",0]","index":0,"input":{},"status":"error"}]}"#).unwrap()
     );
     assert_eq!(output.result, ToolResultValue::Text(JsonValue::String("done\n\nWarnings:\n- [ToolFailure] Unhandled rejection from an un-awaited promise: Lookup refused".into())));
 }
@@ -108,7 +108,7 @@ async fn callable_namespace_and_nested_tools_preserve_order() {
         )
         .unwrap();
     let output = registry.materialize(&[]).invoke("execute", parse_json(r#"{"code":"return [await tools.slack.admin({}), await tools.slack.admin.create({})]"}"#).unwrap(), context()).await.unwrap();
-    assert_metadata(output.output.unwrap().structured, parse_json(r#"{"toolCalls":[{"tool":"slack.admin","name":"slack_admin","id":"[\"ses_execute\",\"msg_execute\",\"call_execute\",0]","index":0,"input":{},"status":"completed","structured":"admin"},{"tool":"slack.admin.create","name":"slack_admin_create","id":"[\"ses_execute\",\"msg_execute\",\"call_execute\",1]","index":1,"input":{},"status":"completed","structured":"created"}]}"#).unwrap());
+    assert_metadata(output.output.unwrap().structured, parse_json(r#"{"toolCalls":[{"tool":"slack.admin","name":"slack_admin","id":"[\"ses_execute\",{\"type\":\"tool\",\"messageID\":\"msg_execute\",\"callID\":\"call_execute\"},\"call_execute\",0]","index":0,"input":{},"status":"completed","structured":"admin"},{"tool":"slack.admin.create","name":"slack_admin_create","id":"[\"ses_execute\",{\"type\":\"tool\",\"messageID\":\"msg_execute\",\"callID\":\"call_execute\"},\"call_execute\",1]","index":1,"input":{},"status":"completed","structured":"created"}]}"#).unwrap());
     assert_eq!(
         output.result,
         ToolResultValue::Text(JsonValue::String(
@@ -355,7 +355,7 @@ async fn files_are_collected_in_call_order_not_completion_order() {
             .collect::<Vec<_>>(),
         ["first", "second"]
     );
-    assert_metadata(output.structured, parse_json(r#"{"toolCalls":[{"tool":"file","name":"file","id":"[\"ses_execute\",\"msg_execute\",\"call_execute\",0]","index":0,"status":"completed","input":"first","structured":null},{"tool":"file","name":"file","id":"[\"ses_execute\",\"msg_execute\",\"call_execute\",1]","index":1,"status":"completed","input":"second","structured":null}]}"#).unwrap());
+    assert_metadata(output.structured, parse_json(r#"{"toolCalls":[{"tool":"file","name":"file","id":"[\"ses_execute\",{\"type\":\"tool\",\"messageID\":\"msg_execute\",\"callID\":\"call_execute\"},\"call_execute\",0]","index":0,"status":"completed","input":"first","structured":null},{"tool":"file","name":"file","id":"[\"ses_execute\",{\"type\":\"tool\",\"messageID\":\"msg_execute\",\"callID\":\"call_execute\"},\"call_execute\",1]","index":1,"status":"completed","input":"second","structured":null}]}"#).unwrap());
 }
 
 #[compio::test]
@@ -616,7 +616,7 @@ async fn nested_call_inputs_preserve_empty_objects_and_non_objects() {
     assert_metadata(
         output.output.unwrap().structured,
         parse_json(
-            r#"{"toolCalls":[{"tool":"tool","name":"tool","id":"[\"ses_execute\",\"msg_execute\",\"call_execute\",0]","index":0,"status":"completed","input":{},"structured":null},{"tool":"tool","name":"tool","id":"[\"ses_execute\",\"msg_execute\",\"call_execute\",1]","index":1,"status":"completed","input":{"a":1},"structured":null},{"tool":"tool","name":"tool","id":"[\"ses_execute\",\"msg_execute\",\"call_execute\",2]","index":2,"status":"completed","input":"x","structured":null},{"tool":"tool","name":"tool","id":"[\"ses_execute\",\"msg_execute\",\"call_execute\",3]","index":3,"status":"completed","input":5,"structured":null}]}"#
+            r#"{"toolCalls":[{"tool":"tool","name":"tool","id":"[\"ses_execute\",{\"type\":\"tool\",\"messageID\":\"msg_execute\",\"callID\":\"call_execute\"},\"call_execute\",0]","index":0,"status":"completed","input":{},"structured":null},{"tool":"tool","name":"tool","id":"[\"ses_execute\",{\"type\":\"tool\",\"messageID\":\"msg_execute\",\"callID\":\"call_execute\"},\"call_execute\",1]","index":1,"status":"completed","input":{"a":1},"structured":null},{"tool":"tool","name":"tool","id":"[\"ses_execute\",{\"type\":\"tool\",\"messageID\":\"msg_execute\",\"callID\":\"call_execute\"},\"call_execute\",2]","index":2,"status":"completed","input":"x","structured":null},{"tool":"tool","name":"tool","id":"[\"ses_execute\",{\"type\":\"tool\",\"messageID\":\"msg_execute\",\"callID\":\"call_execute\"},\"call_execute\",3]","index":3,"status":"completed","input":5,"structured":null}]}"#
         )
         .unwrap()
     );
@@ -653,7 +653,7 @@ async fn calls_still_running_when_the_program_fails_are_reported_as_errors() {
     .unwrap();
     assert_metadata(
         output.output.unwrap().structured,
-        parse_json(r#"{"toolCalls":[{"tool":"pending","name":"pending","id":"[\"ses_execute\",\"msg_execute\",\"call_execute\",0]","index":0,"input":{},"status":"error"}],"error":true}"#).unwrap()
+        parse_json(r#"{"toolCalls":[{"tool":"pending","name":"pending","id":"[\"ses_execute\",{\"type\":\"tool\",\"messageID\":\"msg_execute\",\"callID\":\"call_execute\"},\"call_execute\",0]","index":0,"input":{},"status":"error"}],"error":true}"#).unwrap()
     );
 }
 
@@ -691,7 +691,7 @@ async fn builtin_search_and_a_registered_search_tool_are_each_recorded_once() {
     assert_metadata(
         output.output.unwrap().structured,
         parse_json(
-            r#"{"toolCalls":[{"tool":"search","status":"completed","input":{"query":"search"}},{"tool":"search","name":"search","id":"[\"ses_execute\",\"msg_execute\",\"call_execute\",0]","index":0,"input":{},"status":"completed","structured":7}]}"#
+            r#"{"toolCalls":[{"tool":"search","status":"completed","input":{"query":"search"}},{"tool":"search","name":"search","id":"[\"ses_execute\",{\"type\":\"tool\",\"messageID\":\"msg_execute\",\"callID\":\"call_execute\"},\"call_execute\",0]","index":0,"input":{},"status":"completed","structured":7}]}"#
         )
         .unwrap()
     );

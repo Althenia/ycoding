@@ -70,7 +70,7 @@ describe("System alerts in the remote workspace", () => {
       const alerts = all.slice(baseline)
       expect(alerts.map((alert) => alert.title)).toEqual(["YCoding — needs your attention", "YCoding — needs your attention"])
       expect(new Set(all.map((alert) => alert.tag)).size).toBe(all.length)
-      for (const alert of alerts) expect(alert.tag).toMatch(/^ycoding-dev_[a-z]+-ntc_\d+$/)
+      for (const alert of alerts) expect(alert.tag).toMatch(/^v5-ycoding-dev_[a-z]+-ntc_\d+$/)
     } finally { await presenting.close() }
 
     const pushed = await openWorkspace("theme=dark&push=delivered")
@@ -91,7 +91,7 @@ describe("System alerts in the remote workspace", () => {
       for (let attempt = 0; attempt < 60 && !await page.evaluate(`window.__systemAlerts.length > 0`); attempt += 1) await Bun.sleep(50)
       await Bun.sleep(300)
       const before = await page.evaluate(unread, decodeNumber)
-      const match = /^ycoding-(dev_[a-z]+)-(ntc_\d+)$/.exec(await page.evaluate(`window.__systemAlerts.at(-1).tag`, decodeString))
+      const match = /^v5-ycoding-(dev_[a-z]+)-(ntc_\d+)$/.exec(await page.evaluate(`window.__systemAlerts.at(-1).tag`, decodeString))
       expect(match).not.toBeNull()
       expect(before).toBeGreaterThan(0)
       await page.evaluate(`window.dispatchEvent(new CustomEvent('ycoding:open-session', { detail: { sessionID: 'ses_fixture', deviceID: '${match?.[1]}', noticeID: '${match?.[2]}' } }))`)

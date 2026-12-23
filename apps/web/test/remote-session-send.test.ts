@@ -793,6 +793,37 @@ describe("remote Session nonblocking sends", () => {
     } finally { await context.stop() }
   })
 
+  test("a refused upload stops after one attempt, shows the reason and keeps the text and files for Retry", async () => {
+    let refuse = true
+    const context = await harness((request) => {
+      if (request.operation !== "session.attachment.upload") return "default"
+      return refuse
+        ? { ok: false, code: "forbidden", message: "Attachment exceeds the upload size limit" }
+        : { ok: true, value: { uri: `ycoding-upload://${String(request.input?.uploadID)}` } }
+    })
+    const uploads = () => context.relay.requests.filter((request) => request.operation === "session.attachment.upload")
+    const prompts = () => context.relay.requests.filter((request) => request.operation === "session.prompt")
+    try {
+      const files = [{ uri: "data:text/plain;base64,SGk=", name: "note.txt" }]
+      expect(await context.store.sendPrompt({ text: "Original", delivery: "steer", files })).toBe(true)
+      const id = context.store.state().mutations[0]!.id
+      context.store.setDraft("ses_a", "Newer draft")
+      await waitFor(() => context.store.state().mutations.some((entry) => entry.state === "failed"))
+      expect(context.store.state().mutations).toMatchObject([{ id, state: "failed", detail: "Attachment exceeds the upload size limit", input: { text: "Original" } }])
+      context.relay.dropConnections(1012, "offline")
+      await waitFor(() => context.relay.connections >= 2 && context.store.state().transport.kind === "open" && context.store.state().live?.verified === true)
+      expect(uploads()).toHaveLength(1)
+      expect(prompts()).toHaveLength(0)
+      refuse = false
+      await context.store.retryMutation(id)
+      await waitFor(() => context.store.state().mutations.length === 0)
+      expect(uploads()).toHaveLength(2)
+      expect(prompts()).toHaveLength(1)
+      expect(prompts()[0]!.input).toMatchObject({ id, text: "Original", files: [{ name: "note.txt" }] })
+      expect(context.store.state().drafts.ses_a).toBe("Newer draft")
+    } finally { await context.stop() }
+  })
+
   test("stops after an old Session prerequisite acknowledges without error toasts and cannot mutate the new Session", async () => {
     const model = gate()
     const context = await harness((request) => request.operation === "session.switchModel" ? model.promise : "default")
@@ -1082,7 +1113,7 @@ describe("remote Session nonblocking sends", () => {
 
   test.each(["dismiss", "logout"] as const)("%s clears an accepted record retained on another device", async (action) => {
     const context = await harness((request) => request.operation === "session.attachment.upload"
-      ? { ok: false, code: "invalid_message", message: "Upload failed" } : "default")
+      ? { ok: false, code: "internal_error", message: "Upload failed" } : "default")
     try {
       await context.store.sendPrompt({ text: "Retained until discarded", delivery: "steer", files: [{ uri: "data:text/plain;base64,SGk=" }] })
       await waitFor(() => context.relay.requests.some((request) => request.operation === "session.attachment.upload"))

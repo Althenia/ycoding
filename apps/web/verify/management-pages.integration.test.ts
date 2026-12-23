@@ -79,13 +79,13 @@ test("all 11 management screens (101-111) render distinct subpages via #screen/N
 
     for (const [id, slug, title] of PAGES) {
       await page.evaluate(`location.hash = ${JSON.stringify(`#screen/${id}`)}`)
-      await until(page, `document.querySelector('[data-management-page="${id}"]') !== null && document.querySelector('.preferences__heading > h1')?.textContent?.trim() === ${JSON.stringify(title)}`, `management screen ${id}`)
+      await until(page, `document.querySelector('[data-management-page="${id}"]') !== null && document.querySelector('.preferences__heading h1')?.textContent?.trim() === ${JSON.stringify(title)}`, `management screen ${id}`)
       const state = await page.evaluate(`(() => {
         const scroll = document.querySelector('.workspace__scroll')
         const scrollStyle = getComputedStyle(scroll)
         return {
           hash: location.hash,
-          title: document.querySelector('.preferences__heading > h1')?.textContent?.trim() ?? '',
+          title: document.querySelector('.preferences__heading h1')?.textContent?.trim() ?? '',
           overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
           flush: scrollStyle.padding === '0px' && scrollStyle.overflowY === 'hidden',
           activeNav: document.querySelector('.preferences__rail button[aria-current="page"]')?.textContent?.trim() ?? '',

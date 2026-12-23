@@ -93,13 +93,21 @@ impl Inbox {
             }
             Notice::Commit(_) => state.batches.push_back((now, notice.clone())),
             Notice::Events(events, bytes)
-                if state.batches.len() < MAX_BATCHES
-                    && state.bytes + bytes <= MAX_BYTES
-                    && state.events + events.len() <= MAX_EVENTS =>
+                if state.bytes + bytes <= MAX_BYTES
+                    && state.events + events.len() <= MAX_EVENTS
+                    && (state.batches.len() < MAX_BATCHES
+                        || matches!(state.batches.back(), Some((_, Notice::Events(..))))) =>
             {
                 state.bytes += bytes;
                 state.events += events.len();
-                state.batches.push_back((now, notice.clone()));
+                let full = state.batches.len() >= MAX_BATCHES;
+                match state.batches.back_mut() {
+                    Some((_, Notice::Events(last, total))) if full => {
+                        Arc::make_mut(last).extend(events.iter().cloned());
+                        *total += bytes;
+                    }
+                    _ => state.batches.push_back((now, notice.clone())),
+                }
             }
             _ => {
                 if !matches!(state.batches.back(), Some((_, Notice::Gap))) {

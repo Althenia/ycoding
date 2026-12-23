@@ -1852,7 +1852,7 @@ async fn incident_guidance(
     target: &IncidentTarget,
 ) -> (Row, Option<GuidanceClear>) {
     let source = selected.map_or(Source::Directory(None), |id| Source::Session(id.into()));
-    let Ok((directory, workspace_id)) = workspace.source_at(lease, &source).await else {
+    let Ok((directory, workspace_id)) = workspace.read_source_at(lease, &source).await else {
         return (
             row(
                 "Guidance",
@@ -1910,7 +1910,7 @@ pub(crate) async fn clear_guidance(
 ) -> Result<(), WorkspaceError> {
     let lease = workspace.lease(Some(revision), true)?;
     let source = selected.map_or(Source::Directory(None), |id| Source::Session(id.into()));
-    let (directory, workspace_id) = workspace.source_at(&lease, &source).await?;
+    let (directory, workspace_id) = workspace.read_source_at(&lease, &source).await?;
     if directory != clear.directory || workspace_id != clear.workspace {
         return Err(WorkspaceError::NotSent(
             "The incident guidance Location changed. Read guidance again before clearing.",

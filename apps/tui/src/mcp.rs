@@ -1,11 +1,12 @@
 use crate::style::{Color, ContentStyle};
 use crate::{
+    account::{Body, note, say},
     chrome::{BAND, ERROR, INFO, SUBDUED, SUCCESS, TEXT, WARNING},
     dialog::{
         self, INSET_RIGHT, LIST_TOP, Layout, PANEL, Panel, SELECTED, Select, SelectOption, View,
         row, style,
     },
-    terminal::{self, Key, Line},
+    terminal::{self, Editor, Key, Line},
     wire,
 };
 use compio::time::timeout;
@@ -22,6 +23,24 @@ pub(crate) struct Dialog {
     pub loading: Option<String>,
     pub copied: bool,
     pub scroll: usize,
+    pub catalog: Catalog,
+    pub add: Option<Form>,
+}
+
+#[derive(Default)]
+pub(crate) enum Catalog {
+    #[default]
+    Unread,
+    Ready(Value),
+    Failed(String),
+}
+
+#[derive(Default)]
+pub(crate) struct Form {
+    name: Editor,
+    target: Editor,
+    field: usize,
+    notice: Option<&'static str>,
 }
 
 pub(crate) enum Next {
@@ -30,6 +49,7 @@ pub(crate) enum Next {
     Toggle(String, &'static str),
     Authorize(String),
     Copy(String),
+    Add(String, Value),
 }
 
 pub(crate) fn presentation(status: &str) -> (&'static str, Color) {
@@ -94,6 +114,43 @@ pub(crate) fn key(
     keymap: &crate::keymap::Keymap,
     size: (usize, usize),
 ) -> Next {
+    if let Some(form) = &mut state.add {
+        match key {
+            Key::Escape => state.add = None,
+            Key::Tab | Key::Up | Key::Down => form.field = 1 - form.field,
+            Key::Enter => match server_config(&form.name.text(), &form.target.text()) {
+                Ok(_)
+                    if servers
+                        .iter()
+                        .any(|server| name(server) == form.name.text().trim()) =>
+                {
+                    form.notice = Some("A server with this name already exists.");
+                }
+                Ok(config) => {
+                    let name = form.name.text().trim().to_owned();
+                    state.add = None;
+                    return Next::Add(name, config);
+                }
+                Err(message) => form.notice = Some(message),
+            },
+            key => {
+                let input = if form.field == 0 {
+                    &mut form.name
+                } else {
+                    &mut form.target
+                };
+                match key {
+                    Key::Paste(text) => input.insert(text.trim()),
+                    key => input.edit(key),
+                }
+            }
+        }
+        return Next::None;
+    }
+    if key == Key::Ctrl('o') && state.detail.is_none() {
+        state.add = Some(Form::default());
+        return Next::None;
+    }
     if let Some(server) = &state.detail {
         let height = scroll_height(size);
         let last = detail_text(server, size.0).len().saturating_sub(height);
@@ -162,7 +219,119 @@ fn toggle(state: &mut Dialog, server: Option<&Value>) -> Next {
     Next::Toggle(name(server).into(), operation)
 }
 
+fn server_config(name: &str, target: &str) -> Result<Value, &'static str> {
+    if name.trim().is_empty() {
+        return Err("Enter a name.");
+    }
+    let target = target.trim();
+    if target.starts_with("https://") {
+        return Ok(json!({"type":"remote","url":target}));
+    }
+    if target.contains("://") {
+        return Err("A remote server needs an https:// address.");
+    }
+    let command = words(target).ok_or("Close the quote in the command.")?;
+    if command.is_empty() {
+        return Err("Enter a command or an https:// address.");
+    }
+    Ok(json!({"type":"local","command":command}))
+}
+
+fn words(text: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    for letter in text.chars() {
+        match quote {
+            Some(open) if letter == open => quote = None,
+            Some(_) => word.get_or_insert_default().push(letter),
+            None if letter == '"' || letter == '\'' => {
+                quote = Some(letter);
+                word.get_or_insert_default();
+            }
+            None if letter.is_whitespace() => words.extend(word.take()),
+            None => word.get_or_insert_default().push(letter),
+        }
+    }
+    words.extend(word);
+    quote.is_none().then_some(words)
+}
+
+fn form_panel(form: &Form, size: (usize, usize)) -> Panel {
+    let mut body = vec![
+        Body::Input("Name", &form.name, false),
+        Body::Input("Command or https:// address", &form.target, false),
+    ];
+    if let Some(notice) = form.notice {
+        body.push(Body::Gap);
+        body.push(say(notice, style(ERROR, PANEL, false)));
+    }
+    body.push(Body::Gap);
+    body.push(note(format!(
+        "Typing into {}. Added to the running runtime; to keep it after a restart, add it under mcp in your configuration.",
+        if form.field == 0 { "Name" } else { "Command or address" }
+    )));
+    let (_, _, width, height) = dialog::page_geometry(size);
+    crate::account::sheet_within(
+        "Add MCP server",
+        body,
+        "tab switch field · enter add · esc cancel",
+        0,
+        width,
+        height,
+    )
+    .0
+    .paged(size)
+}
+
+fn resource_rows(server: &str, catalog: &Catalog, room: usize) -> Vec<dialog::PaneRow> {
+    let label = style(crate::chrome::LABEL, PANEL, false);
+    let text = style(TEXT, PANEL, false);
+    let value = match catalog {
+        Catalog::Unread => return Vec::new(),
+        Catalog::Failed(message) => {
+            return crate::rail::words(&format!("Resources unknown: {message}"), room.max(1))
+                .into_iter()
+                .map(|line| vec![(0, line, text)])
+                .collect();
+        }
+        Catalog::Ready(value) => value,
+    };
+    let mut rows = Vec::new();
+    for (heading, key, address) in [
+        ("Resources", "resources", "uri"),
+        ("Templates", "templates", "uriTemplate"),
+    ] {
+        let found = value[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["server"] == server)
+            .collect::<Vec<_>>();
+        rows.push(vec![(0, format!("{heading} {}", found.len()), label)]);
+        for item in found.iter().take(3) {
+            let line = format!(
+                "{} {}",
+                wire::field(item, "name").unwrap_or_default(),
+                wire::field(item, address).unwrap_or_default()
+            );
+            rows.push(vec![(
+                2,
+                dialog::truncate(&terminal::safe(&line), room.saturating_sub(2)),
+                text,
+            )]);
+        }
+        if found.len() > 3 {
+            rows.push(vec![(2, format!("{} more", found.len() - 3), label)]);
+        }
+    }
+    rows
+}
+
 pub(crate) fn panel(servers: &[Value], state: &Dialog, size: (usize, usize)) -> Panel {
+    if let Some(form) = &state.add {
+        return form_panel(form, size);
+    }
     if let Some(server) = &state.detail {
         return detail(server, state, size);
     }
@@ -208,16 +377,46 @@ pub(crate) fn panel(servers: &[Value], state: &Dialog, size: (usize, usize)) -> 
     panel
         .lines
         .resize_with(LIST_TOP + viewport + 4, || row(width, Vec::new()));
+    if !matches!(state.catalog, Catalog::Unread) {
+        let add = row(
+            width,
+            vec![(6, "⌃o add server".into(), style(SUBDUED, PANEL, false))],
+        );
+        if pane.is_none() {
+            panel
+                .lines
+                .truncate(LIST_TOP + view.order.len().min(viewport));
+            panel.lines.push(row(width, hint(focused)));
+            panel.lines.push(add);
+            if let Some(server) = focused {
+                for cells in resource_rows(name(server), &state.catalog, width.saturating_sub(8)) {
+                    panel.lines.push(row(
+                        width,
+                        cells
+                            .into_iter()
+                            .map(|(column, text, ink)| (column + 6, text, ink))
+                            .collect(),
+                    ));
+                }
+            }
+        } else {
+            panel.lines.truncate(limit.saturating_sub(1));
+            panel.lines.push(add);
+        }
+    }
     panel.lines.truncate(limit);
     let mut panel = panel.paged(size);
     if let Some(left) = pane {
         let loading = focused.is_some_and(|server| state.loading.as_deref() == Some(name(server)));
+        let room = width.saturating_sub(left + 6 + INSET_RIGHT);
         let rows = focused.map_or_else(Vec::new, |server| {
-            detail_rows(
-                server,
-                loading,
-                width.saturating_sub(left + 6 + INSET_RIGHT),
-            )
+            let mut rows = detail_rows(server, loading, room);
+            let resources = resource_rows(name(server), &state.catalog, room);
+            if !resources.is_empty() {
+                rows.push(Vec::new());
+                rows.extend(resources);
+            }
+            rows
         });
         dialog::detail_pane(&mut panel, left, LIST_TOP, rows);
     }
@@ -424,6 +623,39 @@ pub(crate) async fn list(client: &Client, location: &Location) -> Result<Vec<Val
         .ok_or_else(|| "Invalid MCP server list".to_owned())
 }
 
+pub(crate) async fn catalog(client: &Client, location: &Location) -> Result<Value, String> {
+    let mut value = wire::read(
+        client,
+        "mcp.resource.catalog",
+        Scope::Location(location.clone()),
+        json!({"query":{}}),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(value["data"].take())
+}
+
+pub(crate) async fn add_server(
+    client: &Client,
+    location: &Location,
+    server: &str,
+    config: Value,
+) -> Result<(), String> {
+    let request = json!({"params":{"server":server},"query":{},"payload":{"config":config}});
+    timeout(
+        TOGGLE_TIMEOUT,
+        client.call(
+            "mcp.add",
+            Scope::Location(location.clone()),
+            wire::encode(request),
+        ),
+    )
+    .await
+    .map_err(|_| "mcp.add timed out; check the list before adding again".to_owned())?
+    .map(drop)
+    .map_err(crate::actions::failure)
+}
+
 pub(crate) async fn toggle_server(
     client: &Client,
     location: &Location,
@@ -576,6 +808,55 @@ mod tests {
             failures.extend(compare(name, &fixture(&format!("{name}.panel")), &actual));
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn add_server_form_accepts_a_command_or_https_and_refuses_http() {
+        let size = (80, 24);
+        let keymap = crate::keymap::Keymap::default();
+        let list = servers();
+        let mut state = Dialog::default();
+        key(&list, &mut state, Key::Ctrl('o'), &keymap, size);
+        for letter in "docs".chars() {
+            key(&list, &mut state, Key::Char(letter), &keymap, size);
+        }
+        key(&list, &mut state, Key::Tab, &keymap, size);
+        for letter in "http://example.test".chars() {
+            key(&list, &mut state, Key::Char(letter), &keymap, size);
+        }
+        assert!(matches!(
+            key(&list, &mut state, Key::Enter, &keymap, size),
+            Next::None
+        ));
+        assert!(state.add.is_some());
+        assert_eq!(
+            server_config("a", "npx \"my server\" --stdio"),
+            Ok(json!({"type":"local","command":["npx","my server","--stdio"]}))
+        );
+        assert_eq!(
+            server_config("a", "https://example.test/mcp"),
+            Ok(json!({"type":"remote","url":"https://example.test/mcp"}))
+        );
+    }
+
+    #[test]
+    fn focused_server_lists_its_resources_and_templates_at_80x24() {
+        let state = Dialog {
+            catalog: Catalog::Ready(json!({
+                "resources": [{"server":"browser","name":"tabs","uri":"page://tabs"}],
+                "templates": [{"server":"browser","name":"tab","uriTemplate":"page://tab/{id}"}],
+            })),
+            ..Dialog::default()
+        };
+        let text = panel(&servers(), &state, (80, 24))
+            .lines
+            .iter()
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for part in ["Resources 1", "page://tabs", "Templates 1", "⌃o add server"] {
+            assert!(text.contains(part), "{part} missing:\n{text}");
+        }
     }
 
     #[test]

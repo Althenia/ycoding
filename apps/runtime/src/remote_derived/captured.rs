@@ -690,6 +690,30 @@ fn check_activity(state: &State, captured: &Captured) -> Result<(), Failure> {
 }
 
 #[cfg(test)]
+mod unpatched_tests {
+    use super::{File, patch};
+
+    #[test]
+    fn a_file_recorded_without_a_patch_is_listed_as_unavailable() {
+        let recorded = File {
+            file: Some("src/large.txt".into()),
+            patch: "".into(),
+            status: Some("modified".into()),
+        };
+        let (path, captured) = patch(&recorded)
+            .ok()
+            .flatten()
+            .expect("the file stays listed");
+        assert_eq!(path, "src/large.txt".into());
+        assert_eq!(captured.unavailable, Some(true));
+        assert_eq!(
+            (captured.additions, captured.deletions, captured.status),
+            (0, 0, 3)
+        );
+    }
+}
+
+#[cfg(test)]
 mod cache_tests {
     use super::State;
     #[test]
@@ -1094,7 +1118,27 @@ fn patches<'a>(messages: impl Iterator<Item = &'a Input>) -> Result<Vec<Patch>, 
     Ok(output)
 }
 
+fn unpatched(file: &File) -> Option<Patch> {
+    let path = file.file.clone()?;
+    let wire = v5::ConnectorCapturedFile {
+        path: convert::wire(&path),
+        diff: convert::text(""),
+        additions: 0,
+        deletions: 0,
+        status: match file.status.as_ref().and_then(LosslessString::as_str) {
+            Some("added" | "created") => 1,
+            Some("deleted" | "removed") => 2,
+            _ => 3,
+        },
+        unavailable: Some(true),
+    };
+    Some((path, wire))
+}
+
 fn patch(file: &File) -> Result<Option<Patch>, Failure> {
+    if file.patch.code_units().next().is_none() {
+        return Ok(unpatched(file));
+    }
     let units = file.patch.code_units().collect::<Vec<_>>();
     let normalized = units
         .iter()

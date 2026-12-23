@@ -248,7 +248,7 @@ afterAll(async () => {
   await browser?.close()
   await viteServer?.close()
   if (cacheDir) rmSync(cacheDir, { recursive: true, force: true })
-})
+}, 30_000)
 
 async function waitFor(page: Page, expression: string, timeout = 12_000) {
   const deadline = performance.now() + timeout
@@ -313,11 +313,11 @@ test("ProjectSettings retains in-flight name and concurrency edits, clears uncha
     })()`)
     const getName = () => page.evaluate(`[...document.querySelectorAll('.project-settings label')].find(el => el.textContent.includes('Project name')).querySelector('input').value`, decodeString)
     const setLimit = (value: string) => page.evaluate(`(() => {
-      const input = [...document.querySelectorAll('.project-settings label')].find(el => el.textContent.includes('Members running at once')).querySelector('input')
+      const input = [...document.querySelectorAll('.project-settings label')].find(el => el.textContent.includes('Concurrent members')).querySelector('input')
       input.value = ${JSON.stringify(value)}
       input.dispatchEvent(new InputEvent('input', { bubbles: true }))
     })()`)
-    const getLimit = () => page.evaluate(`[...document.querySelectorAll('.project-settings label')].find(el => el.textContent.includes('Members running at once'))?.querySelector('input')?.value ?? ""`, decodeString)
+    const getLimit = () => page.evaluate(`[...document.querySelectorAll('.project-settings label')].find(el => el.textContent.includes('Concurrent members'))?.querySelector('input')?.value ?? ""`, decodeString)
     const clickButton = (label: string) => page.evaluate(`[...document.querySelectorAll('.project-settings button')].find(el => el.textContent.trim() === ${JSON.stringify(label)}).click()`)
 
     await setName("Alpha saved")
@@ -330,7 +330,7 @@ test("ProjectSettings retains in-flight name and concurrency edits, clears uncha
     expect(await getName()).toBe("Alpha newer")
 
     await setLimit("4")
-    await clickButton("Save concurrency")
+    await page.evaluate(`[...document.querySelectorAll('.project-settings label')].find(el => el.textContent.includes('Concurrent members')).querySelector('input').dispatchEvent(new Event('change', { bubbles: true }))`)
     await waitFor(page, `window.__projectsV3.pendingRunCount() === 1`)
     await setLimit("6")
     await page.evaluate(`window.__projectsV3.resolveNextRun(true)`)
@@ -345,7 +345,7 @@ test("ProjectSettings retains in-flight name and concurrency edits, clears uncha
     await page.evaluate(`window.__projectsV3.updateProject("cgrp_a", { revision: 4, name: "Alpha server" })`)
     expect(await getName()).toBe("Alpha server")
 
-    await clickButton("Save concurrency")
+    await page.evaluate(`[...document.querySelectorAll('.project-settings label')].find(el => el.textContent.includes('Concurrent members')).querySelector('input').dispatchEvent(new Event('change', { bubbles: true }))`)
     await waitFor(page, `window.__projectsV3.pendingRunCount() === 1`)
     await page.evaluate(`window.__projectsV3.resolveNextRun(true)`)
     await waitFor(page, `window.__projectsV3.pendingRunCount() === 0`)

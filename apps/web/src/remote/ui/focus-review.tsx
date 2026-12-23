@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup, type JSX } from "solid-js"
+import { WaitingRequests } from "./pending-decisions"
 import { Collapsible } from "../../ui/collapsible"
 import { Icon } from "../../ui/icon"
 import { useRemote } from "../context"
@@ -47,7 +48,7 @@ export function FocusReview(props: { readonly onOpenSession: (sessionID: string)
     <Show when={!review()}><p class="focus-row" role="status">Reading reviews…</p></Show>
     <Show when={review()?.status === "error"}><p class="focus-row" role="alert">Review items could not be loaded. <button type="button" onClick={() => void remote.store.reloadReview()}>Retry</button></p></Show>
     <Show when={review()?.status === "unsupported"}><p class="focus-row">Review is unavailable on this machine.</p></Show>
-    <Show when={review()?.status === "ready" && !items().length}><p class="focus-row">Nothing waiting on you.</p></Show>
+    <WaitingRequests reviews={items().length} reviewsReady={review()?.status === "ready"} empty="focus-row" onOpenSession={props.onOpenSession} />
     <For each={[scope()]}>{() => <For each={items().map(item => item.itemID)}>{id => {
       const item = () => items().find(entry => entry.itemID === id)!
       const open = () => selected() === id

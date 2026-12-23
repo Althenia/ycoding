@@ -311,9 +311,9 @@ describe("management pages model", () => {
     })
   })
 
-  test("the remote catalog excludes local credential, MCP, skill and plugin administration", () => {
+  test("the remote catalog excludes local credential, skill and plugin administration and allows only the W200 MCP server actions", () => {
     expect(remoteOperations).toContain("provider.auth.list")
     expect(remoteOperations).toContain("session.skill")
-    expect(remoteOperations.filter(operation => /^(credential\.|mcp\.(?!app\.)|skill\.|plugin\.)/.test(operation))).toEqual([])
+    expect<readonly string[]>(remoteOperations.filter(operation => /^(credential\.|mcp\.(?!app\.)|skill\.|plugin\.)/.test(operation))).toEqual(["mcp.list", "mcp.add", "mcp.connect", "mcp.disconnect"])
   })
 })

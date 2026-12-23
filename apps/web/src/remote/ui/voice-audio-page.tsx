@@ -17,6 +17,8 @@ import {
   availableVoiceSources,
   voiceAccount,
   voiceSourceChange,
+  voiceSources,
+  type VoiceSource,
   type VoicePreferences,
   type VoiceReadiness,
 } from "../voice-preference"
@@ -81,6 +83,11 @@ const errorLabel = (kind: ReturnType<typeof classifyAuditionError>) => {
   return "Preview unavailable"
 }
 
+function keepAsked(preferences: VoicePreferences, asked: VoiceSource | undefined, readiness: VoiceReadiness | undefined) {
+  if (asked !== undefined && preferences.source === asked) return preferences
+  return clampVoicePreferences(preferences, readiness)
+}
+
 function initialDraft(
   base: VoicePreferences | undefined,
   target: VoicePageTarget | undefined,
@@ -90,7 +97,7 @@ function initialDraft(
   const next = target?.provider
     ? { ...seed, ...(seed.source === target.provider ? {} : voiceSourceChange(target.provider, readiness)) }
     : seed
-  return clampVoicePreferences(next, readiness)
+  return keepAsked(next, target?.provider, readiness)
 }
 
 export function VoiceAudioPage(props: {
@@ -108,6 +115,7 @@ export function VoiceAudioPage(props: {
   const [deviceVoices, setDeviceVoices] = createSignal<readonly SpeechSynthesisVoice[]>([])
   const [notice, setNotice] = createSignal("")
   const [cueMode, setCueMode] = createSignal(false)
+  let asked: VoiceSource | undefined = currentTarget()?.provider
   let draftDirty = false
   let personaRef: HTMLDivElement | undefined
   let recoveryRef: HTMLDivElement | undefined
@@ -119,11 +127,15 @@ export function VoiceAudioPage(props: {
     isCueMode: cueMode,
     onCueMode: setCueMode,
   })
-  createEffect(on(() => voiceConnection()?.runtime, (runtime, previousRuntime) => {
+  let draftRuntime = voiceConnection()?.runtime
+  createEffect(on(() => voiceConnection()?.runtime, (runtime) => {
     preview.cancel()
     preview.resetVisuals()
-    if (previousRuntime === undefined && runtime !== undefined && draftDirty) {
-      setDraft((previous) => clampVoicePreferences(previous, serverReadiness()))
+    if (runtime === undefined) return
+    const kept = draftDirty && (draftRuntime === undefined || draftRuntime === runtime)
+    draftRuntime = runtime
+    if (kept) {
+      setDraft((previous) => keepAsked(previous, asked, serverReadiness()))
       return
     }
     draftDirty = false
@@ -149,8 +161,10 @@ export function VoiceAudioPage(props: {
     if (provider) {
       preview.resetVisuals()
       setCueMode(false)
-      setDraft((current) => clampVoicePreferences(
+      asked = provider
+      setDraft((current) => keepAsked(
         { ...current, ...(current.source === provider ? {} : voiceSourceChange(provider, serverReadiness())) },
+        asked,
         serverReadiness(),
       ))
     }
@@ -161,7 +175,7 @@ export function VoiceAudioPage(props: {
     const current = serverReadiness()
     if (!current?.choice && !current?.voiceRoutes) return
     setDraft((previous) => {
-      const clamped = clampVoicePreferences(previous, current)
+      const clamped = keepAsked(previous, asked, current)
       if (clamped !== previous) {
         preview.cancel()
         preview.resetVisuals()
@@ -210,11 +224,13 @@ export function VoiceAudioPage(props: {
     return source === "device" ? undefined : source
   }
   const availableSources = () => availableVoiceSources(serverReadiness())
+  const reachableSource = (id: VoiceSource) => availableSources().some(source => source.id === id)
   const mismatchNotice = () => {
-    const requested = currentTarget()?.provider
-    const allowed = serverReadiness()?.choice
-    if (!requested || !allowed || requested === allowed || availableSources().some(source => source.id === requested)) return undefined
-    return `This machine is configured for ${providerNames[allowed]}. Switch voice.provider in ycoding.json to use ${providerNames[requested]}.`
+    const readiness = serverReadiness()
+    const source = cloudSource()
+    if (!readiness || !source || reachableSource(source)) return undefined
+    if (!readiness.voiceRoutes && readiness.choice) return `This machine is configured for ${providerNames[readiness.choice]}. Switch voice.provider in ycoding.json to use ${providerNames[source]}.`
+    return `This machine has no ${providerNames[source]} account. Add one on the machine to use it.`
   }
   const setupIssue = () => {
     const source = cloudSource()
@@ -265,7 +281,7 @@ export function VoiceAudioPage(props: {
     preview.loadCueLevels(cue, selectedMoment, () => cueMode() && draft().cue !== "off" && moment() === selectedMoment)
   }
 
-  const canSave = () => speaks() && (draft().source === "device" || !(serverReadiness()?.voiceRoutes || draft().routeToken) || !!voiceAccount(serverReadiness(), draft().source, draft().routeToken))
+  const canSave = () => speaks() && reachableSource(draft().source) && (draft().source === "device" || !(serverReadiness()?.voiceRoutes || draft().routeToken) || !!voiceAccount(serverReadiness(), draft().source, draft().routeToken))
   const save = () => {
     if (!canSave()) return
     draftDirty = false
@@ -381,8 +397,8 @@ export function VoiceAudioPage(props: {
       <div class="voice-page__grid">
         <section class="voice-page__left" aria-label="Voices">
           <div class="voice-page__providers">
-            <div class="voice-page__seg" role="group" aria-label="Voice source" style={{ "--vp-seg-count": String(availableSources().length) }}>
-              <For each={availableSources()}>{(source) => (
+            <div class="voice-page__seg" role="group" aria-label="Voice source" style={{ "--vp-seg-count": String(voiceSources.length) }}>
+              <For each={voiceSources}>{(source) => (
                 <button
                   type="button"
                   data-provider-option={source.id}
@@ -390,6 +406,7 @@ export function VoiceAudioPage(props: {
                   onClick={() => {
                     preview.cancel()
                     setCueMode(false)
+                    asked = source.id
                     if (source.id !== draft().source) update(voiceSourceChange(source.id, serverReadiness()))
                     refreshDevices()
                   }}

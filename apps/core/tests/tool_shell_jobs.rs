@@ -191,6 +191,28 @@ fn synthetic(message: &session_pending::Message) -> (String, Option<String>, Str
 }
 
 #[compio::test]
+async fn an_abandoned_foreground_call_stops_its_process() {
+    let harness = Harness::new(AUTO_BACKGROUND).await;
+    let release = harness.fixture.root.join("release");
+    let finished = harness.fixture.root.join("finished");
+    let command = release_loop(&release, &format!("touch '{}'", finished.display()));
+    let call = ycoding_core::exec::timeout(
+        Duration::from_secs(1),
+        harness.tool.settle(
+            parse_json(&serde_json::json!({ "command": command }).to_string()).unwrap(),
+            harness.fixture.context(),
+        ),
+    )
+    .await;
+    assert!(call.is_err(), "the call must still be waiting when dropped");
+    ycoding_core::exec::sleep(Duration::from_secs(1)).await;
+    std::fs::write(&release, "").unwrap();
+    ycoding_core::exec::sleep(Duration::from_millis(500)).await;
+    assert!(!finished.exists(), "the abandoned process kept running");
+    harness.finish().await;
+}
+
+#[compio::test]
 async fn omitted_background_waits_for_exit_without_a_completion_notice() {
     let harness = Harness::new(AUTO_BACKGROUND).await;
     let output = harness

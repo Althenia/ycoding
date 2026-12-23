@@ -19,12 +19,15 @@ pub(crate) struct Page {
     selected: Option<String>,
     office: bool,
     collapsed_buckets: Vec<&'static str>,
+    collapsed_rows: std::collections::BTreeSet<String>,
+    machines: crate::machine_menu::Menu,
 }
 
 pub(crate) enum Outcome {
     None,
     Close,
     Open(String),
+    Processes,
     Retry,
 }
 
@@ -63,6 +66,8 @@ impl Page {
             selected,
             office,
             collapsed_buckets: Vec::new(),
+            collapsed_rows: Default::default(),
+            machines: Default::default(),
         }
     }
 
@@ -99,16 +104,35 @@ impl Page {
             }
             return rooms.into_iter().flat_map(|(_, members)| members).collect();
         }
-        let visible: Vec<usize> = nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, node)| (!self.is_collapsed(node.row.bucket)).then_some(i))
-            .collect();
-        if visible.is_empty() {
-            (0..nodes.len()).collect()
-        } else {
-            visible
+        (0..nodes.len()).collect()
+    }
+
+    fn shown<'a>(&self, nodes: Vec<Node<'a>>) -> Vec<Node<'a>> {
+        if self.office {
+            return nodes;
         }
+        let mut kept = Vec::<Node<'a>>::new();
+        let mut places = vec![None; nodes.len()];
+        for (index, node) in nodes.into_iter().enumerate() {
+            let parent = node.parent.and_then(|parent| places[parent]);
+            if node.parent.is_some()
+                && parent
+                    .is_none_or(|parent: usize| self.collapsed_rows.contains(kept[parent].row.id))
+            {
+                continue;
+            }
+            places[index] = Some(kept.len());
+            if let Some(parent) = parent {
+                let at = kept.len();
+                kept[parent].children.push(at);
+            }
+            kept.push(Node {
+                row: node.row,
+                parent,
+                children: Vec::new(),
+            });
+        }
+        kept
     }
 
     pub(crate) fn key(&mut self, app: &App, key: &Key, size: (usize, usize)) -> Outcome {
@@ -120,6 +144,13 @@ impl Page {
                 _ => Outcome::None,
             };
         };
+        if self.machines.key(key) {
+            return Outcome::None;
+        }
+        if *key == Key::Char('p') {
+            return Outcome::Processes;
+        }
+        let nodes = self.shown(nodes);
         let visible = self.visible_indices(&nodes);
         let selected = self.index(app, &nodes);
         let pos = visible.iter().position(|&i| i == selected).unwrap_or(0);
@@ -131,6 +162,14 @@ impl Page {
                     self.selected = Some(nodes[selected].row.id.to_owned());
                 }
                 self.office = !self.office;
+                return Outcome::None;
+            }
+            Key::Char(' ') if !self.office => {
+                let node = &nodes[visible[pos]];
+                if !self.collapsed_rows.remove(node.row.id) && !node.children.is_empty() {
+                    self.collapsed_rows.insert(node.row.id.to_owned());
+                }
+                self.selected = Some(node.row.id.to_owned());
                 return Outcome::None;
             }
             Key::Char(' ') => {
@@ -284,6 +323,7 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
         let at = canvas.text(3, 0, right, heading, TEXT, true);
         canvas.text(at, 0, right, &summary(&nodes, right - at), QUIET, false);
     }
+    let nodes = page.shown(nodes);
     let selected = page.index(app, &nodes);
     let tick =
         (app.settings.animations() && !suspended && !battery).then_some(crate::ink::step(now));
@@ -325,7 +365,7 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
             app.settings.office_labels(),
         );
     } else {
-        list(&mut canvas, app, &nodes, selected, &panes, tick);
+        list(&mut canvas, app, page, &nodes, selected, &panes, tick);
         if let Some(pane) = panes.detail {
             detail(&mut canvas, app, &nodes, selected, pane, &panes, tick);
         } else {
@@ -343,7 +383,8 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
     let node = &nodes[selected];
     let openable = node.row.bucket != "blocked";
     let mode_hint = if page.office { "o tree" } else { "o office" };
-    let wide_hint = format!("↑↓ move · {mode_hint} · space collapse · enter open · esc back");
+    let wide_hint =
+        format!("↑↓ move · {mode_hint} · space collapse · enter open · p processes · esc back");
     let mid_hint = format!("↑↓ move · {mode_hint} · enter open · esc back");
     let hint = [
         wide_hint.as_str(),
@@ -362,6 +403,12 @@ pub(crate) fn render(app: &App, page: &Page, size: (usize, usize), now: u64) -> 
     .find(|hint| hint.width() <= right - 3)
     .unwrap_or_default();
     canvas.text(3, footer, right, &hint, QUIET, false);
+    let filter_row = if page.office {
+        1
+    } else {
+        panes.top.saturating_sub(1).max(1)
+    };
+    page.machines.draw(&mut canvas, filter_row, size);
     canvas.frame(None)
 }
 
@@ -834,6 +881,7 @@ fn action(app: &App, node: &Node<'_>) -> Option<&'static str> {
 fn list(
     canvas: &mut Canvas,
     app: &App,
+    page: &Page,
     nodes: &[Node<'_>],
     selected: usize,
     panes: &Panes,
@@ -922,7 +970,10 @@ fn list(
             } else {
                 right
             };
-            let title = crate::terminal::safe(node.row.title);
+            let mut title = crate::terminal::safe(node.row.title);
+            if page.collapsed_rows.contains(node.row.id) {
+                title = format!("▸ {title}");
+            }
             canvas.text(text, y, end, &truncate(&title, end - text), TEXT, current);
             if keeps {
                 canvas.text(right - word.width(), y, right, word, ink, false);
@@ -1449,6 +1500,39 @@ mod tests {
     }
 
     #[test]
+    fn machine_menu_filters_to_a_known_machine_and_keeps_counts_and_selection() {
+        for size in [(80, 24), (140, 42)] {
+            let app = app_with_board();
+            let mut page = Page::default();
+            let text = |page: &Page| {
+                render(&app, page, size, 0)
+                    .lines
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            page.key(&app, &Key::Down, size);
+            let before = page.selected_id().map(str::to_owned);
+            assert!(text(&page).contains("m Machine: All machines · this project"));
+            page.key(&app, &Key::Char('m'), size);
+            assert!(text(&page).contains("Only the connected runtime is known."));
+            assert!(matches!(page.key(&app, &Key::Escape, size), Outcome::None));
+            page.key(&app, &Key::Char('m'), size);
+            page.key(&app, &Key::Down, size);
+            page.key(&app, &Key::Enter, size);
+            let filtered = text(&page);
+            assert!(
+                filtered.contains("m Machine: This machine · this project"),
+                "{filtered}"
+            );
+            assert!(filtered.contains("Builder") && filtered.contains("Verifier"));
+            assert_eq!(page.selected_id().map(str::to_owned), before);
+            assert!(matches!(page.key(&app, &Key::Escape, size), Outcome::Close));
+        }
+    }
+
+    #[test]
     fn office_floor_renders_spatial_rooms_narrow_list_and_opens_selected_agent() {
         let app = app_with_board();
         let mut page = Page::default();
@@ -1485,6 +1569,33 @@ mod tests {
             page.key(&app, &Key::Enter, (120, 32)),
             Outcome::Open(ref id) if id == "ses-worker"
         ));
+    }
+
+    #[test]
+    fn team_tree_space_hides_the_rows_under_the_selection_and_brings_them_back() {
+        for size in [(80, 24), (140, 42)] {
+            let app = app_with_board();
+            let mut page = Page::default();
+            let text = |page: &Page| {
+                render(&app, page, size, 0)
+                    .lines
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            page.key(&app, &Key::Home, size);
+            page.key(&app, &Key::Char(' '), size);
+            let folded = text(&page);
+            assert!(folded.contains("▸ Master"), "{folded}");
+            assert!(!folded.contains("Verifier"), "{folded}");
+            page.key(&app, &Key::Char(' '), size);
+            assert!(text(&page).contains("Verifier"));
+            assert!(matches!(
+                page.key(&app, &Key::Char('p'), size),
+                Outcome::Processes
+            ));
+        }
     }
 
     #[test]

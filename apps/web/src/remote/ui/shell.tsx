@@ -20,6 +20,7 @@ import { Modal } from "../../ui/modal"
 import { watchKeyboardChrome } from "../../ui/visual-viewport"
 import { CustomSelect } from "../../ui/custom-select"
 import { ThemeToggle } from "../../ui/site"
+import { RecoveryPage, StartPage } from "./access-pages"
 import { AccessNavigation } from "./access-navigation"
 import { isAlertDeviceID, readSessionSearch, sessionSearch } from "../alert"
 import { AnswerLinkNotice, connectAnswers } from "./intelligent/answer-link"
@@ -40,6 +41,8 @@ import {
   collapsedDecisionLabel,
   type DockedDecision,
   nextCollapsedKey,
+  actionableDecisions,
+  focusedDecision,
   subagentQuestionHeader,
   withQueuePosition,
 } from "../decision-dock"
@@ -60,7 +63,7 @@ import {
   sessionProjectLabel,
   summarizeConnection,
   workspaceLabels,
-  telemetryConsentNoticeView,
+  telemetryConsentAlert, telemetryConsentNoticeView,
   transcriptPresentation,
   type DeviceAvailabilityView,
   type TranscriptPresentation,
@@ -72,6 +75,7 @@ import { OfficeBar, OfficeFloor } from "../office/OfficeFloor"
 import type { OfficeActor } from "../office/types"
 import { createOfficeSettings, type OfficeSettingsStore, type WorkspacePresentation } from "../office/storage"
 import { Composer, type ComposerApproval } from "./composer"
+import { readSessionBranch } from "./agent-branch"
 import { CommandPalette, focusComposerField, type PaletteHandlers } from "./command-palette"
 import type { PaletteModelBinding } from "./command-palette-model"
 import { modelSelectionKey } from "./composer-logic"
@@ -86,14 +90,16 @@ import { createRemoteQuery } from "../query"
 import { liveCounts, projectOf, type ProjectDetail } from "../coordination"
 import { UsagePage } from "./usage"
 import { ArtifactDock } from "./artifact-dock"
+import { SessionFilesPage } from "./session-files"
 import { QuickActivity, QuickDock, QuickSessions, QuickSettings, dockTitles, type DockScreen } from "./quick-dock"
 import { UsageDock } from "./usage-dock"
 import { onScreenEvent } from "./intelligent/screen-events"
 import { isIntelligentNavScreen, routeIntelligentScreen, type JumpElement } from "./intelligent/screen-nav"
-import { AccountSettings, moveRadio } from "./settings"
+import { AccountSettings, moveRadio, DeviceSettings } from "./settings"
 import { bindWorkspaceDisplay, SettingsPage } from "./settings-page"
 import { RequestCard } from "./conversation"
 import { FocusChanges } from "./focus-changes"
+import { PendingDecisions } from "./pending-decisions"
 import { DecisionHistoryPage, ReviewBox, ReviewItemCard, TeamReviewPage } from "./review-box"
 import { SkillConflictPage } from "./skill-conflict"
 import { PresenceList } from "./presence-list"
@@ -106,6 +112,7 @@ import { CompanionPanel, createReadingRoom, ReaderPanels, ReaderSwitch, type Rea
 import { JumpControls, jumpBehavior } from "./transcript-rail"
 import { NotificationCenter, NotificationsInboxPage, ToastLayer } from "./notifications"
 import { TodoPanel } from "./todo-panel"
+import { SessionIdentity } from "./session-identity"
 import { SessionManageActions } from "./session-actions"
 import { LoadingPlaceholder } from "./loading"
 import { SubagentBar, TeamAnswerForm } from "./subagent-bar"
@@ -196,13 +203,18 @@ import {
 } from "./shell-model"
 export { filterSessionLibraryRows, type SessionLibraryLifecycle } from "./shell-model"
 
-type SuiteOverlayScreen = 70 | 88 | 94 | 95
+type SuiteOverlayScreen = 64 | 67 | 68 | 70 | 88 | 94 | 95 | 96 | 99
 
 function suiteOverlaySpec(screen: number): { readonly screen: SuiteOverlayScreen; readonly group: string } | undefined {
+  if (screen === 64) return { screen: 64, group: "Access & navigation" }
+  if (screen === 67) return { screen: 67, group: "Access & navigation" }
+  if (screen === 68) return { screen: 68, group: "Access & navigation" }
   if (screen === 70) return { screen: 70, group: "Access & navigation" }
   if (screen === 88) return { screen: 88, group: "Decisions & recovery" }
   if (screen === 94) return { screen: 94, group: "Decisions & recovery" }
   if (screen === 95) return { screen: 95, group: "Decisions & recovery" }
+  if (screen === 96) return { screen: 96, group: "Files & results" }
+  if (screen === 99) return { screen: 99, group: "Files & results" }
   return undefined
 }
 
@@ -517,6 +529,10 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     const settingsSession = { owner: origin.owner, ...sessionSearch(session.sessionID, origin.device) }
     history.replaceState({ ...history.state, settingsSession }, "")
   })
+  const readAgentBranch = (sessionID: string, signal: AbortSignal) => {
+    const current = remote.scope()
+    return current ? readSessionBranch(remote.store.link, current, sessionID, signal) : Promise.resolve(undefined)
+  }
   const settingsVisible = () => view() === "/remote/settings" && audioScreen() === undefined && !suitePageActive()
   const closeSettings = () => {
     const target = settingsCloseTarget(settingsOrigin, { owner: state().owner?.id, device: state().activeDeviceID, reviewAt: reviewAt() })
@@ -1211,14 +1227,17 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     setProjectScreen(82)
     void navigate({ to: "/remote/projects" })
   }
+  const openDecision = (key: string) => {
+    const sessionID = state().activeSessionID
+    if (phoneLayout()) closeCompanion(false)
+    showConversation()
+    atelier.set("focus")
+    requestAnimationFrame(() => {
+      if (state().activeSessionID === sessionID) window.dispatchEvent(new CustomEvent("ycoding:open-decision", { detail: key }))
+    })
+  }
   const teamView = () => <>
-    <Show when={(state().view?.requests.length ?? 0) > 0}>
-      <section aria-label="Pending decisions">
-        <h3 class="companion__heading">Pending decisions</h3>
-        <For each={state().view?.requests ?? []}>{(request) => <p class="companion__note">{request.kind === "form" ? "Question" : `${request.kind}: ${request.action}`}</p>}</For>
-        <p class="companion__note">Respond in the conversation.</p>
-      </section>
-    </Show>
+    <PendingDecisions decisions={actionableDecisions({ view: state().view, team: state().team, activeSessionID: state().activeSessionID })} sessionID={state().activeSessionID ?? ""} team={state().team} sessions={state().sessions} onOpen={openDecision} />
     <Show when={companionApp()?.scope === appScope() ? companionApp() : undefined}>{(app) => <section aria-label="MCP App in companion">
       <button type="button" class="companion__action" onClick={() => setCompanionApp(undefined)}>Close App</button>
       <McpApp view={app().view} handlers={app().handlers} fallback={<pre class="output"><code>{app().text}</code></pre>} />
@@ -1227,6 +1246,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       {(interaction) => <InteractionPreview view={interaction()} />}
     </Show>
     <TeamView
+      onReadBranch={readAgentBranch}
     connected={state().transport.kind === "open"}
     connectionKey={`${state().activeDeviceID}:${state().generation}`}
     reviewEnabled reviewRequest={reviewRequest()} reviewCount={() => reviewView()?.items.length ?? 0} reviewContent={<ReviewBox review={reviewView} onOpenSession={openFromTeam} screenJump={reviewScreenJump} />} reviewItems={reviewView()?.items} onDecideRecovery={(itemID, choice) => remote.store.decideReview(itemID, { kind: "recovery", choice })}
@@ -1278,12 +1298,6 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
       <Show when={screen() === 6}>
         <QuickSettings
           scopeLabel={activeSession()?.title}
-          autonomyLabel={approvalModeWord(state().view?.autonomy?.effective ?? state().view?.autonomy)}
-          autonomyDisabled={!canCreateSession() || !state().view?.autonomy || approvalPending() || !paletteApproval()}
-          onToggleAutonomy={() => { const view = state().view; if (view?.autonomy) void paletteApproval()?.(nextApprovalMode(view.autonomy.effective ?? view.autonomy), view.id) }}
-          sandboxLabel={companionSummary()?.executionLabel ?? "Not received"}
-          sandboxDisabled={!canCreateSession() || !state().view?.autonomy || executionPending()}
-          onToggleSandbox={() => { const value = state().view?.autonomy; if (value) void remote.store.setExecution(nextExecutionMode(value.effective?.execution ?? value.execution)) }}
           goalLabel={goalLabel()}
           agentLabel={activeSession()?.agent ?? "Default agent"}
           reasoningLabel={activeSession()?.model?.variant ?? "Default"}
@@ -1562,7 +1576,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     const transition = resolveComponentStateTransition(componentState(), screen)
     if (transition.closeOverlay) setComponentOverlayClose((value) => value + 1)
     if (transition.active === undefined && componentState() !== undefined) setComponentState(undefined)
-    if (suiteTarget !== undefined) {
+    if (suiteTarget !== undefined && !(screen === 99 && state().activeSessionID === undefined)) {
       captureVisibleConversation()
       setOpsView(undefined)
       closeTeam()
@@ -2092,7 +2106,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
             onStep={(screen) => handleScreenJump(screen, true)}
             onExit={exitScreenReview}
           />
-        } workspaceClass={projectContext() && !audioScreen() && !suitePageActive() && componentState() === undefined && !floorDesks() ? "workspace workspace--project" : "workspace"} workspaceAside={<Show when={!floorDesks() && audioScreen() === undefined && !suitePageActive() && componentState() === undefined && projectContext() && projectDocked() ? projectContext() : undefined}>{(context) => <aside ref={projectContextPanel} id="project-context-panel" class="project-desktop" tabindex="-1" hidden={projectCollapsed()} inert={projectCollapsed()} aria-label="Project context" onKeyDown={dismissProjectContext}>
+        } workspaceLead={<Show when={componentState() === undefined}><ConsentNotice /></Show>} workspaceClass={projectContext() && !audioScreen() && !suitePageActive() && componentState() === undefined && !floorDesks() ? "workspace workspace--project" : "workspace"} workspaceAside={<Show when={!floorDesks() && audioScreen() === undefined && !suitePageActive() && componentState() === undefined && projectContext() && projectDocked() ? projectContext() : undefined}>{(context) => <aside ref={projectContextPanel} id="project-context-panel" class="project-desktop" tabindex="-1" hidden={projectCollapsed()} inert={projectCollapsed()} aria-label="Project context" onKeyDown={dismissProjectContext}>
           <div class="project-topbar"><For each={[state().activeSessionID]}>{() => {
                   const [identityOpen, setIdentityOpen] = createSignal(true)
                   const master = () => context().role === "master"
@@ -2209,7 +2223,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
             }}>
               <Notices />
               <Show when={fullOpsShown()} fallback={
-              <Show when={state().activeSessionID === undefined && !selected() && state().sessions.length === 0 &&
+              <Show when={!suitePageActive() && state().activeSessionID === undefined && !selected() && state().sessions.length === 0 &&
                 (state().connection.kind === "loading" || state().connection.kind === "connecting")}
                 fallback={<>
                   <RoutePanel active={!conversationHidden()} class="remote-conversation-view">
@@ -2268,6 +2282,20 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                         onIndex={openScreenIndex}
                         onCommands={openCommandPalette}
                       >
+                        <Show when={spec().screen === 64}>
+                          <StartPage
+                            onOpen={() => handleScreenJump(1, reviewAt() !== undefined)}
+                            onSignIn={() => handleScreenJump(65, reviewAt() !== undefined)}
+                            onPair={() => handleScreenJump(67, reviewAt() !== undefined)}
+                            onMachine={() => handleScreenJump(59, reviewAt() !== undefined)}
+                          />
+                        </Show>
+                        <Show when={spec().screen === 67}>
+                          <DeviceSettings pairingCard onCancelPairing={() => handleScreenJump(64, reviewAt() !== undefined)} />
+                        </Show>
+                        <Show when={spec().screen === 68}>
+                          <RecoveryPage onClose={() => handleScreenJump(1, reviewAt() !== undefined)} />
+                        </Show>
                         <Show when={spec().screen === 70}>
                           <NotificationsInboxPage
                             onOpenSession={openSession}
@@ -2294,6 +2322,26 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                             decisions={suiteDecisionHistory}
                             onOpenReview={() => handleScreenJump(88, reviewAt() !== undefined)}
                           />
+                        </Show>
+                        <Show when={spec().screen === 96}>
+                          <SessionFilesPage onViewChanges={() => {
+                            setSuiteOverlay(undefined)
+                            ensureActiveSessionRoute()
+                            setCompanionTab("changes")
+                            showTeam(false)
+                          }} />
+                        </Show>
+                        <Show when={spec().screen === 99}>
+                          <ArtifactDock page={{
+                            title: state().sessions.find(session => session.id === state().activeSessionID)?.title || "This Session",
+                            onOpenShelf: () => {
+                              setSuiteOverlay(undefined)
+                              ensureActiveSessionRoute()
+                              atelier.set("board", true)
+                              setOpsView(undefined)
+                              showTeam(false, 20)
+                            },
+                          }} />
                         </Show>
                         <Show when={spec().screen === 95}>
                           <SkillConflictPage
@@ -2325,6 +2373,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
               }>
                 <TeamOpsWorkspace
                   mode={fullOpsMode()!}
+                  onReadBranch={readAgentBranch}
                   initialDetail={opsDetailTarget()}
                   initialProjectID={projectFilter()}
                   onLoadOlder={remote.store.loadMoreTeam}
@@ -2792,6 +2841,24 @@ function AttentionMark(props: { readonly show: boolean }): JSX.Element {
   )
 }
 
+function ConsentNotice(): JSX.Element {
+  const remote = useRemote()
+  const state = () => remote.state()
+  return (
+      <Show when={telemetryConsentNoticeView(state().telemetryConsent, state().transport.kind === "open" && state().connection.kind === "connected")}>
+        <section class="telemetry-consent" aria-labelledby="telemetry-consent-title">
+          <Icon name="usage" size={20} />
+          <div class="telemetry-consent__body"><h2 id="telemetry-consent-title">Help improve YCoding</h2>
+            <p>Save usage, speed, and latency for each provider, model, and profile on this machine only. Nothing leaves your machine. You can change this anytime in Settings → Diagnostics.</p></div>
+          <div class="telemetry-consent__actions">
+            <button type="button" class="button button--primary button--small" onClick={() => void remote.store.setTelemetryConsent(true)}>Agree</button>
+            <button type="button" class="button button--secondary button--small" onClick={() => void remote.store.setTelemetryConsent(false)}>Not now</button>
+          </div>
+        </section>
+      </Show>
+  )
+}
+
 /**
  * What the workspace has to say beyond the connection row: the last read or reconnect
  * notice, and the standing warning for a command whose outcome never settled. Both are
@@ -2806,19 +2873,8 @@ function Notices(): JSX.Element {
     mutation.sessionID === state().activeSessionID).length
   return (
     <>
-      <Show when={telemetryConsentNoticeView(state().telemetryConsent, state().transport.kind === "open" && state().connection.kind === "connected")}>
-        <section class="telemetry-consent" aria-labelledby="telemetry-consent-title">
-          <Icon name="usage" size={20} />
-          <div class="telemetry-consent__body"><h2 id="telemetry-consent-title">Help improve YCoding</h2>
-            <p>Save usage, speed, and latency for each provider, model, and profile on this machine only. Nothing leaves your machine. You can change this anytime in Settings → Diagnostics.</p></div>
-          <div class="telemetry-consent__actions">
-            <button type="button" class="button button--primary button--small" onClick={() => void remote.store.setTelemetryConsent(true)}>Agree</button>
-            <button type="button" class="button button--secondary button--small" onClick={() => void remote.store.setTelemetryConsent(false)}>Not now</button>
-          </div>
-        </section>
-      </Show>
       <AnswerLinkNotice />
-      <Show when={state().telemetryConsent.error}>
+      <Show when={telemetryConsentAlert(state().telemetryConsent)}>
         {(error) => <p class="notice-strip notice-strip--warning" role="alert"><Icon name="alert" size={16} /><span class="notice-strip__body">{error()}</span></p>}
       </Show>
       <Show when={state().notice}>
@@ -3154,6 +3210,7 @@ function SessionSummaryRow(props: {
           <AttentionMark show={sessionNeedsAttention(props.session, remote.state().view)} />
           <span class="sessions-table__open-cue" aria-hidden="true">Open</span>
         </button>
+        <SessionIdentity session={props.session} />
       </span>
       <span class="sessions-table__status" role="cell">
         <For each={statusChips().filter((chip, index) => index === 0 || chip.label.startsWith("review ") || chip.label.startsWith("Master · ") || chip.label.startsWith("Member · "))}>{(chip) => <Chip label={chip.label} tone={chip.tone} />}</For>
@@ -3355,12 +3412,18 @@ function ConversationView(props: {
   }
   const [collapsedKey, setCollapsedKey] = createSignal<string>()
   const decisionScope = createMemo(() => JSON.stringify([state().activeDeviceID, state().generation, state().activeSessionID]))
-  createEffect(on(decisionScope, () => setCollapsedKey(undefined)))
+  const [chosenKey, setChosenKey] = createSignal<string>()
+  const focused = createMemo(() => focusedDecision(decisions(), chosenKey()))
+  createEffect(on(decisionScope, () => {
+    setCollapsedKey(undefined)
+    setChosenKey(undefined)
+  }))
   createEffect(() => {
-    setCollapsedKey((value) => nextCollapsedKey(value, decisions()))
+    const current = focused()
+    setCollapsedKey((value) => nextCollapsedKey(value, current ? [current] : []))
   })
   const collapseDock = () => {
-    const current = decisions()[0]
+    const current = focused()
     if (sessionView() !== "focus" || current === undefined || collapsedKey() === current.key) return false
     setCollapsedKey(current.key)
     return true
@@ -3405,22 +3468,34 @@ function ConversationView(props: {
     const onReopen = () => {
       if (props.active && collapsedKey() !== undefined) setCollapsedKey(undefined)
     }
+    const onOpenDecision = (event: Event) => {
+      if (!props.active || !(event instanceof CustomEvent) || typeof event.detail !== "string") return
+      setChosenKey(event.detail)
+      setCollapsedKey(undefined)
+      queueMicrotask(() => {
+        const target = document.getElementById("pending-requests")
+        target?.scrollIntoView({ block: "nearest" })
+        target?.focus({ preventScroll: true })
+      })
+    }
     window.addEventListener("keydown", onKeyDown)
+    window.addEventListener("ycoding:open-decision", onOpenDecision)
     window.addEventListener("ycoding:collapse-decision-dock", onCollapse)
     window.addEventListener("ycoding:reopen-decision-dock", onReopen)
     onCleanup(() => {
       window.removeEventListener("keydown", onKeyDown)
+      window.removeEventListener("ycoding:open-decision", onOpenDecision)
       window.removeEventListener("ycoding:collapse-decision-dock", onCollapse)
       window.removeEventListener("ycoding:reopen-decision-dock", onReopen)
     })
   })
   const docked = createMemo(() => {
-    const first = decisions()[0]
+    const first = focused()
     if (first === undefined || sessionView() !== "focus" || collapsedKey() === first.key) return []
     return [first]
   })
   const collapsed = () => {
-    const first = decisions()[0]
+    const first = focused()
     return first !== undefined && sessionView() === "focus" && collapsedKey() === first.key ? collapsedDecisionLabel(first) : undefined
   }
   const decisionCard = (decision: () => DockedDecision) => {

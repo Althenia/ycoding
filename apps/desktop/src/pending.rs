@@ -80,6 +80,7 @@ pub(crate) fn from_live_event(value: &Value, selected: &str) -> Option<LiveReque
                 .map(LiveRequestEvent::Upsert)
         }
         "permission.replied"
+        | "permission.cancelled"
         | "guardrail.replied"
         | "guardrail.cancelled"
         | "question.replied"
@@ -188,13 +189,12 @@ impl Workspace {
         selected: &str,
         kind: Kind,
     ) -> Result<Vec<PendingRequest>, WorkspaceError> {
+        let mut params = session_params(selected);
+        if kind == Kind::Permission {
+            params["query"] = json!({"family":true});
+        }
         let result = self
-            .read(
-                lease,
-                kind.list(),
-                kind.scope(selected),
-                session_params(selected),
-            )
+            .read(lease, kind.list(), kind.scope(selected), params)
             .await?;
         array(field(&result, "data")?)?
             .iter()
@@ -332,7 +332,10 @@ impl Workspace {
                 self.pending_kind(&lease, selected, Kind::Form),
             );
             if !guardrails.map_err(not_sent)?.is_empty()
-                || !permissions.map_err(not_sent)?.is_empty()
+                || permissions
+                    .map_err(not_sent)?
+                    .iter()
+                    .any(|item| &item.owner_session_id == selected)
                 || !forms.map_err(not_sent)?.is_empty()
             {
                 return Err(WorkspaceError::NotSent(

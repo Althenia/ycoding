@@ -456,6 +456,7 @@ fn cancel_request(parent: &str, child: &str) -> Vec<u8> {
     let (parent_id, child_id) = control(parent, child);
     v5::SessionSubagentCancelRequest {
         params: v5::SessionSubagentCancelRequestParams {
+            expected_run: None,
             parent_id,
             child_id,
         },
@@ -482,6 +483,7 @@ fn message_request(parent: &str, child: &str, id: &str, queue: bool) -> Vec<u8> 
             child_id,
         },
         payload: v5::SessionSubagentMessage {
+            expected_run: None,
             message_id: text(id),
             text: text("Check the tests too"),
             delivery: if queue {
@@ -761,6 +763,41 @@ async fn subagent_controls_act_on_owned_children_and_reject_foreign_or_unknown_o
             operation("session.subagent.resume")
                 .error_types
                 .contains(&conflict.type_name)
+        );
+
+        let restarted: v5::SessionSubagentMessageResult = success(
+            client
+                .call(
+                    "session.subagent.message",
+                    scope(),
+                    message_request("ses_team_two", &child, "msg_sub_restart", false),
+                )
+                .await,
+        );
+        assert_eq!(restarted.data.run, Some(2));
+        let stale = rejected(
+            client
+                .call(
+                    "session.subagent.cancel",
+                    scope(),
+                    v5::SessionSubagentCancelRequest {
+                        params: v5::SessionSubagentCancelRequestParams {
+                            expected_run: Some(1),
+                            parent_id: text("ses_team_two"),
+                            child_id: text(&child),
+                        },
+                    }
+                    .encode_to_vec(),
+                )
+                .await,
+        );
+        assert!(
+            units(
+                &v5::ConflictError::decode(stale.payload.as_slice())
+                    .unwrap()
+                    .message
+            )
+            .contains("Run 1 is no longer current")
         );
         server.shutdown().await.unwrap();
     })

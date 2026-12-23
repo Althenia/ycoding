@@ -167,6 +167,11 @@ export function modelSpeeds(models: readonly ModelOption[], selected: ModelRefVi
   return { base: { ...base, name: modelDisplayName(models, base) }, active: current.speed?.tier ?? "standard", options } as const
 }
 
+export function autoModelLabel(models: readonly ModelOption[], using: ModelRefView | undefined): string {
+  const name = models.find((item) => item.providerID === using?.providerID && item.id === using?.id)?.name ?? using?.id
+  return name === undefined ? "Auto" : `Auto · ${name}`
+}
+
 export function footerModelName(selected: ModelRefView | undefined, base: ModelOption | undefined): string {
   if (base) return `${base.providerName ?? base.providerID}/${base.name}`
   return selected ? modelDisplayLabel({ providerID: selected.providerID, id: selected.id }) : "Model"

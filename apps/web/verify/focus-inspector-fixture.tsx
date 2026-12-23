@@ -158,7 +158,7 @@ const store = createRemoteStore({
   http: {
     me: async () => ({ ok: true, value: { user: { id: "user_guide" }, session: { expiresAt: Date.now() + 600_000 }, devices } }),
     devices: async () => ({ ok: true, value: devices }),
-    createEnrollment: unexpectedHttp, revokeDevice: unexpectedHttp, setDeviceAlias: unexpectedHttp, removeRevokedDevices: unexpectedHttp, logout: unexpectedHttp,
+    createEnrollment: unexpectedHttp, revokeEnrollment: unexpectedHttp, enrollments: unexpectedHttp, revokeDevice: unexpectedHttp, setDeviceAlias: unexpectedHttp, removeRevokedDevices: unexpectedHttp, logout: unexpectedHttp,
   },
   createTransport: (deviceID, handlers) => {
     if (deviceID !== devices[0].id) throw new Error("Unexpected synthetic device")

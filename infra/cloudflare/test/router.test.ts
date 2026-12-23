@@ -440,6 +440,166 @@ describe("router: browser session routes", () => {
   })
 })
 
+describe("router: pending enrollment revocation", () => {
+  const publicKey = { kty: "EC", crv: "P-256", x: "a".repeat(43), y: "b".repeat(43) }
+  const revoke = (h: Harness, enrollmentID: string, headers: Record<string, string>) =>
+    h.router(new Request(`${origin}/api/devices/enrollments/${enrollmentID}/revoke`, { method: "POST", headers }))
+  const replace = (h: Harness, enrollmentID: string, headers: Record<string, string>) =>
+    h.router(new Request(`${origin}/api/devices/enrollments/${enrollmentID}/replace`, { method: "POST", headers }))
+  const redeem = (h: Harness, created: { enrollmentID: string; code: string }) =>
+    h.router(jsonRequest(`${origin}/api/devices/enroll`, { enrollmentID: created.enrollmentID, code: created.code, name: "Studio Mac", publicKey }))
+
+  test("the owner revokes a pending code, which stops working at once, and a repeat is harmless", async () => {
+    const h = await harness()
+    const session = await signIn(h)
+    const owner = { ...sessionCookie(session.token), ...sameOrigin }
+    const created = await h.service.createEnrollment(session.userID)
+
+    const first = await revoke(h, created.enrollmentID, owner)
+    expect(first.status).toBe(204)
+    expect(await first.text()).toBe("")
+    expect((await redeem(h, created)).status).toBe(400)
+    expect((await revoke(h, created.enrollmentID, owner)).status).toBe(204)
+    expect(await h.service.listDevices(session.userID)).toEqual([])
+
+    const next = await h.service.createEnrollment(session.userID)
+    expect((await redeem(h, next)).status).toBe(200)
+  })
+
+  test("another account, a missing session or a foreign origin cannot revoke, and ownership is not disclosed", async () => {
+    const h = await harness()
+    const session = await signIn(h)
+    const other = await signIn(h, "subject-2")
+    const created = await h.service.createEnrollment(session.userID)
+
+    expect((await revoke(h, created.enrollmentID, sessionCookie(session.token))).status).toBe(403)
+    expect((await revoke(h, created.enrollmentID, { ...sessionCookie(session.token), ...crossSite })).status).toBe(403)
+    expect((await revoke(h, created.enrollmentID, sameOrigin)).status).toBe(401)
+    const foreign = await revoke(h, created.enrollmentID, { ...sessionCookie(other.token), ...sameOrigin })
+    const unknown = await revoke(h, "enr_missing", { ...sessionCookie(other.token), ...sameOrigin })
+    expect([foreign.status, unknown.status]).toEqual([404, 404])
+    expect(await foreign.text()).toBe(await unknown.text())
+    expect((await h.router(new Request(`${origin}/api/devices/enrollments/${created.enrollmentID}/revoke`, { headers: { ...sessionCookie(session.token), ...sameOrigin } }))).status).toBe(405)
+    expect((await redeem(h, created)).status).toBe(200)
+  })
+
+  test("a used code cannot be revoked and its device stays enrolled", async () => {
+    const h = await harness()
+    const session = await signIn(h)
+    const owner = { ...sessionCookie(session.token), ...sameOrigin }
+    const { enrollmentID, deviceID, code } = await enrollDevice(h, session.userID)
+
+    const response = await revoke(h, enrollmentID, owner)
+    expect(response.status).toBe(409)
+    expect(await response.text()).not.toContain(code)
+    expect((await h.service.listDevices(session.userID)).map((device) => [device.id, device.status])).toEqual([[deviceID, "active"]])
+  })
+
+  test("replacing a pending code stops the old one and returns only a new one, even after expiry", async () => {
+    const h = await harness()
+    const session = await signIn(h)
+    const owner = { ...sessionCookie(session.token), ...sameOrigin }
+    const old = await h.service.createEnrollment(session.userID)
+
+    const response = await replace(h, old.enrollmentID, owner)
+    expect(response.status).toBe(200)
+    const text = await response.text()
+    expect(text).not.toContain(old.code)
+    expect(text).not.toContain(old.enrollmentID)
+    const next = JSON.parse(text) as { enrollmentID: string; code: string; expiresAt: number }
+    expect(next.code).toMatch(/^[A-Z0-9]{4}(-[A-Z0-9]{4}){4}$/)
+    expect((await redeem(h, old)).status).toBe(400)
+
+    h.advance(11 * 60 * 1000)
+    const later = await h.router(new Request(`${origin}/api/devices/enrollments/${next.enrollmentID}/replace`, { method: "POST", headers: owner }))
+    expect(later.status).toBe(200)
+    expect((await redeem(h, (await later.json()) as { enrollmentID: string; code: string })).status).toBe(200)
+  })
+
+  test("a used, foreign or unknown code is not replaced and no new code is issued", async () => {
+    const h = await harness()
+    const session = await signIn(h)
+    const other = await signIn(h, "subject-2")
+    const used = await enrollDevice(h, session.userID)
+    const pending = await h.service.createEnrollment(session.userID)
+    const inserted = spyOn(h.store, "insertEnrollment")
+
+    expect((await replace(h, used.enrollmentID, { ...sessionCookie(session.token), ...sameOrigin })).status).toBe(409)
+    const foreign = await replace(h, pending.enrollmentID, { ...sessionCookie(other.token), ...sameOrigin })
+    const unknown = await replace(h, "enr_missing", { ...sessionCookie(other.token), ...sameOrigin })
+    expect([foreign.status, unknown.status]).toEqual([404, 404])
+    expect(await foreign.text()).toBe(await unknown.text())
+    expect((await replace(h, pending.enrollmentID, sessionCookie(session.token))).status).toBe(403)
+    expect((await replace(h, pending.enrollmentID, sameOrigin)).status).toBe(401)
+    expect(inserted).not.toHaveBeenCalled()
+    expect((await redeem(h, pending)).status).toBe(200)
+  })
+
+  test("an expired pending code revokes harmlessly", async () => {
+    const h = await harness()
+    const session = await signIn(h)
+    const created = await h.service.createEnrollment(session.userID)
+    h.advance(11 * 60 * 1000)
+    expect((await revoke(h, created.enrollmentID, { ...sessionCookie(session.token), ...sameOrigin })).status).toBe(204)
+    expect((await redeem(h, created)).status).toBe(400)
+  })
+})
+
+describe("router: pending enrollment list", () => {
+  const list = (h: Harness, headers: Record<string, string> = {}) => h.router(new Request(`${origin}/api/devices/enrollments`, { headers }))
+  const listed = async (h: Harness, headers: Record<string, string>) =>
+    ((await (await list(h, headers)).json()) as { enrollments: Record<string, unknown>[] }).enrollments
+
+  test("the owner reads each pending code's ID and times only, newest first", async () => {
+    const h = await harness()
+    const session = await signIn(h)
+    const first = await h.service.createEnrollment(session.userID)
+    h.advance(1_000)
+    const second = await h.service.createEnrollment(session.userID)
+
+    const response = await list(h, sessionCookie(session.token))
+    expect(response.status).toBe(200)
+    expect(response.headers.get("cache-control")).toBe("no-store")
+    const text = await response.text()
+    for (const secret of [first.code, second.code, await sha256Hex(first.code), await sha256Hex(second.code), session.userID]) expect(text).not.toContain(secret)
+    expect(JSON.parse(text)).toEqual({ enrollments: [
+      { enrollmentID: second.enrollmentID, createdAt: h.at(), expiresAt: second.expiresAt },
+      { enrollmentID: first.enrollmentID, createdAt: h.at() - 1_000, expiresAt: first.expiresAt },
+    ] })
+  })
+
+  test("another account sees only its own codes and a missing session sees none", async () => {
+    const h = await harness()
+    const session = await signIn(h)
+    const other = await signIn(h, "subject-2")
+    await h.service.createEnrollment(session.userID)
+
+    expect(await listed(h, sessionCookie(other.token))).toEqual([])
+    const signedOut = await list(h)
+    expect(signedOut.status).toBe(401)
+    expect(await signedOut.text()).not.toContain("enr_")
+    expect((await h.router(new Request(`${origin}/api/devices/enrollments`, { method: "DELETE", headers: { ...sessionCookie(session.token), ...sameOrigin } }))).status).toBe(405)
+  })
+
+  test("used, revoked, replaced and expired codes are not listed", async () => {
+    const h = await harness()
+    const session = await signIn(h)
+    const owner = sessionCookie(session.token)
+    await enrollDevice(h, session.userID)
+    const revoked = await h.service.createEnrollment(session.userID)
+    await h.service.revokeEnrollment(session.userID, revoked.enrollmentID)
+    const replaced = await h.service.createEnrollment(session.userID)
+    const response = await h.router(new Request(`${origin}/api/devices/enrollments/${replaced.enrollmentID}/replace`, { method: "POST", headers: { ...owner, ...sameOrigin } }))
+    const current = (await response.json()) as { enrollmentID: string }
+    expect((await listed(h, owner)).map((entry) => entry.enrollmentID)).toEqual([current.enrollmentID])
+
+    h.advance(10 * 60 * 1000 - 1)
+    expect((await listed(h, owner)).map((entry) => entry.enrollmentID)).toEqual([current.enrollmentID])
+    h.advance(1)
+    expect(await listed(h, owner)).toEqual([])
+  })
+})
+
 describe("router: device enrollment and credentials", () => {
   test("mints a one-use enrollment code for a same-origin browser request", async () => {
     const h = await harness()

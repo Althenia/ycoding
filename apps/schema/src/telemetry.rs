@@ -134,6 +134,8 @@ operations! {
     SessionGuardrailRetry => "session.guardrail.retry",
     SessionDeleteMessage => "session.deleteMessage",
     SessionMessageDelete => "session.message.delete",
+    CoordinationRecipientsGet => "coordination.recipients.get",
+    CoordinationRecipientsSet => "coordination.recipients.set",
     MachineAutonomyDefaultsGet => "machine.autonomyDefaults.get",
     MachineAutonomyDefaultsSet => "machine.autonomyDefaults.set",
 }

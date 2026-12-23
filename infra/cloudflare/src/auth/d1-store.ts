@@ -263,6 +263,22 @@ export function createD1AuthStore(db: D1Database, sink: CostSink = recordCost): 
       return row ? toEnrollment(row) : undefined
     },
 
+    async listPendingEnrollments(userID, now) {
+      const rows = await db
+        .prepare("SELECT id, created_at, expires_at FROM enrollment WHERE user_id = ? AND consumed_at IS NULL AND expires_at > ? ORDER BY created_at DESC")
+        .bind(userID, now)
+        .all<{ readonly id: string; readonly created_at: number; readonly expires_at: number }>()
+      return rows.results.map((row) => ({ id: row.id, createdAt: row.created_at, expiresAt: row.expires_at }))
+    },
+
+    async revokeEnrollment(id, userID, now) {
+      const result = await db
+        .prepare("UPDATE enrollment SET consumed_at = ? WHERE id = ? AND user_id = ? AND consumed_at IS NULL")
+        .bind(now, id, userID)
+        .run()
+      return changed(result)
+    },
+
     async consumeEnrollment(id, now, deviceID) {
       const result = await db
         .prepare(

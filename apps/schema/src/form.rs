@@ -602,6 +602,7 @@ pub struct Info {
     pub fields: Fields,
     pub coordination_escalation: std::option::Option<crate::coordination::Escalation>,
     pub assessment: std::option::Option<Assessment>,
+    pub created: std::option::Option<crate::schema::NonNegativeInt>,
 }
 impl DomainDecode for Info {
     fn decode_at(v: &JsonValue, p: &JsonPath) -> Result<Self, DecodeError> {
@@ -614,6 +615,7 @@ impl DomainDecode for Info {
             fields: o.field("fields")?,
             coordination_escalation: o.optional("coordinationEscalation")?,
             assessment: o.optional("assessment")?,
+            created: o.optional("created")?,
         })
     }
 }
@@ -627,6 +629,7 @@ impl DomainEncode for Info {
             .field("fields", &self.fields)
             .optional("coordinationEscalation", &self.coordination_escalation)
             .optional("assessment", &self.assessment)
+            .optional("created", &self.created)
             .finish()
     }
 }

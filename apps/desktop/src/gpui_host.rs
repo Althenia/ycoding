@@ -23,11 +23,14 @@ use crate::{
 use crate::gpui_view::SceneProbe as _;
 use composer::composer_frame;
 
+mod access;
+mod account;
 pub(crate) mod atelier;
 mod atelier_image;
 mod command_sheet;
 mod companion;
 mod companion_window;
+mod component_states;
 mod composer;
 mod evidence;
 mod files;
@@ -150,6 +153,7 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "visual-fixture")]
         visual_fixture::start_frame();
+        gpui_view::begin_spoken_frame();
         self.0.as_mut().map_or_else(
             || div().into_any_element(),
             |root| root.render(window, cx).into_any_element(),
@@ -181,6 +185,7 @@ enum Action {
     Voice(voice::Action),
     Live(live_control::Action),
     Management(management_console::Action),
+    Account(account::Action),
     OpsNav(shell::OpsNavTarget),
     AtelierZoom(u8),
     AtelierCycle(bool),
@@ -188,6 +193,7 @@ enum Action {
     ComposerMenu(usize),
     ComposerDestination(usize),
     ScreenIndex(screen_index::Action),
+    Gallery(component_states::Action),
     Files(files::Action),
     SettingsPage(usize),
     OpenScreen(usize),
@@ -227,6 +233,7 @@ enum Action {
     ScrollSuggestions(f32),
     Changed(String),
     FocusComposer,
+    FocusRailSearch,
     OpenRequest(RequestKey),
     CloseRequest,
     Recover(RequestKey, ui::GuardrailRecovery),
@@ -260,6 +267,7 @@ enum Action {
     OpenAppearance,
     CloseAppearance,
     Attention(preferences::Attention),
+    AppPreferences(preferences::App),
     Model(ui::ModelChoice),
     ModelSpeed(ui::ModelChoice),
     ModelKey(InputCommand),
@@ -269,6 +277,10 @@ enum Action {
     Variant(Option<String>),
     ApplyModel,
     DefaultModel,
+    ConversationMenu,
+    ConversationModel(ui::ModelChoice),
+    ConversationAuto,
+    AutoModel,
     ServiceForm(services::Form),
     OpenDesktopRelease,
     FinishDesktopUpdate,
@@ -355,6 +367,7 @@ struct Desktop {
     model: Option<ui::ModelIdentity>,
     model_cursor: Option<crate::model_picker::Key>,
     model_profile_pending: bool,
+    conversation_menu: bool,
     model_stage_focus: FocusHandle,
     model_scroll: ScrollHandle,
     palette_scroll: ScrollHandle,
@@ -368,6 +381,7 @@ struct Desktop {
     pairing_copy: Option<((u64, ui::ModelSource, ui::Pairing), management::PairingCopy)>,
     services: services::Editor,
     management_console: management_console::State,
+    account: account::State,
     system_opener: Option<FocusHandle>,
     system_close_focus: FocusHandle,
     settings_service_focus: [FocusHandle; 2],
@@ -394,6 +408,7 @@ struct Desktop {
     picker_open: bool,
     composer_menu: Option<usize>,
     screen_index: screen_index::ReviewStore,
+    gallery: component_states::Gallery,
     files_panel: files::Panel,
     team_ops_route: Option<screen_index::TeamOpsRoute>,
     tab_slide: (usize, usize, usize),
@@ -432,6 +447,7 @@ struct Desktop {
     office_store: office::OfficeStore,
     settings_page: usize,
     settings_list_open: bool,
+    access_card: Option<access::Card>,
     latency_log_open: bool,
     monitoring_open: bool,
     updates_anchor: gpui::ScrollAnchor,
@@ -446,6 +462,8 @@ struct Desktop {
     live: live_control::Panel,
     attention: attention::Attention,
     attention_output: AttentionOutput,
+    app_preferences: preferences::App,
+    app_preferences_notice: Option<String>,
     attention_scope: (u64, Option<u64>),
     notice: Option<String>,
     announced: String,
@@ -939,6 +957,7 @@ impl Desktop {
                             let committing = matches!(
                                 &action,
                                 Action::ApplyModel
+                                    | Action::ConversationModel(_)
                                     | Action::Compose
                                     | Action::Input(InputEvent::Command {
                                         command: InputCommand::Enter,
@@ -1009,10 +1028,16 @@ impl Desktop {
                 timeout = next;
             }
         });
+        let live = live_control::Panel::load(layout_path.with_file_name("live-control.json"));
         let (attention, attention_notice) =
             match preferences::Attention::load(&layout_path.with_file_name("attention.json")) {
                 Ok(value) => (value, None),
                 Err(error) => (preferences::Attention::default(), Some(error.to_owned())),
+            };
+        let (app_preferences, app_preferences_notice) =
+            match preferences::App::load(&layout_path.with_file_name("app.json")) {
+                Ok(value) => (value, None),
+                Err(error) => (preferences::App::default(), Some(error.to_owned())),
             };
         let (voice_prefs, voice_notice) =
             match crate::voice_audio::Prefs::load(&layout_path.with_file_name("voice.json")) {
@@ -1089,6 +1114,7 @@ impl Desktop {
             model: None,
             model_cursor: None,
             model_profile_pending: false,
+            conversation_menu: false,
             model_stage_focus: cx.focus_handle().tab_stop(true),
             model_scroll: ScrollHandle::new(),
             palette_scroll: ScrollHandle::new(),
@@ -1102,6 +1128,7 @@ impl Desktop {
             pairing_copy: None,
             services: Default::default(),
             management_console: management_console::State::default(),
+            account: account::State::default(),
             system_opener: None,
             system_close_focus: cx.focus_handle(),
             settings_service_focus: [cx.focus_handle(), cx.focus_handle()],
@@ -1131,6 +1158,7 @@ impl Desktop {
             atelier_switcher: false,
             picker_open: false,
             composer_menu: None,
+            gallery: component_states::Gallery::default(),
             screen_index: screen_index::ReviewStore::load(
                 layout_path.with_file_name("screen-review-v3.json"),
                 review_scope,
@@ -1174,6 +1202,7 @@ impl Desktop {
             office_store: office::OfficeStore::load(settings_path.with_file_name("office.json")),
             settings_page: 49,
             settings_list_open: false,
+            access_card: None,
             latency_log_open: false,
             monitoring_open: false,
             updates_focus: cx.focus_handle().tab_stop(true),
@@ -1184,8 +1213,10 @@ impl Desktop {
             companion_window: None,
             workbench,
             voice: voice::Voice::new(voice_prefs, cx),
-            live: live_control::Panel::default(),
+            live,
             attention_output: AttentionOutput::new(attention, wake),
+            app_preferences,
+            app_preferences_notice,
             attention: Default::default(),
             attention_scope: (0, None),
             notice: attention_notice.or(voice_notice),
@@ -1253,6 +1284,9 @@ impl Desktop {
     }
 
     fn dispatch(&mut self, intent: Intent) {
+        if matches!(intent, Intent::Show(_)) {
+            self.gallery.screen = None;
+        }
         let new_directory = if intent == Intent::NewChat
             && self.quick_panel == Some(shell::quick_panel::Kind::Sessions)
         {
@@ -1470,6 +1504,9 @@ impl Desktop {
             self.suspended_answer = None;
             self.suspended_answer_field = None;
             self.close_request();
+        }
+        if self.state.page == Page::Settings && snapshot.page != Page::Settings {
+            self.access_card = None;
         }
         if revision_changed || snapshot.page != Page::Settings {
             self.latency_log_open = false;
@@ -1744,12 +1781,9 @@ impl Desktop {
     }
 
     fn sync_backend_settings(&mut self, force: bool) {
-        let Some(revision) = self
-            .state
-            .connection
-            .revision()
-            .filter(|_| self.state.page == Page::Settings)
-        else {
+        let Some(revision) = self.state.connection.revision().filter(|_| {
+            self.state.page == Page::Settings || self.management_console.reads_diagnostics()
+        }) else {
             self.requested_backend_settings = None;
             return;
         };
@@ -1848,6 +1882,19 @@ impl Desktop {
                     view::safe_text(&item.resource)
                 )
             }
+            BackendSettingsChange::Plugins(true) => {
+                "Turn plugins on? Configured extensions load again.".to_owned()
+            }
+            BackendSettingsChange::Plugins(false) => {
+                "Turn plugins off? Configured extensions stop. Their settings are kept.".to_owned()
+            }
+            BackendSettingsChange::McpServers(true) => {
+                "Turn MCP servers on? Enabled servers connect again.".to_owned()
+            }
+            BackendSettingsChange::McpServers(false) => {
+                "Turn MCP servers off? Every server disconnects. Their settings are kept."
+                    .to_owned()
+            }
             BackendSettingsChange::QuotaRefreshInterval(seconds) => {
                 format!(
                     "Change quota refresh interval to {}?",
@@ -1929,6 +1976,19 @@ impl Desktop {
             crate::editor_context::Owner::current(&self.state, self.draft.directory.as_deref());
         if editor != self.requested_editor && self.write(Intent::WatchEditor(editor.clone())) {
             self.requested_editor = editor;
+        }
+        if self.state.page == Page::Settings
+            && let Some(revision) = self.state.connection.revision()
+        {
+            let source = self.model_source();
+            if self.requested_models.as_ref() != Some(&(revision, source.clone()))
+                && self.write(Intent::ReadModels {
+                    revision,
+                    source: source.clone(),
+                })
+            {
+                self.requested_models = Some((revision, source));
+            }
         }
         if composer_on_page(&self.state)
             && let Some(revision) = self.state.connection.revision()
@@ -2373,22 +2433,7 @@ impl Desktop {
             match input {
                 Ok(input) => {
                     input.set_text(initial);
-                    let hint = match id.as_str() {
-                        "sessions-search" => "Search Sessions…",
-                        "workspace-file-search" => "Search workspace files…",
-                        "dot-threads-search" => "Search Dot threads…",
-                        "model-search" => "Search models…",
-                        "service-provider-search" => "Search providers…",
-                        "palette" => "Search commands…",
-                        "settings-search" => "Search settings",
-                        "screen-index-search" => "Search screens by number or name…",
-                        "find" => "Find in conversation…",
-                        "meeting-url" => "https://meet.google.com/abc-defg-hij",
-                        "meeting-speech" => "Type only what everyone should hear…",
-                        "meeting-profile" => "Stored profile label · not a key",
-                        "meeting-model" | "meeting-voice" => "Runtime default",
-                        _ => "",
-                    };
+                    let hint = field_hint(&id);
                     self.inputs.insert(id, input.with_placeholder(hint));
                 }
                 Err(error) => {
@@ -2511,6 +2556,7 @@ impl Desktop {
                 | Action::OpenAppearance
                 | Action::System(_)
                 | Action::Management(_)
+                | Action::Account(_)
                 | Action::OpsNav(_)
                 | Action::AtelierView(_)
                 | Action::AtelierTab(_)
@@ -2532,6 +2578,12 @@ impl Desktop {
             Action::ComposerMenu(id) => self.open_composer_screen(id, window, cx),
             Action::ComposerDestination(id) => self.open_screen_destination(id, window, cx),
             Action::ScreenIndex(action) => self.screen_index_action(action, window, cx),
+            Action::Gallery(action) => {
+                self.gallery.apply(action);
+                if action == component_states::Action::Dialog {
+                    self.open_gallery_dialog(window, cx);
+                }
+            }
             Action::Files(action) => self.files_action(action),
             Action::SettingsPage(id) => self.open_settings_page(id, window, cx),
             Action::OpenScreen(id) => self.open_screen_destination(id, window, cx),
@@ -2552,6 +2604,7 @@ impl Desktop {
             Action::Voice(action) => self.voice_action(action, window, cx),
             Action::Live(action) => self.live_action(action, window, cx),
             Action::Management(action) => self.management_action(action, window, cx),
+            Action::Account(action) => self.account_action(action, cx),
             Action::OpsNav(target) => self.handle_ops_nav(target, window, cx),
             Action::AtelierView(view) => {
                 self.set_atelier_view(view);
@@ -3137,6 +3190,7 @@ impl Desktop {
                 }
             }
             Action::FocusComposer => window.focus(&self.composer.focus_handle(cx), cx),
+            Action::FocusRailSearch => self.focus_field(panels::RAIL_SEARCH_FIELD, window, cx),
             Action::OpenRequest(key) => self.open_request(key, window, cx),
             Action::CloseRequest => self.collapse_or_dismiss_request(window, cx, true),
             Action::Recover(key, action) => {
@@ -3251,6 +3305,22 @@ impl Desktop {
             }
             Action::PinMode => self.pin_mode = !self.pin_mode,
             Action::Presentation(change) => self.apply_presentation(change, cx),
+            Action::AppPreferences(next) => {
+                match next.save(&self.layout_path.with_file_name("app.json")) {
+                    Ok(()) => {
+                        if next.automatic_updates != self.app_preferences.automatic_updates {
+                            let _ = self
+                                .sender
+                                .try_send(Action::Intent(Intent::AutomaticUpdates(
+                                    next.automatic_updates,
+                                )));
+                        }
+                        self.app_preferences = next;
+                        self.app_preferences_notice = None;
+                    }
+                    Err(error) => self.app_preferences_notice = Some(error.to_string()),
+                }
+            }
             Action::Attention(settings) => {
                 self.attention_output.settings = settings;
                 if !settings.enabled || !settings.notifications {
@@ -3314,6 +3384,35 @@ impl Desktop {
                 if self.pane == Pane::Models && self.apply_model() {
                     self.handle(Action::CloseModels, window, cx);
                 }
+            }
+            Action::AutoModel => {
+                if let (Some(revision), ui::ModelSource::Session(session)) =
+                    (self.state.connection.revision(), self.model_source())
+                    && let Some(intent) = view::auto_model(&self.state, revision, &session)
+                {
+                    self.write(intent);
+                }
+            }
+            Action::ConversationMenu => self.conversation_menu = !self.conversation_menu,
+            Action::ConversationModel(choice) => {
+                self.conversation_menu = false;
+                self.model = Some(choice.identity);
+                self.profile = choice.profile;
+                self.variant = choice.variant;
+                self.model_profile_pending = false;
+                self.apply_model();
+                self.model = None;
+                self.profile = None;
+                self.variant = None;
+            }
+            Action::ConversationAuto => {
+                self.conversation_menu = false;
+                let action = if matches!(self.model_source(), ui::ModelSource::Session(_)) {
+                    Action::AutoModel
+                } else {
+                    Action::DefaultModel
+                };
+                self.handle(action, window, cx);
             }
             Action::DefaultModel => {
                 self.draft.model = None;
@@ -3943,26 +4042,34 @@ impl Desktop {
         self.state.page == Page::Chat
             && self.state.dot_thread.is_none()
             && self.state.connection.revision().is_some()
-            && self
+            && (self
                 .state
                 .chat
                 .session
                 .as_ref()
                 .is_some_and(|row| row.running)
+                || self.state.just_sent_target().is_some())
     }
 
     fn interrupt_running_session(&mut self) {
-        if let Some((revision, session)) = self
+        let running = self
+            .state
+            .chat
+            .session
+            .as_ref()
+            .filter(|row| row.running)
+            .map(|row| row.id.clone());
+        if let Some((revision, session_id)) = self
             .state
             .connection
             .revision()
-            .zip(self.state.chat.session.as_ref())
-            .filter(|(_, session)| self.state.dot_thread.is_none() && session.running)
+            .zip(running.or_else(|| self.state.just_sent_target().map(str::to_owned)))
+            .filter(|_| self.state.dot_thread.is_none())
         {
             self.notice = None;
             self.write(Intent::Stop {
                 revision,
-                session_id: session.id.clone(),
+                session_id,
             });
         }
     }
@@ -4800,6 +4907,12 @@ impl Desktop {
         let anchor = CompletionAnchor::default();
         let body = if self.chrome_proposal.is_some() {
             self.chrome_panel(window, cx)
+        } else if let Some(screen) = self
+            .gallery
+            .screen
+            .filter(|_| self.management_console.open.is_none() && self.system.is_none())
+        {
+            self.gallery_panel(screen, palette, window, cx)
         } else if let Some(page) = self.management_console.open {
             self.management_panel(page, window, cx, palette)
                 .into_any_element()
@@ -4823,7 +4936,10 @@ impl Desktop {
                     self.meeting_body(window, cx, submit.clone(), palette, &anchor)
                 }
                 Page::Chat => self.chat(window, cx, submit.clone(), palette, &anchor),
-                Page::Settings => self.settings_panel(window, cx, palette).into_any_element(),
+                Page::Settings => match self.access_card {
+                    Some(card) => self.access_panel(card, palette).into_any_element(),
+                    None => self.settings_panel(window, cx, palette).into_any_element(),
+                },
                 Page::Team if self.office_store.is_rendering() => {
                     self.office_body(palette, submit.clone(), window, cx)
                 }
@@ -4839,9 +4955,11 @@ impl Desktop {
                     let add_tx = self.sender.clone();
                     let chat_tx = self.sender.clone();
                     let screen_tx = self.sender.clone();
+                    let rail = self.pages_rail(81, window, cx, palette);
                     gpui_view::workspace_catalog(
                         &state,
                         submit.clone(),
+                        rail,
                         gpui_view::WorkspaceActions {
                             add_folder: Some(Rc::new(move || {
                                 let _ = add_tx.try_send(Action::ChooseFolder);
@@ -5137,6 +5255,18 @@ impl Desktop {
                         } else {
                             window.focus_next(cx);
                         }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if event.keystroke.key == "/"
+                        && !modifiers.modified()
+                        && matches!(desktop.state.page, Page::Workspaces | Page::Sessions)
+                        && !desktop.palette.is_open()
+                        && !desktop.atelier_switcher
+                        && !desktop.screen_index.index_open
+                        && desktop.inputs.contains_key(panels::RAIL_SEARCH_FIELD)
+                    {
+                        let _ = desktop.sender.try_send(Action::FocusRailSearch);
                         cx.stop_propagation();
                         return;
                     }
@@ -6144,9 +6274,40 @@ fn disabled(label: &str) -> impl IntoElement {
         .child(label.to_owned())
 }
 
+fn field_hint(id: &str) -> &'static str {
+    match id {
+        "sessions-search" => "Search Sessions…",
+        panels::RAIL_SEARCH_FIELD => "Find a page",
+        "workspace-file-search" => "Search workspace files…",
+        "dot-threads-search" => "Search Dot threads…",
+        "model-search" => "Search models…",
+        "service-provider-search" => "Search providers…",
+        "palette" => "Search commands…",
+        "settings-search" => "Search settings",
+        "screen-index-search" => "Search screens by number or name…",
+        "find" => "Find in conversation…",
+        "meeting-url" => "https://meet.google.com/abc-defg-hij",
+        "meeting-speech" => "Type only what everyone should hear…",
+        "meeting-profile" => "Stored profile label · not a key",
+        "meeting-model" | "meeting-voice" => "Runtime default",
+        "management-mcp-search" => "Search MCP servers",
+        "management-skill-search" => "Search skills",
+        "management-plugin-search" => "Search plugins",
+        _ => "",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_management_search_field_names_what_it_searches() {
+        assert_eq!(field_hint("management-plugin-search"), "Search plugins");
+        assert_eq!(field_hint("management-mcp-search"), "Search MCP servers");
+        assert_eq!(field_hint("management-skill-search"), "Search skills");
+        assert_eq!(field_hint("browser-url"), "");
+    }
 
     #[cfg(feature = "visual-fixture")]
     #[gpui::test]

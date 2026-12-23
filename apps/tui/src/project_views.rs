@@ -5,9 +5,8 @@ use crate::{
     projects::{
         Canvas, DELEGATED_CATEGORIES, ERROR, INFO, Master, NOTIFICATION_KINDS, Outcome, Project,
         Projects, QUIET, SELECTED, SELECTED_TEXT, TEXT, THUMB, TRACK, WARNING, Write,
-        created_label, delegation_summary, master_choices, middle, narrowing_error,
-        parse_concurrency, parse_expiry, parse_list, parse_outcome, picker_rows,
-        recent_directories, wrap,
+        created_label, delegation_summary, middle, narrowing_error, parse_concurrency,
+        parse_expiry, parse_list, parse_outcome, picker_rows, recent_directories, wrap,
     },
     terminal::Key,
 };
@@ -263,35 +262,38 @@ impl Projects {
                 rows
             }
             3 => {
-                let scope = self.notifications["scope"].as_str().unwrap_or("all");
-                let mut rows = vec![Row::item("scope", "External scope").value(match scope {
-                    "coordinators" => "coordinators",
-                    "selected" => "selected Sessions",
-                    _ => NOTIFICATIONS,
-                })];
-                for (session, title) in master_choices(self.items.as_deref().unwrap_or_default()) {
-                    let selected = scope == "selected"
-                        && strings(&self.notifications["sessionIDs"]).contains(&session);
-                    rows.push(
-                        Row::item(format!("master:{session}"), format!("Master: {title}"))
-                            .value(if selected { "selected" } else { "off" }),
-                    );
-                }
-                for kind in NOTIFICATION_KINDS {
+                let Some(value) = self.recipients_ref() else {
+                    return vec![Row::info("scope", "Notifications unavailable")];
+                };
+                let switch = |on: bool| if on { "on" } else { "off" };
+                let mut rows = vec![
+                    Row::item("scope", "Delivery scope").value(if value["scope"] == "master" {
+                        "Master only"
+                    } else {
+                        NOTIFICATIONS
+                    }),
+                    Row::item("machine", "This machine").value(switch(value["machine"] == true)),
+                    Row::item("master", "Master").value(switch(value["master"] == true)),
+                ];
+                for kind in NOTIFICATION_KINDS
+                    .into_iter()
+                    .filter(|kind| *kind != "review")
+                {
                     rows.push(
                         Row::item(format!("kind:{kind}"), format!("Category: {kind}")).value(
-                            if self.notifications.get("categories").is_none()
-                                || strings(&self.notifications["categories"])
+                            switch(
+                                strings(&value["categories"])
                                     .iter()
-                                    .any(|value| value == kind)
-                            {
-                                "on"
-                            } else {
-                                "off"
-                            },
+                                    .any(|item| item == kind),
+                            ),
                         ),
                     );
                 }
+                rows.push(Row::info("waiting", "Waiting decisions still notify here"));
+                rows.push(Row::info(
+                    "push",
+                    "Browser push may ignore these until the web update",
+                ));
                 rows
             }
             _ => Vec::new(),
@@ -363,6 +365,37 @@ impl Projects {
             action,
         };
         self.run(write)
+    }
+
+    fn recipients_ref(&self) -> Option<&Value> {
+        self.recipients.get(&self.project_ref()?.id)
+    }
+
+    fn save_recipients(&mut self, key: &str) -> Outcome {
+        let Some(project) = self.project_ref().map(|project| project.id.clone()) else {
+            return Outcome::None;
+        };
+        let Some(mut value) = self.recipients.get(&project).cloned() else {
+            return Outcome::None;
+        };
+        if key == "scope" {
+            value["scope"] = json!(if value["scope"] == "master" {
+                "all"
+            } else {
+                "master"
+            });
+        } else if let Some(kind) = key.strip_prefix("kind:") {
+            let mut kinds = strings(&value["categories"]);
+            if let Some(index) = kinds.iter().position(|item| item == kind) {
+                kinds.remove(index);
+            } else {
+                kinds.push(kind.into());
+            }
+            value["categories"] = json!(kinds);
+        } else {
+            value[key] = json!(value[key] != true);
+        }
+        self.run(Write::Recipients { project, value })
     }
 
     fn settings_value(project: &Project, delegated: Option<Value>) -> Value {
@@ -607,45 +640,9 @@ impl Projects {
                 self.set_delegation(value)
             }
             (View::Settings, key)
-                if key == "scope" || key.starts_with("master:") || key.starts_with("kind:") =>
+                if matches!(key, "scope" | "machine" | "master") || key.starts_with("kind:") =>
             {
-                let mut value = self.notifications.clone();
-                if !value.is_object() {
-                    value = json!({"scope":"all"});
-                }
-                if key == "scope" {
-                    let scope = value["scope"].as_str().unwrap_or("all");
-                    value["scope"] = json!(match scope {
-                        "all" => "coordinators",
-                        "coordinators" => "selected",
-                        _ => "all",
-                    });
-                } else if let Some(session) = key.strip_prefix("master:") {
-                    let mut ids = strings(&value["sessionIDs"]);
-                    if let Some(index) = ids.iter().position(|id| id == session) {
-                        ids.remove(index);
-                    } else {
-                        ids.push(session.into());
-                    }
-                    value["scope"] = json!("selected");
-                    value["sessionIDs"] = json!(ids);
-                } else if let Some(kind) = key.strip_prefix("kind:") {
-                    let mut kinds = if value.get("categories").is_none() {
-                        NOTIFICATION_KINDS
-                            .iter()
-                            .map(|item| (*item).to_owned())
-                            .collect()
-                    } else {
-                        strings(&value["categories"])
-                    };
-                    if let Some(index) = kinds.iter().position(|item| item == kind) {
-                        kinds.remove(index);
-                    } else {
-                        kinds.push(kind.into());
-                    }
-                    value["categories"] = json!(kinds);
-                }
-                Outcome::Notifications(value)
+                self.save_recipients(key)
             }
             _ => Outcome::None,
         }
@@ -697,19 +694,7 @@ impl Projects {
                     );
                 }
             }
-            (View::Settings, "scope") => {
-                let mut value = self.notifications.clone();
-                if !value.is_object() {
-                    value = json!({"scope":"all"});
-                }
-                let scopes = ["all", "coordinators", "selected"];
-                let current = scopes
-                    .iter()
-                    .position(|scope| value["scope"] == *scope)
-                    .unwrap_or(0);
-                value["scope"] = json!(scopes[(current as isize + direction + 3) as usize % 3]);
-                return Outcome::Notifications(value);
-            }
+            (View::Settings, "scope") => return self.save_recipients("scope"),
             _ => {}
         }
         Outcome::None
@@ -992,18 +977,17 @@ impl Projects {
                 (
                     format!(
                         "Notifications {}",
-                        match self.notifications["scope"].as_str() {
-                            Some("coordinators") => "coordinators",
-                            Some("selected") => "selected Sessions",
+                        match self
+                            .recipients_ref()
+                            .and_then(|value| value["scope"].as_str())
+                        {
+                            Some("master") => "Master only",
                             _ => NOTIFICATIONS,
                         }
                     ),
                     TEXT,
                 ),
-                (
-                    " question · permission · review · failure · completion".into(),
-                    TEXT,
-                ),
+                (" question · permission · failure · completion".into(), TEXT),
             ]);
         }
         if self.busy == Some(Origin::Route) {

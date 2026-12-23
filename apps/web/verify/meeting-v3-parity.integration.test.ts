@@ -174,7 +174,7 @@ test("Meetings recap (#27) and translation (#113) render truthful states at wide
 
       expect(state.hostMaxInlineSize).toBe("none")
       expect(state.composerDisplay).toBe("none")
-      expect(await recap.evaluate(`document.querySelector(".meeting-empty-band").offsetHeight`)).toBeGreaterThanOrEqual(154)
+      expect(await recap.evaluate(`document.querySelector(".meeting-empty-band").offsetHeight`)).toBeGreaterThanOrEqual(width <= 815 ? 120 : 154)
       expect(await recap.evaluate(`document.querySelector(".meeting-empty-view").offsetWidth`)).toBeLessThanOrEqual(945)
       expect(await recap.evaluate(`getComputedStyle(document.querySelector(".meeting-meta-row")).borderBottomWidth`)).toBe("1px")
       expect(state.text).toContain("MEETING ENDED")

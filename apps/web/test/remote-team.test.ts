@@ -40,6 +40,43 @@ async function setup(handler: (operation: string, sessionID?: string, cursor?: u
 }
 
 describe("remote team facts", () => {
+  test("Restart on a cancelled subagent sends it one restart message, however often it is clicked", async () => {
+    const h = await setup(() => ({ ok: true, value: { data: [task("ses_child", "ses_a", "cancelled")], summary: { total: 1, active: 0, running: 0, waiting: 0 }, cursor: {} } }), undefined,
+      request => request.operation === "session.subagent.message" ? { ok: true, value: { data: task("ses_child", "ses_a", "running") } } : "default")
+    try {
+      h.store.watchTeam(true); await h.store.selectSession("ses_a")
+      await waitFor(() => h.store.state().team?.status === "ready")
+      const results = await Promise.all([h.store.resumeSubagent("ses_child"), h.store.resumeSubagent("ses_child")])
+      expect(results.map(result => result.status)).toEqual(["ok", "failed"])
+      const messages = h.relay.requests.filter(request => request.operation === "session.subagent.message")
+      expect(messages).toHaveLength(1)
+      expect(messages[0]?.input).toMatchObject({ childID: "ses_child", text: "Restart the task.", delivery: "steer" })
+      expect(h.sent).not.toContain("session.subagent.resume")
+    } finally { await h.stop() }
+  })
+
+  test("Restart sent again after a lost reply or a reload repeats the same message", async () => {
+    const sent: unknown[] = []
+    const run = async () => {
+      const h = await setup(() => ({ ok: true, value: { data: [task("ses_child", "ses_a", "cancelled")], summary: { total: 1, active: 0, running: 0, waiting: 0 }, cursor: {} } }), undefined,
+        request => {
+          if (request.operation !== "session.subagent.message") return "default"
+          sent.push(request.input)
+          return { ok: true, value: { data: task("ses_child", "ses_other", "running") } }
+        })
+      try {
+        h.store.watchTeam(true); await h.store.selectSession("ses_a")
+        await waitFor(() => h.store.state().team?.status === "ready")
+        expect((await h.store.resumeSubagent("ses_child")).status).toBe("unknown")
+        expect((await h.store.resumeSubagent("ses_child")).status).toBe("unknown")
+      } finally { await h.stop() }
+    }
+    await run()
+    await run()
+    expect(sent).toHaveLength(4)
+    expect(new Set(sent.map(input => JSON.stringify(input))).size).toBe(1)
+  })
+
   test("Atelier parity: the selected family's footer shows seven active, not one loaded", async () => {
     const h = await setup(() => ({ ok: true, value: { data: [task("ses_child")], summary: { total: 14, active: 7, running: 7, waiting: 0 }, cursor: { next: "more" } } }), undefined,
       request => request.operation === "session.team.shell.list" ? { ok: true, value: { data: [
@@ -285,7 +322,7 @@ describe("remote team facts", () => {
       await waitFor(() => h.store.state().team?.tasks.length === 3)
       const tasks = h.store.state().team!.tasks
       expect(tasks.find((item) => item.sessionID === "ses_stopped")?.stoppedRecovery).toEqual({ itemID: "rvw_stopped" })
-      expect(tasks.find((item) => item.sessionID === "ses_waiting")?.question).toEqual({ id: "qst_1", text: "Which?", deferred: true })
+      expect(tasks.find((item) => item.sessionID === "ses_waiting")?.question).toEqual({ id: "qst_1", text: "Which?", deferred: true, created: 2 })
       expect(tasks.find((item) => item.sessionID === "ses_bad")?.stoppedRecovery).toBeUndefined()
       for (const childID of ["ses_waiting", "ses_bad", "ses_unknown"]) expect(await h.store.continueRecovery(childID)).toMatchObject({ status: "failed" })
       expect(decisions()).toHaveLength(0)

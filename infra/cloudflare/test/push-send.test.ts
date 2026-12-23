@@ -41,7 +41,7 @@ async function vapidKeys() {
 function memoryStore(rows: readonly PushSubscription[], failures: [string, boolean][] = [], successes: string[] = []): PushStore {
   return { list: async () => rows, upsert: async () => true, renew: async () => "missing", remove: async () => undefined,
     claimTest: async () => ({ status: "missing" }), recordFailure: async (row, permanent) => { failures.push([row.endpoint, permanent]) },
-    recordSuccess: async (row) => { successes.push(row.endpoint) } }
+    describe: async () => [], recordSuccess: async (row) => { successes.push(row.endpoint) } }
 }
 
 test("Web Push sends a decryptable minimal payload with VAPID and bounded headers, tracking endpoint failure", async () => {

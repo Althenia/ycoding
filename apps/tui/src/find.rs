@@ -133,6 +133,7 @@ fn jump(app: &mut App, found: &Match) {
         .iter()
         .find(|message| field(message, "id") == Some(found.message.as_str()))
         .is_some_and(|message| message["type"] == "user");
+    crate::navigate::jumped(app);
     crate::browse::align(app, found.message.clone(), usize::from(user));
 }
 

@@ -7,6 +7,7 @@ import { onScreenEvent } from "./intelligent/screen-events"
 import "./workspace-files.css"
 
 export type WorkspaceFilesProps = {
+  readonly page?: boolean
   readonly deviceID: string
   readonly sessionID: string
   readonly connected: boolean
@@ -28,6 +29,21 @@ export type FileTreeNode = {
   readonly depth: number
   readonly file?: FileOption
   readonly children: readonly FileTreeNode[]
+}
+
+const fileTypeNames: Readonly<Record<string, string>> = {
+  ts: "TypeScript", tsx: "TypeScript", js: "JavaScript", jsx: "JavaScript", mjs: "JavaScript", cjs: "JavaScript",
+  css: "CSS", html: "HTML", md: "Markdown", json: "JSON", toml: "TOML", yaml: "YAML", yml: "YAML",
+  rs: "Rust", py: "Python", go: "Go", sh: "Shell", txt: "Text", pdf: "PDF",
+  png: "Image", jpg: "Image", jpeg: "Image", gif: "Image", webp: "Image", svg: "Image",
+  wav: "Audio", mp3: "Audio", m4a: "Audio", mp4: "Video", webm: "Video",
+}
+
+export function fileTypeName(name: string): string {
+  const dot = name.lastIndexOf(".")
+  if (dot <= 0) return "File"
+  const extension = name.slice(dot + 1).toLowerCase()
+  return fileTypeNames[extension] ?? `${extension.toUpperCase()} file`
 }
 
 const maxPreviewBytes = 512 * 1024
@@ -317,7 +333,7 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
   })
 
   const treeNodes = createMemo(() => buildFileTree(files(), activeFolder()))
-  const visibleRows = createMemo(() => flattenVisibleTree(treeNodes(), expandedDirs()))
+  const visibleRows = createMemo(() => props.page ? treeNodes() : flattenVisibleTree(treeNodes(), expandedDirs()))
   const breadcrumbs = createMemo(() => folderBreadcrumbs(activeFolder()))
   const summaryText = createMemo(() => summarizeEntries(scopedEntries()))
 
@@ -650,14 +666,16 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
   })
 
   return (
-    <section ref={root} class="workspace-files" aria-label="Workspace files">
+    <section ref={root} class="workspace-files" classList={{ "workspace-files--page": props.page }} aria-label="Workspace files">
       <header class="workspace-files__head">
+        <Show when={!props.page}>
         <div class="workspace-files__title-row">
           <h3>Workspace files</h3>
           <Show when={files().length > 0}>
             <span class="workspace-files__count">{summaryText()}</span>
           </Show>
         </div>
+        </Show>
 
         <nav class="workspace-files__crumbs" aria-label="Folder path">
           <button
@@ -683,6 +701,7 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
           )}</For>
         </nav>
 
+        <Show when={!props.page || !props.listDirectory}>
         <form class="workspace-files__search" onSubmit={(event) => void runSearch(event)}>
           <div class="workspace-files__search-box">
             <Icon name="search" size={14} />
@@ -706,13 +725,14 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
             </button>
           </Show>
         </form>
+        </Show>
       </header>
 
       <Show when={error()}><p class="workspace-files__error" role="alert">{error()}</p></Show>
       <Show when={truncated()}><p class="workspace-files__empty" role="status">Only part of this folder is listed. Search for a specific file.</p></Show>
       <Show when={loadingDir()}><p class="workspace-files__empty" role="status">Listing folder…</p></Show>
 
-      <Show when={activeFolder()}>
+      <Show when={!props.page && activeFolder()}>
         <div class="workspace-files__scope-bar">
           <span>Folder: <code>{activeFolder()}</code></span>
           <div class="workspace-files__actions">
@@ -743,11 +763,11 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
           <p class="workspace-files__empty">
             {activeFolder()
               ? "No loaded matches inside this folder."
-              : "Search to browse authorized files in this Session."}
+              : props.page && props.listDirectory ? "This folder has no files." : "Search to browse authorized files in this Session."}
           </p>
         }
       >
-        <div class="workspace-files__tree" role="tree" aria-label="Workspace file tree">
+        <div class="workspace-files__tree" role={props.page ? "group" : "tree"} aria-label="Workspace file tree">
           <For each={visibleRows()}>{(node) => {
             const isDir = node.kind === "directory"
             const isExpanded = () => isDir && expandedDirs().has(node.path)
@@ -756,17 +776,23 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
               <button
                 ref={(el) => { rowRefs.set(node.path, el) }}
                 type="button"
-                role="treeitem"
+                role={props.page ? undefined : "treeitem"}
                 class="workspace-files__row"
                 data-kind={node.kind}
-                aria-level={node.depth + 1}
-                aria-expanded={isDir ? isExpanded() : undefined}
-                aria-selected={isSelected()}
-                tabindex={activeTabPath() === node.path ? 0 : -1}
+                aria-level={props.page ? undefined : node.depth + 1}
+                aria-expanded={isDir && !props.page ? isExpanded() : undefined}
+                aria-selected={props.page ? undefined : isSelected()}
+                aria-current={props.page && isSelected() ? "true" : undefined}
+                tabindex={props.page || activeTabPath() === node.path ? 0 : -1}
                 title={node.path}
                 style={{ "--tree-depth": String(node.depth) }}
-                onKeyDown={(event) => handleTreeKeyDown(event, node)}
+                onKeyDown={(event) => { if (!props.page) handleTreeKeyDown(event, node) }}
                 onClick={() => {
+                  if (isDir && props.page) {
+                    setSelectedPath(undefined)
+                    focusFolder(node.path)
+                    return
+                  }
                   if (isDir) {
                     toggleDirectory(node.path)
                     return
@@ -774,15 +800,21 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
                   void selectFile(node.path)
                 }}
               >
-                <span class="workspace-files__row-chevron" aria-hidden="true">
-                  <Show when={isDir}>
-                    <Icon name={isExpanded() ? "chevron-down" : "chevron-right"} size={13} />
-                  </Show>
-                </span>
+                <Show when={!props.page}>
+                  <span class="workspace-files__row-chevron" aria-hidden="true">
+                    <Show when={isDir}>
+                      <Icon name={isExpanded() ? "chevron-down" : "chevron-right"} size={13} />
+                    </Show>
+                  </span>
+                </Show>
                 <span class="workspace-files__row-icon" aria-hidden="true">
                   <Icon name={isDir ? "folder" : "file"} size={14} />
                 </span>
-                <span class="workspace-files__row-name">{node.name}</span>
+                <span class="workspace-files__row-name">
+                  {node.name}
+                  <Show when={props.page}><small>{isDir ? "Folder" : fileTypeName(node.name)}</small></Show>
+                </span>
+                <Show when={props.page}><span class="workspace-files__row-go" aria-hidden="true"><Icon name="chevron-right" size={14} /></span></Show>
               </button>
             )
           }}</For>
@@ -791,6 +823,7 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
 
       <Show when={selectedPath()}>{(path) => (
         <article class="workspace-files__preview" aria-label={selectedKind() === "directory" ? `Folder ${path()}` : `Preview of ${path()}`}>
+          <Show when={!props.page}>
           <div class="workspace-files__preview-head">
             <div class="workspace-files__preview-meta">
               <code>{path()}</code>
@@ -864,10 +897,24 @@ export function WorkspaceFiles(props: WorkspaceFilesProps): JSX.Element {
               </Show>
             </div>
           </div>
+          </Show>
           <Show when={loadingFile()}><p class="workspace-files__empty" role="status">Reading file…</p></Show>
           <Show when={note()}><p class="workspace-files__empty" role="status">{note()}</p></Show>
           <Show when={statusMessage()}><p class="workspace-files__empty" role="status">{statusMessage()}</p></Show>
           <Show when={content() !== undefined}><pre tabindex="0"><code>{content()}</code></pre></Show>
+          <Show when={props.page}>
+            <div class="workspace-files__actions">
+              <Show when={content() !== undefined}>
+                <button type="button" class="button button--secondary button--small" onClick={() => void handleCopy(content()!, "Copied code.", "Could not copy code.")}>Copy code</button>
+              </Show>
+              <Show when={content() === undefined && !loadingFile() && props.onOpenArtifact && canPreviewArtifactPath(path())}>
+                <button type="button" class="button button--secondary button--small" onClick={(event) => openArtifactTarget(path(), event.currentTarget)}>Open preview</button>
+              </Show>
+              <Show when={props.onViewChanges}>
+                <button type="button" class="button button--secondary button--small" onClick={() => props.onViewChanges?.()}>View changes</button>
+              </Show>
+            </div>
+          </Show>
         </article>
       )}</Show>
     </section>

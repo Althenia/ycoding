@@ -227,6 +227,7 @@ pub fn task(task: &Task) -> Result<v5::SessionOrchestrationTask, DecodeError> {
     use v5::SessionOrchestrationTaskState as Wire;
     let count = |value: ycoding_core::ycoding_schema::schema::NonNegativeInt| value.get() as u64;
     Ok(v5::SessionOrchestrationTask {
+        run: None,
         session_id: wire(task.session_id.as_lossless()),
         parent_id: wire(task.parent_id.as_lossless()),
         description: wire(&task.description),

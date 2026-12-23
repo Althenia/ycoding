@@ -24,6 +24,7 @@ pub(crate) struct Entry {
     pub sessions: u64,
     pub active: u64,
     pub available: bool,
+    pub working: Vec<(bool, String)>,
 }
 
 impl Entry {
@@ -41,6 +42,7 @@ impl Entry {
             sessions: value["sessions"].as_u64().unwrap_or_default(),
             active: value["timeActive"].as_u64().unwrap_or_default(),
             available: value["available"] == true,
+            working: Vec::new(),
         })
     }
 
@@ -69,6 +71,26 @@ impl Entry {
             "subdir"
         } else {
             "checkout"
+        }
+    }
+
+    fn running_line(&self) -> Option<String> {
+        let running = self
+            .working
+            .iter()
+            .filter(|(running, _)| *running)
+            .map(|(_, label)| label.as_str())
+            .collect::<Vec<_>>();
+        let shown = running
+            .iter()
+            .take(2)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("  ");
+        match running.len() {
+            0 => None,
+            1 | 2 => Some(format!("● {shown}")),
+            more => Some(format!("● {shown}  +{}", more - 2)),
         }
     }
 
@@ -145,6 +167,7 @@ pub(crate) enum Outcome {
     None,
     Back,
     Open(String),
+    Choose(String),
     Unavailable(String),
     Load(Load),
     DeleteCopy(String, String),
@@ -159,6 +182,7 @@ struct DirtyCopy {
 }
 
 pub(crate) struct Workspaces {
+    pub owner: String,
     pub entries: Vec<Entry>,
     pub search: String,
     pub loading: bool,
@@ -166,6 +190,7 @@ pub(crate) struct Workspaces {
     pub error: bool,
     pub cursor: Option<String>,
     pub selected: usize,
+    picked: bool,
     pub recent: Option<Recent>,
     pub armed: Option<(String, String)>,
     pub forgetting: Option<(String, String)>,
@@ -180,6 +205,7 @@ pub(crate) struct Workspaces {
 impl Workspaces {
     pub fn new() -> (Self, Load) {
         let mut state = Self {
+            owner: String::new(),
             entries: Vec::new(),
             search: String::new(),
             loading: true,
@@ -187,6 +213,7 @@ impl Workspaces {
             error: false,
             cursor: None,
             selected: 0,
+            picked: false,
             recent: None,
             armed: None,
             forgetting: None,
@@ -201,12 +228,20 @@ impl Workspaces {
         (state, load)
     }
 
+    pub(crate) fn searching(search: String) -> (Self, Load) {
+        let (mut state, _) = Self::new();
+        state.search = search;
+        let load = state.reload();
+        (state, load)
+    }
+
     fn reload(&mut self) -> Load {
         self.generation += 1;
         self.requested.clear();
         self.cursor = None;
         self.entries.clear();
         self.selected = 0;
+        self.picked = false;
         self.loading = true;
         self.error = false;
         Load {
@@ -217,6 +252,16 @@ impl Workspaces {
             }),
             recent: None,
         }
+    }
+
+    fn typed_folder(&self) -> Option<&str> {
+        let text = self.search.trim();
+        let path = text.starts_with(['/', '~'])
+            || text.starts_with("./")
+            || text.starts_with("../")
+            || text == "."
+            || text == "..";
+        (path && !self.picked).then_some(text)
     }
 
     fn load_recent(&mut self, entry: Option<String>) -> Option<(u64, String)> {
@@ -364,9 +409,11 @@ impl Workspaces {
             }
             return Outcome::None;
         }
+        let folder = self.typed_folder().map(str::to_owned);
         let selected = self
             .entries
             .get(self.selected)
+            .filter(|_| folder.is_none())
             .filter(|entry| entry.directory != current)
             .map(|entry| {
                 (
@@ -399,13 +446,29 @@ impl Workspaces {
                 Outcome::None
             }
             Some(WorkspaceAction::Back) => Outcome::Back,
+            Some(WorkspaceAction::Open) if folder.is_some() => {
+                folder.map_or(Outcome::None, Outcome::Choose)
+            }
             Some(WorkspaceAction::Open) => match self.entries.get(self.selected) {
                 Some(entry) if entry.available => Outcome::Open(entry.directory.clone()),
                 Some(entry) => Outcome::Unavailable(entry.directory.clone()),
                 None => Outcome::None,
             },
             Some(WorkspaceAction::Refresh) => Outcome::Load(self.reload()),
+            Some(WorkspaceAction::AddFolder) => {
+                self.search = "~/".into();
+                self.picked = false;
+                Outcome::Load(self.reload())
+            }
             None => match key {
+                Key::Down if folder.is_some() => {
+                    self.picked = !self.entries.is_empty();
+                    Outcome::None
+                }
+                Key::Up if self.picked && self.selected == 0 => {
+                    self.picked = false;
+                    Outcome::None
+                }
                 Key::Up => Outcome::Load(self.select(-1, details)),
                 Key::Down => Outcome::Load(self.select(1, details)),
                 Key::Char(ch) if !ch.is_control() => {
@@ -465,6 +528,7 @@ impl Workspaces {
         let delete = key("workspaces.delete");
         let forget = key("workspaces.forget");
         let refresh = key("workspaces.refresh");
+        let add = key("workspaces.add_folder");
         let retry = if refresh.is_empty() {
             String::new()
         } else {
@@ -492,7 +556,14 @@ impl Workspaces {
         canvas.band(1, 1, width - 3, crate::chrome::BAND);
         canvas.text(1, 1, right, "▌", crate::chrome::ACTIVE, false);
         let caret = if self.search.is_empty() {
-            canvas.text(3, 1, right, "Search workspaces", QUIET, false);
+            canvas.text(
+                3,
+                1,
+                right,
+                "Search workspaces or type a folder path",
+                QUIET,
+                false,
+            );
             3
         } else {
             let shown = truncate_left(&self.search, right - 4);
@@ -528,6 +599,14 @@ impl Workspaces {
             }
             *row += 1;
         };
+        if let Some(folder) = self.typed_folder() {
+            let label = format!("▌ Open folder {folder} · enter");
+            if row < bottom {
+                canvas.band(3, row, row_width.min(clip.saturating_sub(3)), SELECTED);
+            }
+            line(&mut canvas, &mut row, 3, &[(&label, SELECTED_TEXT, true)]);
+            line(&mut canvas, &mut row, 3, &[]);
+        }
         if !self.loading || !self.entries.is_empty() {
             if self.error && self.entries.is_empty() {
                 line(
@@ -564,7 +643,10 @@ impl Workspaces {
                             canvas.band(2, row, clip - 2, crate::chrome::BAND);
                         }
                         let title = entry.title();
-                        let worktree = format!(" {}", abbreviate(&entry.worktree, home));
+                        let mut worktree = format!(" {}", abbreviate(&entry.worktree, home));
+                        if !self.owner.is_empty() {
+                            worktree = format!("{worktree} · {}", self.owner);
+                        }
                         line(
                             &mut canvas,
                             &mut row,
@@ -577,7 +659,7 @@ impl Workspaces {
                         row += 1;
                         continue;
                     }
-                    let active = index == self.selected;
+                    let active = index == self.selected && self.typed_folder().is_none();
                     let destructive = self.armed.as_ref().is_some_and(|(project, directory)| {
                         project == &entry.project && directory == &entry.directory
                     });
@@ -639,6 +721,12 @@ impl Workspaces {
                         active || destructive,
                     );
                     row += 1;
+                    if let Some(running) = entry.running_line() {
+                        if row < bottom {
+                            canvas.text(6, row, limit, &truncate(&running, limit - 6), INFO, false);
+                        }
+                        row += 1;
+                    }
                 }
                 if self.loading_more {
                     line(&mut canvas, &mut row, 3, &[("Loading more…", QUIET, false)]);
@@ -664,6 +752,7 @@ impl Workspaces {
         let available = width - 6;
         let hint = [
             (&open, "open"),
+            (&add, "add folder"),
             (&delete, "delete copy"),
             (&forget, "forget"),
             (&refresh, "refresh"),
@@ -751,7 +840,13 @@ impl Workspaces {
                     || self.entries[index - 1].worktree != entry.worktree
             })
             .count();
+        let running = self
+            .entries
+            .iter()
+            .filter(|entry| entry.running_line().is_some())
+            .count();
         2 * groups - 1
+            + running
             + self.entries.len()
             + usize::from(self.loading_more)
             + 2 * usize::from(self.error)
@@ -838,6 +933,27 @@ impl Workspaces {
             }
             row += 1;
         }
+        row += 1;
+        if entry.working.is_empty() || row >= bottom {
+            return;
+        }
+        canvas.text(left, row, right, "Sessions and agents", INFO, true);
+        row += 2;
+        for (running, label) in &entry.working {
+            if row >= bottom {
+                return;
+            }
+            let mark = if *running { "●" } else { "○" };
+            canvas.text(
+                left,
+                row,
+                right,
+                &truncate(&format!("{mark} {label}"), right - left),
+                if *running { TEXT } else { QUIET },
+                false,
+            );
+            row += 1;
+        }
     }
 }
 
@@ -859,12 +975,25 @@ pub(crate) async fn page(
         json!({"query":query}),
     )
     .await?;
-    let items = result["data"]["data"]
+    let mut items: Vec<Entry> = result["data"]["data"]
         .as_array()
         .ok_or_else(|| "Invalid workspace inventory".to_owned())?
         .iter()
         .filter_map(Entry::parse)
         .collect();
+    let sessions = read(
+        client,
+        "session.list",
+        Scope::Machine,
+        json!({"query":{"limit":200,"order":"desc"}}),
+    )
+    .await;
+    let active = read(client, "session.active", Scope::Machine, json!({})).await;
+    if let (Ok(sessions), Ok(active)) = (sessions, active)
+        && let Some(sessions) = sessions["data"]["data"].as_array()
+    {
+        attach_working(&mut items, sessions, &active["data"]);
+    }
     Ok((
         items,
         wire::field(&result["data"]["cursor"], "next").map(str::to_owned),
@@ -1084,6 +1213,33 @@ pub(crate) fn settle(
             "Failed to forget workspace directory",
             5000,
         ),
+    }
+}
+
+/// Lists each root's Sessions and agents from the Session list, running ones first.
+fn attach_working(entries: &mut [Entry], sessions: &[Value], active: &Value) {
+    for entry in entries {
+        let mut rows = sessions
+            .iter()
+            .filter(|session| session["origin"] != "dots-unattributed")
+            .filter(|session| session["location"]["directory"] == entry.directory.as_str())
+            .map(|session| {
+                let running = wire::field(session, "id").is_some_and(|id| active.get(id).is_some());
+                let kind = if session["parentID"].is_string() {
+                    "agent"
+                } else {
+                    "session"
+                };
+                let agent = wire::field(session, "agent").unwrap_or("default");
+                let title = wire::field(session, "title").unwrap_or("untitled");
+                (
+                    running,
+                    crate::terminal::safe(&format!("{kind} {agent} · {title}")),
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|(running, _)| !running);
+        entry.working = rows;
     }
 }
 
@@ -1568,6 +1724,53 @@ mod tests {
     }
 
     #[test]
+    fn each_root_names_the_sessions_and_agents_working_in_it() {
+        let mut entries = inventory();
+        let sessions = [
+            json!({"id":"ses_idle","agent":"god","title":"Old plan","location":{"directory":"/srv/app"}}),
+            json!({"id":"ses_child","parentID":"ses_root","agent":"explore","title":"Map callers","location":{"directory":"/srv/app"}}),
+            json!({"id":"ses_other","agent":"god","title":"Elsewhere","location":{"directory":"/srv/docs"}}),
+        ];
+        attach_working(
+            &mut entries,
+            &sessions,
+            &json!({"ses_child":{"type":"running"}}),
+        );
+        let app = entries
+            .iter()
+            .find(|entry| entry.directory == "/srv/app")
+            .unwrap();
+        assert_eq!(
+            app.working,
+            [
+                (true, "agent explore · Map callers".to_owned()),
+                (false, "session god · Old plan".to_owned()),
+            ]
+        );
+        let frame = run(140, Some(Ok(entries)), &[]).render((140, 40), NOW, "", None);
+        let text = frame
+            .lines
+            .iter()
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("● agent explore · Map callers"), "{text}");
+        assert!(!text.contains("● session god"), "{text}");
+    }
+
+    #[test]
+    fn ctrl_n_starts_a_typed_folder_and_enter_opens_it() {
+        let (mut state, _) = Workspaces::new();
+        state.key(&Key::Ctrl('n'), 80, "");
+        for value in "code".chars() {
+            state.key(&Key::Char(value), 80, "");
+        }
+        assert!(
+            matches!(state.key(&Key::Enter, 80, ""), Outcome::Choose(path) if path == "~/code")
+        );
+    }
+
+    #[test]
     fn recent_sessions_badge_dots_executor_and_exclude_dots_unattributed() {
         let sessions = [
             json!({"id": "ses_dots", "title": "Fix CI", "origin": "dots-executor"}),
@@ -1791,7 +1994,7 @@ mod tests {
             "popup Commands modal must keep suppressing toasts:\n{with_commands}"
         );
 
-        app.modal = crate::session::Modal::Mcp(crate::mcp::Dialog::default());
+        app.modal = crate::session::Modal::Mcp(Box::default());
         let with_mcp = render(&app);
         assert!(
             with_mcp.contains("Directory is unavailable"),
@@ -1824,5 +2027,22 @@ mod tests {
             !with_projects.contains("Directory is unavailable"),
             "non-toast Projects page must remain protected:\n{with_projects}"
         );
+    }
+
+    #[test]
+    fn a_typed_folder_path_opens_that_folder_until_the_list_is_entered() {
+        let mut state = run(110, Some(Ok(inventory())), &[]);
+        state.key(&Key::Paste("/srv/new-project".into()), 110, "");
+        assert!(
+            matches!(state.key(&Key::Enter, 110, ""), Outcome::Choose(path) if path == "/srv/new-project")
+        );
+        state.entries = inventory();
+        state.key(&Key::Down, 110, "");
+        assert!(matches!(state.key(&Key::Enter, 110, ""), Outcome::Open(_)));
+        state.key(&Key::Up, 110, "");
+        assert!(matches!(
+            state.key(&Key::Enter, 110, ""),
+            Outcome::Choose(_)
+        ));
     }
 }

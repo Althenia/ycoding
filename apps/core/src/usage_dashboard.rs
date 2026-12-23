@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_optional_report_section_is_isolated_without_enqueueing_custom_work() {
+    fn missing_optional_report_section_is_isolated_and_queued_once() {
         use std::sync::atomic::AtomicUsize;
         use ycoding_schema::parse_json;
         use ycoding_store::{Metadata, Options, Store, analytics, native};
@@ -325,7 +325,12 @@ mod tests {
         };
         assert!(ready.daily.is_some());
         assert!(ready.breakdown.is_none());
-        assert_eq!(queued.load(Ordering::SeqCst), 0);
+        assert_eq!(queued.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            service.read(domain::Quota::Preparing, &query),
+            domain::Info::Ready(ready) if ready.breakdown.is_none()
+        ));
+        assert_eq!(queued.load(Ordering::SeqCst), 1);
 
         engine.shutdown().unwrap();
         let _ = std::fs::remove_dir_all(&root);

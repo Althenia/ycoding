@@ -15,6 +15,7 @@ It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`)
 | Path | Responsibility |
 | --- | --- |
 | `src/lib.rs` | `Client`, `Error`, `Scope`, `Location`, `Subscription`, `subscribe_index`, `subscribe_session`, `subscribe_session_log` |
+| `src/account.rs` | Relay account sign-in (loopback redirect with a verifier), session storage in the Keychain or a `0600` file, device list, rename, revoke and forget. `tests/account_relay.rs` runs it against the Worker router on loopback and needs `bun` |
 | `src/endpoint.rs` | Endpoint kinds, registration identity checks, health parsing, digest pinning, MoQ dial |
 | `src/driver.rs` | The connection task: sends, settles, per-subscription/per-track event budgets, dynamic MoQ tracks, and resynchronization |
 | `src/voice.rs` | `Client::start_voice`, `VoiceStream`, paired voice tracks, packet sequencing and playback interruption |

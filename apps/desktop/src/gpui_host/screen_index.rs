@@ -32,6 +32,61 @@ pub(super) struct ScreenGroup {
     pub items: &'static [ScreenEntry],
 }
 
+pub(super) fn entry_icon(entry: &ScreenEntry) -> icons::Icon {
+    use icons::Icon;
+    match entry.id {
+        64 | 87 => Icon::PanelsTopLeft,
+        65 | 103 => Icon::UserRound,
+        66 => Icon::UsersRound,
+        67 | 109 | 115 => Icon::Monitor,
+        68 | 70 | 128 => Icon::Radio,
+        69 => Icon::Command,
+        71 | 107 | 122 => Icon::MessagesSquare,
+        72 | 96 => Icon::FolderOpen,
+        73 => Icon::Edit,
+        74 => Icon::MessageSquare,
+        75 => Icon::Send,
+        76 => Icon::Goal,
+        77 | 129 => Icon::Gauge,
+        78 => Icon::Map,
+        79 => Icon::Terminal,
+        80 | 105 => Icon::Layers,
+        81 => Icon::FolderGit,
+        82 => Icon::FolderKanban,
+        83 => Icon::Briefcase,
+        84 => Icon::People,
+        85 => Icon::Sliders,
+        86 => Icon::Grid,
+        88 | 127 => Icon::ListChecks,
+        89 => Icon::Help,
+        90 | 126 => Icon::Lines,
+        91 => Icon::Eye,
+        92 | 123 => Icon::Folder,
+        93 => Icon::Refresh,
+        94 | 120 => Icon::Clock,
+        95 | 97 => Icon::GitCompare,
+        98 => Icon::Undo,
+        99 => Icon::Image,
+        100 | 104 | 106 => Icon::Cube,
+        101 | 118 => Icon::Cpu,
+        102 => Icon::CloudOff,
+        108 => Icon::Globe,
+        110 | 124 => Icon::Activity,
+        111 => Icon::Download,
+        112 => Icon::Microphone,
+        113 => Icon::Languages,
+        114 => Icon::EarOff,
+        116 => Icon::Pointer,
+        117 | 119 => Icon::Chart,
+        121 => Icon::PieChart,
+        125 => Icon::Bot,
+        _ => GROUPS
+            .iter()
+            .find(|group| group.title == entry.group)
+            .map_or(Icon::Grid, |group| group.icon),
+    }
+}
+
 pub(super) const GROUPS: &[ScreenGroup] = &[
     ScreenGroup {
         title: "Workspace",
@@ -1115,28 +1170,6 @@ impl ReviewStore {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
-enum AccessDestination {
-    Machine,
-    Account,
-    Invitation,
-    Pairing,
-    ConnectBeforePairing,
-    Recovery,
-}
-
-fn access_destination(id: usize, connected: bool) -> Option<AccessDestination> {
-    match id {
-        64 => Some(AccessDestination::Machine),
-        65 => Some(AccessDestination::Account),
-        66 => Some(AccessDestination::Invitation),
-        67 if connected => Some(AccessDestination::Pairing),
-        67 => Some(AccessDestination::ConnectBeforePairing),
-        68 => Some(AccessDestination::Recovery),
-        _ => None,
-    }
-}
-
 fn file_destination(id: usize) -> Option<crate::files::Screen> {
     match id {
         20 => Some(crate::files::Screen::ArtifactViewer),
@@ -1163,6 +1196,8 @@ impl Desktop {
     ) {
         self.quick_panel = None;
         self.composer_menu = None;
+        self.gallery.screen = None;
+        self.companion.page = companion_page_for_screen(id);
         if super::meeting::Screen::from_id(id).is_some() {
             self.open_meeting_screen(id, window, cx);
             return;
@@ -1219,33 +1254,18 @@ impl Desktop {
             self.reset_service_form();
             self.system_opener = None;
         }
-        if let Some(destination) =
-            access_destination(id, self.state.connection.revision().is_some())
-        {
-            match destination {
-                AccessDestination::Machine => self.open_settings_page(59, window, cx),
-                AccessDestination::Account => {
-                    self.open_settings_page(63, window, cx);
-                    self.notice = Some("Sign in to YCoding Remote in your browser. Desktop connects to the selected backend.".into());
-                }
-                AccessDestination::Invitation => {
-                    self.open_settings_page(63, window, cx);
-                    self.notice = Some("Open the private invitation link in your browser to review the issuer and destination before accepting.".into());
-                }
-                AccessDestination::Pairing => self.open_management_screen(109, window, cx),
-                AccessDestination::ConnectBeforePairing => {
-                    self.open_settings_page(59, window, cx);
-                    self.notice = Some("Connect to a backend, then open Remote & pairing.".into());
-                }
-                AccessDestination::Recovery => {
-                    self.open_settings_page(59, window, cx);
-                    if !self.state.chat.outbox.is_empty() || !self.sent_requests.is_empty() {
-                        self.notice = Some(
-                            "Check the Session for pending requests and receipts before retrying."
-                                .into(),
-                        );
-                    }
-                }
+        self.access_card = super::access::Card::for_screen(id, &self.state.connection);
+        if self.access_card.is_some() {
+            self.dispatch(Intent::Show(Page::Settings));
+            cx.notify();
+            return;
+        }
+        if id == 68 {
+            self.open_settings_page(59, window, cx);
+            if !self.state.chat.outbox.is_empty() || !self.sent_requests.is_empty() {
+                self.notice = Some(
+                    "Check the Session for pending requests and receipts before retrying.".into(),
+                );
             }
             cx.notify();
             return;
@@ -1464,9 +1484,11 @@ impl Desktop {
             115 | 116 => {
                 self.open_screen(id, window, cx);
             }
-            130 => self.dispatch(Intent::Show(Page::Sessions)),
-            131 => self.open_settings_page(54, window, cx),
-            132 => self.open_settings_page(59, window, cx),
+            id if super::component_states::SCREENS.contains(&id) => {
+                self.system = None;
+                self.management_console.open = None;
+                self.gallery.screen = Some(id);
+            }
             135 => self.open_settings_page(49, window, cx),
             134 => {
                 self.dispatch(Intent::Show(Page::Chat));
@@ -1513,6 +1535,7 @@ impl Desktop {
                 }
             }
             Action::EndReview => {
+                self.gallery.screen = None;
                 self.screen_index.cancel_workspace();
                 self.screen_index.review_at = None;
                 self.close_screen_index(window, cx);
@@ -1994,6 +2017,15 @@ impl Desktop {
     }
 }
 
+fn companion_page_for_screen(id: usize) -> Option<crate::companion::Tab> {
+    match id {
+        70 => Some(crate::companion::Tab::Activity),
+        88..=93 => Some(crate::companion::Tab::Review),
+        97..=99 => Some(crate::companion::Tab::Changes),
+        _ => None,
+    }
+}
+
 fn companion_action_for_screen(id: usize) -> Option<super::companion::Action> {
     match id {
         14 | 15 | 40 | 41 => Some(super::companion::Action::OpenContextScreen(id)),
@@ -2013,34 +2045,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn access_routes_open_backend_controls_and_require_a_connection_for_pairing() {
-        for connected in [true, false] {
-            assert_eq!(
-                access_destination(64, connected),
-                Some(AccessDestination::Machine)
-            );
-            assert_eq!(
-                access_destination(65, connected),
-                Some(AccessDestination::Account)
-            );
-            assert_eq!(
-                access_destination(66, connected),
-                Some(AccessDestination::Invitation)
-            );
-            assert_eq!(
-                access_destination(68, connected),
-                Some(AccessDestination::Recovery)
-            );
-            assert_eq!(access_destination(69, connected), None);
+    fn decision_file_and_notification_screens_open_as_full_pages() {
+        use crate::companion::Tab;
+        assert_eq!(companion_page_for_screen(70), Some(Tab::Activity));
+        for id in 88..=93 {
+            assert_eq!(companion_page_for_screen(id), Some(Tab::Review));
         }
-        assert_eq!(
-            access_destination(67, true),
-            Some(AccessDestination::Pairing)
-        );
-        assert_eq!(
-            access_destination(67, false),
-            Some(AccessDestination::ConnectBeforePairing)
-        );
+        for id in 97..=99 {
+            assert_eq!(companion_page_for_screen(id), Some(Tab::Changes));
+        }
+        assert_eq!(companion_page_for_screen(21), None);
+        assert_eq!(companion_page_for_screen(20), None);
     }
 
     #[test]

@@ -12,7 +12,6 @@ use futures_channel::oneshot;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, OnceLock},
-    time::Instant,
 };
 pub(crate) use validation::{active, active as field_active, field_key, progression_value};
 pub use validation::{automatic_answer, validate_answer, validate_field, validate_fields};
@@ -155,11 +154,10 @@ impl Forms {
         published.map_err(Error::Publish)
     }
     pub fn new(authority: Authority, publish: Publisher) -> Self {
-        let start = Instant::now();
         Self::with_clock(
             authority,
             publish,
-            Arc::new(move || start.elapsed().as_millis() as u64),
+            Arc::new(ycoding_schema::update_record::now_ms),
         )
     }
     pub fn with_clock(
@@ -364,8 +362,12 @@ impl Forms {
         let now = (self.0.clock)();
         forms.retain(|_, entry| !Self::is_expired(entry, now));
     }
+    fn created_now(&self) -> Option<ycoding_schema::schema::NonNegativeInt> {
+        ycoding_schema::schema::NonNegativeInt::new((self.0.clock)() as i64).ok()
+    }
     pub fn create(&self, mut form: form::Info) -> Result<form::Info, Error> {
         form.assessment = None;
+        form.created = self.created_now();
         self.create_pending(form, Admission::Visible)
     }
     pub fn restore(&self, form: form::Info) -> Result<(), Error> {
@@ -417,6 +419,7 @@ impl Forms {
             .and_then(|id| self.0.authority.session(id, None).ok())
             .map(|session| session.autonomy)
             .unwrap_or_default();
+        form.created = self.created_now();
         form.assessment = self.initial_assessment(&form, session.as_ref(), &autonomy);
         let auto = autonomy.can_auto_answer();
         let deterministic = auto.then(|| deterministic_goal_answer(&form)).flatten();

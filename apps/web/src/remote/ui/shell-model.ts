@@ -1,4 +1,5 @@
 import { readStored, writeStored, type StorageLike } from "../../lib/storage"
+import { answerProse } from "./intelligent/answer"
 import { readSessionSearch, sessionSearch } from "../alert"
 import { contextWindowDisplay, dotSteerDisplay, modelLabel, type ModelRefView, type RemoteMessageView, type SessionView } from "../projection"
 import { approvalModeWord, executionModeWord } from "../autonomy"
@@ -241,7 +242,7 @@ export function transcriptContextMessages(messages: readonly RemoteMessageView[]
     if (message.kind === "user") return [{ id: message.id, role: "User", summary: excerpt(recordedPrompt(message.text).text) }]
     const steer = dotSteerDisplay(message)
     if (steer !== undefined) return [{ id: message.id, role: "Dot steer", summary: excerpt(steer.text) }]
-    if (message.kind === "assistant") return [{ id: message.id, role: message.agent ?? "Assistant", summary: excerpt(message.parts.flatMap((part) => part.kind === "text" ? [part.text] : []).join(" ")) }]
+    if (message.kind === "assistant") return [{ id: message.id, role: message.agent ?? "Assistant", summary: excerpt(message.parts.flatMap((part) => part.kind === "text" ? [answerProse(part.text)] : []).join(" ")) }]
     return []
   })
 }

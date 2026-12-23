@@ -20,6 +20,8 @@ pub struct Request {
     pub source: Option<Source>,
     pub escalation: Option<crate::guardrail::Escalation>,
     pub coordination_escalation: Option<crate::coordination::Escalation>,
+    pub root_session_id: Option<SessionId>,
+    pub created: Option<crate::schema::NonNegativeInt>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rule {
@@ -61,6 +63,8 @@ impl DomainDecode for Request {
             source: o.optional("source")?,
             escalation: o.optional("escalation")?,
             coordination_escalation: o.optional("coordinationEscalation")?,
+            root_session_id: o.optional("rootSessionID")?,
+            created: o.optional("created")?,
         })
     }
 }
@@ -76,6 +80,8 @@ impl DomainEncode for Request {
             .optional("source", &self.source)
             .optional("escalation", &self.escalation)
             .optional("coordinationEscalation", &self.coordination_escalation)
+            .optional("rootSessionID", &self.root_session_id)
+            .optional("created", &self.created)
             .finish()
     }
 }
@@ -103,6 +109,7 @@ pub struct RepliedData {
     pub session_id: SessionId,
     pub request_id: Id,
     pub reply: Reply,
+    pub root_session_id: Option<SessionId>,
 }
 impl DomainDecode for RepliedData {
     fn decode_at(v: &JsonValue, p: &JsonPath) -> Result<Self, DecodeError> {
@@ -111,6 +118,7 @@ impl DomainDecode for RepliedData {
             session_id: o.field("sessionID")?,
             request_id: o.field("requestID")?,
             reply: o.field("reply")?,
+            root_session_id: o.optional("rootSessionID")?,
         })
     }
 }
@@ -120,6 +128,7 @@ impl DomainEncode for RepliedData {
             .field("sessionID", &self.session_id)
             .field("requestID", &self.request_id)
             .field("reply", &self.reply)
+            .optional("rootSessionID", &self.root_session_id)
             .finish()
     }
 }
@@ -138,6 +147,7 @@ pub struct DeferredData {
     pub session_id: SessionId,
     pub request_id: Id,
     pub item_id: crate::session_review::Id,
+    pub root_session_id: Option<SessionId>,
 }
 impl DomainDecode for DeferredData {
     fn decode_at(v: &JsonValue, p: &JsonPath) -> Result<Self, DecodeError> {
@@ -146,6 +156,7 @@ impl DomainDecode for DeferredData {
             session_id: o.field("sessionID")?,
             request_id: o.field("requestID")?,
             item_id: o.field("itemID")?,
+            root_session_id: o.optional("rootSessionID")?,
         })
     }
 }
@@ -155,6 +166,7 @@ impl DomainEncode for DeferredData {
             .field("sessionID", &self.session_id)
             .field("requestID", &self.request_id)
             .field("itemID", &self.item_id)
+            .optional("rootSessionID", &self.root_session_id)
             .finish()
     }
 }
@@ -163,7 +175,7 @@ impl crate::event::EventType for Deferred {
     const TYPE: &'static str = "permission.deferred";
     type Data = DeferredData;
 }
-crate::schema::record_type!(CancelledData { session_id: SessionId => "sessionID", request_id: Id => "requestID" } {});
+crate::schema::record_type!(CancelledData { session_id: SessionId => "sessionID", request_id: Id => "requestID" } { root_session_id: SessionId => "rootSessionID" });
 pub struct Cancelled;
 impl crate::event::EventType for Cancelled {
     const TYPE: &'static str = "permission.cancelled";

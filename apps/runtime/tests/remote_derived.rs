@@ -2518,6 +2518,8 @@ async fn status_separates_pending_attention_and_failed_roots() {
                 source: None,
                 escalation: None,
                 coordination_escalation: None,
+                root_session_id: None,
+                created: None,
             },
             None,
         )
@@ -3894,6 +3896,233 @@ async fn catalog_get_projects_skill_metadata_and_sanitized_bounded_plugins_witho
     harness
         .refuse(NAMES[7], scope, v5::CatalogGetRequest::default(), 2)
         .await;
+    harness.close().await;
+    fixture.close().await;
+}
+
+fn mcp_add(config: v5::mcp_add_request_payload_config::Kind) -> v5::McpAddRequest {
+    v5::McpAddRequest {
+        params: v5::McpAddRequestParams {
+            server: text("row104"),
+        },
+        query: Default::default(),
+        payload: v5::McpAddRequestPayload {
+            config: v5::McpAddRequestPayloadConfig { kind: Some(config) },
+        },
+    }
+}
+
+fn failing_local() -> v5::mcp_add_request_payload_config::Kind {
+    v5::mcp_add_request_payload_config::Kind::Value1(v5::McpLocalConfig {
+        r#type: v5::McpLocalConfigType::McpLocalconfigTypeLocal as i32,
+        command: v5::McpLocalConfigCommand {
+            items: vec![text("/usr/bin/false")],
+        },
+        cwd: None,
+        environment: Some(v5::McpLocalConfigEnvironment {
+            entries: vec![v5::McpLocalConfigEnvironmentEntry {
+                key: text("TOKEN"),
+                value: text("synthetic-key-secret"),
+            }],
+        }),
+        disabled: None,
+        codemode: None,
+        timeout: None,
+    })
+}
+
+fn remote_server() -> v5::mcp_add_request_payload_config::Kind {
+    v5::mcp_add_request_payload_config::Kind::Value2(v5::McpRemoteConfig {
+        r#type: 1,
+        url: text("https://127.0.0.1:1/mcp"),
+        headers: Some(v5::McpRemoteConfigHeaders {
+            entries: vec![v5::McpRemoteConfigHeadersEntry {
+                key: text("x-fixture"),
+                value: text("synthetic-key-secret"),
+            }],
+        }),
+        oauth: None,
+        disabled: None,
+        codemode: None,
+        timeout: None,
+    })
+}
+
+fn mcp_connect() -> v5::McpConnectRequest {
+    v5::McpConnectRequest {
+        params: v5::McpConnectRequestParams {
+            server: text("row104"),
+        },
+        query: Default::default(),
+    }
+}
+
+#[compio::test]
+async fn owner_adds_one_mcp_server_twice_and_no_secret_comes_back() {
+    let fixture = Fixture::new().await;
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    let scope = session_scope(&fixture.root);
+    for _ in 0..2 {
+        let added = harness
+            .payload(
+                "mcp.add",
+                scope.clone(),
+                mcp_add(remote_server()).encode_to_vec(),
+            )
+            .await;
+        assert_eq!(added.type_name, v5::McpAddResult::full_name());
+        no_private(&added.payload);
+    }
+    assert_eq!(fixture.mcp.servers().unwrap().len(), 1);
+    let listed = harness
+        .payload(
+            "mcp.list",
+            scope,
+            v5::McpListRequest {
+                query: Default::default(),
+            }
+            .encode_to_vec(),
+        )
+        .await;
+    assert_eq!(listed.type_name, v5::McpListResult::full_name());
+    no_private(&listed.payload);
+    harness.close().await;
+    fixture.close().await;
+}
+
+#[compio::test]
+async fn a_remote_caller_cannot_add_or_change_a_command_server() {
+    let fixture = Fixture::new().await;
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    let scope = session_scope(&fixture.root);
+    let refused = harness
+        .payload(
+            "mcp.add",
+            scope.clone(),
+            mcp_add(failing_local()).encode_to_vec(),
+        )
+        .await;
+    assert_eq!(refused.type_name, v5::InvalidRequestError::full_name());
+    no_private(&refused.payload);
+    assert!(fixture.mcp.servers().unwrap().is_empty());
+    fixture
+        .mcp
+        .add(
+            "row104",
+            ycoding_core::ycoding_schema::mcp::ServerConfig::decode(
+                &parse_json(r#"{"type":"local","command":["/usr/bin/false"]}"#).unwrap(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    for config in [failing_local(), remote_server()] {
+        let refused = harness
+            .payload("mcp.add", scope.clone(), mcp_add(config).encode_to_vec())
+            .await;
+        assert_eq!(refused.type_name, v5::InvalidRequestError::full_name());
+        assert!(fixture.mcp.runs_command("row104").await.unwrap());
+    }
+    harness.close().await;
+    fixture.close().await;
+}
+
+#[compio::test]
+async fn expired_or_foreign_authority_cannot_add_an_mcp_server() {
+    let fixture = Fixture::new().await;
+    let harness = Harness::new(fixture.environment(true)).await;
+    let result = harness
+        .dispatcher
+        .invoke_remote(
+            harness.environment.clone(),
+            "expired-owner".into(),
+            &remote_derived_support::expired_peer(),
+            v5::Request {
+                request_id: "expired-mcp".into(),
+                operation_id: operation("mcp.add").operation_id,
+                scope: session_scope(&fixture.root),
+                payload: mcp_add(remote_server()).encode_to_vec(),
+            },
+        )
+        .await;
+    let Some(Settled::Result(result)) = result else {
+        panic!("missing settlement");
+    };
+    assert!(matches!(
+        result.outcome,
+        Some(v5::result::Outcome::Error(_))
+    ));
+    assert!(fixture.mcp.servers().unwrap().is_empty());
+    harness.close().await;
+    fixture.close().await;
+}
+
+async fn refused_add_and_connect(environment: Arc<Environment>, fixture: &Fixture) {
+    let mut harness = Harness::new(environment).await;
+    for (name, payload) in [
+        ("mcp.add", mcp_add(remote_server()).encode_to_vec()),
+        ("mcp.connect", mcp_connect().encode_to_vec()),
+    ] {
+        let refused = harness
+            .payload(name, session_scope(&fixture.root), payload)
+            .await;
+        assert_eq!(
+            refused.type_name,
+            v5::InvalidRequestError::full_name(),
+            "{name}"
+        );
+        no_private(&refused.payload);
+    }
+    assert!(fixture.mcp.servers().unwrap().is_empty());
+    harness.close().await;
+}
+
+#[compio::test]
+async fn mcp_switch_off_refuses_add_and_connect() {
+    let fixture = Fixture::new().await;
+    let mut environment = fixture.environment(true);
+    let switches = Arc::new(ycoding_core::resources::switches::Switches::default());
+    switches.change(None, Some(false)).unwrap();
+    Arc::get_mut(&mut environment)
+        .unwrap()
+        .services
+        .core
+        .as_mut()
+        .unwrap()
+        .switches = switches;
+    refused_add_and_connect(environment, &fixture).await;
+    fixture.close().await;
+}
+
+#[compio::test]
+async fn configured_mcp_deny_keeps_a_remote_server_from_starting() {
+    let mut fixture = Fixture::new().await;
+    fixture.mcp = Arc::new(
+        ycoding_core::resources::mcp::Service::new(
+            &[ycoding_core::resources::config::Entry::Document {
+                path: None,
+                info: parse_json(r#"{"capabilities":{"mcp":{"deny":["row104"]}}}"#).unwrap(),
+            }],
+            fixture.path.clone(),
+            fixture.project.clone(),
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let mut harness = Harness::new(fixture.environment(true)).await;
+    for (name, payload) in [
+        ("mcp.add", mcp_add(remote_server()).encode_to_vec()),
+        ("mcp.connect", mcp_connect().encode_to_vec()),
+    ] {
+        harness
+            .payload(name, session_scope(&fixture.root), payload)
+            .await;
+    }
+    assert_eq!(
+        fixture.mcp.servers().unwrap()[0].status,
+        ycoding_core::ycoding_schema::mcp::Status::Disabled
+    );
     harness.close().await;
     fixture.close().await;
 }

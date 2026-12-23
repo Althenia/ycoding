@@ -752,8 +752,15 @@ pub(super) fn chevron_right(dimension: f32, color: u32) -> impl IntoElement {
     .size(px(dimension))
 }
 
-pub(super) fn pref_heading(label: &'static str, first: bool, palette: ShellPalette) -> Div {
+pub(super) fn pref_heading(
+    label: &'static str,
+    first: bool,
+    palette: ShellPalette,
+) -> gpui::Stateful<Div> {
     div()
+        .id(gpui::SharedString::from(format!("pref-heading-{label}")))
+        .role(gpui::Role::Heading)
+        .aria_label(label)
         .mt(px(if first { 4. } else { 30. }))
         .mb(px(10.))
         .text_size(px(18.))
@@ -777,14 +784,18 @@ pub(super) fn pref_row(
             .text_size(px(16.))
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(rgb(palette.ink))
-            .child(label),
+            .child(super::panels::spoken(
+                gpui::Role::Label,
+                label.clone(),
+                label,
+            )),
     );
     if !hint.is_empty() {
         copy = copy.child(
             div()
                 .text_color(rgb(palette.secondary_ink))
                 .text_size(px(14.))
-                .child(hint),
+                .child(super::panels::spoken(gpui::Role::Label, hint.clone(), hint)),
         );
     }
     div()
@@ -868,7 +879,7 @@ pub(super) fn pref_segment_button(
         .shadow(Vec::new())
 }
 
-fn pref_toggle_button(
+pub(super) fn pref_toggle_button(
     id: String,
     label: String,
     on: bool,
@@ -1186,6 +1197,7 @@ impl Desktop {
             }
             Navigation::Settings(page) => page,
         };
+        self.access_card = None;
         let prev_page = self.settings_page;
         let window_id = window.window_handle().window_id();
         let restored = if page != prev_page {
@@ -2360,5 +2372,24 @@ mod tests {
 
         assert!(is_dark_canvas(presentation::shell_palette("dark", true)));
         assert!(!is_dark_canvas(presentation::shell_palette("light", false)));
+    }
+}
+
+#[cfg(test)]
+mod heading_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_active_skills_and_team_are_exposed_as_headings() {
+        let palette = presentation::shell_palette("dark", true);
+        for label in ["Defaults", "Active skills", "Team"] {
+            assert_eq!(
+                pref_heading(label, false, palette)
+                    .into_element()
+                    .a11y_role(),
+                Some(gpui::Role::Heading),
+                "{label}"
+            );
+        }
     }
 }

@@ -84,6 +84,8 @@ impl ToolHost for Host {
                             )),
                             escalation: None,
                             coordination_escalation: None,
+                            root_session_id: None,
+                            created: None,
                         },
                         Some("test".into()),
                     )

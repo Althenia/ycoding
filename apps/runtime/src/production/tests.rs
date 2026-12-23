@@ -877,6 +877,7 @@ fn fixture_with(
             locations: Default::default(),
             orchestration: Default::default(),
             generations: Default::default(),
+            switches: Default::default(),
         }),
         store: FixtureStore(Some(store)),
         roots,
@@ -928,6 +929,21 @@ impl Fixture {
 
     fn directory(&self) -> PathBuf {
         self.factory.options.directory.clone()
+    }
+    fn untitle(&self, session: &'static str) {
+        self.store
+            .client()
+            .submit(move |tx| {
+                let key = ycoding_core::ycoding_store::tuple_key(&[
+                    ycoding_core::ycoding_store::KeyPart::String(&session.into()),
+                ]);
+                let mut row = tx.get::<SessionTable>(&key)?.unwrap();
+                row.title = "".into();
+                SessionTable::put(tx, &row)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
     }
     pub(crate) fn sessions(&self) -> Service {
         Service::new(self.store.client())
@@ -2820,6 +2836,7 @@ async fn analytics_outage_does_not_block_startup_admission_or_canonical_reads() 
         locations: Default::default(),
         orchestration: Default::default(),
         generations: Default::default(),
+        switches: Default::default(),
     });
     let maintenance = Maintenance::new(&factory);
     maintenance

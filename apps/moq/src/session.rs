@@ -1509,7 +1509,7 @@ async fn drive<S: TransportSession>(drive: Drive<S>) {
                 Err(_) => unis_open = false,
             },
             signal = reaper.recv().fuse() => {
-                if signal.is_err() { return; }
+                if signal.is_err() { break (Stop::Consumer, false); }
                 reap = true;
             },
             _ = control_ready.recv().fuse() => {},
@@ -1561,7 +1561,13 @@ async fn drive<S: TransportSession>(drive: Drive<S>) {
     };
 
     let closed = match stop {
-        Stop::Consumer => return,
+        Stop::Consumer => {
+            if let Some(Ok((code, reason, done))) = requested.as_mut().now_or_never() {
+                session.close(u32::from(code) + 64, &reason);
+                let _ = done.send(());
+            }
+            return;
+        }
         Stop::Failed => match timeout(GRACE, session.closed()).await {
             Ok(error) => Ok(closed_with(&error)),
             Err(_) => Err(Incoming::Failed),

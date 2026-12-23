@@ -305,12 +305,14 @@
 
 .device-pairing-stage {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   justify-items: center;
   padding-block: clamp(var(--yc-space-3), 3vh, var(--yc-space-10)) var(--yc-space-4);
 }
 
 .device-pairing-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   justify-items: center;
   text-align: center;
   inline-size: min(100%, 475px);

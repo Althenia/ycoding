@@ -1,7 +1,7 @@
 import { createSignal } from "solid-js"
 import { render } from "solid-js/web"
 import { DiffCompare, type RevisionDiffSource } from "../src/remote/ui/diff-compare"
-import { ChangesRestore, type RestoreBoundary, type RestoreOutcome } from "../src/remote/ui/changes-restore"
+import { ChangesRestore, type RestoreBoundary, type RestoreOutcome, type StagedRestore } from "../src/remote/ui/changes-restore"
 import { ReviewChangesPanel, type FileReviewOutcome, type ReviewableChangeFile } from "../src/remote/ui/review-changes-panel"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
@@ -64,9 +64,11 @@ function Fixture() {
     params.get("working") === "loading"
       ? { status: "loading", files: [] }
       : params.get("working") === "unavailable"
-        ? { status: "unavailable", files: [], reason: "Working tree diffs require a local client connection (vcs.diff is local-only)." }
+        ? { status: "unavailable", files: [], reason: "Reconnect to the device to read this diff." }
         : { status: "ready", files: workingFiles },
   )
+
+  const [staged, setStaged] = createSignal<StagedRestore>()
 
   window.__bumpPatchHash = () => setPatchHash((current) => `${current}_next`)
   window.__bumpEpoch = () => setEpoch((current) => `${current}_next`)
@@ -86,29 +88,20 @@ function Fixture() {
     { path: "src/meeting.css", placementMessageID: "msg_turn_3", additions: 1, deletions: 1, patchHash: "css_v1" },
   ]
 
-  const onStage = async (target: RestoreBoundary): Promise<RestoreOutcome> => {
-    window.__diffLog.push({ event: "stage", messageID: target.messageID, epoch: target.revisionEpoch })
-    await Promise.resolve()
-    return { status: "ok", boundary: { ...target, staged: true, revertToken: "tok_1" } }
-  }
-
-  const onCommit = async (target: RestoreBoundary): Promise<RestoreOutcome> => {
-    window.__diffLog.push({ event: "commit", messageID: target.messageID, epoch: target.revisionEpoch, token: target.revertToken })
+  const onUndo = async (target: RestoreBoundary): Promise<RestoreOutcome> => {
+    window.__diffLog.push({ event: "undo", messageID: target.messageID, epoch: target.revisionEpoch })
     await new Promise((resolve) => setTimeout(resolve, 60))
     if (restoreMode() === "unknown") {
       return { status: "unknown", message: "Outcome unknown. Check the workspace before retrying." }
     }
-    return { status: "ok", message: "Changes restored", canRedo: true, boundary: { ...target, staged: false } }
+    setStaged({ messageID: target.messageID, label: target.label, files: target.files.map((file) => file.path) })
+    return { status: "ok" }
   }
 
-  const onClear = async (target: RestoreBoundary): Promise<RestoreOutcome> => {
-    window.__diffLog.push({ event: "clear", messageID: target.messageID })
-    return { status: "ok", boundary: { ...target, staged: false } }
-  }
-
-  const onRedo = async (target: RestoreBoundary): Promise<RestoreOutcome> => {
-    window.__diffLog.push({ event: "redo", messageID: target.messageID, token: target.revertToken })
-    return { status: "ok", message: "Changes reapplied", boundary: { ...target, staged: false } }
+  const onRedo = async (target: StagedRestore): Promise<RestoreOutcome> => {
+    window.__diffLog.push({ event: "redo", messageID: target.messageID })
+    setStaged(undefined)
+    return { status: "ok" }
   }
 
   const onDecide = async (input: { readonly file: ReviewableChangeFile; readonly status: "reviewed" | "needs_work" | "cleared" }): Promise<FileReviewOutcome> => {
@@ -132,10 +125,10 @@ function Fixture() {
       />
       <ChangesRestore
         boundary={boundary()}
+        staged={staged()}
         availability={restoreMode() === "unavailable" ? "unavailable" : "available"}
-        onStage={onStage}
-        onCommit={onCommit}
-        onClear={onClear}
+        unavailableReason="Reconnect to the device to undo or redo changes."
+        onUndo={onUndo}
         onRedo={onRedo}
         onBack={() => window.__diffLog.push({ event: "back-to-changes" })}
       />

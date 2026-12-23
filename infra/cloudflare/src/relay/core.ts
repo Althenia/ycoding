@@ -31,7 +31,7 @@ import {
   serializePriority,
   serializeSessions,
   serializeSubscriptions,
-  type RemoteAlertDetail,
+  type RemoteAlertDetail, type RemoteNoticeAudience,
   type RemoteErrorCode,
   type RemoteNotice,
   type RemoteNoticeCategory,
@@ -47,6 +47,9 @@ import type { NoticeEvent, NoticeStore } from "./notice-store"
 import type { PushEvent, PushOutcome, QuotaPushEvent } from "../push/send"
 import type { PushSubscription } from "../push/store"
 import type { QuotaReservation } from "./quota-claims"
+const addressedTo = (item: { readonly audience?: RemoteNoticeAudience } | undefined) =>
+  item?.audience === undefined ? {} : { audience: item.audience }
+
 export type RelayConnection = {
   readonly connectionID: string
   readonly role: "agent" | "client"
@@ -732,7 +735,7 @@ export function createRelay(deps: RelayDeps) {
             const item = message.data.find((entry) => entry.sessionID === notice.sessionID)
             const detail = { ...(item?.title === undefined ? {} : { title: item.title }),
               ...(item?.coordinatorSessionIDs === undefined ? {} : { coordinatorSessionIDs: item.coordinatorSessionIDs }) }
-            return { event: { category: "agent-completed", sessionID: notice.sessionID, deviceID: current.deviceID, noticeID: notice.id, ...detail },
+            return { event: { category: "agent-completed", sessionID: notice.sessionID, deviceID: current.deviceID, noticeID: notice.id, ...detail, ...addressedTo(item) },
               item: { kind: "notice", notice, ...(Object.keys(detail).length === 0 ? {} : { detail }) } }
           }))
           return
@@ -762,6 +765,7 @@ export function createRelay(deps: RelayDeps) {
           previousStatus = message
           if (before !== undefined) {
             const oldAttention = new Set(before.attention)
+            const addressOf = (sessionID: string) => addressedTo(message.details?.find((item) => item.sessionID === sessionID))
             const detailOf = (sessionID: string): RemoteAlertDetail => {
               const detail = message.details?.find((item) => item.sessionID === sessionID)
               const need = message.lost?.includes(sessionID) ? "lost" : message.failed?.includes(sessionID) ? "failed" : detail?.need
@@ -774,10 +778,10 @@ export function createRelay(deps: RelayDeps) {
             const repeated = appended === undefined ? [] : repeatNotices(events.filter((event) => !appended.some((notice) => notice.sessionID === event.sessionID)))
             const recorded = appended === undefined ? undefined : [...appended, ...repeated]
             await deliverAlerts(current.ownerID, recorded === undefined
-              ? events.map((event) => ({ event: { category: event.category, sessionID: event.sessionID, deviceID: current.deviceID, ...detailOf(event.sessionID) } }))
+              ? events.map((event) => ({ event: { category: event.category, sessionID: event.sessionID, deviceID: current.deviceID, ...detailOf(event.sessionID), ...addressOf(event.sessionID) } }))
               : recorded.map((notice) => {
                 const detail = { ...detailOf(notice.sessionID), ...(repeated.includes(notice) ? { repeat: true as const } : {}) }
-                return { event: { category: notice.category, sessionID: notice.sessionID, deviceID: current.deviceID, noticeID: notice.id, ...detail },
+                return { event: { category: notice.category, sessionID: notice.sessionID, deviceID: current.deviceID, noticeID: notice.id, ...detail, ...addressOf(notice.sessionID) },
                   item: { kind: "notice", notice, ...(Object.keys(detail).length === 0 ? {} : { detail }) } }
               }))
           }

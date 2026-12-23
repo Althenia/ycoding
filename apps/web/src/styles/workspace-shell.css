@@ -90,6 +90,9 @@ html[data-animations="off"] .rl-context-messages__chev { transition:none; }
 .companion__activity-heading p { margin-block-start:var(--yc-space-1); font-family:var(--yc-font-mono); font-variant-numeric:tabular-nums; }
 .companion__action { display:inline-flex; align-items:center; justify-self:start; gap:var(--yc-space-1); min-block-size:var(--yc-control-h-dense); padding:0; border:0; border-radius:var(--yc-radius-detail); background:transparent; color:var(--yc-accent-ink); font:var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans); text-align:start; }
 .companion__action > svg { flex:none; }
+.companion__decisions { display:grid; gap:var(--yc-space-1); max-block-size:40dvh; overflow-y:auto; padding:var(--yc-space-1); }
+.companion__action.companion__decision { display:grid; justify-items:start; overflow-wrap:anywhere; }
+.companion .companion__note.companion__scope { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
 .companion :is(.companion__action, .companion__pill, [role="tab"], .rl-context-footer-row, .rl-context-compact):focus-visible { outline:1px solid transparent; box-shadow:var(--yc-focus-glow); }
 @media (hover: hover) {
   .companion :is(.companion__action, [role="tab"]):not(:disabled):hover { text-decoration:underline; text-underline-offset:var(--yc-space-1); }

@@ -12,6 +12,24 @@ use ycoding_core::{
 };
 use ycoding_schema::{JsonValue, parse_json, permission};
 
+fn captured(structured: JsonValue) -> (String, String) {
+    let JsonValue::Object(structured) = structured else {
+        panic!("expected structured output")
+    };
+    let Some(JsonValue::Array(files)) = structured.get(&"files".into()) else {
+        panic!("a completed write must report its file change")
+    };
+    let [JsonValue::Object(file)] = files.as_slice() else {
+        panic!("expected one file change")
+    };
+    let text = |key: &str| match file.get(&key.into()) {
+        Some(JsonValue::String(value)) => value.as_str().unwrap().to_owned(),
+        _ => panic!("missing {key}"),
+    };
+    assert!(text("patch").contains("@@"));
+    (text("file"), text("status"))
+}
+
 #[compio::test]
 async fn creates_overwrites_preserves_bom_and_permission_denial_has_no_effect() {
     let fixture = Fixture::default();
@@ -71,7 +89,7 @@ async fn creates_overwrites_preserves_bom_and_permission_denial_has_no_effect() 
         .unwrap();
     let context = Context::new("ses_write", "test", "msg_write", "call_write").unwrap();
     assert_eq!(registry.materialize(&[]).definitions[0].input_schema, parse_json(r#"{"type":"object","properties":{"path":{"type":"string","description":"File path to write. Relative paths resolve within the active Location. Absolute paths inside that Location are accepted; external absolute paths require external_directory approval."},"content":{"type":"string","description":"Content to write to the file"}},"required":["path","content"],"additionalProperties":false}"#).unwrap());
-    assert_eq!(registry.materialize(&[]).definitions[0].output_schema, Some(parse_json(r#"{"type":"object","properties":{"operation":{"type":"string","enum":["write"]},"target":{"type":"string"},"resource":{"type":"string"},"existed":{"type":"boolean"}},"required":["operation","target","resource","existed"],"additionalProperties":false}"#).unwrap()));
+    assert_eq!(registry.materialize(&[]).definitions[0].output_schema, Some(parse_json(r#"{"type":"object","properties":{"operation":{"type":"string","enum":["write"]},"target":{"type":"string"},"resource":{"type":"string"},"existed":{"type":"boolean"},"files":{"type":"array","items":{"type":"object","properties":{"file":{"type":"string"},"patch":{"type":"string"},"additions":{"type":"integer","minimum":0},"deletions":{"type":"integer","minimum":0},"status":{"type":"string","enum":["added","modified"]}},"required":["file","patch","additions","deletions","status"],"additionalProperties":false}}},"required":["operation","target","resource","existed","files"],"additionalProperties":false}"#).unwrap()));
     let output = registry
         .materialize(&[])
         .invoke(
@@ -90,6 +108,10 @@ async fn creates_overwrites_preserves_bom_and_permission_denial_has_no_effect() 
     assert_eq!(
         fs::read_to_string(root.join("src/new.txt")).unwrap(),
         "created"
+    );
+    assert_eq!(
+        captured(output.output.unwrap().structured),
+        ("src/new.txt".into(), "added".into())
     );
     fs::write(root.join("src/new.txt"), "\u{feff}before").unwrap();
     let output = registry
@@ -110,6 +132,36 @@ async fn creates_overwrites_preserves_bom_and_permission_denial_has_no_effect() 
     assert_eq!(
         fs::read_to_string(root.join("src/new.txt")).unwrap(),
         "\u{feff}after"
+    );
+    assert_eq!(
+        captured(output.output.unwrap().structured),
+        ("src/new.txt".into(), "modified".into())
+    );
+    let large = format!(
+        r#"{{"path":"src/large.txt","content":"{}"}}"#,
+        "line of text\\n".repeat(200_000)
+    );
+    let output = registry
+        .materialize(&[])
+        .invoke("write", parse_json(&large).unwrap(), context.clone())
+        .await
+        .unwrap();
+    let JsonValue::Object(structured) = output.output.unwrap().structured else {
+        panic!("expected structured output")
+    };
+    let Some(JsonValue::Array(files)) = structured.get(&"files".into()) else {
+        panic!("a large write must still report its file change")
+    };
+    let [JsonValue::Object(file)] = files.as_slice() else {
+        panic!("expected one file change")
+    };
+    assert_eq!(
+        file.get(&"patch".into()),
+        Some(&JsonValue::String("".into()))
+    );
+    assert_eq!(
+        file.get(&"additions".into()),
+        Some(&JsonValue::Number(200_000.0))
     );
     fixture.rules.lock().unwrap().push(permission::Rule {
         action: "edit".into(),

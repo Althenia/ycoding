@@ -3,6 +3,7 @@ use crate::{
     dispatch::{Failure, Invocation},
     ids,
 };
+use std::collections::BTreeSet;
 use ycoding_core::tools::policy::{Effect, Error as AuthorityError, permissions::Error};
 use ycoding_core::ycoding_schema::{
     DomainDecode, JsonValue, permission, permission_saved, project_id::ProjectId,
@@ -71,6 +72,8 @@ pub async fn create(
                     .transpose()?,
                 escalation: None,
                 coordination_escalation: None,
+                root_session_id: None,
+                created: None,
             },
             payload.agent.as_ref().map(convert::domain).transpose()?,
         )
@@ -92,16 +95,25 @@ pub async fn list(
     request: v5::SessionPermissionListRequest,
 ) -> Result<v5::SessionPermissionListResult, Failure> {
     let session = invocation.session(&request.params.session_id)?;
-    let sets = invocation
-        .core()?
-        .locations
-        .session_policy_sets(&session)
-        .await?;
+    let family = request.query.and_then(|query| query.family) == Some(true);
+    let locations = &invocation.core()?.locations;
+    let mut sets = locations.session_policy_sets(&session).await?;
+    if family {
+        sets.extend(locations.loaded_groups().into_iter().flatten());
+    }
+    let mut seen = BTreeSet::new();
     Ok(v5::SessionPermissionListResult {
         data: v5::SessionPermissionListResultData {
             items: sets
                 .iter()
-                .flat_map(|services| services.permissions.for_session(&session))
+                .flat_map(|services| {
+                    if family {
+                        services.permissions.family(&session)
+                    } else {
+                        services.permissions.for_session(&session)
+                    }
+                })
+                .filter(|request| seen.insert(request.id.clone()))
                 .map(|request| wire(&request))
                 .collect::<Result<_, _>>()?,
         },
@@ -321,6 +333,11 @@ pub(crate) fn wire(request: &permission::Request) -> Result<v5::PermissionReques
             .coordination_escalation
             .as_ref()
             .map(convert::coordination_escalation),
+        root_session_id: request
+            .root_session_id
+            .as_ref()
+            .map(|id| convert::wire(id.as_lossless())),
+        created: request.created.map(|created| created.get() as u64),
     })
 }
 

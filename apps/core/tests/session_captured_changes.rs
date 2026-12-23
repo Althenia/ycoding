@@ -263,3 +263,19 @@ fn invalid_pages_missing_sessions_and_undecodable_records_are_rejected() {
     ));
     assert!(service.captured_inputs(&id("ses_one"), None, 1).is_ok());
 }
+
+#[test]
+fn a_completed_write_is_a_captured_change() {
+    let (store, service) = setup();
+    seed(
+        &store,
+        "ses_one",
+        &[(
+            "msg_capture_write",
+            "assistant",
+            9,
+            r#"{"content":[{"type":"tool","id":"call_write","name":"write","state":{"status":"completed","structured":{"files":[{"file":"src/app.py","patch":"@@ -1 +1 @@"}]}}}]}"#.into(),
+        )],
+    );
+    assert!(ycoding_schema::stringify_json(&page(&service, Some(8), 5)).contains("src/app.py"));
+}

@@ -336,6 +336,10 @@ impl Panel {
             )]);
             rows.extend(body(value, false));
         }
+        let height = (rows.len() + 3).min(size.1.saturating_sub(self.y));
+        if self.lines.len() < height {
+            self.lines.resize_with(height, || row(list, Vec::new()));
+        }
         detail_pane(self, list, 2, rows);
         for line in self.lines.iter_mut().take(2) {
             *line = crate::chrome::line(std::mem::take(&mut line.spans), self.width, PANEL);
@@ -491,6 +495,18 @@ pub(crate) fn compact_panel(
     footer: &[String],
     size: (usize, usize),
 ) -> CompactPanel {
+    grouped_panel(title, options, &[], selected, empty, footer, size)
+}
+
+pub(crate) fn grouped_panel(
+    title: &str,
+    options: &[CompactOption],
+    groups: &[String],
+    selected: usize,
+    empty: &str,
+    footer: &[String],
+    size: (usize, usize),
+) -> CompactPanel {
     let (x, y, width, height) = compact_geometry(size);
     let right = width.saturating_sub(INSET_RIGHT + 1);
     let blank = || row(width, Vec::new());
@@ -513,17 +529,29 @@ pub(crate) fn compact_panel(
     let room = height.saturating_sub(lines.len());
     let minimum_options = usize::from(room > 0);
     let footer_rows = footer.len().min(room.saturating_sub(minimum_options));
-    let complete_rows = options.len().max(1);
+    let starts = |index: usize, first: usize| {
+        groups
+            .get(index)
+            .is_some_and(|group| index == first || groups.get(index - 1) != Some(group))
+    };
+    let headings = (0..options.len()).filter(|index| starts(*index, 0)).count();
+    let complete_rows = (options.len() + headings).max(1);
     let whitespace = room.saturating_sub(complete_rows + footer_rows).min(3);
     let option_rows = room.saturating_sub(footer_rows + whitespace);
     if whitespace > 0 {
         lines.push(blank());
     }
-    let first = if selected < options.len() {
-        selected.saturating_sub(option_rows.saturating_sub(1))
-    } else {
-        0
-    };
+    let mut first = 0;
+    if selected < options.len() {
+        while first < selected
+            && (first..=selected)
+                .map(|index| 1 + usize::from(starts(index, first)))
+                .sum::<usize>()
+                > option_rows.max(1)
+        {
+            first += 1;
+        }
+    }
     if options.is_empty() && option_rows > 0 {
         lines.push(row(
             width,
@@ -548,6 +576,20 @@ pub(crate) fn compact_panel(
         for (relative, option) in options[first..end].iter().enumerate() {
             let index = first + relative;
             let active = selected == index;
+            let heading = groups.get(index).filter(|_| starts(index, first));
+            if lines.len() + usize::from(heading.is_some()) + 1 + footer_rows > height {
+                break;
+            }
+            if let Some(heading) = heading {
+                lines.push(row(
+                    width,
+                    vec![(
+                        3,
+                        clip(&terminal::safe(heading), right.saturating_sub(3)),
+                        style(SUBDUED, PANEL, true),
+                    )],
+                ));
+            }
             hits.push((lines.len(), index));
             lines.push(compact_option(width, right, option, active));
             if let Some(details) = &details[relative] {
@@ -2255,5 +2297,49 @@ mod tests {
         assert_eq!(cells[13].1, " ");
         let modal: String = cells[4..9].iter().map(|(_, text)| text.as_str()).collect();
         assert_eq!(modal, "Modal");
+    }
+
+    #[test]
+    fn a_short_list_still_shows_every_detail_field() {
+        let size = (140, 42);
+        let options = ["Scripted fixture", "Scripted mini"].map(|title| SelectOption {
+            title: title.into(),
+            description: None,
+            category: String::new(),
+            keywords: String::new(),
+            footer: String::new(),
+            current: false,
+        });
+        let view = View::new(&options, "");
+        let select = Select {
+            filter: Default::default(),
+            selected: 0,
+            offset: 0,
+        };
+        let mut panel = select_panel(
+            "Select model",
+            &select,
+            &options,
+            &view,
+            size,
+            Layout::Dialog,
+        );
+        panel.inspect(
+            size,
+            "MODEL DETAILS",
+            "Scripted fixture",
+            &[
+                ("PROVIDER", "fixture"),
+                ("MODEL ID", "scripted"),
+                ("CONTEXT", "200K"),
+            ],
+        );
+        let text = panel
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("200K"), "{text}");
     }
 }

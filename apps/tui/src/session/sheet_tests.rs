@@ -5895,3 +5895,302 @@ fn board_ignores_unfocused_slash_focus_until_compose_mode_or_view_key() {
     assert_eq!(app.sheets.view, View::Focus);
     assert!(app.draft.text().is_empty());
 }
+
+#[test]
+fn a_dialog_over_the_board_receives_its_own_keys() {
+    let size = (140, 42);
+    let mut app = fixture();
+    app.sheets.view = View::Board;
+    app.run(Command::Timeline);
+    assert!(crate::history::engaged(&app));
+    app.edit(Key::Down, size);
+    app.edit(Key::Enter, size);
+    let shown = screen(&app, size);
+    assert!(shown.contains("Message actions"), "{shown}");
+    app.edit(Key::Escape, size);
+    assert!(!crate::history::engaged(&app));
+    assert_eq!(app.sheets.view, View::Board);
+    app.skills = Default::default();
+    assert!(crate::skills::open_conflict(&mut app).is_some());
+    app.edit(Key::Escape, size);
+    assert!(!crate::skills::engaged(&app));
+}
+
+#[test]
+fn board_of_a_child_session_names_the_parent_and_up_returns_to_it() {
+    let size = (140, 42);
+    let mut app = fixture();
+    app.sheets.view = View::Board;
+    app.transcript.info["parentID"] = json!("ses_root");
+    let shown = screen(&app, size);
+    assert!(shown.contains("↑ parent"), "{shown}");
+    app.sheets.unit = None;
+    assert!(matches!(
+        app.edit(Key::Up, size),
+        Action::Switch(id) if id == "ses_root"
+    ));
+    app.transcript
+        .info
+        .as_object_mut()
+        .unwrap()
+        .remove("parentID");
+    assert!(!screen(&app, size).contains("↑ parent"));
+    assert!(matches!(app.edit(Key::Up, size), Action::None));
+}
+
+fn spot_for(app: &App, size: (usize, usize), command: Command) -> crate::atelier::Intent {
+    view::hotspots(app, size)
+        .into_iter()
+        .map(|spot| spot.intent)
+        .find(|intent| *intent == crate::atelier::Intent::Run(command))
+        .unwrap_or_else(|| panic!("no control for {command:?}"))
+}
+
+#[test]
+fn a_running_turn_with_an_empty_draft_offers_stop_and_a_draft_offers_steer() {
+    let size = (100, 40);
+    let mut app = fixture();
+    app.transcript.running = true;
+    let shown = screen(&app, size);
+    assert!(shown.contains("escape stop"), "{shown}");
+    assert!(!shown.contains("enter send"), "{shown}");
+    let stop = spot_for(&app, size, Command::Interrupt);
+    assert!(matches!(
+        app.perform_intent(stop, size),
+        Action::Control(_, _, "Interrupt")
+    ));
+    app.draft.insert("use a stack instead");
+    let steering = screen(&app, size);
+    assert!(steering.contains("enter steer"), "{steering}");
+    assert!(!steering.contains("escape stop"), "{steering}");
+}
+
+#[test]
+fn the_composer_card_opens_model_sessions_and_voice_by_mouse() {
+    for size in [(80, 24), (200, 58)] {
+        let mut app = fixture();
+        let shown = screen(&app, size);
+        assert!(
+            shown.contains("model  sessions  voice"),
+            "{size:?}:\n{shown}"
+        );
+        let voice = spot_for(&app, size, Command::Voice);
+        app.perform_intent(voice, size);
+        assert!(matches!(app.modal, Modal::Voice), "{size:?}");
+    }
+}
+
+#[test]
+fn a_wide_window_opens_context_on_first_use_and_remembers_it_closed() {
+    let size = (160, 48);
+    let mut app = fixture();
+    assert!(!crate::rail::visible(&app));
+    app.rail.wide = true;
+    assert!(crate::rail::visible(&app));
+    app.perform_intent(
+        crate::atelier::Intent::Panel(crate::rail::Panel::Evidence),
+        size,
+    );
+    assert!(!crate::rail::visible(&app));
+    assert!(app.settings.sidebar_hidden());
+    app.run(Command::Sidebar);
+    assert!(crate::rail::visible(&app));
+    assert!(!app.settings.sidebar_hidden());
+    app.rail.wide = false;
+    app.perform_intent(
+        crate::atelier::Intent::Panel(crate::rail::Panel::Evidence),
+        (100, 40),
+    );
+    assert!(!app.settings.sidebar_hidden());
+}
+
+#[test]
+fn a_restarted_tui_fills_the_saved_lane_from_the_runtime_and_opens_from_it() {
+    let size = (160, 48);
+    let mut app = fixture();
+    app.sheets.view = View::Board;
+    let before = screen(&app, size);
+    assert!(!before.contains("05 SAVED"), "{before}");
+    crate::answer::listed(
+        &mut app,
+        "ses_sheet",
+        Ok(json!({"truncated": false, "blocks": [{
+            "messageID": "a2", "part": 0, "blockID": "plan", "head": 1,
+            "entries": [{"id": "kept-1", "action": "save", "label": "Scenario 1",
+                "revision": 1, "content": "{\"values\":{}}", "created": 1}],
+        }]})),
+    );
+    let shown = screen(&app, size);
+    assert!(shown.contains("05 SAVED"), "{shown}");
+    assert!(shown.contains("Scenario 1"), "{shown}");
+    app.perform_intent(
+        crate::atelier::Intent::Sheet(crate::sheet::Key::Saved(0)),
+        size,
+    );
+    assert!(matches!(app.modal, Modal::None));
+    app.edit(Key::Enter, size);
+    assert!(matches!(app.modal, Modal::Answer(_)));
+}
+
+#[test]
+fn a_prompt_typed_while_the_runtime_is_down_stays_on_the_board_as_waiting_to_send() {
+    let size = (140, 42);
+    let mut app = fixture();
+    app.sheets.view = View::Board;
+    app.online = false;
+    app.fresh = false;
+    app.edit(Key::Char('i'), size);
+    app.draft.insert("Offline prompt kept");
+    let Action::Send(prompt) = app.edit(Key::Enter, size) else {
+        panic!("Enter did not send the draft");
+    };
+    let submission = Submission {
+        id: "msg_offline".into(),
+        prompt,
+        state: SendState::Queued,
+        epoch: app.epoch.clone(),
+        admitted: None,
+    };
+    app.begin_submission(submission, true);
+    assert!(app.draft.text().is_empty());
+
+    let shown = screen(&app, size);
+    assert!(shown.contains("Offline prompt kept"), "{shown}");
+    assert!(shown.contains("waiting to send"), "{shown}");
+
+    app.transcript.messages.push(
+        json!({"id":"msg_offline","type":"user","text":"Offline prompt kept","time":{"created":9_000}}),
+    );
+    let shown = screen(&app, size);
+    assert!(!shown.contains("waiting to send"), "{shown}");
+    assert_eq!(crate::sheet_view::model(&app).units.len(), 3);
+}
+
+#[test]
+fn every_dialog_and_its_typed_text_survive_a_focus_change_and_a_late_settings_reply() {
+    let size = (120, 40);
+    let commands = [
+        Command::Commands,
+        Command::Help,
+        Command::Sessions,
+        Command::Models,
+        Command::Agents,
+        Command::Mcp,
+        Command::Timeline,
+        Command::Rename,
+        Command::Reviews,
+        Command::DecisionHistory,
+        Command::Pending,
+        Command::Shells,
+        Command::Changes,
+        Command::Context,
+        Command::SessionMemory,
+        Command::Swarm,
+        Command::Running,
+        Command::Workspaces,
+        Command::Usage,
+    ];
+    let question = || {
+        decision::Pending::parse(
+            decision::Kind::Question,
+            "ses_sheet",
+            &json!({"id":"qst_focus","sessionID":"ses_sheet","questions":[{"header":"Target branch","question":"Pick a target"}]}),
+        )
+        .unwrap()
+    };
+    let mut lost = Vec::new();
+    let mut opened = 0;
+    for command in commands.map(Some).into_iter().chain([None]) {
+        let mut app = fixture();
+        app.transcript.still = true;
+        app.presentation_time = Some(10_000_000);
+        match command {
+            Some(command) => {
+                app.run(command);
+            }
+            None => {
+                app.establish_decisions(decision::Kind::Question, vec![question()]);
+                app.run(Command::Reviews);
+                app.edit(Key::Enter, size);
+                assert!(matches!(app.modal, Modal::Decision));
+            }
+        }
+        if matches!(app.modal, Modal::None | Modal::Service(_)) {
+            continue;
+        }
+        for character in "zq".chars() {
+            app.edit(Key::Char(character), size);
+        }
+        if matches!(app.modal, Modal::None) {
+            continue;
+        }
+        opened += 1;
+        let kind = std::mem::discriminant(&app.modal);
+        let before = screen(&app, size);
+        app.edit(Key::Focus(false), size);
+        app.edit(Key::Focus(true), size);
+        let focused = std::mem::discriminant(&app.modal) == kind && screen(&app, size) == before;
+        crate::controls::settle(
+            &mut app,
+            1,
+            crate::controls::Topic::Switches,
+            Ok(json!({"data":{}})),
+        );
+        let replied = std::mem::discriminant(&app.modal) == kind && screen(&app, size) == before;
+        if !focused || !replied {
+            lost.push(format!("{command:?}: focus {focused}, reply {replied}"));
+        }
+    }
+    assert!(opened >= 10, "only {opened} dialogs opened");
+    assert!(lost.is_empty(), "{opened} dialogs, lost: {lost:#?}");
+
+    let mut app = fixture();
+    app.run(Command::Privacy);
+    assert!(matches!(app.modal, Modal::Service(_)));
+    app.edit(Key::Focus(false), size);
+    assert!(matches!(
+        app.edit(Key::Focus(true), size),
+        Action::Service(requests) if !requests.is_empty()
+    ));
+    assert!(matches!(app.modal, Modal::Service(_)));
+}
+
+#[test]
+fn removing_the_open_agent_says_so_on_the_parent_session() {
+    let mut app = fixture();
+    app.switch("ses_child".into());
+    app.transcript.info =
+        json!({"id":"ses_child","parentID":"ses_sheet","agent":"zeus","title":"Review"});
+    app.observe_removal(&json!({"type":"session.deleted","data":{"sessionID":"ses_child"}}));
+    app.switch("ses_sheet".into());
+    app.transcript.info = json!({"id":"ses_sheet","title":"Atelier"});
+    let shown = screen(&app, (140, 42));
+    assert!(
+        shown.contains("The zeus agent was removed · back to its parent"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn pending_decisions_head_the_open_sessions_requests_with_its_title() {
+    let mut app = fixture();
+    let question = decision::Pending::parse(
+        decision::Kind::Question,
+        "ses_sheet",
+        &json!({"id":"qst_head","sessionID":"ses_sheet","questions":[{"header":"Channel","question":"Which channel?"}]}),
+    )
+    .unwrap();
+    app.establish_decisions(decision::Kind::Question, vec![question]);
+    app.run(Command::Reviews);
+    let shown = screen(&app, (120, 40));
+    let rows: Vec<&str> = shown.lines().collect();
+    let heading = rows
+        .iter()
+        .position(|row| row.contains("Pending decisions"))
+        .unwrap();
+    assert!(
+        rows[heading..].iter().any(|row| row.contains("Atelier")),
+        "{shown}"
+    );
+    assert!(!shown.contains("ses_sheet"), "{shown}");
+}

@@ -558,11 +558,11 @@ mod runner {
                 })
                 .count()
         };
-        let big = "x".repeat(600_000);
+        let big = "x".repeat(170_000);
         for (message, text, now) in [
             ("msg_one", format!("Reported sample {big}"), 4),
-            ("msg_two", "Silent follow-up".to_owned(), 5),
-            ("msg_three", "Next question".to_owned(), 6),
+            ("msg_two", format!("Silent follow-up {big}"), 5),
+            ("msg_three", format!("Next question {big}"), 6),
         ] {
             checkpoint::admit(&service, "ses_agy_contract", message, &text, now).await;
             let completion = ycoding_core::exec::spawn({
@@ -870,9 +870,9 @@ mod runner {
                 .lines()
                 .map(str::to_owned)
                 .collect();
-        assert_eq!(prompt_sessions.len(), 2);
+        assert_eq!(prompt_sessions.len(), 4);
         assert_ne!(
-            prompt_sessions[0], prompt_sessions[1],
+            prompt_sessions[2], prompt_sessions[3],
             "text-only recovery must open a fresh ACP session"
         );
         assert_eq!(

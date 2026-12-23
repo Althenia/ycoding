@@ -1058,6 +1058,13 @@ impl Install {
     }
 
     /// Every path below the install directory with the digest of each file.
+    fn assert_no_recorded_install(&self) {
+        assert_ne!(
+            ycoding_schema::update_record::Record::read(&self.dir())
+                .and_then(|record| record.result),
+            Some(ycoding_schema::update_record::Outcome::Installed)
+        );
+    }
     fn snapshot(&self) -> std::collections::BTreeMap<String, String> {
         fn walk(
             base: &std::path::Path,
@@ -1067,6 +1074,11 @@ impl Install {
             for entry in std::fs::read_dir(directory).unwrap() {
                 let path = entry.unwrap().path();
                 let name = path.strip_prefix(base).unwrap().display().to_string();
+                if name == ycoding_schema::update_record::FILE
+                    || name == ycoding_schema::update_record::LOCK_FILE
+                {
+                    continue;
+                }
                 if path.is_dir() {
                     out.insert(name, "directory".into());
                     walk(base, &path, out);
@@ -1369,6 +1381,7 @@ fn update_same_version_warns_instead_of_registering_an_unverified_host() {
     assert!(!chrome.join("NativeMessagingHosts").exists());
     assert!(install.requests().is_empty());
     assert_eq!(install.snapshot(), before);
+    install.assert_no_recorded_install();
     assert_eq!(install.log(), "");
 }
 
@@ -1395,6 +1408,7 @@ fn update_same_version_repairs_missing_chrome_registration_without_reinstalling(
     assert_eq!(registration["path"], json!(host));
     assert_eq!(install.requests(), [RELEASE_LIST]);
     assert_eq!(install.snapshot(), before);
+    install.assert_no_recorded_install();
     assert_eq!(install.log(), "");
 }
 
@@ -1424,6 +1438,7 @@ fn update_without_version_never_reinstalls_or_downgrades() {
     );
     assert_eq!(install.requests(), [RELEASE_LIST, RELEASE_LIST]);
     assert_eq!(install.snapshot(), before);
+    install.assert_no_recorded_install();
 }
 
 #[test]
@@ -1469,6 +1484,7 @@ fn update_rejects_a_bad_checksum_or_archive_inventory_before_touching_the_instal
         expected.extend(asset_requests("0.15.2"));
         assert_eq!(install.requests(), expected, "{case}");
         assert_eq!(install.snapshot(), before, "{case}");
+        install.assert_no_recorded_install();
         assert_eq!(install.log(), "", "{case}");
     }
 }
@@ -1504,6 +1520,7 @@ fn update_refuses_unmanaged_executables_and_unverified_installations() {
     );
     assert_eq!(install.requests(), [RELEASE_LIST]);
     assert_eq!(install.snapshot(), before);
+    install.assert_no_recorded_install();
 }
 
 #[test]
@@ -1632,6 +1649,7 @@ fn update_rejects_a_release_outside_the_pinned_designated_requirement() {
             "{case}: {stderr}"
         );
         assert_eq!(install.snapshot(), before, "{case}");
+        install.assert_no_recorded_install();
         assert_eq!(install.log(), "", "{case}");
     }
 }
@@ -1658,6 +1676,7 @@ fn update_restores_the_previous_install_when_replacement_fails() {
     );
     assert!(!text(&output.stdout).contains("Updated"));
     assert_eq!(install.snapshot(), before);
+    install.assert_no_recorded_install();
     assert_eq!(install.receipt().split(' ').next(), Some("0.15.1"));
 }
 
@@ -1781,6 +1800,7 @@ fn update_brings_a_stale_desktop_to_the_installed_release() {
     );
     assert_eq!(current.requests(), [RELEASE_LIST]);
     assert_eq!(current.snapshot(), before);
+    current.assert_no_recorded_install();
 }
 
 #[test]

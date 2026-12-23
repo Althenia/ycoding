@@ -163,6 +163,7 @@ fn diff(file: &str) -> file_diff::Info {
 struct Recorder {
     captures: Mutex<VecDeque<Option<snapshot::Id>>>,
     diffs: Mutex<Vec<file_diff::Info>>,
+    changed: Mutex<Vec<String>>,
     restore_failure: Mutex<Option<String>>,
     diff_failure: Mutex<Option<String>>,
     calls: Mutex<Vec<String>>,
@@ -187,7 +188,13 @@ impl Snapshots for Recorder {
         _: &snapshot::Id,
         _: &snapshot::Id,
     ) -> Result<Vec<RelativePath>, SnapshotFailure> {
-        Ok(Vec::new())
+        Ok(self
+            .changed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|file| RelativePath::new(file.clone()).unwrap())
+            .collect())
     }
 
     fn capture(&self) -> Option<snapshot::Id> {
@@ -810,17 +817,63 @@ async fn clear_restores_the_original_files_then_publishes_cleared() {
         ))
         .await
         .unwrap();
-    let snapshots = Recorder::default();
+    let snapshots = Recorder::with_captures(&[Some("tree_now")]);
+    *snapshots.diffs.lock().unwrap() = vec![diff("a.ts"), diff("b.ts")];
     revert::clear(&service, &snapshots, &info(&service, "ses_one"), 60)
         .await
         .unwrap();
     assert_eq!(
         snapshots.calls(),
-        vec!["restore a.ts=tree_first,b.ts=tree_first"]
+        vec![
+            "capture",
+            "diff tree_first..tree_now [a.ts,b.ts]",
+            "restore a.ts=tree_first,b.ts=tree_first"
+        ]
     );
     let cleared = info(&service, "ses_one");
     assert!(cleared.revert.is_none());
     assert_eq!(cleared.time.updated.epoch_millis(), 60);
+}
+
+#[compio::test]
+async fn redo_restores_unchanged_files_and_refuses_to_overwrite_a_later_edit() {
+    let (store, service) = seeded();
+    seed_history(&store);
+    let stage = Recorder::with_captures(&[Some("tree_original"), Some("tree_undone")]);
+    *stage.diffs.lock().unwrap() = vec![diff("a.ts")];
+    revert::stage(
+        &service,
+        &stage,
+        &info(&service, "ses_one"),
+        &message_id("msg_boundary"),
+        true,
+        50,
+    )
+    .await
+    .unwrap();
+
+    let edited = Recorder::with_captures(&[Some("tree_edited")]);
+    *edited.changed.lock().unwrap() = vec!["a.ts".into(), "unrelated.ts".into()];
+    let refused = revert::clear(&service, &edited, &info(&service, "ses_one"), 60)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "Redo would overwrite later edits, so nothing was restored. Changed since Undo: a.ts"
+    );
+    assert_eq!(edited.calls(), vec!["capture"]);
+    assert!(info(&service, "ses_one").revert.is_some());
+
+    let unchanged = Recorder::with_captures(&[Some("tree_same")]);
+    *unchanged.changed.lock().unwrap() = vec!["unrelated.ts".into()];
+    revert::clear(&service, &unchanged, &info(&service, "ses_one"), 70)
+        .await
+        .unwrap();
+    assert_eq!(
+        unchanged.calls(),
+        vec!["capture", "restore a.ts=tree_original"]
+    );
+    assert!(info(&service, "ses_one").revert.is_none());
 }
 
 #[compio::test]

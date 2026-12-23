@@ -561,7 +561,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
     expectedText: ["Appearance"],
     subpages: [
       { hash: "#settings/workspace", expectedText: ["Workspace", "Permissions", "Guardrails", "Answers", "Session goal", goalText] },
-      { hash: "#settings/notice", expectedText: ["Notifications", "Work finished", "Needs your attention", "Machine offline"] },
+      { hash: "#settings/notice", expectedText: ["Notifications", "Needs your input", "Task complete", "Machine offline"] },
     ],
   }
 }

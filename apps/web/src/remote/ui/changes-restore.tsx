@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from "solid-js"
 import { Modal } from "../../ui/modal"
 import { collectCopyableDiff, type DiffFileEntry } from "./diff-compare"
 import "./changes-restore.css"
@@ -9,12 +9,16 @@ export type RestoreBoundary = {
   readonly label: string
   readonly files: readonly DiffFileEntry[]
   readonly revisionEpoch?: string
-  readonly staged?: boolean
-  readonly revertToken?: string
+}
+
+export type StagedRestore = {
+  readonly messageID: string
+  readonly label: string
+  readonly files: readonly string[]
 }
 
 export type RestoreOutcome =
-  | { readonly status: "ok"; readonly message?: string; readonly canRedo?: boolean; readonly boundary?: RestoreBoundary }
+  | { readonly status: "ok"; readonly message?: string }
   | { readonly status: "unknown"; readonly message: string }
   | { readonly status: "error"; readonly message: string }
 
@@ -33,21 +37,19 @@ export function isRestoreBoundaryMatch(expected: RestoreBoundary, actual: Restor
 
 export type ChangesRestoreProps = {
   readonly boundary?: RestoreBoundary
+  readonly staged?: StagedRestore
   readonly availability: "available" | "unavailable"
   readonly unavailableReason?: string
-  readonly onStage?: (boundary: RestoreBoundary) => Promise<RestoreOutcome>
-  readonly onCommit?: (boundary: RestoreBoundary) => Promise<RestoreOutcome>
-  readonly onClear?: (boundary: RestoreBoundary) => Promise<RestoreOutcome>
-  readonly onRedo?: (boundary: RestoreBoundary) => Promise<RestoreOutcome>
+  readonly onUndo?: (boundary: RestoreBoundary) => Promise<RestoreOutcome>
+  readonly onRedo?: (staged: StagedRestore) => Promise<RestoreOutcome>
   readonly onBack?: () => void
+  readonly children?: JSX.Element
 }
 
 export function ChangesRestore(props: ChangesRestoreProps): JSX.Element {
   const [confirmTrigger, setConfirmTrigger] = createSignal<HTMLButtonElement>()
-  const [stagedBoundary, setStagedBoundary] = createSignal<RestoreBoundary>()
   const [statusMessage, setStatusMessage] = createSignal<string>()
   const [errorMessage, setErrorMessage] = createSignal<string>()
-  const [canRedo, setCanRedo] = createSignal(false)
   const [busy, setBusy] = createSignal(false)
   const [copyStatus, setCopyStatus] = createSignal<string>()
   let inFlight = false
@@ -55,134 +57,60 @@ export function ChangesRestore(props: ChangesRestoreProps): JSX.Element {
   onCleanup(() => { alive = false })
 
   const boundaryKey = createMemo(() => props.boundary ? restoreBoundaryKey(props.boundary) : "")
-  const activeKey = createMemo(() => props.availability === "available" ? boundaryKey() : `unavailable:${boundaryKey()}`)
-  let lastKey = activeKey()
-  createEffect(() => {
-    const next = activeKey()
-    if (next === lastKey) return
-    lastKey = next
-    setConfirmTrigger(undefined)
-    setStagedBoundary(undefined)
+  const stagedID = createMemo(() => props.staged?.messageID)
+  createEffect(on([boundaryKey, stagedID, () => props.availability], () => setConfirmTrigger(undefined), { defer: true }))
+  createEffect(on(boundaryKey, () => {
     setStatusMessage(undefined)
     setErrorMessage(undefined)
-    setCanRedo(false)
     setCopyStatus(undefined)
-  })
+  }, { defer: true }))
 
-  const unavailableText = () => props.unavailableReason ?? "Restoring files requires a local client connection (session.revert is local-only)."
-
-  const openConfirm = async (trigger: HTMLButtonElement) => {
-    const target = props.boundary
-    if (props.availability !== "available" || !target || inFlight) return
-    const expectedKey = restoreBoundaryKey(target)
-    setErrorMessage(undefined)
-    setStatusMessage(undefined)
-    if (!props.onStage) {
-      setStagedBoundary(target)
-      setConfirmTrigger(trigger)
-      return
-    }
+  const run = async (request: () => Promise<RestoreOutcome>, done: string, failed: string) => {
     inFlight = true
     setBusy(true)
-    await props.onStage(target).then((outcome) => {
-      if (!alive || activeKey() !== expectedKey) return
-      if (outcome.status !== "ok") {
-        setErrorMessage(outcome.message)
+    setErrorMessage(undefined)
+    setStatusMessage(undefined)
+    await request().then((outcome) => {
+      if (!alive) return
+      setConfirmTrigger(undefined)
+      if (outcome.status === "ok") {
+        setStatusMessage(outcome.message ?? done)
         return
       }
-      const next = outcome.boundary ?? target
-      if (!isRestoreBoundaryMatch(target, next)) {
-        setErrorMessage("Restore boundary changed while staging. Re-open changes before restoring.")
-        return
-      }
-      setStagedBoundary(next)
-      setConfirmTrigger(trigger)
+      setErrorMessage(outcome.message)
     }, (reason: unknown) => {
-      if (!alive || activeKey() !== expectedKey) return
-      setErrorMessage(reason instanceof Error ? reason.message : "Could not stage restore.")
+      if (!alive) return
+      setConfirmTrigger(undefined)
+      setErrorMessage(reason instanceof Error ? reason.message : failed)
     }).finally(() => {
       inFlight = false
       if (alive) setBusy(false)
     })
+  }
+
+  const openConfirm = (trigger: HTMLButtonElement) => {
+    if (props.availability !== "available" || !props.boundary || inFlight) return
+    setErrorMessage(undefined)
+    setStatusMessage(undefined)
+    setConfirmTrigger(trigger)
   }
 
   const cancelConfirm = () => {
-    if (inFlight) return
-    const staged = stagedBoundary()
-    setConfirmTrigger(undefined)
-    setStagedBoundary(undefined)
-    if (!staged?.staged || !props.onClear || props.availability !== "available" || !isRestoreBoundaryMatch(staged, props.boundary)) return
-    const expectedKey = activeKey()
-    inFlight = true
-    setBusy(true)
-    void props.onClear(staged).then(outcome => {
-      if (alive && activeKey() === expectedKey && outcome.status !== "ok") setErrorMessage(outcome.message)
-    }, (reason: unknown) => {
-      if (alive && activeKey() === expectedKey) setErrorMessage(reason instanceof Error ? reason.message : "Could not clear the staged restore.")
-    }).finally(() => {
-      inFlight = false
-      if (alive) setBusy(false)
-    })
+    if (!inFlight) setConfirmTrigger(undefined)
   }
 
-  const commitRestore = async () => {
-    const target = stagedBoundary()
-    if (!target || !confirmTrigger() || props.availability !== "available" || !props.onCommit || inFlight) return
-    const expectedKey = restoreBoundaryKey(target)
-    if (!isRestoreBoundaryMatch(target, props.boundary)) {
-      setErrorMessage("Restore boundary no longer matches the active revision.")
-      setConfirmTrigger(undefined)
-      return
-    }
-    inFlight = true
-    setBusy(true)
-    setErrorMessage(undefined)
-    await props.onCommit(target).then((outcome) => {
-      if (!alive || activeKey() !== expectedKey) return
-      setConfirmTrigger(undefined)
-      if (outcome.status === "ok") {
-        if (outcome.boundary && !isRestoreBoundaryMatch(target, outcome.boundary)) {
-          setErrorMessage("The confirmed restore refers to another revision. Refresh changes before continuing.")
-          return
-        }
-        setStagedBoundary(outcome.boundary ?? target)
-        setStatusMessage(outcome.message ?? "Changes restored")
-        setCanRedo(outcome.canRedo === true)
-        return
-      }
-      setErrorMessage(outcome.message)
-    }, (reason: unknown) => {
-      if (!alive || activeKey() !== expectedKey) return
-      setConfirmTrigger(undefined)
-      setErrorMessage(reason instanceof Error ? reason.message : "Could not restore changes.")
-    }).finally(() => {
-      inFlight = false
-      if (alive) setBusy(false)
-    })
+  const undo = () => {
+    const target = props.boundary
+    const request = props.onUndo
+    if (!target || !request || !confirmTrigger() || props.availability !== "available" || inFlight) return
+    void run(() => request(target), "Changes undone", "Could not undo changes.")
   }
 
-  const runRedo = async () => {
-    const target = stagedBoundary()
-    if (!target || !canRedo() || props.availability !== "available" || !isRestoreBoundaryMatch(target, props.boundary) || !props.onRedo || inFlight) return
-    const expectedKey = restoreBoundaryKey(target)
-    inFlight = true
-    setBusy(true)
-    setErrorMessage(undefined)
-    await props.onRedo(target).then((outcome) => {
-      if (!alive || activeKey() !== expectedKey) return
-      if (outcome.status === "ok") {
-        setStatusMessage(outcome.message ?? "Changes reapplied")
-        setCanRedo(false)
-        return
-      }
-      setErrorMessage(outcome.message)
-    }, (reason: unknown) => {
-      if (!alive || activeKey() !== expectedKey) return
-      setErrorMessage(reason instanceof Error ? reason.message : "Could not redo changes.")
-    }).finally(() => {
-      inFlight = false
-      if (alive) setBusy(false)
-    })
+  const redo = () => {
+    const staged = props.staged
+    const request = props.onRedo
+    if (!staged || !request || props.availability !== "available" || inFlight) return
+    void run(() => request(staged), "Changes redone", "Could not redo changes.")
   }
 
   const copyDiff = async () => {
@@ -191,34 +119,48 @@ export function ChangesRestore(props: ChangesRestoreProps): JSX.Element {
       setCopyStatus("No diff available to copy.")
       return
     }
-    const expectedKey = activeKey()
+    const expectedKey = boundaryKey()
     await navigator.clipboard.writeText(text).then(
-      () => { if (alive && activeKey() === expectedKey) setCopyStatus("Copied diff.") },
-      () => { if (alive && activeKey() === expectedKey) setCopyStatus("Could not copy diff.") },
+      () => { if (alive && boundaryKey() === expectedKey) setCopyStatus("Copied diff.") },
+      () => { if (alive && boundaryKey() === expectedKey) setCopyStatus("Could not copy diff.") },
     )
   }
 
   return (
     <section class="changes-restore" aria-label="Restore changes">
       <div class="changes-restore__head">
-        <h3 class="changes-restore__title">{props.boundary?.label ?? "No checked revision boundary"}</h3>
+        <h3 class="changes-restore__title">{props.staged ? `Undone from ${props.staged.label} onward` : props.boundary?.label ?? "No checked revision boundary"}</h3>
         <p class="changes-restore__desc">
-          <Show when={props.boundary} fallback="Select a captured revision boundary before restoring files.">
-            {(target) => <>Restore only the captured changes for {target().files.length} {target().files.length === 1 ? "file" : "files"}.<Show when={target().revisionEpoch}> · {target().revisionEpoch}</Show></>}
+          <Show when={props.staged} fallback={
+            <Show when={props.boundary} fallback="No turn with captured changes to undo.">
+              {(target) => <>Undo the changes from this turn and every later one · {target().files.length} {target().files.length === 1 ? "file" : "files"}.<Show when={target().revisionEpoch}> · {target().revisionEpoch}</Show></>}
+            </Show>
+          }>
+            Redo puts these changes back. Sending a new prompt makes the undo permanent.
           </Show>
         </p>
       </div>
 
-      <Show when={props.boundary?.files.length}>
-        <ul class="changes-restore__files" role="list">
-          <For each={props.boundary!.files}>{(file) => (
-            <li class="changes-restore__file">{file.path} · +{file.additions} −{file.deletions}</li>
-          )}</For>
-        </ul>
+      {props.children}
+
+      <Show when={props.staged} fallback={
+        <Show when={props.boundary?.files.length}>
+          <ul class="changes-restore__files" role="list">
+            <For each={props.boundary!.files}>{(file) => (
+              <li class="changes-restore__file">{file.path} · +{file.additions} −{file.deletions}</li>
+            )}</For>
+          </ul>
+        </Show>
+      }>
+        {(staged) => (
+          <ul class="changes-restore__files" role="list">
+            <For each={staged().files}>{(path) => <li class="changes-restore__file">{path}</li>}</For>
+          </ul>
+        )}
       </Show>
 
       <Show when={props.availability === "unavailable"}>
-        <p class="changes-restore__note" role="status">{unavailableText()}</p>
+        <p class="changes-restore__note" role="status">{props.unavailableReason ?? "Undo is unavailable right now."}</p>
       </Show>
       <Show when={statusMessage()}>{(msg) => <p class="changes-restore__status" role="status">{msg()}</p>}</Show>
       <Show when={errorMessage()}>{(msg) => <p class="changes-restore__alert" role="alert">{msg()}</p>}</Show>
@@ -227,20 +169,20 @@ export function ChangesRestore(props: ChangesRestoreProps): JSX.Element {
       <div class="changes-restore__actions">
         <button type="button" class="button button--ghost button--small" data-action="copy-diff" disabled={!props.boundary?.files.length} onClick={() => void copyDiff()}>Copy diff</button>
         <Show
-          when={canRedo() && props.onRedo}
+          when={props.staged}
           fallback={
             <button
               type="button"
               class="button button--small changes-restore__danger"
               data-action="review-restore"
               disabled={props.availability !== "available" || !props.boundary || busy()}
-              onClick={(event) => void openConfirm(event.currentTarget)}
+              onClick={(event) => openConfirm(event.currentTarget)}
             >
-              Review restore
+              Undo changes…
             </button>
           }
         >
-          <button type="button" class="button button--secondary button--small" data-action="redo-restore" disabled={busy() || props.availability !== "available"} onClick={() => void runRedo()}>Redo</button>
+          <button type="button" class="button button--secondary button--small" data-action="redo-restore" disabled={busy() || props.availability !== "available"} onClick={redo}>Redo</button>
         </Show>
         <Show when={props.onBack}>
           <button type="button" class="button button--secondary button--small" data-action="back-to-changes" onClick={() => props.onBack?.()}>Back to changes</button>
@@ -248,19 +190,19 @@ export function ChangesRestore(props: ChangesRestoreProps): JSX.Element {
       </div>
 
       <Show when={confirmTrigger()}>{(trigger) => (
-        <Modal class="overlay--dialog" label="Restore these files?" returnFocus={trigger()} onClose={cancelConfirm}>
+        <Modal class="overlay--dialog" label="Undo these changes?" returnFocus={trigger()} onClose={cancelConfirm}>
           <div class="changes-restore">
             <p class="changes-restore__desc">
               These files will return to their versions before {props.boundary?.label ?? "this revision"}:
             </p>
             <ul class="changes-restore__files" role="list">
-              <For each={(stagedBoundary() ?? props.boundary)?.files ?? []}>{(file) => (
+              <For each={props.boundary?.files ?? []}>{(file) => (
                 <li class="changes-restore__file">{file.path}</li>
               )}</For>
             </ul>
             <div class="changes-restore__actions">
               <button type="button" class="button button--secondary button--small" data-action="cancel-restore" disabled={busy()} onClick={cancelConfirm}>Cancel</button>
-              <button type="button" class="button button--small changes-restore__danger" data-action="confirm-restore" disabled={busy() || props.availability !== "available"} onClick={() => void commitRestore()}>Restore</button>
+              <button type="button" class="button button--small changes-restore__danger" data-action="confirm-restore" disabled={busy() || props.availability !== "available"} onClick={undo}>Undo changes</button>
             </div>
           </div>
         </Modal>

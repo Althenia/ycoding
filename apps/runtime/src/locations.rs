@@ -2003,6 +2003,37 @@ impl Locations {
         failure.map_or(Ok(()), Err)
     }
 
+    pub(crate) async fn switches_changed(
+        &self,
+        plugins: bool,
+        mcp_servers: bool,
+    ) -> Result<(), Failure> {
+        if mcp_servers {
+            for set in self.current_sets() {
+                if let Some(composed) = &set.production {
+                    composed.apply_mcp_switch().await?;
+                }
+            }
+        }
+        if !plugins || self.0.factory.is_none() {
+            return Ok(());
+        }
+        let locations = self.clone();
+        ycoding_core::exec::spawn_blocking(move || {
+            let mut failure = None;
+            for set in locations.current_sets() {
+                if set.production.is_some()
+                    && let Err(error) = locations.reload(&set.info)
+                {
+                    failure.get_or_insert(error);
+                }
+            }
+            failure.map_or(Ok(()), Err)
+        })
+        .await
+        .map_err(|_| Failure::Unavailable("integration switch worker failed".into()))?
+    }
+
     pub(crate) async fn credentials_changed(&self) -> Result<(), Failure> {
         let locations = self.clone();
         ycoding_core::exec::spawn_blocking(move || locations.reload_current())
@@ -3422,6 +3453,27 @@ mod tests {
         .await;
         let loc = v5::LocationGetResult::decode(loc_bytes.as_slice()).unwrap();
         assert_eq!(convert::domain(&loc.data.directory).unwrap(), cold_lossless);
+
+        let default_bytes = invoke_ok(
+            "location.get",
+            "req-default-loc",
+            v5::Scope {
+                target: Some(v5::scope::Target::Machine(v5::Empty {})),
+            },
+            v5::LocationGetRequest {
+                query: v5::LocationQuery { location: None },
+            }
+            .encode_to_vec(),
+        )
+        .await;
+        let default = v5::LocationGetResult::decode(default_bytes.as_slice()).unwrap();
+        assert_eq!(
+            convert::domain(&default.data.directory)
+                .unwrap()
+                .to_utf8()
+                .unwrap(),
+            std::env::current_dir().unwrap().to_str().unwrap()
+        );
 
         // Cold Location is still not booted by the list/info reads.
         assert!(locations.cached().is_empty());

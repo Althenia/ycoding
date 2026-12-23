@@ -173,6 +173,7 @@ impl Output {
                     .id("team-shell-output-error")
                     .debug_selector(|| "team-shell-output-error".into())
                     .role(Role::Alert)
+                    .aria_label(error.clone())
                     .text_size(px(tokens::BODY.size))
                     .text_color(rgb(palette.danger_ink))
                     .child(error.clone()),
@@ -213,7 +214,13 @@ impl Output {
                 .text_color(rgb(palette.ink))
                 .track_scroll(&self.scroll)
                 .overflow_scroll()
-                .child(div().child(text))
+                .child(
+                    div()
+                        .id("team-shell-output-text")
+                        .role(Role::Label)
+                        .aria_label(text.clone())
+                        .child(text),
+                )
                 .child(
                     div()
                         .debug_selector(|| "team-shell-output-tail".into())

@@ -32,10 +32,16 @@ pub enum WorkspaceError {
     NotSent(&'static str),
     #[error("Not sent: {0}")]
     CommandNotFound(String),
+    #[error("Not sent: {0}")]
+    Refused(String),
     #[error("Not confirmed: {0} Refresh before deciding what to do next.")]
     NotConfirmed(&'static str),
+    #[error("Not confirmed: {0} Refresh before deciding what to do next.")]
+    Reported(String),
     #[error("{0}")]
     Read(&'static str),
+    #[error("Shell output could not be read: {0}")]
+    OutputRefused(String),
     #[error("{0}")]
     ProjectFence(String),
     #[error("{0}")]
@@ -81,6 +87,32 @@ pub(crate) fn snapshot_error(error: v5::TypedPayload) -> WorkspaceError {
             .chars()
             .take(384)
             .collect(),
+    )
+}
+
+fn server_reason(error: &v5::TypedPayload) -> Option<String> {
+    domain_json::decode(&error.type_name, &error.payload)
+        .ok()
+        .and_then(|payload| {
+            from_domain(payload)
+                .get("message")
+                .and_then(Value::as_str)
+                .map(|text| {
+                    crate::view::safe_text(text)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(384)
+                        .collect::<String>()
+                })
+        })
+        .filter(|text| !text.is_empty())
+}
+
+fn refused_error(error: v5::TypedPayload) -> WorkspaceError {
+    WorkspaceError::Refused(
+        server_reason(&error).unwrap_or_else(|| "The backend rejected the request.".into()),
     )
 }
 
@@ -666,6 +698,12 @@ impl Workspace {
                 WorkspaceError::Preparing(reason)
             }
             ClientError::ReadUnavailable(reason) if !mutation => after(reason),
+            error if name == "shell.output" => WorkspaceError::OutputRefused(
+                crate::view::safe_text(&error.to_string())
+                    .chars()
+                    .take(384)
+                    .collect(),
+            ),
             _ => after(FAILED),
         };
         let descriptor = OPERATIONS
@@ -792,7 +830,24 @@ impl Workspace {
                             | "ycoding.v5.CommandNotFoundError"
                     ) =>
             {
-                return Err(WorkspaceError::NotSent("The backend rejected the request."));
+                return Err(refused_error(error));
+            }
+            Some(v5::result::Outcome::Error(error))
+                if matching && name == "session.subagent.message" =>
+            {
+                return Err(refused_error(error));
+            }
+            Some(v5::result::Outcome::Error(error)) if matching && name == "shell.remove" => {
+                if error.type_name == "ycoding.v5.ShellNotFoundError" {
+                    return Ok(to_domain(json!({"data":{}})));
+                }
+                return Err(
+                    server_reason(&error).map_or_else(|| after(FAILED), WorkspaceError::Reported)
+                );
+            }
+            Some(v5::result::Outcome::Error(error)) if matching && name == "shell.output" => {
+                return Err(server_reason(&error)
+                    .map_or_else(|| after(FAILED), WorkspaceError::OutputRefused));
             }
             _ if project_read => return Err(WorkspaceError::ProjectFence(FAILED.into())),
             _ => return Err(after(FAILED)),
@@ -3008,17 +3063,24 @@ impl Workspace {
         validate_session(owner_id)?;
         crate::team_control::validate_shell_id(shell_id)?;
         let lease = self.lease(Some(revision), false)?;
+        let session = self.session_at(&lease, owner_id).await?;
+        let directory = &session.item.directory;
+        let workspace = session.workspace_id.as_deref();
+        if directory.is_empty() {
+            return Err(INVALID_DATA);
+        }
+        let (scope, mut query) = location_request(directory, workspace);
+        query["cursor"] = json!(cursor);
+        query["limit"] = json!(limit);
         let response = self
             .read(
                 &lease,
                 "shell.output",
-                session_scope(owner_id),
-                json!({
-                    "params": {"id": shell_id},
-                    "query": {"cursor": cursor, "limit": limit}
-                }),
+                scope,
+                json!({"params": {"id": shell_id}, "query": query}),
             )
             .await?;
+        check_location(&response, directory, workspace)?;
         crate::team::parse_shell_output(field(&response, "data")?)
     }
 
@@ -3064,23 +3126,17 @@ impl Workspace {
         revision: Revision,
         master_id: &str,
         child_id: &str,
+        stopped_at: Option<u64>,
     ) -> Result<(), WorkspaceError> {
-        validate_session(master_id)?;
-        validate_session(child_id)?;
-        let lease = self.lease(Some(revision), true)?;
-        self.mutate(
-            &lease,
-            "session.subagent.resume",
-            session_scope(master_id),
-            json!({
-                "params": {
-                    "parentID": master_id,
-                    "childID": child_id,
-                }
-            }),
+        self.subagent_message(
+            revision,
+            master_id,
+            child_id,
+            &restart_message_id(child_id, stopped_at),
+            RESTART_TEXT,
+            "steer",
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     pub async fn models(&self, source: Source) -> Result<AtRevision<Models>, WorkspaceError> {
@@ -3121,25 +3177,32 @@ impl Workspace {
                 if let Some(directory) = directory {
                     self.admit_directory(lease, directory).await?;
                 }
-                (
-                    directory
-                        .clone()
-                        .or_else(|| self.default_directory.clone())
-                        .ok_or(WorkspaceError::Read(
-                            "Choose an opened directory to list models.",
-                        ))?,
-                    None,
-                    None,
-                    false,
-                )
+                let (directory, workspace_id) = self.read_source_at(lease, source).await?;
+                (directory, workspace_id, None, false)
             }
         };
         validate_directory(&directory).map_err(|_| INVALID_DATA)?;
         let (scope, query) = location_request(&directory, workspace_id.as_deref());
         let (list, default) = futures_util::try_join!(
             self.read(lease, "model.list", scope.clone(), json!({"query":query})),
-            self.read(lease, "model.default", scope, json!({"query":query})),
+            self.read(
+                lease,
+                "model.default",
+                scope.clone(),
+                json!({"query":query})
+            ),
         )?;
+        let agent_model = match source {
+            Source::Session(_) => None,
+            Source::Directory(_) => self
+                .read(lease, "agent.list", scope, json!({"query":query}))
+                .await
+                .ok()
+                .filter(|agents| {
+                    check_location(agents, &directory, workspace_id.as_deref()).is_ok()
+                })
+                .and_then(|agents| default_agent_model(&agents)),
+        };
         check_location(&list, &directory, workspace_id.as_deref())?;
         check_location(&default, &directory, workspace_id.as_deref())?;
         let items = array(field(&list, "data")?)?
@@ -3151,9 +3214,11 @@ impl Workspace {
             directory,
             items,
             current,
-            default: default
-                .get("selection")
-                .and_then(|selection| model_choice(selection).ok()),
+            default: agent_model.or_else(|| {
+                default
+                    .get("selection")
+                    .and_then(|selection| model_choice(selection).ok())
+            }),
             running,
         })
     }
@@ -3190,6 +3255,19 @@ impl Workspace {
             "session.switchModel",
             session_scope(id),
             json!({"params":{"sessionID":id},"payload":{"model":choice}}),
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn auto_model(&self, revision: Revision, id: &str) -> Result<(), WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(Some(revision), true)?;
+        self.mutate(
+            &lease,
+            "session.switchModel",
+            session_scope(id),
+            json!({"params":{"sessionID":id},"payload":{}}),
         )
         .await
         .map(drop)
@@ -3313,8 +3391,32 @@ impl Workspace {
                 .default_directory
                 .clone()
                 .map(|directory| (directory, None))
-                .ok_or(WorkspaceError::Read("Choose a directory first.")),
+                .ok_or(WorkspaceError::Read(
+                    "Choose a working folder, then try again.",
+                )),
         }
+    }
+
+    pub(crate) async fn read_source_at(
+        &self,
+        lease: &Lease,
+        source: &Source,
+    ) -> Result<(String, Option<String>), WorkspaceError> {
+        if !matches!(source, Source::Directory(None)) || self.default_directory.is_some() {
+            return self.source_at(lease, source).await;
+        }
+        if !lease.client.has_matching_contract() {
+            return Err(WorkspaceError::Read(
+                "This backend does not report its default folder. Choose a working folder, or update the backend.",
+            ));
+        }
+        let response = self
+            .read(lease, "location.get", machine(), json!({"query":{}}))
+            .await?;
+        let info = field(&response, "data")?;
+        let directory = text(info, "directory")?.to_owned();
+        validate_directory(&directory).map_err(|_| INVALID_DATA)?;
+        Ok((directory, optional_text(info, "workspaceID")?))
     }
 
     fn dot_location_scope(&self, directory: Option<&str>) -> v5::scope::Target {
@@ -3672,6 +3774,20 @@ fn current(state: &Connection, lease: &Lease) -> bool {
 pub(crate) fn machine() -> v5::scope::Target {
     v5::scope::Target::Machine(v5::Empty {})
 }
+pub(crate) const RESTART_TEXT: &str = "Restart the task.";
+
+pub(crate) fn restart_message_id(child_id: &str, stopped_at: Option<u64>) -> String {
+    let digest = ring::digest::digest(
+        &ring::digest::SHA256,
+        format!("restart\0{child_id}\0{}", stopped_at.unwrap_or_default()).as_bytes(),
+    );
+    let hex: String = digest.as_ref()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("msg_{hex}")
+}
+
 pub(crate) fn session_scope(id: &str) -> v5::scope::Target {
     v5::scope::Target::Session(id.into())
 }
@@ -3690,6 +3806,16 @@ pub(crate) fn location_request(path: &str, workspace: Option<&str>) -> (v5::scop
         query["location"]["workspace"] = json!(workspace);
     }
     (location_scope(path), query)
+}
+
+fn default_agent_model(agents: &Value) -> Option<ModelChoice> {
+    agents
+        .get("data")?
+        .as_array()?
+        .iter()
+        .find(|agent| agent["mode"] != "subagent" && agent["hidden"] != true)?
+        .get("model")
+        .and_then(|model| model_choice(model).ok())
 }
 
 pub(crate) fn check_location(
@@ -5026,6 +5152,119 @@ mod image_tests {
     }
 
     #[compio::test]
+    async fn a_refused_prompt_shows_the_runtime_reason_without_the_payload() {
+        const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+        const MESSAGE: &str = "msg_12345678-1234-4abc-8def-123456789abc";
+        struct RefusingPromptClient;
+
+        impl Client for RefusingPromptClient {
+            fn read_attachment<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+                _: Cancellation,
+            ) -> ClientFuture<'a, Result<AttachmentAsset, ClientError>> {
+                panic!("unexpected attachment read")
+            }
+
+            fn next_event(
+                &self,
+                _: Cancellation,
+            ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn request(
+                &self,
+                request: v5::Request,
+                _: Cancellation,
+            ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+                Box::pin(async move {
+                    let operation = OPERATIONS
+                        .iter()
+                        .find(|entry| entry.operation_id == request.operation_id)
+                        .unwrap();
+                    let location = json!({"directory":"/synthetic","project":{"id":"prj_example","directory":"/synthetic"}});
+                    let outcome = match operation.diagnostic_name.as_str() {
+                        "session.get" => v5::result::Outcome::Success(v5::TypedPayload {
+                            type_name: operation.result_type.clone(),
+                            payload: domain_json::encode(
+                                &operation.result_type,
+                                &to_domain(json!({
+                                    "data": {
+                                        "id": SESSION,
+                                        "projectID": "prj_example",
+                                        "scope": "bound",
+                                        "cost": 0,
+                                        "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                                        "time": {"created": 1, "updated": 1},
+                                        "title": "Test",
+                                        "location": {"directory": "/synthetic"}
+                                    }
+                                })),
+                                ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                            )
+                            .unwrap(),
+                        }),
+                        "command.list" => v5::result::Outcome::Success(v5::TypedPayload {
+                            type_name: operation.result_type.clone(),
+                            payload: domain_json::encode(
+                                &operation.result_type,
+                                &to_domain(json!({
+                                    "location": location,
+                                    "data": [{"name": "missing/cmd", "template": "gone"}]
+                                })),
+                                ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                            )
+                            .unwrap(),
+                        }),
+                        "session.prompt" => v5::result::Outcome::Error(v5::TypedPayload {
+                            type_name: "ycoding.v5.InvalidRequestError".into(),
+                            payload: domain_json::encode(
+                                "ycoding.v5.InvalidRequestError",
+                                &to_domain(json!({
+                                    "_tag": "InvalidRequestError",
+                                    "message": "Image data is invalid",
+                                    "field": "files"
+                                })),
+                                ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                            )
+                            .unwrap(),
+                        }),
+                        other => panic!("unexpected operation {other}"),
+                    };
+                    Ok(v5::Result {
+                        request_id: request.request_id,
+                        operation_id: operation.operation_id,
+                        settlement: operation.settlement,
+                        outcome: Some(outcome),
+                    })
+                })
+            }
+        }
+
+        let workspace = Workspace::default();
+        workspace
+            .connect(1, Arc::new(RefusingPromptClient))
+            .unwrap();
+        let draft = Draft {
+            revision: 1,
+            session_id: SESSION.into(),
+            message_id: MESSAGE.into(),
+            target: DraftTarget::Existing,
+            text: "describe this".into(),
+            picks: Vec::new(),
+        };
+        let error = workspace.send(&draft).await.unwrap_err();
+        assert!(matches!(error, WorkspaceError::Refused(_)), "{error:?}");
+        assert_eq!(error.to_string(), "Not sent: Image data is invalid");
+    }
+
+    #[compio::test]
     async fn artifact_viewer_workspace_preserves_binary_bytes_and_typed_errors() {
         struct ArtifactClient {
             calls: Mutex<Vec<(String, Value)>>,
@@ -5392,5 +5631,159 @@ mod image_tests {
         .unwrap();
         assert_eq!(active.item.archived, None);
         assert_eq!(active.item.removed, None);
+    }
+}
+
+#[cfg(test)]
+mod restart_and_shell_output_tests {
+    use super::*;
+    use crate::client::{ClientError, ClientEvent, ClientFuture};
+
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+
+    struct ShellClient(&'static str, bool);
+
+    impl Client for ShellClient {
+        fn read_attachment<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: Cancellation,
+        ) -> ClientFuture<'a, Result<AttachmentAsset, ClientError>> {
+            panic!("unexpected attachment read")
+        }
+
+        fn next_event(
+            &self,
+            _: Cancellation,
+        ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn request(
+            &self,
+            request: v5::Request,
+            _: Cancellation,
+        ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+            Box::pin(async move {
+                let operation = OPERATIONS
+                    .iter()
+                    .find(|entry| entry.operation_id == request.operation_id)
+                    .unwrap();
+                if self.1 && operation.diagnostic_name == "shell.output" {
+                    let type_name = "ycoding.v5.InvalidRequestError".to_string();
+                    let payload = domain_json::encode(
+                        &type_name,
+                        &to_domain(json!({
+                            "_tag":"InvalidRequestError","message":"The output file is missing."
+                        })),
+                        1024,
+                    )
+                    .unwrap();
+                    return Ok(v5::Result {
+                        request_id: request.request_id,
+                        operation_id: operation.operation_id,
+                        settlement: operation.settlement,
+                        outcome: Some(v5::result::Outcome::Error(v5::TypedPayload {
+                            type_name,
+                            payload,
+                        })),
+                    });
+                }
+                let body = match operation.diagnostic_name.as_str() {
+                    "session.get" => json!({"data":{
+                        "id":SESSION,"projectID":"prj_example","scope":"bound","cost":0,
+                        "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                        "time":{"created":1,"updated":1},"title":"Test","location":{"directory":"/synthetic"}
+                    }}),
+                    "shell.output" => {
+                        assert_eq!(request.scope.target, Some(location_scope("/synthetic")));
+                        json!({
+                            "location":{"directory":"/synthetic","project":{"id":"prj_example","directory":"/synthetic"}},
+                            "data":{"output":self.0,"cursor":self.0.len(),"size":self.0.len(),"truncated":false}
+                        })
+                    }
+                    other => panic!("unexpected operation {other}"),
+                };
+                Ok(v5::Result {
+                    request_id: request.request_id,
+                    operation_id: operation.operation_id,
+                    settlement: operation.settlement,
+                    outcome: Some(v5::result::Outcome::Success(v5::TypedPayload {
+                        type_name: operation.result_type.clone(),
+                        payload: domain_json::encode(
+                            &operation.result_type,
+                            &to_domain(body),
+                            ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+                        )
+                        .unwrap(),
+                    })),
+                })
+            })
+        }
+    }
+
+    async fn output(text: &'static str) -> crate::team::ShellOutputPage {
+        let workspace = Workspace::default();
+        workspace
+            .connect(1, Arc::new(ShellClient(text, false)))
+            .unwrap();
+        workspace
+            .team_shell_output(1, SESSION, "sh_1", 0, 16_384)
+            .await
+            .unwrap()
+    }
+
+    #[compio::test]
+    async fn a_refused_output_read_names_the_runtimes_reason() {
+        let workspace = Workspace::default();
+        workspace
+            .connect(1, Arc::new(ShellClient("", true)))
+            .unwrap();
+        let outcome = workspace
+            .team_shell_output(1, SESSION, "sh_1", 0, 16_384)
+            .await;
+        assert_eq!(
+            outcome.err().map(|error| error.to_string()).as_deref(),
+            Some("Shell output could not be read: The output file is missing.")
+        );
+    }
+
+    #[compio::test]
+    async fn a_running_shells_output_is_read_in_the_owners_location() {
+        assert_eq!(output("still going\n").await.output, "still going\n");
+    }
+
+    #[compio::test]
+    async fn a_finished_shell_keeps_its_output_and_exit_code() {
+        assert_eq!(output("done\n").await.output, "done\n");
+        let record = crate::team::parse_shell_record(&json!({
+            "id":"sh_1","ownerID":SESSION,"command":"true","status":"exited",
+            "startedAt":1.0,"completedAt":2.0,"exit":0.0
+        }))
+        .unwrap();
+        assert_eq!(record.exit, Some(0.0));
+    }
+
+    #[compio::test]
+    async fn a_shell_with_no_output_reads_as_empty() {
+        let page = output("").await;
+        assert_eq!((page.output.as_str(), page.size), ("", 0));
+    }
+
+    #[test]
+    fn two_clicks_on_one_stop_send_one_message_and_a_later_stop_sends_another() {
+        assert_eq!(
+            restart_message_id(SESSION, Some(10)),
+            restart_message_id(SESSION, Some(10))
+        );
+        assert_ne!(
+            restart_message_id(SESSION, Some(10)),
+            restart_message_id(SESSION, Some(20))
+        );
     }
 }

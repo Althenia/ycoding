@@ -186,7 +186,7 @@ fn the_explore_sheet_adjusts_values_types_precise_numbers_and_compares_with_a_ba
     );
 
     let shown = press(&mut app, &[Key::Char('s')]);
-    assert!(line(&shown, "Scenario 1").contains("revision 1"), "{shown}");
+    assert!(shown.contains("Scenario 1 · revision 1"), "{shown}");
     let shown = press(&mut app, &[Key::Escape]);
     assert!(!shown.contains("CONTROLS"));
     assert!(shown.contains("Seven-speed drivetrain"));

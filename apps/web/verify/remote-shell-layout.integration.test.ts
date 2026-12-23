@@ -42,12 +42,13 @@ afterAll(async () => {
   await browser?.close()
   server?.kill()
   if (server) await server.exited
-})
+}, 30_000)
 
 describe("remote shell layout", () => {
   test("Settings uses one balanced measure for machine, preference, and account rows", async () => {
     const page = await fixture("view=settings#settings/machine", 1440, "Keep machine awake", "dark", 900)
     try {
+      await openSettingsMore(page, "Machine names, safety details and monitoring")
       const measure = (selectors: string[]) => page.evaluate(`(() => {
         const settings = document.querySelector('.app--settings .route-panel:not([inert]) .settings'), pane = settings.closest('.preferences__inner'), main = settings.closest('.preferences__body'), heading = pane.querySelector('.preferences__heading');
         const bounds = node => node.getBoundingClientRect(), box = bounds(pane), parent = bounds(main);
@@ -82,6 +83,7 @@ describe("remote shell layout", () => {
         { awakeInMachine: true, awakeGap: 0 },
       ])
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings#settings/account`)
+      await openSettingsMore(page, "Sign out, revoke and pair devices")
       for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.device-table .device') !== null`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`(() => {
         const device = document.querySelector('.device-table .device');
@@ -174,6 +176,7 @@ describe("remote shell layout", () => {
       await page.setViewport(1440, 1366)
       await page.navigate(url)
       await page.evaluate(`localStorage.removeItem('ycoding.remote.device-aliases')`)
+      await openSettingsMore(page, "Machine names, safety details and monitoring")
       for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('${row}__edit') !== null`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`document.querySelector('${row}__item .machine-row__edit').click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('${row}__input') !== null`); attempt += 1) await Bun.sleep(50)
@@ -193,9 +196,11 @@ describe("remote shell layout", () => {
       await page.pressEscape()
       for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('dialog.overlay--command-palette[open]') === null`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`document.querySelector('.preferences__rail .preferences__person').click()`)
+      await openSettingsMore(page, "Sign out, revoke and pair devices")
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.device__name')?.textContent?.trim() === 'Studio Alias'`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`(() => { const name = document.querySelector('.device__name'); return { name: name?.textContent?.trim() ?? '', hostnames: document.querySelectorAll('.device__hostname').length, title: name?.getAttribute('data-tooltip') ?? null } })()`)).toEqual({ name: "Studio Alias", hostnames: 0, title: "Studio Mac" })
       await page.evaluate(`[...document.querySelectorAll('.preferences__rail button')].find(btn => btn.textContent?.trim() === 'Machine & pairing')?.click()`)
+      await openSettingsMore(page, "Machine names, safety details and monitoring")
       for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('${row}__edit') !== null`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`${nameOf("Studio Alias")}.querySelector('.machine-row__edit').click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('${row}__input') !== null`); attempt += 1) await Bun.sleep(50)
@@ -206,8 +211,9 @@ describe("remote shell layout", () => {
   }, 30_000)
 
   test("keeps saved latency pages bounded while navigating older samples", async () => {
-    const page = await fixture("view=settings&noSelection=1&latencyPages=1#settings/system", 390, "Web latency")
+    const page = await fixture("view=settings&noSelection=1&latencyPages=1#settings/system", 390, "App mode")
     try {
+      await openDiagnostics(page)
       await page.evaluate(`document.querySelector('button[aria-label="Read saved latency"]')?.click()`)
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('button[aria-label="Load older latency"]') !== null`); attempt += 1) await Bun.sleep(25)
       expect(await page.evaluate(`JSON.parse(document.querySelector('textarea[aria-label="Machine latency report"]').value).data.length`)).toBe(60)
@@ -221,8 +227,9 @@ describe("remote shell layout", () => {
   }, 20_000)
 
   test("uploads a browser long task only to the connected machine and reads it back", async () => {
-    const page = await fixture("view=settings&noSelection=1&latencyUploadMs=20#settings/system", 390, "Web latency")
+    const page = await fixture("view=settings&noSelection=1&latencyUploadMs=20#settings/system", 390, "App mode")
     try {
+      await openDiagnostics(page)
       const supported = await page.evaluate(`JSON.parse(document.querySelector('textarea[aria-label="Web latency report"]').value).longTasksSupported`)
       if (!supported) return
       await page.evaluate(`new Promise(resolve => setTimeout(() => { const start = performance.now(); while (performance.now() - start < 70) {} resolve() }, 0))`)
@@ -247,14 +254,16 @@ describe("remote shell layout", () => {
       for (let attempt = 0; attempt < 40 && !await page.evaluate(`document.querySelector('.preferences__rail') !== null`); attempt += 1) await Bun.sleep(25)
       await page.evaluate(`document.querySelector('.preferences__back').click()`)
       await page.evaluate(`[...document.querySelectorAll('.preferences__rail button')].find(btn => btn.textContent?.trim() === 'App & diagnostics' && btn.getClientRects().length).click()`)
+      await openDiagnostics(page)
       for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('#latency-report')?.value.includes('transcript.load') === true`); attempt += 1) await Bun.sleep(25)
       expect(await page.evaluate(`document.querySelector('#latency-report')?.value.includes('transcript.load') === true`)).toBe(true)
     } finally { await page.close() }
   }, 20_000)
 
   test("reads machine-stored latency without confusing Clear this tab with deletion", async () => {
-    const page = await fixture("view=settings&noSelection=1#settings/system", 390, "Web latency")
+    const page = await fixture("view=settings&noSelection=1#settings/system", 390, "App mode")
     try {
+      await openDiagnostics(page)
       await page.evaluate(`document.querySelector('button[aria-label="Read saved latency"]')?.click()`)
       for (let attempt = 0; attempt < 60 && !await page.evaluate(`document.querySelector('textarea[aria-label="Machine latency report"]')?.value.includes('session.list') === true`); attempt += 1) await Bun.sleep(25)
       const saved = await page.evaluate(`JSON.parse(document.querySelector('textarea[aria-label="Machine latency report"]').value)`, (value: unknown) => { const record = decodeRecord(value); return { ...record, data: (decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, receivedAt: (decodeNumber)(record["receivedAt"]), sample: ((value: unknown) => { const record = decodeRecord(value); return { ...record, operation: (decodeString)(record["operation"]) } })(record["sample"]) } }))(record["data"]) } })
@@ -267,8 +276,9 @@ describe("remote shell layout", () => {
   }, 20_000)
 
   test("shows a private bounded latency report in Settings and clears it without affecting the connection", async () => {
-    const page = await fixture("view=settings&noSelection=1#settings/system", 390, "Web latency")
+    const page = await fixture("view=settings&noSelection=1#settings/system", 390, "App mode")
     try {
+      await openDiagnostics(page)
       const visibility = `['#latency-report', '[aria-label="Copy latency report"]', '#telemetry-consent-label'].map(selector => document.querySelector(selector).getClientRects().length > 0)`
       const toggle = `document.querySelector('[aria-controls="latency-samples"]')`
       expect(await page.evaluate(visibility)).toEqual([false, false, true])
@@ -1470,7 +1480,8 @@ describe("remote shell layout", () => {
         if (!creating && width === 390) await page.evaluate(`document.querySelector('.composer__mobile-trigger').click()`)
         const picker = !creating && width === 390 ? ".composer__selection-sheet" : root
         await page.evaluate(`document.querySelector('${picker} .model-control__trigger').click()`)
-        expect(await page.evaluate(`document.querySelectorAll('.model-control__model').length`)).toBe(553)
+        expect(await page.evaluate(`document.querySelectorAll('.model-control__model:not([id$="-auto"])').length`)).toBe(553)
+        expect(await page.evaluate(`document.querySelectorAll('.model-control__model[id$="-auto"]').length`)).toBeLessThanOrEqual(1)
         await page.evaluate(`(() => { const search=document.querySelector('[aria-label="Search models"]'); search.value='Catalog model 552'; search.dispatchEvent(new InputEvent('input',{bubbles:true})); })()`)
         expect(await page.evaluate(`document.querySelectorAll('.model-control__model').length`)).toBe(1)
         await page.evaluate(`document.querySelector('.model-control__model').click()`)
@@ -1840,6 +1851,20 @@ describe("remote shell layout", () => {
 
 function labelAsymmetry(selector: string) {
   return `(() => { const pill = document.querySelector(${JSON.stringify(selector)}), walker = document.createTreeWalker(pill, NodeFilter.SHOW_TEXT), boxes = []; for (let node = walker.nextNode(); node; node = walker.nextNode()) { if (!node.textContent.trim() || getComputedStyle(node.parentElement).visibility === 'hidden') continue; const range = document.createRange(); range.selectNodeContents(node); boxes.push(range.getBoundingClientRect()) } const box = pill.getBoundingClientRect(), left = Math.min(...boxes.map(glyphs => glyphs.left)), right = Math.max(...boxes.map(glyphs => glyphs.right)); return Math.abs((left - box.left) - (box.right - right)) })()`
+}
+
+async function openSettingsMore(page: Awaited<ReturnType<typeof fixture>>, summary: string): Promise<void> {
+  const details = `[...document.querySelectorAll('.route-panel--active details.preferences__more, .route-panel:not([inert]) details.preferences__more')].find(node => node.querySelector('summary')?.textContent?.trim() === ${JSON.stringify(summary)})`
+  for (let attempt = 0; attempt < 80 && !await page.evaluate(`${details} !== undefined`, Boolean); attempt += 1) await Bun.sleep(50)
+  await page.evaluate(`(() => { const node = ${details}; if (node && !node.open) node.querySelector('summary').click() })()`)
+  for (let attempt = 0; attempt < 80 && !await page.evaluate(`(${details}?.open === true && ${details}.children.length > 1)`, Boolean); attempt += 1) await Bun.sleep(50)
+}
+
+async function openDiagnostics(page: Awaited<ReturnType<typeof fixture>>): Promise<void> {
+  const toggle = `document.querySelector('.route-panel:not([inert]) button[role="switch"][aria-label="Show connection details"]')`
+  for (let attempt = 0; attempt < 80 && !await page.evaluate(`${toggle} !== null`, Boolean); attempt += 1) await Bun.sleep(50)
+  await page.evaluate(`(() => { const node = ${toggle}; if (node?.getAttribute('aria-checked') === 'false') node.click() })()`)
+  for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('#latency-report') !== null`, Boolean); attempt += 1) await Bun.sleep(50)
 }
 
 async function fixture(query: string, width: number, expected: string, theme?: "dark" | "light", height = 1366) {

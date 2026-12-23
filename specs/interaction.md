@@ -47,6 +47,8 @@ A planner can also stream a proposal as `begin`, `delta`, `ready` and `cancelled
 Attended and `show_me` grants, and background grants after a steer, record timeline facts as `session.synthetic.1` events whose `metadata.liveControl` carries `kind` (`instruction`, `correction`, `pause`, `approval`, `outcome` or `termination`), generation, intent, control mode, time and a bounded summary. Facts never carry typed text; the instruction itself is the admitted prompt. Voice state is never recorded.
 
 
+The Desktop **Screen highlights** setting, on by default, hides only the Mac helper's overlay marks. The pill, the paused state, pen input and Stop are unaffected, and the Chrome extension's page marks are not covered. Desktop writes `ScreenHighlights` to the `app.ycoding.interaction` defaults domain and the helper applies a change at once. A helper that honors it records `ScreenHighlightsSupported` there; Desktop reports a helper without that record as older.
+
 ### Drawing coordinates
 
 An overlay refers to an element in the current observation or supplies bounded `points` measured from the top left of the approved content rectangle. Both coordinates are finite fractions in `[0, 1]`. A pointer or label uses one point; a stroke uses 2–256. A mark can have an `id` for replacement or targeted clearing and an `expiresMs` lifetime. Clear without an ID removes the layer. A stale observation cannot move or revive a mark. Pen mode takes pointer input only over its target and does not grant permission to manipulate the target.

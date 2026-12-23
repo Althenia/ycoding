@@ -22,6 +22,24 @@ pub enum Change {
 
 pub const TITLE_MAX_CHARS: usize = 120;
 
+pub fn untitled(title: &LosslessString) -> bool {
+    title.code_units().next().is_none()
+        || title
+            .as_str()
+            .and_then(|title| title.strip_prefix("New session - "))
+            .is_some_and(|stamp| {
+                let shape = b"dddd-dd-ddTdd:dd:dd.dddZ";
+                stamp.len() == shape.len()
+                    && stamp
+                        .bytes()
+                        .zip(shape)
+                        .all(|(found, &expected)| match expected {
+                            b'd' => found.is_ascii_digit(),
+                            _ => found == expected,
+                        })
+            })
+}
+
 pub fn valid_title(title: &LosslessString) -> bool {
     let units = title.code_units().collect::<Vec<_>>();
     let edge = |unit: Option<&u16>| {

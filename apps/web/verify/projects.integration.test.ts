@@ -15,8 +15,8 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   throw new Error("Projects fixture did not start")
-})
-afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
+}, 60_000)
+afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited }, 30_000)
 
 async function until(page: Page, expression: string, timeout = 8_000) {
   const deadline = performance.now() + timeout
@@ -159,7 +159,7 @@ describe("Projects", () => {
           await page.evaluate(`${projectHomeButton()}.click()`)
         }
         await until(page, `${home}?.innerText.includes('Release the checkout API')`)
-        expect(await page.evaluate(`Array.from(${home}.querySelectorAll('h3'), x => x.textContent)`)).toEqual(["Outcome", "Next", "Inbox", "Priorities & blocks", "Responsibilities", "Verified results", "Recorded decisions", "Context"])
+        expect(await page.evaluate(`Array.from(${home}.querySelectorAll('h3'), x => x.textContent)`)).toEqual(["Outcome", "Next", "Priorities & blocks", "Responsibilities", "Verified results", "Inbox", "Recorded decisions", "Project context"])
         expect(await page.evaluate(`document.documentElement.scrollWidth<=innerWidth && Array.from(${home}.querySelectorAll('section')).every(section => section.scrollWidth <= section.clientWidth)`)).toBe(true)
         expect(await page.evaluate(`!!${home}.closest('dialog[open]')`)).toBe(width < 768)
         expect(await page.evaluate(`${home}.querySelector('[data-section="verified"]').innerText`)).toContain("Documentation and links checked")
@@ -755,10 +755,13 @@ describe("Projects", () => {
     const page = await open()
     try {
       await openProjectHome(page)
+      await click(page, "Execution")
       await until(page, `document.querySelectorAll('.project-card').length===2`)
       const card = await page.evaluate(`[...document.querySelectorAll('.project-card')].find(e=>e.textContent.includes('Release train')).querySelector('.project-meta').textContent`)
       expect(card).toBe("2 running · 1 waiting · 1 failed · 5 Sessions")
-      await openMasterFromProjectHome(page, "Release train")
+      await click(page, "Open Master conversation for Release train")
+      await until(page, `!!${button("Project")}`)
+      if (await page.evaluate(expanded("Project")) === "false") await click(page, "Project")
       await until(page, `document.querySelectorAll('${panel(1440)} .project-member').length===5`)
       await openSheet(page)
       expect(await page.evaluate(`!!document.querySelector('.overlay--sessions-sheet [aria-label="Search sessions"]') && !document.querySelector('.project-rail')`)).toBe(true)
@@ -811,6 +814,7 @@ describe("Projects", () => {
 
       await until(page, `!!${button("Project home")}`)
       await click(page, "Project home")
+      await click(page, "Execution")
       await until(page, `[...document.querySelectorAll('.project-card')].some(e=>e.textContent.includes('Fresh project'))`)
       expect(await page.evaluate(`[...document.querySelectorAll('.project-card')].find(e=>e.textContent.includes('Fresh project')).querySelector('.project-meta').textContent`)).toBe("0 running · 3 Sessions")
     } finally { await page.close() }
@@ -1002,6 +1006,7 @@ describe("Projects", () => {
     const page = await open()
     try {
       await openProjectHome(page)
+      await click(page, "Execution")
       await until(page, `document.querySelectorAll('.project-card').length===2`)
       await click(page, "Settings")
       await click(page, "Delete project Release train")

@@ -15,8 +15,8 @@ const usage = {
 }
 const settings = {
   href: "/remote/settings",
-  frame: `${panel}?.querySelector("#machine-settings")`,
-  content: `${panel}?.querySelector('section[aria-labelledby="machine-settings"] .defs__row[aria-busy="false"] .machine-awake__status')`,
+  frame: `${panel}?.querySelector(".preferences__heading")`,
+  content: `${panel}?.querySelector(".preferences__group")`,
 }
 
 let server: ReturnType<typeof Bun.spawn> | undefined
@@ -139,6 +139,10 @@ describe("remote route transitions with a slow relay", () => {
       const tour = []
       for (const route of [usage, settings, { href: "/remote/session?session_id=ses_fixture&device_id=dev_studio", frame: `${panel}?.querySelector(".transcript-message")`, content: `${panel}?.querySelector(".transcript-message")` }, usage]) {
         await follow(page, route)
+        if (route === settings) {
+          await page.evaluate(`[...${panel}.querySelectorAll('.preferences__rail nav button')].find(button => button.textContent.trim() === 'Machine & pairing').click()`)
+          await until(page, `${panel}?.querySelector('button[role="switch"][aria-label="Keep machine awake"]')`)
+        }
         await Bun.sleep(700)
         tour.push(...await drain(page))
       }

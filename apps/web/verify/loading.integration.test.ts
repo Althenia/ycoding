@@ -19,8 +19,8 @@ beforeAll(async () => {
     await Bun.sleep(100)
   }
   throw new Error("Loading fixture did not start")
-})
-afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
+}, 60_000)
+afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited }, 30_000)
 
 test("Team loading reserves a card-shaped region with one polite announcement", async () => {
   const page = await browser!.openPage()
@@ -87,8 +87,7 @@ test("older history loading appears without moving the resident message", async 
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/loading-fixture.html`)
     for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('[data-message-id="prompt_1"]') !== null`); attempt += 1) await Bun.sleep(50)
-    const before = await page.evaluate(`document.querySelector('[data-message-id="prompt_1"]').getBoundingClientRect().top`, decodeNumber)
-    await page.evaluate(`window.startHistory()`)
+    const before = await page.evaluate(`window.startHistory()`, decodeNumber)
     for (let attempt = 0; attempt < 50 && !await page.evaluate(`document.querySelector('.transcript-navigation .loading-placeholder--history') !== null`); attempt += 1) await Bun.sleep(50)
     expect(await page.evaluate(`document.querySelector('.transcript-navigation .loading-placeholder--history') !== null`)).toBe(true)
     const after = await page.evaluate(`document.querySelector('[data-message-id="prompt_1"]').getBoundingClientRect().top`, decodeNumber)

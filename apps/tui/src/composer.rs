@@ -126,6 +126,11 @@ pub(crate) struct State {
     locating: Option<String>,
     shell: Option<String>,
     side: Side,
+    filter: u8,
+    armed: Option<String>,
+    steer: Option<(String, String, String)>,
+    removed: Vec<(String, String)>,
+    removed_shells: Vec<(String, crate::shell::Shell)>,
 }
 
 #[derive(Clone)]
@@ -137,6 +142,21 @@ pub(crate) struct Page {
     newer: Option<String>,
     pub top: bool,
     offset: usize,
+}
+
+#[cfg(test)]
+impl Page {
+    pub(crate) fn listing(parent: &str, tasks: Vec<Value>) -> Self {
+        Self {
+            parent: parent.into(),
+            tasks,
+            summary: Value::Null,
+            older: None,
+            newer: None,
+            top: true,
+            offset: 0,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -159,6 +179,25 @@ struct Side {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Op {
+    Steer {
+        parent: String,
+        child: String,
+        text: String,
+    },
+    Resume {
+        parent: String,
+        child: String,
+    },
+    Archive {
+        parent: String,
+        child: String,
+        restore: bool,
+    },
+    ShellRecord {
+        session: String,
+        shell: String,
+        restore: bool,
+    },
     Tasks {
         parent: String,
         cursor: Option<String>,
@@ -722,6 +761,12 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Option<Next> {
         return None;
     }
     let tab = visible(app)?;
+    if tab == Tab::Subagents && app.composer.steer.is_some() {
+        return Some(steer_key(app, key));
+    }
+    if !matches!(key, Key::Char('x')) {
+        app.composer.armed = None;
+    }
     if tab == Tab::Projects {
         let editing = app.inline_projects.as_ref().is_some_and(|state| {
             state.confirm.is_some()
@@ -754,6 +799,12 @@ pub(crate) fn key(app: &mut App, key: &Key) -> Option<Next> {
             });
         }
         _ => {}
+    }
+    if matches!(tab, Tab::Subagents | Tab::Shell)
+        && !app.draft.text().is_empty()
+        && matches!(key, Key::Char('f' | 'r' | 's' | 'u' | 'x'))
+    {
+        return None;
     }
     match tab {
         Tab::Projects => Some(project_key(app, key)),
@@ -788,6 +839,53 @@ fn project_key(app: &mut App, key: &Key) -> Next {
     }
 }
 
+fn steer_key(app: &mut App, key: &Key) -> Next {
+    let Some((_, _, draft)) = app.composer.steer.as_mut() else {
+        return Next::None;
+    };
+    match key {
+        Key::Char(value) => draft.push(*value),
+        Key::Paste(value) => draft.push_str(value),
+        Key::Backspace => {
+            draft.pop();
+        }
+        Key::Escape => app.composer.steer = None,
+        Key::Enter if !draft.trim().is_empty() => {
+            if let Some((parent, child, text)) = app.composer.steer.take() {
+                return Next::Op(Op::Steer {
+                    parent,
+                    child,
+                    text,
+                });
+            }
+        }
+        _ => {}
+    }
+    Next::None
+}
+
+fn shell_undo(app: &App) -> Option<&Shell> {
+    app.composer
+        .removed_shells
+        .iter()
+        .rev()
+        .find(|(session, _)| Some(session) == app.id.as_ref())
+        .map(|(_, shell)| shell)
+}
+
+fn record_key(app: &mut App, parent: String, child: &str) -> Next {
+    if app.composer.armed.as_deref() != Some(child) {
+        app.composer.armed = Some(child.to_owned());
+        return Next::None;
+    }
+    app.composer.armed = None;
+    Next::Op(Op::Archive {
+        parent,
+        child: child.to_owned(),
+        restore: false,
+    })
+}
+
 fn subagent_key(app: &mut App, key: &Key) -> Option<Next> {
     let entries = entries(app);
     let index = selected_index(app, &entries);
@@ -811,6 +909,45 @@ fn subagent_key(app: &mut App, key: &Key) -> Option<Next> {
             app.composer.dirty = true;
             Next::None
         }
+        Key::Char('f') => {
+            app.composer.filter = (app.composer.filter + 1) % 3;
+            Next::None
+        }
+        Key::Char('u') => app
+            .composer
+            .removed
+            .iter()
+            .rev()
+            .find(|(owner, _)| owner == &parent)
+            .cloned()
+            .map_or(Next::None, |(parent, child)| {
+                Next::Op(Op::Archive {
+                    parent,
+                    child,
+                    restore: true,
+                })
+            }),
+        Key::Char('s') => {
+            if let Some(entry) = entry.filter(|entry| active(entry.state)) {
+                let child = entry.id.to_owned();
+                app.composer.steer = Some((parent.clone(), child, String::new()));
+            }
+            Next::None
+        }
+        Key::Char('r') => match entry.filter(|entry| !active(entry.state)) {
+            Some(entry) => Next::Op(Op::Resume {
+                parent: parent.clone(),
+                child: entry.id.to_owned(),
+            }),
+            None => Next::None,
+        },
+        Key::Char('x') => match entry
+            .filter(|entry| !active(entry.state))
+            .map(|entry| entry.id.to_owned())
+        {
+            Some(child) => record_key(app, parent.clone(), &child),
+            None => Next::None,
+        },
         Key::Up if index == 0 => return Some(close(app)),
         Key::Up => {
             app.composer.selected = id(index - 1);
@@ -885,7 +1022,39 @@ fn subagent_key(app: &mut App, key: &Key) -> Option<Next> {
 fn shell_key(app: &mut App, key: &Key) -> Option<Next> {
     let shells = shell_order(&app.shells);
     let index = shell_index(app, &shells);
+    let session = app.id.clone();
     let next = match key {
+        Key::Char('x') => {
+            let stopped = shells
+                .get(index)
+                .filter(|shell| shell.status() != "running")
+                .map(|shell| shell.id.clone());
+            match (stopped, session) {
+                (Some(shell), Some(session))
+                    if app.composer.armed.as_deref() == Some(shell.as_str()) =>
+                {
+                    app.composer.armed = None;
+                    Next::Op(Op::ShellRecord {
+                        session,
+                        shell,
+                        restore: false,
+                    })
+                }
+                (Some(shell), _) => {
+                    app.composer.armed = Some(shell);
+                    Next::None
+                }
+                _ => Next::None,
+            }
+        }
+        Key::Char('u') => match (shell_undo(app), session) {
+            (Some(shell), Some(session)) => Next::Op(Op::ShellRecord {
+                session,
+                shell: shell.id.clone(),
+                restore: true,
+            }),
+            _ => Next::None,
+        },
         Key::Char('r') if shells.is_empty() && app.shell_list_error.is_some() => Next::Shells,
         Key::Up if index == 0 => return Some(close(app)),
         Key::Up => {
@@ -1171,14 +1340,62 @@ pub(crate) fn apply(app: &mut App, outcome: Outcome) {
                     },
                 );
             }
+            if result.is_ok() {
+                record_settled(app, &op);
+            }
             match result {
                 Ok(()) => app.composer.dirty = true,
-                Err(error) if matches!(op, Op::Pin { .. }) => {
+                Err(error)
+                    if matches!(
+                        op,
+                        Op::Pin { .. }
+                            | Op::Steer { .. }
+                            | Op::Resume { .. }
+                            | Op::Archive { .. }
+                            | Op::ShellRecord { .. }
+                    ) =>
+                {
                     crate::actions::toast(app, crate::actions::Variant::Error, None, error, 5000)
                 }
                 Err(_) => {}
             }
         }
+    }
+}
+
+fn record_settled(app: &mut App, op: &Op) {
+    match op {
+        Op::Archive {
+            parent,
+            child,
+            restore,
+        } => {
+            app.composer.removed.retain(|(_, removed)| removed != child);
+            if !restore {
+                app.composer.removed.push((parent.clone(), child.clone()));
+            }
+        }
+        Op::ShellRecord {
+            session,
+            shell,
+            restore,
+        } => {
+            if *restore {
+                let at = app
+                    .composer
+                    .removed_shells
+                    .iter()
+                    .position(|(_, removed)| &removed.id == shell);
+                if let Some(at) = at {
+                    let (_, removed) = app.composer.removed_shells.remove(at);
+                    app.shells.push(removed);
+                }
+            } else if let Some(at) = app.shells.iter().position(|item| &item.id == shell) {
+                let removed = app.shells.remove(at);
+                app.composer.removed_shells.push((session.clone(), removed));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1245,6 +1462,68 @@ pub(crate) async fn perform(client: &Client, op: Op) -> Outcome {
                 )
             });
             Outcome::SideChats(generation, cursor.is_none(), result)
+        }
+        Op::Steer {
+            ref parent,
+            ref child,
+            ref text,
+        } => {
+            let result = match crate::session::new_id("msg") {
+                Ok(message) => {
+                    mutate(
+                        client,
+                        "session.subagent.message",
+                        parent,
+                        json!({"params":{"parentID":parent,"childID":child},
+                            "payload":{"messageID":message,"text":text,"delivery":"steer"}}),
+                    )
+                    .await
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            Outcome::Mutated(op, result)
+        }
+        Op::Resume {
+            ref parent,
+            ref child,
+        } => {
+            let result = mutate(
+                client,
+                "session.subagent.resume",
+                parent,
+                json!({"params":{"parentID":parent,"childID":child}}),
+            )
+            .await;
+            Outcome::Mutated(op, result)
+        }
+        Op::Archive {
+            ref child, restore, ..
+        } => {
+            let (operation, request) = if restore {
+                ("session.unarchive", json!({"params":{"sessionID":child}}))
+            } else {
+                (
+                    "session.archive",
+                    json!({"params":{"sessionID":child},"payload":{"removed":true}}),
+                )
+            };
+            let result = mutate(client, operation, child, request).await;
+            Outcome::Mutated(op, result)
+        }
+        Op::ShellRecord {
+            ref session,
+            ref shell,
+            restore,
+        } => {
+            let action = if restore { "restore" } else { "remove" };
+            let result = mutate(
+                client,
+                "session.team.shell.control",
+                session,
+                json!({"payload":{"shellID":shell,"action":action}}),
+            )
+            .await;
+            Outcome::Mutated(op, result)
         }
         Op::Pin {
             ref child, pinned, ..
@@ -1380,6 +1659,11 @@ fn entries(app: &App) -> Vec<Entry<'_>> {
         .collect::<Vec<_>>();
     let number = |entry: &Entry, key: &str| entry.task[key].as_f64().unwrap_or(0.0);
     let created = |entry: &Entry| entry.task["time"]["created"].as_f64().unwrap_or(0.0);
+    match app.composer.filter {
+        1 => entries.retain(|entry| active(entry.state)),
+        2 => entries.retain(|entry| !active(entry.state)),
+        _ => {}
+    }
     entries.sort_by(|a, b| {
         if a.pinned || b.pinned {
             return b
@@ -2112,6 +2396,51 @@ fn subagents(app: &App, width: usize, now: u64) -> Dock {
         hints.push(("⌃p", "newer", 3));
     }
     hints.push(("Esc", "close", 0));
+    let mut actions: Vec<(&str, &str)> = Vec::new();
+    if let Some(entry) = entries.get(index) {
+        if active(entry.state) {
+            actions.push(("s", "steer"));
+        } else {
+            actions.push(("r", "restart"));
+            actions.push((
+                "x",
+                if app.composer.armed.as_deref() == Some(entry.id) {
+                    "again removes · history kept"
+                } else {
+                    "remove"
+                },
+            ));
+        }
+    }
+    if app
+        .composer
+        .removed
+        .iter()
+        .any(|(owner, _)| Some(owner) == parent.as_ref())
+    {
+        actions.push(("u", "undo remove"));
+    }
+    if !entries.is_empty() || app.composer.filter != 0 {
+        actions.push((
+            "f",
+            ["all states", "running only", "stopped only"][usize::from(app.composer.filter % 3)],
+        ));
+    }
+    let note = match &app.composer.steer {
+        Some((_, _, draft)) => Row::from(vec![
+            text("Steer: ", INFO),
+            text(terminal::safe(draft), TEXT),
+            text("▏  Enter send · Esc cancel", SUBDUED),
+        ]),
+        None if actions.is_empty() => Row::from(vec![text(
+            "c inclusive task cost details · totals include descendants",
+            SUBDUED,
+        )]),
+        None => {
+            actions.push(("c", "task cost"));
+            Row::from(hint_row(spaced(actions)))
+        }
+    };
     let mut tasks = task_rows.into_iter().collect::<BTreeMap<_, _>>();
     let body = rows
         .into_iter()
@@ -2128,10 +2457,7 @@ fn subagents(app: &App, width: usize, now: u64) -> Dock {
     Dock {
         body,
         focus,
-        note: Row::from(vec![text(
-            "c inclusive task cost details · totals include descendants",
-            SUBDUED,
-        )]),
+        note,
         hints: hint_row(hints).into(),
         caret: None,
     }
@@ -2245,6 +2571,11 @@ pub(crate) fn duration(millis: u64) -> String {
 fn shells(app: &App, width: usize, now: u64) -> Dock {
     let shells = shell_order(&app.shells);
     if shells.is_empty() {
+        let note = Row::from(hint_row(spaced(if shell_undo(app).is_some() {
+            vec![("u", "undo remove")]
+        } else {
+            Vec::new()
+        })));
         let (message, hints) = match &app.shell_list_error {
             Some(error) => (
                 text(terminal::safe(error), ERROR),
@@ -2255,7 +2586,7 @@ fn shells(app: &App, width: usize, now: u64) -> Dock {
         return Dock {
             body: vec![Row::from(vec![message])],
             focus: 0,
-            note: Row::default(),
+            note,
             hints: hint_row(spaced(hints)).into(),
             caret: None,
         };
@@ -2287,6 +2618,21 @@ fn shells(app: &App, width: usize, now: u64) -> Dock {
         hints.push(("⌃x k", "kill", 3));
     }
     hints.push(("Esc", "close", 0));
+    let mut actions: Vec<(&str, &str)> = Vec::new();
+    if shells[chosen].status() != "running" {
+        actions.push((
+            "x",
+            if app.composer.armed.as_deref() == Some(shells[chosen].id.as_str()) {
+                "again removes · output kept"
+            } else {
+                "remove"
+            },
+        ));
+    }
+    if shell_undo(app).is_some() {
+        actions.push(("u", "undo remove"));
+    }
+    let note = Row::from(hint_row(spaced(actions)));
     Dock {
         body: rows
             .into_iter()
@@ -2298,7 +2644,7 @@ fn shells(app: &App, width: usize, now: u64) -> Dock {
             })
             .collect(),
         focus,
-        note: Row::default(),
+        note,
         hints: hint_row(hints).into(),
         caret: None,
     }
@@ -3130,6 +3476,114 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_subagent_filters_restarts_and_removes_only_after_a_second_press() {
+        let mut app = app();
+        app.react(Key::Down, SIZE);
+        settle(
+            &mut app,
+            json!([task("ses_a", "completed", 5), task("ses_b", "running", 3)]),
+        );
+        app.react(Key::Char('f'), SIZE);
+        app.react(Key::Char('f'), SIZE);
+        let lines = text(&app, SIZE).join("\n");
+        assert!(lines.contains("· Task ses_a") && !lines.contains("· Task ses_b"));
+        assert!(lines.contains("stopped only"));
+        let parent = String::from("ses_palette_keyboard");
+        assert_eq!(
+            app.react(Key::Char('r'), SIZE),
+            Some(Next::Op(Op::Resume {
+                parent: parent.clone(),
+                child: "ses_a".into(),
+            }))
+        );
+        assert_eq!(app.react(Key::Char('x'), SIZE), Some(Next::None));
+        assert!(
+            text(&app, SIZE)
+                .join("\n")
+                .contains("again removes · history kept")
+        );
+        let remove = Op::Archive {
+            parent: parent.clone(),
+            child: "ses_a".into(),
+            restore: false,
+        };
+        assert_eq!(
+            app.react(Key::Char('x'), SIZE),
+            Some(Next::Op(remove.clone()))
+        );
+        apply(&mut app, Outcome::Mutated(remove, Ok(())));
+        assert_eq!(
+            app.react(Key::Char('u'), SIZE),
+            Some(Next::Op(Op::Archive {
+                parent,
+                child: "ses_a".into(),
+                restore: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn a_running_subagent_is_steered_with_the_typed_text() {
+        let mut app = app();
+        app.react(Key::Down, SIZE);
+        settle(&mut app, json!([task("ses_b", "running", 3)]));
+        for key in "sgo".chars() {
+            app.react(Key::Char(key), SIZE);
+        }
+        assert!(text(&app, SIZE).join("\n").contains("Steer: go"));
+        assert_eq!(
+            app.react(Key::Enter, SIZE),
+            Some(Next::Op(Op::Steer {
+                parent: "ses_palette_keyboard".into(),
+                child: "ses_b".into(),
+                text: "go".into(),
+            }))
+        );
+    }
+
+    #[test]
+    fn a_stopped_shell_is_removed_and_restored_and_a_running_one_is_not() {
+        let mut app = app();
+        let location = app.location.clone();
+        let shell = |id: &str, status: &str, started: u64| Shell {
+            id: id.into(),
+            owner: "ses_palette_keyboard".into(),
+            label: "Main chat".into(),
+            location: location.clone(),
+            info: json!({"id": id, "command": format!("echo {id}"), "status": status, "time": {"started": started, "completed": started + 2_000}}),
+        };
+        app.shells = vec![shell("sh_a", "exited", 1_000)];
+        app.composer.tab = Some(Tab::Shell);
+        assert_eq!(app.react(Key::Char('x'), SIZE), Some(Next::None));
+        let remove = Op::ShellRecord {
+            session: "ses_palette_keyboard".into(),
+            shell: "sh_a".into(),
+            restore: false,
+        };
+        assert_eq!(
+            app.react(Key::Char('x'), SIZE),
+            Some(Next::Op(remove.clone()))
+        );
+        apply(&mut app, Outcome::Mutated(remove, Ok(())));
+        assert!(app.shells.is_empty());
+        assert!(text(&app, SIZE).join("\n").contains("undo remove"));
+        let restore = Op::ShellRecord {
+            session: "ses_palette_keyboard".into(),
+            shell: "sh_a".into(),
+            restore: true,
+        };
+        assert_eq!(
+            app.react(Key::Char('u'), SIZE),
+            Some(Next::Op(restore.clone()))
+        );
+        apply(&mut app, Outcome::Mutated(restore, Ok(())));
+        assert_eq!(app.shells.len(), 1);
+        app.shells = vec![shell("sh_b", "running", 2_000)];
+        assert_eq!(app.react(Key::Char('x'), SIZE), Some(Next::None));
+        assert_eq!(app.react(Key::Char('x'), SIZE), Some(Next::None));
+    }
+
+    #[test]
     fn subagents_sort_into_sections_and_attach_pin_and_cancel() {
         let mut app = app();
         app.react(Key::Down, SIZE);
@@ -3641,6 +4095,8 @@ mod tests {
                 projects: vec![project],
                 global: None,
                 roots: Vec::new(),
+                recipients: Default::default(),
+                adopted: false,
             }),
             epoch(),
         );

@@ -677,7 +677,7 @@ async fn blocked_permission_never_calls_the_server() {
     );
     assert_eq!(
         structured(&settlement),
-        json!({"toolCalls": [{"tool": "demo.search", "name": "demo_search", "id": "[\"ses_tool\",\"msg_tool\",\"call_tool\",0]", "index": 0, "input": {}, "status": "error"}], "error": true})
+        json!({"toolCalls": [{"tool": "demo.search", "name": "demo_search", "id": "[\"ses_tool\",{\"type\":\"tool\",\"messageID\":\"msg_tool\",\"callID\":\"call_tool\"},\"call_tool\",0]", "index": 0, "input": {}, "status": "error"}], "error": true})
     );
     assert_eq!(world.calls("demo"), 0);
     world.finish(tools).await;
